@@ -341,6 +341,9 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             unified_diff,
             has_unified_diff,
             repo_id: ctx.repo_id.clone(),
+            risk_level: ctx.risk_level.clone(),
+            allow_compiler_cache_write: ctx.allow_compiler_cache_write,
+            hydrate_cargo_target_seed: ctx.hydrate_cargo_target_seed,
         };
 
         let allow_post_dispatch_retry = step_allows_automatic_retry(step);
@@ -476,6 +479,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
 
         let compile_cache_seed_outcome = (!resp.compile_cache_seed_outcome.is_empty())
             .then_some(resp.compile_cache_seed_outcome);
+        let seed_hydration_outcome =
+            (!resp.seed_hydration_outcome.is_empty()).then_some(resp.seed_hydration_outcome);
 
         Ok(StepExecutionOutput {
             exit_code: resp.exit_code,
@@ -489,6 +494,10 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             blobs_fetched: resp.blobs_fetched,
             compile_cache_seed_outcome,
             compile_cache_seed_ms: resp.compile_cache_seed_ms,
+            compiler_cache_hits: resp.compiler_cache_hits,
+            compiler_cache_misses: resp.compiler_cache_misses,
+            seed_hydration_outcome,
+            seed_hydration_ms: resp.seed_hydration_ms,
         })
     }
 }

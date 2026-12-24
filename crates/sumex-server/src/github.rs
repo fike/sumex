@@ -1953,6 +1953,10 @@ export default definePipeline({
                     blobs_fetched: 0,
                     compile_cache_seed_outcome: None,
                     compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
                 })
             }
         }
@@ -14269,6 +14273,10 @@ export default definePipeline({
                     blobs_fetched: 0,
                     compile_cache_seed_outcome: None,
                     compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
                 })
             }
         }
@@ -14696,6 +14704,10 @@ export default definePipeline({{
                         blobs_fetched: 0,
                         compile_cache_seed_outcome: None,
                         compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: None,
+                        seed_hydration_ms: 0,
                     }),
                     Err(msg) => Err(RunnerError::Remote(msg)),
                 }

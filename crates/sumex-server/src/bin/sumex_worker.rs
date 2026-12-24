@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use sumex_runner::{
-    CargoTargetSeedConfig, CargoTargetSeedMode, FirecrackerConfig, FirecrackerRunner,
-    KernelIsolationMode, KernelSandboxConfig, LocalIsolatedRunner, OverlayIsolatedRunner,
-    SandboxRunner, ToolchainCacheLayout, detect_local_rustc_toolchain_fingerprint,
-    probe_kernel_capabilities,
+    CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedPublishConfig, FirecrackerConfig,
+    FirecrackerRunner, KernelIsolationMode, KernelSandboxConfig, LocalIsolatedRunner,
+    OverlayIsolatedRunner, SandboxRunner, SccacheConfig, ToolchainCacheLayout,
+    detect_local_rustc_toolchain_fingerprint, is_valid_sccache_max_size, probe_kernel_capabilities,
+    resolve_sccache_binary,
 };
 use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
 use sumex_server::engine::pb;
@@ -154,6 +155,34 @@ struct Args {
         default_value_t = 2048
     )]
     cargo_target_seed_max_copy_mb: u64,
+
+    /// Optional sccache disk cache directory for worker-managed rustc compilation caching
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_DIR")]
+    sccache_dir: Option<PathBuf>,
+
+    /// Path or binary name for sccache executable
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_BIN", default_value = "sccache")]
+    sccache_bin: PathBuf,
+
+    /// Maximum sccache disk cache size (e.g. 10G, 512MiB)
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_MAX_SIZE", default_value = "10G")]
+    sccache_max_size: String,
+
+    /// Force sccache to run strictly in read-only mode (required for Pool B / untrusted workers)
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_READ_ONLY", default_value_t = false)]
+    sccache_read_only: bool,
+
+    /// Optional writable seed root directory for automatic post-merge CARGO_TARGET_DIR hydration
+    #[arg(long, env = "SUMEX_WORKER_CARGO_TARGET_SEED_PUBLISH_DIR")]
+    cargo_target_seed_publish_dir: Option<PathBuf>,
+
+    /// Minimum interval in seconds between automatic seed publications per repo and toolchain
+    #[arg(
+        long,
+        env = "SUMEX_WORKER_CARGO_TARGET_SEED_PUBLISH_MIN_INTERVAL_SECS",
+        default_value_t = 300
+    )]
+    cargo_target_seed_publish_min_interval_secs: u64,
 
     /// Maximum worker L1 CAS disk cache size in GiB before LRU eviction (0 = unlimited)
     #[arg(long, env = "SUMEX_L1_CAS_MAX_GB", default_value_t = 10)]
@@ -1123,6 +1152,75 @@ fn resolve_cargo_target_seed_config(args: &Args) -> Result<Option<CargoTargetSee
     resolve_cargo_target_seed_config_with_fp(args, detect_local_rustc_toolchain_fingerprint)
 }
 
+fn resolve_sccache_config_with(
+    args: &Args,
+    path_env: Option<&str>,
+) -> Result<Option<SccacheConfig>> {
+    let Some(cache_dir) = args.sccache_dir.clone() else {
+        return Ok(None);
+    };
+    if !is_valid_sccache_max_size(&args.sccache_max_size) {
+        anyhow::bail!(
+            "invalid --sccache-max-size '{}': expected positive size such as 10G or 512MiB",
+            args.sccache_max_size
+        );
+    }
+    let Some(binary) = resolve_sccache_binary(&args.sccache_bin, path_env) else {
+        warn!(
+            binary = %args.sccache_bin.display(),
+            cache_dir = %cache_dir.display(),
+            "--sccache-dir ignored because sccache binary could not be found"
+        );
+        return Ok(None);
+    };
+    Ok(Some(SccacheConfig {
+        binary,
+        cache_dir,
+        max_size: args.sccache_max_size.trim().to_string(),
+        force_read_only: args.sccache_read_only,
+    }))
+}
+
+fn resolve_sccache_config(args: &Args) -> Result<Option<SccacheConfig>> {
+    let path_env = std::env::var("PATH").ok();
+    resolve_sccache_config_with(args, path_env.as_deref())
+}
+
+fn resolve_cargo_target_seed_publish_config_with_fp(
+    args: &Args,
+    detect_fp: impl FnOnce() -> Option<String>,
+) -> Result<Option<CargoTargetSeedPublishConfig>> {
+    let Some(seed_root) = args.cargo_target_seed_publish_dir.clone() else {
+        return Ok(None);
+    };
+    if !args.share_cargo_target || args.no_toolchain_cache {
+        warn!(
+            share_cargo_target = args.share_cargo_target,
+            no_toolchain_cache = args.no_toolchain_cache,
+            "--cargo-target-seed-publish-dir ignored because shared CARGO_TARGET_DIR is disabled"
+        );
+        return Ok(None);
+    }
+    let Some(toolchain_fingerprint) = detect_fp() else {
+        warn!(
+            seed_root = %seed_root.display(),
+            "--cargo-target-seed-publish-dir ignored because local rustc toolchain fingerprint could not be detected"
+        );
+        return Ok(None);
+    };
+    Ok(Some(CargoTargetSeedPublishConfig {
+        seed_root,
+        toolchain_fingerprint,
+        min_interval: Duration::from_secs(args.cargo_target_seed_publish_min_interval_secs),
+    }))
+}
+
+fn resolve_cargo_target_seed_publish_config(
+    args: &Args,
+) -> Result<Option<CargoTargetSeedPublishConfig>> {
+    resolve_cargo_target_seed_publish_config_with_fp(args, detect_local_rustc_toolchain_fingerprint)
+}
+
 fn resolve_l1_cas_max_bytes(l1_cas_max_gb: u64) -> u64 {
     l1_cas_max_gb.saturating_mul(BYTES_PER_GIB)
 }
@@ -1188,6 +1286,8 @@ async fn run_worker_with_shutdown(
         .or_else(|| args.auth_token.clone());
     let gc_config = resolve_cargo_target_gc_config(&args);
     let cargo_seed_config = resolve_cargo_target_seed_config(&args)?;
+    let sccache_config = resolve_sccache_config(&args)?;
+    let cargo_seed_publish_config = resolve_cargo_target_seed_publish_config(&args)?;
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
     let grpc_client_tls = tls_opts.build_client_tls_config()?;
@@ -1278,6 +1378,25 @@ async fn run_worker_with_shutdown(
                 );
                 runner = runner.with_cargo_target_seed(seed_cfg);
             }
+            if let Some(sc_cfg) = sccache_config.clone() {
+                info!(
+                    cache_dir = %sc_cfg.cache_dir.display(),
+                    binary = %sc_cfg.binary.display(),
+                    max_size = %sc_cfg.max_size,
+                    force_read_only = sc_cfg.force_read_only,
+                    "enabled sccache compiler cache for local runner"
+                );
+                runner = runner.with_sccache(sc_cfg);
+            }
+            if let Some(pub_cfg) = cargo_seed_publish_config.clone() {
+                info!(
+                    seed_root = %pub_cfg.seed_root.display(),
+                    min_interval_secs = pub_cfg.min_interval.as_secs(),
+                    toolchain_fingerprint = %pub_cfg.toolchain_fingerprint,
+                    "enabled automatic post-merge Cargo target seed hydration for local runner"
+                );
+                runner = runner.with_cargo_target_seed_publish(pub_cfg);
+            }
             Arc::new(runner)
         }
         WorkerRunnerBackend::Overlay => {
@@ -1312,6 +1431,25 @@ async fn run_worker_with_shutdown(
                     "enabled read-only Cargo target seed staging for overlay runner"
                 );
                 runner = runner.with_cargo_target_seed(seed_cfg);
+            }
+            if let Some(sc_cfg) = sccache_config.clone() {
+                info!(
+                    cache_dir = %sc_cfg.cache_dir.display(),
+                    binary = %sc_cfg.binary.display(),
+                    max_size = %sc_cfg.max_size,
+                    force_read_only = sc_cfg.force_read_only,
+                    "enabled sccache compiler cache for overlay runner"
+                );
+                runner = runner.with_sccache(sc_cfg);
+            }
+            if let Some(pub_cfg) = cargo_seed_publish_config.clone() {
+                info!(
+                    seed_root = %pub_cfg.seed_root.display(),
+                    min_interval_secs = pub_cfg.min_interval.as_secs(),
+                    toolchain_fingerprint = %pub_cfg.toolchain_fingerprint,
+                    "enabled automatic post-merge Cargo target seed hydration for overlay runner"
+                );
+                runner = runner.with_cargo_target_seed_publish(pub_cfg);
             }
             Arc::new(runner)
         }
@@ -2744,5 +2882,150 @@ mod tests {
         ));
         assert!(!should_require_allowed_control_plane(loopback.ip(), false));
         assert!(!should_require_allowed_control_plane(loopback.ip(), true));
+    }
+
+    #[test]
+    fn issue_273_worker_parses_and_validates_sccache_and_seed_publish_flags() {
+        let defaults = Args::try_parse_from(["sumex-worker"]).unwrap();
+        assert!(defaults.sccache_dir.is_none());
+        assert_eq!(defaults.sccache_bin, PathBuf::from("sccache"));
+        assert_eq!(defaults.sccache_max_size, "10G");
+        assert!(!defaults.sccache_read_only);
+        assert!(defaults.cargo_target_seed_publish_dir.is_none());
+        assert_eq!(defaults.cargo_target_seed_publish_min_interval_secs, 300);
+        assert!(
+            resolve_sccache_config_with(&defaults, None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            resolve_cargo_target_seed_publish_config(&defaults)
+                .unwrap()
+                .is_none()
+        );
+
+        let bad_size = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-dir",
+            "/var/cache/sccache",
+            "--sccache-max-size",
+            "0G",
+        ])
+        .unwrap();
+        assert!(
+            resolve_sccache_config_with(&bad_size, None)
+                .unwrap_err()
+                .to_string()
+                .contains("0G")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_bin = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-dir",
+            "/var/cache/sccache",
+            "--sccache-bin",
+            "missing-sccache-bin",
+        ])
+        .unwrap();
+        assert!(
+            resolve_sccache_config_with(&missing_bin, Some(&tmp.path().to_string_lossy()))
+                .unwrap()
+                .is_none()
+        );
+
+        let fake_bin = tmp.path().join("fake-sccache");
+        std::fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+        let valid_sc = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-dir",
+            "/var/cache/sccache",
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+            "--sccache-max-size",
+            " 20GiB ",
+            "--sccache-read-only",
+        ])
+        .unwrap();
+        let sc_cfg = resolve_sccache_config_with(&valid_sc, None)
+            .unwrap()
+            .expect("sccache config expected");
+        assert_eq!(sc_cfg.binary, fake_bin);
+        assert_eq!(sc_cfg.cache_dir, PathBuf::from("/var/cache/sccache"));
+        assert_eq!(sc_cfg.max_size, "20GiB");
+        assert!(sc_cfg.force_read_only);
+
+        let live_sc_cfg = resolve_sccache_config(&valid_sc)
+            .unwrap()
+            .expect("live sccache config expected");
+        assert_eq!(live_sc_cfg.binary, fake_bin);
+        assert_eq!(live_sc_cfg.cache_dir, PathBuf::from("/var/cache/sccache"));
+
+        let pub_no_share = Args::try_parse_from([
+            "sumex-worker",
+            "--cargo-target-seed-publish-dir",
+            "/var/cache/seed",
+        ])
+        .unwrap();
+        assert!(
+            resolve_cargo_target_seed_publish_config_with_fp(&pub_no_share, || {
+                panic!("must not probe rustc when --share-cargo-target is false")
+            })
+            .unwrap()
+            .is_none()
+        );
+
+        let pub_no_tc = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--no-toolchain-cache",
+            "--cargo-target-seed-publish-dir",
+            "/var/cache/seed",
+        ])
+        .unwrap();
+        assert!(
+            resolve_cargo_target_seed_publish_config_with_fp(&pub_no_tc, || {
+                panic!("must not probe rustc when --no-toolchain-cache is set")
+            })
+            .unwrap()
+            .is_none()
+        );
+
+        let pub_no_fp = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--cargo-target-seed-publish-dir",
+            "/var/cache/seed",
+        ])
+        .unwrap();
+        assert!(
+            resolve_cargo_target_seed_publish_config_with_fp(&pub_no_fp, || None)
+                .unwrap()
+                .is_none()
+        );
+
+        let pub_valid = Args::try_parse_from([
+            "sumex-worker",
+            "--share-cargo-target",
+            "--cargo-target-seed-publish-dir",
+            "/var/cache/seed",
+            "--cargo-target-seed-publish-min-interval-secs",
+            "120",
+        ])
+        .unwrap();
+        let pub_cfg = resolve_cargo_target_seed_publish_config_with_fp(&pub_valid, || {
+            Some("rustc-abcdef0123456789".into())
+        })
+        .unwrap()
+        .expect("seed publish config expected");
+        assert_eq!(pub_cfg.seed_root, PathBuf::from("/var/cache/seed"));
+        assert_eq!(pub_cfg.toolchain_fingerprint, "rustc-abcdef0123456789");
+        assert_eq!(pub_cfg.min_interval, Duration::from_secs(120));
+
+        let live_pub_cfg = resolve_cargo_target_seed_publish_config(&pub_valid)
+            .unwrap()
+            .expect("live seed publish config expected");
+        assert!(live_pub_cfg.toolchain_fingerprint.starts_with("rustc-"));
+        assert_eq!(live_pub_cfg.min_interval, Duration::from_secs(120));
     }
 }

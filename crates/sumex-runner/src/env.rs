@@ -106,6 +106,7 @@ pub(super) const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "GIT_CONFIG_",
     "BASH_FUNC_",
     "CARGO_REGISTRIES_",
+    "SCCACHE_",
 ];
 
 pub(super) const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[
@@ -117,6 +118,13 @@ pub(super) const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[
     "TMPDIR",
     "SUMEX_DIFF_FILE",
     "CARGO_TARGET_DIR",
+    "RUSTC_WRAPPER",
+    "SCCACHE_DIR",
+    "SCCACHE_LOCAL_RW_MODE",
+    "SCCACHE_SERVER_UDS",
+    "SCCACHE_CACHE_SIZE",
+    "SCCACHE_IDLE_TIMEOUT",
+    "SCCACHE_NO_DAEMON",
     "GOCACHE",
     "GOMODCACHE",
     "NPM_CONFIG_CACHE",

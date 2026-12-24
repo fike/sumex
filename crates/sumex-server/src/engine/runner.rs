@@ -1975,6 +1975,16 @@ impl SumexEngine {
                 let tx_c = tx.clone();
                 let observer_c = observer.clone();
                 let allow_cache_write = !force_high_risk_isolation;
+                let allow_compiler_cache_write = compute_allow_compiler_cache_write(
+                    force_high_risk_isolation,
+                    &policy_risk_level,
+                    &step,
+                );
+                let hydrate_cargo_target_seed = compute_hydrate_cargo_target_seed(
+                    allow_compiler_cache_write,
+                    &sub.stages,
+                    &step,
+                );
                 let dispatch_ctx = StepDispatchContext {
                     run_id: Some(run_id.clone()),
                     repo_id: sub.repo_id.clone(),
@@ -1988,6 +1998,8 @@ impl SumexEngine {
                     } else {
                         None
                     },
+                    allow_compiler_cache_write,
+                    hydrate_cargo_target_seed,
                 };
 
                 wave_join_set.spawn(async move {
@@ -2107,6 +2119,7 @@ impl SumexEngine {
                             &runtime_secrets,
                         )
                         .await?;
+                        record_step_cache_telemetry(&metrics_step, &first_exec);
                         let first_out =
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
                         let first_err =
@@ -2142,6 +2155,7 @@ impl SumexEngine {
                                     &runtime_secrets,
                                 )
                                 .await?;
+                                record_step_cache_telemetry(&metrics_step, &retry_exec);
                                 total_duration_ms =
                                     total_duration_ms.saturating_add(retry_exec.duration_ms);
                                 total_vm_boot_ms =
@@ -2195,6 +2209,7 @@ impl SumexEngine {
                             }
                         };
                         // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling
+                        record_step_cache_telemetry(&metrics_step, &first_exec);
                         let clean_stdout =
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
                         let clean_stderr =
@@ -2828,6 +2843,44 @@ impl SumexEngine {
     }
 }
 
+fn compute_allow_compiler_cache_write(
+    force_high_risk_isolation: bool,
+    risk_level: &str,
+    step: &sumex_core::StepSpec,
+) -> bool {
+    !force_high_risk_isolation
+        && !risk_level.eq_ignore_ascii_case("HIGH")
+        && step.isolation != sumex_core::IsolationTier::EphemeralVm
+        && step.stage != sumex_core::Stage::Release
+}
+
+fn compute_hydrate_cargo_target_seed(
+    allow_compiler_cache_write: bool,
+    run_stages: &[sumex_core::Stage],
+    step: &sumex_core::StepSpec,
+) -> bool {
+    allow_compiler_cache_write
+        && (step.stage == sumex_core::Stage::PostMerge
+            || run_stages.contains(&sumex_core::Stage::PostMerge))
+        && !run_stages.contains(&sumex_core::Stage::Release)
+        && step.stage != sumex_core::Stage::Release
+        && step.isolation != sumex_core::IsolationTier::EphemeralVm
+}
+
+fn record_step_cache_telemetry(
+    metrics: &crate::metrics::MetricsRegistry,
+    exec: &sumex_runner::StepExecutionOutput,
+) {
+    metrics.record_compiler_cache(exec.compiler_cache_hits, exec.compiler_cache_misses);
+    if let Some(outcome) = exec
+        .seed_hydration_outcome
+        .as_deref()
+        .filter(|s| !s.is_empty())
+    {
+        metrics.record_seed_hydration(outcome, exec.seed_hydration_ms);
+    }
+}
+
 fn apply_best_effort<T>(best_effort: bool, res: Result<T>) -> Result<Option<T>> {
     if best_effort {
         Ok(res.ok())
@@ -3081,5 +3134,115 @@ mod merge_queue_runner_tests {
             apply_best_effort::<i32>(true, Err(anyhow::anyhow!("boom"))).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
+        let mut step = sumex_core::StepSpec {
+            id: "check".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["cargo".into(), "check".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: std::collections::BTreeMap::new(),
+            cache_policy: sumex_core::CachePolicy::ReadWrite,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+
+        assert!(compute_allow_compiler_cache_write(false, "LOW", &step));
+        assert!(compute_allow_compiler_cache_write(false, "MEDIUM", &step));
+        assert!(!compute_allow_compiler_cache_write(true, "LOW", &step));
+        assert!(!compute_allow_compiler_cache_write(false, "HIGH", &step));
+        assert!(!compute_allow_compiler_cache_write(false, "high", &step));
+
+        step.isolation = sumex_core::IsolationTier::EphemeralVm;
+        assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+
+        step.isolation = sumex_core::IsolationTier::Auto;
+        step.stage = sumex_core::Stage::Release;
+        assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+
+        step.stage = sumex_core::Stage::PrePr;
+        assert!(!compute_hydrate_cargo_target_seed(
+            false,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            &[sumex_core::Stage::PrePr],
+            &step
+        ));
+        assert!(compute_hydrate_cargo_target_seed(
+            true,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            &[sumex_core::Stage::PostMerge, sumex_core::Stage::Release],
+            &step
+        ));
+
+        step.stage = sumex_core::Stage::PostMerge;
+        assert!(compute_hydrate_cargo_target_seed(true, &[], &step));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            &[sumex_core::Stage::Release],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(false, &[], &step));
+
+        let reg = crate::metrics::MetricsRegistry::new();
+        let mk_out = |hits: u64, misses: u64, outcome: Option<&str>, ms: u64| {
+            sumex_runner::StepExecutionOutput {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "mock".into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: hits,
+                compiler_cache_misses: misses,
+                seed_hydration_outcome: outcome.map(String::from),
+                seed_hydration_ms: ms,
+            }
+        };
+        record_step_cache_telemetry(&reg, &mk_out(0, 0, None, 0));
+        record_step_cache_telemetry(&reg, &mk_out(0, 0, Some(""), 15));
+        record_step_cache_telemetry(&reg, &mk_out(4, 1, Some("published"), 33));
+        let prom = reg.render_prometheus(&sumex_core::FinOpsSummary::default());
+        assert!(prom.contains("sumex_compiler_cache_hits_total 4"));
+        assert!(prom.contains("sumex_compiler_cache_misses_total 1"));
+        assert!(prom.contains(r#"sumex_cargo_target_seed_hydration_total{outcome="published"} 1"#));
+        assert!(prom.contains("sumex_cargo_target_seed_hydration_ms_count 1"));
+        assert!(prom.contains("sumex_cargo_target_seed_hydration_ms_sum 33"));
     }
 }

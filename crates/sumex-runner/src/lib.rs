@@ -7,6 +7,7 @@ mod env;
 mod fs_usage;
 mod local;
 mod process;
+mod sccache;
 
 pub mod firecracker;
 pub mod overlay;
@@ -15,10 +16,12 @@ pub mod services;
 
 pub use cache_layout::{ToolchainCacheLayout, merge_maven_opts};
 pub use cargo_seed::{
-    CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedOutcome, CargoTargetSeedReport,
-    SEEDED_MARKER_FILENAME, compute_rustc_toolchain_fingerprint,
-    detect_local_rustc_toolchain_fingerprint, is_cargo_seed_overlay_merged_dir,
-    publish_cargo_target_seed, resolve_confined_seed_dir,
+    CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedOutcome,
+    CargoTargetSeedPublishConfig, CargoTargetSeedReport, SEEDED_MARKER_FILENAME,
+    SeedHydrationOutcome, SeedHydrationReport, compute_rustc_toolchain_fingerprint,
+    detect_local_rustc_toolchain_fingerprint, has_cargo_target_artifacts,
+    is_cargo_seed_overlay_merged_dir, publish_cargo_target_seed, resolve_confined_seed_dir,
+    should_hydrate_cargo_target_seed,
 };
 pub use cargo_slots::{file_matches_path_inode, parse_cargo_slot_lock_id};
 pub use env::{
@@ -37,6 +40,10 @@ pub(crate) use process::spawn_command_retrying_etxtbsy;
 pub use sandbox::{
     KernelCapabilities, KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig,
     LayerStatus, probe_kernel_capabilities,
+};
+pub use sccache::{
+    SccacheConfig, SccacheStats, is_valid_sccache_max_size, parse_sccache_stats_json,
+    resolve_sccache_binary, resolve_sccache_read_only,
 };
 pub use services::{
     CowCloneMode, CowCloneResult, ExternalBranchHandle, StepServicesGuard,
@@ -148,6 +155,8 @@ pub struct StepDispatchContext {
     pub symlinks: BTreeMap<String, String>,
     pub upstream_inputs: Vec<String>,
     pub step_diff: Option<std::sync::Arc<String>>,
+    pub allow_compiler_cache_write: bool,
+    pub hydrate_cargo_target_seed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +172,10 @@ pub struct StepExecutionOutput {
     pub blobs_fetched: u64,
     pub compile_cache_seed_outcome: Option<String>,
     pub compile_cache_seed_ms: u64,
+    pub compiler_cache_hits: u64,
+    pub compiler_cache_misses: u64,
+    pub seed_hydration_outcome: Option<String>,
+    pub seed_hydration_ms: u64,
 }
 
 #[async_trait]
@@ -1323,6 +1336,9 @@ mod tests {
             "RUSTC_WRAPPER",
             "RUSTC_WORKSPACE_WRAPPER",
             "CARGO_BUILD_RUSTC_WRAPPER",
+            "SCCACHE_LOCAL_RW_MODE",
+            "SCCACHE_DIR",
+            "SCCACHE_S3_KEY_PREFIX",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER",
             "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER",
             "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS",
@@ -1358,6 +1374,16 @@ mod tests {
         // Protected runner defaults and ToolchainCacheLayout keys cannot be overridden.
         let mut extra = BTreeMap::new();
         extra.insert("CARGO_TARGET_DIR".to_string(), "/safe/cargo".to_string());
+        extra.insert("RUSTC_WRAPPER".to_string(), "/safe/sccache".to_string());
+        extra.insert("SCCACHE_DIR".to_string(), "/safe/sccache-dir".to_string());
+        extra.insert("SCCACHE_LOCAL_RW_MODE".to_string(), "READ_ONLY".to_string());
+        extra.insert(
+            "SCCACHE_SERVER_UDS".to_string(),
+            "/tmp/sxsc/s.sock".to_string(),
+        );
+        extra.insert("SCCACHE_CACHE_SIZE".to_string(), "10G".to_string());
+        extra.insert("SCCACHE_IDLE_TIMEOUT".to_string(), "600".to_string());
+        extra.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
         extra.insert("GOCACHE".to_string(), "/safe/go".to_string());
         extra.insert("GOMODCACHE".to_string(), "/safe/gomod".to_string());
         extra.insert("npm_config_cache".to_string(), "/safe/npm".to_string());
@@ -1382,6 +1408,13 @@ mod tests {
             "RUSTUP_HOME",
             "TMPDIR",
             "CARGO_TARGET_DIR",
+            "RUSTC_WRAPPER",
+            "SCCACHE_DIR",
+            "SCCACHE_LOCAL_RW_MODE",
+            "SCCACHE_SERVER_UDS",
+            "SCCACHE_CACHE_SIZE",
+            "SCCACHE_IDLE_TIMEOUT",
+            "SCCACHE_NO_DAEMON",
             "GOCACHE",
             "GOMODCACHE",
             "npm_config_cache",
@@ -1419,6 +1452,34 @@ mod tests {
             Some("/safe/rustup")
         );
         assert_eq!(built.get("TMPDIR").map(String::as_str), Some("/safe/tmp"));
+        assert_eq!(
+            built.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/safe/sccache")
+        );
+        assert_eq!(
+            built.get("SCCACHE_DIR").map(String::as_str),
+            Some("/safe/sccache-dir")
+        );
+        assert_eq!(
+            built.get("SCCACHE_LOCAL_RW_MODE").map(String::as_str),
+            Some("READ_ONLY")
+        );
+        assert_eq!(
+            built.get("SCCACHE_SERVER_UDS").map(String::as_str),
+            Some("/tmp/sxsc/s.sock")
+        );
+        assert_eq!(
+            built.get("SCCACHE_CACHE_SIZE").map(String::as_str),
+            Some("10G")
+        );
+        assert_eq!(
+            built.get("SCCACHE_IDLE_TIMEOUT").map(String::as_str),
+            Some("600")
+        );
+        assert_eq!(
+            built.get("SCCACHE_NO_DAEMON").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(built.get("GOCACHE").map(String::as_str), Some("/safe/go"));
         assert_eq!(
             built.get("npm_config_cache").map(String::as_str),

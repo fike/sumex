@@ -188,6 +188,27 @@
         "shareCargoTarget": { "type": "boolean" },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
+        "compilerCache": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mountPath": { "type": "string", "minLength": 1 },
+            "maxSize": { "type": "string", "minLength": 1 },
+            "readOnly": { "type": "boolean" },
+            "existingClaim": { "type": "string" },
+            "subPath": { "type": "string" }
+          }
+        },
+        "cargoTargetSeedPublish": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mountPath": { "type": "string", "minLength": 1 },
+            "minIntervalSecs": { "type": "integer", "minimum": 0 },
+            "existingClaim": { "type": "string" },
+            "subPath": { "type": "string" }
+          }
+        },
         "grpcTls": {
           "type": "object",
           "properties": {
@@ -368,6 +389,22 @@
             "mountPath": { "type": "string", "minLength": 1 },
             "mode": { "type": "string", "enum": ["auto", "overlay", "copy"] },
             "maxCopyMb": { "type": "integer", "minimum": 1 },
+            "existingClaim": { "type": "string" },
+            "subPath": { "type": "string" },
+            "imageVolume": {
+              "type": "object",
+              "properties": {
+                "image": { "type": "string" },
+                "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+              }
+            }
+          }
+        },
+        "compilerCache": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "mountPath": { "type": "string", "minLength": 1 },
             "existingClaim": { "type": "string" },
             "subPath": { "type": "string" },
             "imageVolume": {
@@ -659,6 +696,103 @@
                 ]
               }
             }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "compilerCache": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["compilerCache"]
+          }
+        },
+        "required": ["kataPool"]
+      },
+      "then": {
+        "properties": {
+          "kataPool": {
+            "type": "object",
+            "properties": {
+              "compilerCache": {
+                "type": "object",
+                "oneOf": [
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "minLength": 1 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "maxLength": 0 }
+                        }
+                      }
+                    },
+                    "required": ["existingClaim"]
+                  },
+                  {
+                    "properties": {
+                      "existingClaim": { "type": "string", "maxLength": 0 },
+                      "imageVolume": {
+                        "type": "object",
+                        "properties": {
+                          "image": { "type": "string", "minLength": 1 }
+                        },
+                        "required": ["image"]
+                      }
+                    },
+                    "required": ["imageVolume"]
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "workerPool": {
+            "type": "object",
+            "properties": {
+              "cargoTargetSeedPublish": {
+                "type": "object",
+                "properties": {
+                  "enabled": { "const": true }
+                },
+                "required": ["enabled"]
+              }
+            },
+            "required": ["cargoTargetSeedPublish"]
+          }
+        },
+        "required": ["workerPool"]
+      },
+      "then": {
+        "properties": {
+          "workerPool": {
+            "type": "object",
+            "properties": {
+              "shareCargoTarget": { "const": true },
+              "cargoTargetSeedPublish": {
+                "type": "object",
+                "properties": {
+                  "existingClaim": { "type": "string", "minLength": 1 }
+                },
+                "required": ["existingClaim"]
+              }
+            },
+            "required": ["shareCargoTarget", "cargoTargetSeedPublish"]
           }
         }
       }

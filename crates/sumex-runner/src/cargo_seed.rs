@@ -170,7 +170,10 @@ pub fn resolve_confined_seed_dir(
 }
 
 fn should_skip_seed_entry(name: &std::ffi::OsStr) -> bool {
-    name == "incremental" || name == ".cargo-lock" || name == SEEDED_MARKER_FILENAME
+    name == "incremental"
+        || name == ".cargo-lock"
+        || name == SEEDED_MARKER_FILENAME
+        || name == OVERLAY_SUBDIR
 }
 
 fn validate_seed_symlink_confined(root: &Path, link_path: &Path) -> std::io::Result<PathBuf> {
@@ -586,6 +589,155 @@ fn prune_old_seed_generations(gens_dir: &Path, toolchain_fingerprint: &str, keep
         let old_dir = gens_dir.join(name);
         ensure_tree_owner_writable(&old_dir);
         let _ = std::fs::remove_dir_all(&old_dir);
+    }
+}
+
+/// Configuration for automatic post-merge `CARGO_TARGET_DIR` seed hydration from Pool A workers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoTargetSeedPublishConfig {
+    pub seed_root: PathBuf,
+    pub toolchain_fingerprint: String,
+    pub min_interval: std::time::Duration,
+}
+
+/// Structured outcome emitted for automatic post-merge seed hydration metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeedHydrationOutcome {
+    Published,
+    Skipped,
+    Error,
+}
+
+impl SeedHydrationOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Published => "published",
+            Self::Skipped => "skipped",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Report returned after attempting post-merge seed hydration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SeedHydrationReport {
+    pub outcome: SeedHydrationOutcome,
+    pub duration_ms: u64,
+}
+
+/// Returns `true` when `slot_dir` contains non-empty build artifacts under `debug`, `release`,
+/// or `llvm-cov-target`.
+pub fn has_cargo_target_artifacts(slot_dir: &Path) -> bool {
+    for profile in ["debug", "release", "llvm-cov-target"] {
+        let dir = slot_dir.join(profile);
+        if dir.is_dir()
+            && std::fs::read_dir(&dir)
+                .ok()
+                .and_then(|mut it| it.next())
+                .is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fail-closed policy deciding whether a completed step may hydrate the shared Pool B seed tree.
+pub fn should_hydrate_cargo_target_seed(
+    step: &sumex_core::StepSpec,
+    ctx: &super::StepDispatchContext,
+    exit_code: i32,
+) -> bool {
+    exit_code == 0
+        && ctx.hydrate_cargo_target_seed
+        && ctx.allow_compiler_cache_write
+        && !ctx.require_ephemeral_vm
+        && !ctx.repo_id.trim().is_empty()
+        && !ctx.risk_level.eq_ignore_ascii_case("HIGH")
+        && step.isolation != sumex_core::IsolationTier::EphemeralVm
+        && step.stage != sumex_core::Stage::Release
+}
+
+fn is_seed_publish_rate_limited(
+    elapsed: std::time::Duration,
+    min_interval: std::time::Duration,
+) -> bool {
+    elapsed < min_interval
+}
+
+pub(super) async fn maybe_publish_cargo_target_seed(
+    cfg: &CargoTargetSeedPublishConfig,
+    target_dir: &Path,
+    step: &sumex_core::StepSpec,
+    ctx: &super::StepDispatchContext,
+    exit_code: i32,
+    last_publish: &Mutex<HashMap<String, Instant>>,
+) -> Option<SeedHydrationReport> {
+    if !should_hydrate_cargo_target_seed(step, ctx, exit_code) {
+        return None;
+    }
+    if !has_cargo_target_artifacts(target_dir) {
+        return Some(SeedHydrationReport {
+            outcome: SeedHydrationOutcome::Skipped,
+            duration_ms: 0,
+        });
+    }
+    let repo_id = ctx.repo_id.trim().to_string();
+    let rate_key = format!("{repo_id}::{}", cfg.toolchain_fingerprint);
+    if !cfg.min_interval.is_zero() {
+        let guard = last_publish
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard
+            .get(&rate_key)
+            .is_some_and(|prev| is_seed_publish_rate_limited(prev.elapsed(), cfg.min_interval))
+        {
+            return Some(SeedHydrationReport {
+                outcome: SeedHydrationOutcome::Skipped,
+                duration_ms: 0,
+            });
+        }
+    }
+    let src = target_dir.to_path_buf();
+    let seed_root = cfg.seed_root.clone();
+    let fp = cfg.toolchain_fingerprint.clone();
+    let t0 = Instant::now();
+    let res = tokio::task::spawn_blocking(move || {
+        publish_cargo_target_seed(&src, &seed_root, &repo_id, &fp)
+    })
+    .await;
+    let duration_ms = t0.elapsed().as_millis() as u64;
+    match res {
+        Ok(Ok(_)) => {
+            let mut guard = last_publish
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.insert(rate_key, Instant::now());
+            Some(SeedHydrationReport {
+                outcome: SeedHydrationOutcome::Published,
+                duration_ms,
+            })
+        }
+        Ok(Err(err)) => {
+            warn!(
+                error = %err,
+                "automatic post-merge Cargo target seed hydration failed; step result preserved"
+            );
+            Some(SeedHydrationReport {
+                outcome: SeedHydrationOutcome::Error,
+                duration_ms,
+            })
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                "automatic post-merge Cargo target seed hydration task panicked; step result preserved"
+            );
+            Some(SeedHydrationReport {
+                outcome: SeedHydrationOutcome::Error,
+                duration_ms,
+            })
+        }
     }
 }
 
@@ -1736,5 +1888,189 @@ mod tests {
             true
         ));
         assert!(!is_cargo_seed_overlay_merged_dir(Path::new("merged"), true));
+    }
+
+    #[tokio::test]
+    async fn issue_273_auto_seed_hydration_guards_multi_profile_and_rate_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let seed_root = tmp.path().join("seeds");
+        let base_target = tmp.path().join("target-base");
+        let fp =
+            compute_rustc_toolchain_fingerprint("rustc 1.98.0\nhost: x86_64-unknown-linux-gnu");
+
+        assert_eq!(SeedHydrationOutcome::Published.as_str(), "published");
+        assert_eq!(SeedHydrationOutcome::Skipped.as_str(), "skipped");
+        assert_eq!(SeedHydrationOutcome::Error.as_str(), "error");
+        assert!(should_skip_seed_entry(std::ffi::OsStr::new(".overlay")));
+
+        let ok_step = mk_step("build", vec!["true"]);
+        let ok_ctx = StepDispatchContext {
+            repo_id: "fike/sumex".into(),
+            risk_level: "LOW".into(),
+            hydrate_cargo_target_seed: true,
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        assert!(should_hydrate_cargo_target_seed(&ok_step, &ok_ctx, 0));
+        // Verify every single one of the 8 fail-closed guards independently.
+        assert!(!should_hydrate_cargo_target_seed(&ok_step, &ok_ctx, 1));
+        assert!(!should_hydrate_cargo_target_seed(
+            &ok_step,
+            &StepDispatchContext {
+                hydrate_cargo_target_seed: false,
+                ..ok_ctx.clone()
+            },
+            0
+        ));
+        assert!(!should_hydrate_cargo_target_seed(
+            &ok_step,
+            &StepDispatchContext {
+                allow_compiler_cache_write: false,
+                ..ok_ctx.clone()
+            },
+            0
+        ));
+        assert!(!should_hydrate_cargo_target_seed(
+            &ok_step,
+            &StepDispatchContext {
+                require_ephemeral_vm: true,
+                ..ok_ctx.clone()
+            },
+            0
+        ));
+        assert!(!should_hydrate_cargo_target_seed(
+            &ok_step,
+            &StepDispatchContext {
+                repo_id: "   ".into(),
+                ..ok_ctx.clone()
+            },
+            0
+        ));
+        assert!(!should_hydrate_cargo_target_seed(
+            &ok_step,
+            &StepDispatchContext {
+                risk_level: "high".into(),
+                ..ok_ctx.clone()
+            },
+            0
+        ));
+        let mut eph_step = ok_step.clone();
+        eph_step.isolation = IsolationTier::EphemeralVm;
+        assert!(!should_hydrate_cargo_target_seed(&eph_step, &ok_ctx, 0));
+        let mut rel_step = ok_step;
+        rel_step.stage = Stage::Release;
+        assert!(!should_hydrate_cargo_target_seed(&rel_step, &ok_ctx, 0));
+
+        // Artifact detection checks debug, release, and llvm-cov-target.
+        let art_dir = tmp.path().join("art-check");
+        assert!(!has_cargo_target_artifacts(&art_dir));
+        std::fs::create_dir_all(art_dir.join("debug")).unwrap();
+        assert!(!has_cargo_target_artifacts(&art_dir));
+        std::fs::write(art_dir.join("debug/bin"), b"b").unwrap();
+        assert!(has_cargo_target_artifacts(&art_dir));
+
+        let cov_dir = tmp.path().join("cov-check");
+        std::fs::create_dir_all(cov_dir.join("llvm-cov-target")).unwrap();
+        std::fs::write(cov_dir.join("llvm-cov-target/libcov.rlib"), b"c").unwrap();
+        assert!(has_cargo_target_artifacts(&cov_dir));
+
+        let rel_dir = tmp.path().join("rel-check");
+        std::fs::create_dir_all(rel_dir.join("release")).unwrap();
+        std::fs::write(rel_dir.join("release/app"), b"r").unwrap();
+        assert!(has_cargo_target_artifacts(&rel_dir));
+
+        // End-to-end auto hydration via EnvLocalRunner preserves multi-profile artifacts,
+        // skips `.overlay`, rate-limits repeats, and stages cleanly for Pool B consumers.
+        let mut extra = BTreeMap::new();
+        extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            base_target.to_string_lossy().into_owned(),
+        );
+        let pub_cfg = CargoTargetSeedPublishConfig {
+            seed_root: seed_root.clone(),
+            toolchain_fingerprint: fp.clone(),
+            min_interval: std::time::Duration::from_secs(60),
+        };
+        let producer =
+            LocalIsolatedRunner::with_extra_env(extra).with_cargo_target_seed_publish(pub_cfg);
+
+        // No artifacts -> skipped.
+        let out_skip = producer
+            .execute_step_with_context(ws.path(), &mk_step("noop", vec!["true"]), &ok_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_skip.seed_hydration_outcome.as_deref(), Some("skipped"));
+
+        // Populate debug + llvm-cov-target + release + .overlay (skipped).
+        let build_step = mk_step(
+            "build-multi",
+            vec![
+                "sh",
+                "-c",
+                "mkdir -p \"$CARGO_TARGET_DIR/debug\" \"$CARGO_TARGET_DIR/llvm-cov-target\" \"$CARGO_TARGET_DIR/release\" \"$CARGO_TARGET_DIR/.overlay\" && printf d > \"$CARGO_TARGET_DIR/debug/d.rlib\" && printf c > \"$CARGO_TARGET_DIR/llvm-cov-target/c.rlib\" && printf r > \"$CARGO_TARGET_DIR/release/r.bin\" && printf o > \"$CARGO_TARGET_DIR/.overlay/skip\"",
+            ],
+        );
+        let out_pub = producer
+            .execute_step_with_context(ws.path(), &build_step, &ok_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_pub.exit_code, 0);
+        assert_eq!(out_pub.seed_hydration_outcome.as_deref(), Some("published"));
+
+        // Second immediate run hits rate limit -> skipped.
+        let out_rl = producer
+            .execute_step_with_context(ws.path(), &build_step, &ok_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_rl.seed_hydration_outcome.as_deref(), Some("skipped"));
+
+        // Consumer (Pool B) stages the published seed and sees all 3 profiles without .overlay.
+        let consumer_target = tmp.path().join("consumer-target");
+        let mut consumer_extra = BTreeMap::new();
+        consumer_extra.insert(
+            "CARGO_TARGET_DIR".into(),
+            consumer_target.to_string_lossy().into_owned(),
+        );
+        let consumer = LocalIsolatedRunner::with_extra_env(consumer_extra).with_cargo_target_seed(
+            CargoTargetSeedConfig {
+                seed_root,
+                mode: CargoTargetSeedMode::CopyOnly,
+                max_copy_bytes: 1024 * 1024,
+                toolchain_fingerprint: fp,
+            },
+        );
+        let verify_step = mk_step(
+            "verify-seed",
+            vec![
+                "sh",
+                "-c",
+                "test \"$(cat \"$CARGO_TARGET_DIR/debug/d.rlib\")\" = d && test \"$(cat \"$CARGO_TARGET_DIR/llvm-cov-target/c.rlib\")\" = c && test \"$(cat \"$CARGO_TARGET_DIR/release/r.bin\")\" = r && test ! -e \"$CARGO_TARGET_DIR/.overlay\"",
+            ],
+        );
+        let out_cons = consumer
+            .execute_step_with_context(ws.path(), &verify_step, &ok_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_cons.exit_code, 0);
+        assert_eq!(
+            out_cons.compile_cache_seed_outcome.as_deref(),
+            Some("hit_copy")
+        );
+        assert_eq!(out_cons.seed_hydration_outcome, None);
+
+        // Exact rate-limit boundary: elapsed == min_interval is NOT rate-limited.
+        assert!(is_seed_publish_rate_limited(
+            std::time::Duration::from_secs(59),
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(!is_seed_publish_rate_limited(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_secs(60)
+        ));
+        assert!(!is_seed_publish_rate_limited(
+            std::time::Duration::from_secs(61),
+            std::time::Duration::from_secs(60)
+        ));
     }
 }

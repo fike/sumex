@@ -2,8 +2,8 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-- **Status:** Accepted (`Phase 1` implemented; `Phase 2` optional)
-- **Tracking:** [#246](https://github.com/fike/sumex/issues/246) (builds on [#245](https://github.com/fike/sumex/issues/245))
+- **Status:** Accepted (`Phase 1` and `Phase 2` implemented)
+- **Tracking:** [#246](https://github.com/fike/sumex/issues/246), [#273](https://github.com/fike/sumex/issues/273) (builds on [#245](https://github.com/fike/sumex/issues/245))
 - **Scope:** `sumex-runner`, `sumex-worker`, `sumex-server`, `proto/sumex/v1/worker_plane.proto`, Helm chart, OPA/Rego policies
 
 ## 1. Problem Statement & Threat Model
@@ -32,7 +32,7 @@ Sharing a **read-write** `CARGO_TARGET_DIR` between Pool A and Pool B violates S
 Adopt a **two-phase approach**:
 
 1. **Phase 1 (Implemented for `#246`):** Implement **Candidate 1** — opt-in read-only base `CARGO_TARGET_DIR` seeding inside `sumex-runner` (`crates/sumex-runner/src/cargo_seed.rs`), `sumex-worker` (`--cargo-target-seed-dir`, `--cargo-target-seed-mode`, `--cargo-target-seed-max-copy-mb`), Helm (`kataPool.compileCacheSeed`), and OPA/Rego (`deploy/policies/k8s/k8s.rego`).
-2. **Phase 2 (Optional future work):** Evaluate a read-only `RUSTC_WRAPPER` / CAS-backed compiler cache over gRPC if cross-branch dependency drift makes directory-level seeding miss too frequently for large monorepos.
+2. **Phase 2 (Implemented for `#273`):** Add worker-managed `sccache` (`crates/sumex-runner/src/sccache.rs`, pinned `v0.23.0` in `Dockerfile.worker` `runtime-rust`) running inside `PreparedStepSandbox::apply_in_pre_exec()` with isolated per-step Unix domain sockets, fail-closed `SCCACHE_LOCAL_RW_MODE=READ_ONLY` + Landlock read-only `SCCACHE_DIR` enforcement for untrusted/`HIGH`-risk/release/Pool B runs, and automatic rate-limited post-merge multi-profile (`debug`, `release`, `llvm-cov-target`) seed hydration from trusted Pool A workers (`workerPool.cargoTargetSeedPublish`, `workerPool.compilerCache`, `kataPool.compilerCache`).
 
 ## 4. Seed Layout & Determinism Contract
 
@@ -60,7 +60,9 @@ Trusted default-branch (`main` / `post_merge`) builds populate seeds under:
 
 ## 6. Observability
 
-`ExecuteRemoteStepResponse` carries additive fields `compile_cache_seed_outcome` (`12`) and `compile_cache_seed_ms` (`13`). `sumex-server` exports:
+`ExecuteRemoteStepResponse` carries additive fields `compile_cache_seed_outcome` (`12`), `compile_cache_seed_ms` (`13`), `compiler_cache_hits` (`14`), `compiler_cache_misses` (`15`), `seed_hydration_outcome` (`16`), and `seed_hydration_ms` (`17`), while `ExecuteRemoteStepRequest` carries `risk_level` (`9`), `allow_compiler_cache_write` (`10`), and `hydrate_cargo_target_seed` (`11`). `sumex-server` exports:
 
 - `sumex_pool_b_compile_cache_seed_total{outcome="<outcome>"}` (OTel `sumex.pool_b.compile_cache_seed_total`)
 - `sumex_pool_b_compile_cache_seed_ms` histogram (OTel `sumex.pool_b.compile_cache_seed_ms`)
+- `sumex_compiler_cache_hits_total`, `sumex_compiler_cache_misses_total`, `sumex_compiler_cache_hit_ratio` (OTel `sumex.compiler_cache.{hits,misses}_total`)
+- `sumex_cargo_target_seed_hydration_total{outcome="<outcome>"}` and `sumex_cargo_target_seed_hydration_ms` histogram (OTel `sumex.cargo_target_seed_hydration.{total,ms}`)

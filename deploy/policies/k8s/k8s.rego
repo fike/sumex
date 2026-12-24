@@ -338,3 +338,66 @@ deny contains msg if {
 	object.get(vol.persistentVolumeClaim, "readOnly", false) != true
 	msg := sprintf("SandboxTemplate '%s': PVC volume 'compile-cache-seed' must set persistentVolumeClaim.readOnly: true", [input.metadata.name])
 }
+
+# 16. Pool B compiler-cache volumes/mounts must be readOnly: true, --sccache-dir requires --sccache-read-only,
+#     and SandboxTemplate must never configure --cargo-target-seed-publish-dir.
+_has_sccache_dir_arg(args) if {
+	some arg in args
+	arg == "--sccache-dir"
+}
+
+_has_sccache_dir_arg(args) if {
+	some arg in args
+	startswith(arg, "--sccache-dir=")
+}
+
+_has_sccache_read_only_arg(args) if {
+	some arg in args
+	arg in {"--sccache-read-only", "--sccache-read-only=true"}
+}
+
+_has_seed_publish_dir_arg(args) if {
+	some arg in args
+	arg == "--cargo-target-seed-publish-dir"
+}
+
+_has_seed_publish_dir_arg(args) if {
+	some arg in args
+	startswith(arg, "--cargo-target-seed-publish-dir=")
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some ctr in containers
+	some vm in object.get(ctr, "volumeMounts", [])
+	vm.name == "compiler-cache"
+	object.get(vm, "readOnly", false) != true
+	msg := sprintf("SandboxTemplate '%s' container '%s': volumeMount 'compiler-cache' must set readOnly: true", [input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some pod_spec in pod_specs
+	some vol in object.get(pod_spec, "volumes", [])
+	vol.name == "compiler-cache"
+	vol.persistentVolumeClaim
+	object.get(vol.persistentVolumeClaim, "readOnly", false) != true
+	msg := sprintf("SandboxTemplate '%s': PVC volume 'compiler-cache' must set persistentVolumeClaim.readOnly: true", [input.metadata.name])
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some ctr in containers
+	args := object.get(ctr, "args", [])
+	_has_sccache_dir_arg(args)
+	not _has_sccache_read_only_arg(args)
+	msg := sprintf("SandboxTemplate '%s' container '%s': --sccache-dir requires --sccache-read-only", [input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some ctr in containers
+	args := object.get(ctr, "args", [])
+	_has_seed_publish_dir_arg(args)
+	msg := sprintf("SandboxTemplate '%s' container '%s': must not pass --cargo-target-seed-publish-dir", [input.metadata.name, ctr.name])
+}

@@ -267,6 +267,10 @@ mod tests {
                     blobs_fetched: 0,
                     compile_cache_seed_outcome: None,
                     compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
                 })
             }
         }
@@ -1125,6 +1129,10 @@ mod tests {
                 blobs_fetched: 0,
                 compile_cache_seed_outcome: None,
                 compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
             })
         }
     }
@@ -4081,6 +4089,10 @@ mod tests {
                     blobs_fetched: 0,
                     compile_cache_seed_outcome: None,
                     compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
                 })
             }
         }
@@ -6124,6 +6136,10 @@ mod issue_112_k8s_token_tests {
                     blobs_fetched: 0,
                     compile_cache_seed_outcome: None,
                     compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
                 })
             }
         }
@@ -7273,6 +7289,10 @@ mod issue_112_k8s_token_tests {
                     output_blobs: vec![],
                     compile_cache_seed_outcome: self.seed_outcome.into(),
                     compile_cache_seed_ms: self.seed_ms,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: String::new(),
+                    seed_hydration_ms: 0,
                 }))
             }
         }
@@ -8220,6 +8240,7 @@ mod issue_112_k8s_token_tests {
                 unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES],
                 has_unified_diff: false,
                 repo_id: String::new(),
+                ..Default::default()
             }),
         )
         .await
@@ -8249,6 +8270,7 @@ mod issue_112_k8s_token_tests {
                 unified_diff: vec![b'x'; sumex_runner::MAX_STEP_DIFF_BYTES + 1],
                 has_unified_diff: true,
                 repo_id: String::new(),
+                ..Default::default()
             }),
         )
         .await
@@ -8267,6 +8289,7 @@ mod issue_112_k8s_token_tests {
                 unified_diff: vec![0xff, 0xfe],
                 has_unified_diff: true,
                 repo_id: String::new(),
+                ..Default::default()
             }),
         )
         .await
@@ -8458,6 +8481,7 @@ mod issue_112_k8s_token_tests {
                 unified_diff: vec![],
                 has_unified_diff: false,
                 repo_id: String::new(),
+                ..Default::default()
             }),
         )
         .await
@@ -8535,6 +8559,10 @@ mod issue_112_k8s_token_tests {
                     blobs_fetched: 0,
                     compile_cache_seed_outcome: None,
                     compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
                 })
             }
         }
@@ -8733,6 +8761,10 @@ mod issue_112_k8s_token_tests {
                     output_blobs: vec![],
                     compile_cache_seed_outcome: "hit_overlay".into(),
                     compile_cache_seed_ms: 17,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: String::new(),
+                    seed_hydration_ms: 0,
                 }))
             }
         }
@@ -9282,6 +9314,7 @@ mod issue_112_k8s_token_tests {
             unified_diff: Vec::new(),
             has_unified_diff: false,
             repo_id: "acme/deny".into(),
+            ..Default::default()
         };
         let status = client
             .execute_remote_step(req)
@@ -9920,6 +9953,7 @@ mod issue_112_k8s_token_tests {
                 unified_diff: Vec::new(),
                 has_unified_diff: false,
                 repo_id: String::new(),
+                ..Default::default()
             })),
         )
         .await
@@ -9948,6 +9982,7 @@ mod issue_112_k8s_token_tests {
             unified_diff: Vec::new(),
             has_unified_diff: false,
             repo_id: String::new(),
+            ..Default::default()
         };
         let task =
             tokio::spawn(async move { ws_clone.execute_remote_step(Request::new(req2)).await });
@@ -10171,6 +10206,10 @@ mod issue_112_k8s_token_tests {
                         blobs_fetched: 0,
                         compile_cache_seed_outcome: String::new(),
                         compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: String::new(),
+                        seed_hydration_ms: 0,
                     }))
                 }
             }
@@ -10381,6 +10420,10 @@ mod issue_112_k8s_token_tests {
                         blobs_fetched: 0,
                         compile_cache_seed_outcome: String::new(),
                         compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: String::new(),
+                        seed_hydration_ms: 0,
                     }))
                 }
             }
@@ -11743,5 +11786,287 @@ mod issue_112_k8s_token_tests {
         k7.abort();
         w6a.abort();
         w6b.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_273_grpc_propagates_cache_metrics_and_pool_b_forces_read_only() {
+        use crate::engine::pb::worker_node_service_server::WorkerNodeService;
+        use axum::http::StatusCode;
+        use std::collections::BTreeMap;
+        use std::net::SocketAddr;
+        use std::sync::Mutex as StdMutex;
+
+        struct CaptureTrustSvc {
+            seen_reqs: Arc<StdMutex<Vec<pb::ExecuteRemoteStepRequest>>>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for CaptureTrustSvc {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+                Ok(Response::new(pb::WorkerPingResponse {
+                    worker_id: "w-273".into(),
+                    backend: "mock".into(),
+                    ready: true,
+                    kernel_release: String::new(),
+                    max_slots: 1,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+                self.seen_reqs.lock().unwrap().push(req.into_inner());
+                Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: Vec::new(),
+                    duration_ms: 4,
+                    vm_boot_ms: 0,
+                    runner_backend: "mock".into(),
+                    worker_id: "w-273".into(),
+                    output_files: Vec::new(),
+                    output_blobs: Vec::new(),
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: "hit_overlay".into(),
+                    compile_cache_seed_ms: 11,
+                    compiler_cache_hits: 9,
+                    compiler_cache_misses: 3,
+                    seed_hydration_outcome: "published".into(),
+                    seed_hydration_ms: 42,
+                }))
+            }
+        }
+
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let seen_srv = seen.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ep = format!("http://127.0.0.1:{port}");
+        let srv = tokio::spawn(async move {
+            let svc =
+                pb::worker_node_service_server::WorkerNodeServiceServer::new(CaptureTrustSvc {
+                    seen_reqs: seen_srv,
+                });
+            let _ = tonic::transport::Server::builder()
+                .add_service(svc)
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let ws = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(ws.path().join("cas")).await.unwrap();
+        let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+        reg.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-273".into(),
+            endpoint: ep,
+            pool: "warm".into(),
+            backend: "mock".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "b-273".into(),
+        });
+
+        let step = StepSpec {
+            id: "build".into(),
+            name: None,
+            stage: Stage::PostMerge,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: BTreeMap::new(),
+            cache_policy: CachePolicy::ReadWrite,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        let trusted_ctx = StepDispatchContext {
+            run_id: Some("run-273-a".into()),
+            repo_id: "fike/sumex".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            hydrate_cargo_target_seed: true,
+            ..Default::default()
+        };
+
+        // 1. Pool A (RemoteWorkerPoolRunner) forwards trust flags and returns cache/hydration metrics.
+        let pool_a = RemoteWorkerPoolRunner::new(reg.clone(), "warm", "http://127.0.0.1:1");
+        let out_a = pool_a
+            .execute_step_with_context(ws.path(), &step, &trusted_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_a.compiler_cache_hits, 9);
+        assert_eq!(out_a.compiler_cache_misses, 3);
+        assert_eq!(out_a.seed_hydration_outcome.as_deref(), Some("published"));
+        assert_eq!(out_a.seed_hydration_ms, 42);
+        {
+            let guard = seen.lock().unwrap();
+            let first = guard.first().expect("first request recorded");
+            assert_eq!(guard.len(), 1);
+            assert_eq!(first.risk_level, "LOW");
+            assert!(first.allow_compiler_cache_write);
+            assert!(first.hydrate_cargo_target_seed);
+        }
+
+        // 2. Pool B (K8sSandboxPoolRunner) ALWAYS forces write/hydrate false on the wire even for trusted ctx.
+        let k8s_app = axum::Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex/sandboxclaims",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        Json(json!({
+                            "metadata": { "name": "c-273" },
+                            "status": {
+                                "conditions": [{ "type": "Ready", "status": "True" }],
+                                "sandbox": { "name": "sb-273", "podIPs": ["127.0.0.1"] }
+                            }
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex/sandboxclaims/{name}",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "metadata": { "name": "c-273" },
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "sb-273", "podIPs": ["127.0.0.1"] }
+                        }
+                    }))
+                })
+                .delete(|| async { StatusCode::OK }),
+            );
+        let k8s_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let k8s_url = format!("http://{}", k8s_listener.local_addr().unwrap());
+        let k8s_srv = tokio::spawn(async move {
+            let _ = axum::serve(k8s_listener, k8s_app).await;
+        });
+        let pool_b = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: k8s_url,
+                namespace: "sumex".into(),
+                warm_pool: "sumex-kata-pool".into(),
+                bearer_token: String::new(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(5),
+                worker_auth_token: None,
+            },
+            reg,
+        )
+        .unwrap();
+        let out_b = pool_b
+            .execute_step_with_context(ws.path(), &step, &trusted_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_b.compiler_cache_hits, 9);
+        assert_eq!(out_b.compiler_cache_misses, 3);
+        assert_eq!(out_b.seed_hydration_outcome.as_deref(), Some("published"));
+        assert_eq!(out_b.seed_hydration_ms, 42);
+        {
+            let guard = seen.lock().unwrap();
+            let second = guard.get(1).expect("second request recorded");
+            assert_eq!(guard.len(), 2);
+            assert_eq!(second.risk_level, "LOW");
+            assert!(!second.allow_compiler_cache_write);
+            assert!(!second.hydrate_cargo_target_seed);
+        }
+
+        // 3. WorkerNodeServiceImpl maps wire request trust flags into StepDispatchContext.
+        struct CaptureCtxRunner {
+            captured: Arc<StdMutex<Option<StepDispatchContext>>>,
+        }
+        #[async_trait]
+        impl SandboxRunner for CaptureCtxRunner {
+            fn backend_name(&self) -> &'static str {
+                "capture_ctx_273"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+            ) -> Result<StepExecutionOutput, sumex_runner::RunnerError> {
+                unreachable!()
+            }
+            async fn execute_step_with_context(
+                &self,
+                _ws: &Path,
+                _step: &StepSpec,
+                ctx: &StepDispatchContext,
+            ) -> Result<StepExecutionOutput, sumex_runner::RunnerError> {
+                *self.captured.lock().unwrap() = Some(ctx.clone());
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "capture_ctx_273".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 7,
+                    compiler_cache_misses: 2,
+                    seed_hydration_outcome: Some("skipped".into()),
+                    seed_hydration_ms: 5,
+                })
+            }
+        }
+        let captured = Arc::new(StdMutex::new(None));
+        let l1 = Arc::new(L1CasStore::open(ws.path().join("l1")).unwrap());
+        let wsvc = WorkerNodeServiceImpl::new(
+            "w-cap".into(),
+            Arc::new(CaptureCtxRunner {
+                captured: captured.clone(),
+            }),
+            l1,
+            1,
+        );
+        let resp = wsvc
+            .execute_remote_step(Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r-cap".into(),
+                workspace_token: "ws-cap".into(),
+                step_spec_json: serde_json::to_string(&step).unwrap(),
+                repo_id: "fike/sumex".into(),
+                risk_level: "HIGH".into(),
+                allow_compiler_cache_write: true,
+                hydrate_cargo_target_seed: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        let got_ctx = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(got_ctx.risk_level, "HIGH");
+        assert!(got_ctx.allow_compiler_cache_write);
+        assert!(got_ctx.hydrate_cargo_target_seed);
+        assert_eq!(resp.compiler_cache_hits, 7);
+        assert_eq!(resp.compiler_cache_misses, 2);
+        assert_eq!(resp.seed_hydration_outcome, "skipped");
+        assert_eq!(resp.seed_hydration_ms, 5);
+
+        pool_b.drain_claim_cleanups(Duration::from_secs(5)).await;
+        k8s_srv.abort();
+        srv.abort();
     }
 }

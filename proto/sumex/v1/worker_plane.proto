@@ -111,6 +111,9 @@ message ExecuteRemoteStepRequest {
   bytes unified_diff = 6;
   bool has_unified_diff = 7;
   string repo_id = 8;
+  string risk_level = 9;
+  bool allow_compiler_cache_write = 10;
+  bool hydrate_cargo_target_seed = 11;
 }
 
 message ExecuteRemoteStepResponse {
@@ -127,4 +130,8 @@ message ExecuteRemoteStepResponse {
   repeated BlobChunk output_blobs = 11;
   string compile_cache_seed_outcome = 12;
   uint64 compile_cache_seed_ms = 13;
+  uint64 compiler_cache_hits = 14;
+  uint64 compiler_cache_misses = 15;
+  string seed_hydration_outcome = 16;
+  uint64 seed_hydration_ms = 17;
 }

@@ -365,3 +365,59 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "controlPlane.backup.destinationClaim is required when controlPlane.backup.enabled=true"
+
+  - it: mounts kataPool compilerCache strictly readOnly with PVC and unconditional --sccache-read-only
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.existingClaim: sccache-pvc
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--sccache-dir=/var/cache/sumex-sccache"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--sccache-read-only"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].volumeMounts
+          content:
+            name: compiler-cache
+            mountPath: /var/cache/sumex-sccache
+            readOnly: true
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.volumes
+          content:
+            name: compiler-cache
+            persistentVolumeClaim:
+              claimName: sccache-pvc
+              readOnly: true
+
+  - it: mounts kataPool compilerCache from OCI imageVolume readOnly
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.imageVolume.image: ghcr.io/fike/sccache-seed:v1
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].volumeMounts
+          content:
+            name: compiler-cache
+            mountPath: /var/cache/sumex-sccache
+            readOnly: true
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.volumes
+          content:
+            name: compiler-cache
+            image:
+              reference: ghcr.io/fike/sccache-seed:v1
+              pullPolicy: IfNotPresent
