@@ -1348,5 +1348,30 @@ mod tests {
             "empty group entry must be pruned once last waiter cancelled and holder released"
         );
         assert!(q.state.lock().unwrap().groups.is_empty());
+
+        // Releasing 1 of 2 active holders keeps group entry until the final holder releases.
+        let q2 = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: BTreeMap::from([("grp-2".into(), 2)]),
+                queue_wait_timeout: Duration::from_secs(1),
+                ..StepQueueConfig::default()
+            },
+            Arc::new(InMemoryStepQueueStore::default()),
+        ));
+        let p1 = q2
+            .acquire(mk_req("repo-1", "pr#1", "r1", "grp-2"), None, &|_| {})
+            .await
+            .unwrap();
+        let p2 = q2
+            .acquire(mk_req("repo-2", "pr#2", "r2", "grp-2"), None, &|_| {})
+            .await
+            .unwrap();
+        p1.release_async().await;
+        assert!(
+            q2.state.lock().unwrap().groups.contains_key("grp-2"),
+            "group entry must remain while another holder is in_flight"
+        );
+        p2.release_async().await;
+        assert!(!q2.state.lock().unwrap().groups.contains_key("grp-2"));
     }
 }

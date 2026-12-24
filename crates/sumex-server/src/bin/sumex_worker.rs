@@ -646,12 +646,11 @@ fn compute_memory_headroom_bytes(
     (0, 0)
 }
 
-fn worst_case_disk_space(paths: &[PathBuf]) -> Option<sumex_runner::FilesystemSpace> {
+fn select_worst_disk_space(
+    spaces: impl IntoIterator<Item = sumex_runner::FilesystemSpace>,
+) -> Option<sumex_runner::FilesystemSpace> {
     let mut worst: Option<(f64, sumex_runner::FilesystemSpace)> = None;
-    for path in paths {
-        let Some(space) = sumex_runner::filesystem_space_bytes(path) else {
-            continue;
-        };
+    for space in spaces {
         let used_ratio = if space.total_bytes != 0 {
             space.total_bytes.saturating_sub(space.available_bytes) as f64
                 / space.total_bytes as f64
@@ -667,6 +666,14 @@ fn worst_case_disk_space(paths: &[PathBuf]) -> Option<sumex_runner::FilesystemSp
         }
     }
     worst.map(|(_, s)| s)
+}
+
+fn worst_case_disk_space(paths: &[PathBuf]) -> Option<sumex_runner::FilesystemSpace> {
+    select_worst_disk_space(
+        paths
+            .iter()
+            .filter_map(|p| sumex_runner::filesystem_space_bytes(p)),
+    )
 }
 
 fn sample_worker_pressure_paths(
@@ -3136,6 +3143,18 @@ mod tests {
         assert!(worst_case_disk_space(&[]).is_none());
         assert!(worst_case_disk_space(std::slice::from_ref(&missing)).is_none());
         assert!(worst_case_disk_space(&[missing, tmp.path().to_path_buf()]).is_some());
+        let fs = |total_bytes, available_bytes| sumex_runner::FilesystemSpace {
+            total_bytes,
+            available_bytes,
+        };
+        assert_eq!(
+            select_worst_disk_space([fs(0, 0), fs(1000, 800), fs(100, 10), fs(2000, 500)]),
+            Some(fs(100, 10))
+        );
+        assert_eq!(
+            select_worst_disk_space([fs(100, 50), fs(200, 100)]),
+            Some(fs(100, 50))
+        );
 
         let cargo_root = tmp.path().join("cargo-target");
         let slot0 = cargo_root.join("repo-dc").join("slot-0");

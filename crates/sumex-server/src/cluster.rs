@@ -12077,7 +12077,8 @@ mod issue_112_k8s_token_tests {
         };
 
         // 1. Pool A (RemoteWorkerPoolRunner) forwards trust flags and returns cache/hydration metrics.
-        let pool_a = RemoteWorkerPoolRunner::new(reg.clone(), "warm", "http://127.0.0.1:1");
+        let pool_a = RemoteWorkerPoolRunner::new(reg.clone(), "warm", "http://127.0.0.1:1")
+            .with_no_worker_timeout(Duration::from_secs(2));
         let out_a = pool_a
             .execute_step_with_context(ws.path(), &step, &trusted_ctx)
             .await
@@ -12250,18 +12251,99 @@ mod issue_112_k8s_token_tests {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
 
-        // 1. L1CasStore::pin_digests protects pinned blobs from LRU eviction until dropped.
+        // 1. L1CasStore::pin_digests triple-pin protects pinned blobs until all guards drop.
         let digest = cas.put_blob(b"pin-protected-bytes").await.unwrap();
         let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
         l1.put_verified(&digest, b"pin-protected-bytes").unwrap();
-        let pin_guard = l1.pin_digests(std::slice::from_ref(&digest));
-        let rep_pinned = l1.evict_lru_to_limit(1);
-        assert_eq!(rep_pinned.entries_removed, 0);
+        let pin_g1 = l1.pin_digests(std::slice::from_ref(&digest));
+        let pin_g2 = l1.pin_digests(std::slice::from_ref(&digest));
+        let pin_g3 = l1.pin_digests(std::slice::from_ref(&digest));
+        drop(pin_g1);
+        assert_eq!(l1.evict_lru_to_limit(1).entries_removed, 0);
+        drop(pin_g2);
+        assert_eq!(l1.evict_lru_to_limit(1).entries_removed, 0);
         assert_eq!(l1.blob_count(), 1);
-        drop(pin_guard);
+        drop(pin_g3);
         let rep_unpinned = l1.evict_lru_to_limit(1);
         assert_eq!(rep_unpinned.entries_removed, 1);
         assert_eq!(l1.blob_count(), 0);
+
+        // retry_jitter_ms progression and cap.
+        assert_eq!(remote_runner::retry_jitter_ms(0), 50);
+        assert_eq!(remote_runner::retry_jitter_ms(1), 75);
+        assert_eq!(remote_runner::retry_jitter_ms(2), 100);
+        assert_eq!(remote_runner::retry_jitter_ms(5), 150);
+
+        // register_worker boot_nonce rotation prunes ONLY (worker_id, prev_gen) leases.
+        let reg_rot = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+        reg_rot.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-rot-a".into(),
+            endpoint: "http://127.0.0.1:53031".into(),
+            pool: "p-rot".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "a1".into(),
+        });
+        reg_rot.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-rot-b".into(),
+            endpoint: "http://127.0.0.1:53032".into(),
+            pool: "p-rot".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "b1".into(),
+        });
+        {
+            let mut st = reg_rot.state.lock().unwrap();
+            let gen_a = st.worker_generations.get("w-rot-a").unwrap().generation;
+            let gen_b = st.worker_generations.get("w-rot-b").unwrap().generation;
+            st.active_leases.insert(
+                101,
+                registry::ActiveLease {
+                    worker_id: "w-rot-a".into(),
+                    generation: gen_a,
+                    vcpus: 1,
+                    memory_mb: 128,
+                },
+            );
+            st.active_leases.insert(
+                102,
+                registry::ActiveLease {
+                    worker_id: "w-rot-a".into(),
+                    generation: 999_999,
+                    vcpus: 1,
+                    memory_mb: 128,
+                },
+            );
+            st.active_leases.insert(
+                103,
+                registry::ActiveLease {
+                    worker_id: "w-rot-b".into(),
+                    generation: gen_b,
+                    vcpus: 1,
+                    memory_mb: 128,
+                },
+            );
+        }
+        reg_rot.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: "w-rot-a".into(),
+            endpoint: "http://127.0.0.1:53031".into(),
+            pool: "p-rot".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "a2".into(),
+        });
+        {
+            let st = reg_rot.state.lock().unwrap();
+            assert!(!st.active_leases.contains_key(&101));
+            assert!(st.active_leases.contains_key(&102));
+            assert!(st.active_leases.contains_key(&103));
+        }
 
         // 2. Empty boot_nonce must NOT preserve generation/in-flight across TTL re-registration.
         let reg = Arc::new(WorkerRegistry::new(cas.clone(), 1_000));
@@ -12550,5 +12632,184 @@ mod issue_112_k8s_token_tests {
         assert_eq!(reaped, 1);
         assert_eq!(*deleted_claims.lock().await, vec!["sumex-claim-orphan"]);
         k8s_srv.abort();
+
+        // 8. wait_for_claim_pod_ip retries transient transport error (drop first TCP conn).
+        let raw_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let raw_addr = raw_l.local_addr().unwrap();
+        let raw_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut n = 0usize;
+            while let Ok((mut sock, _)) = raw_l.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                n += 1;
+                if n == 1 {
+                    drop(sock);
+                    continue;
+                }
+                let body = r#"{"status":{"conditions":[{"type":"Ready","status":"True"}],"sandbox":{"name":"sb-retry","podIPs":["127.0.0.1"]}}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let retry_runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{raw_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(3),
+                worker_auth_token: None,
+            },
+            reg_rot.clone(),
+        )
+        .unwrap();
+        let (sb_r, ip_r) = retry_runner
+            .wait_for_claim_pod_ip("sumex-claim-retry")
+            .await
+            .unwrap();
+        assert_eq!(sb_r, "sb-retry");
+        assert_eq!(ip_r, "127.0.0.1");
+        raw_srv.abort();
+
+        // 9. ActiveClaimRpcGuard::drop evicts active claim and schedules DELETE on mid-RPC abort.
+        struct HangWorker {
+            entered: Arc<tokio::sync::Notify>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for HangWorker {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+                Ok(Response::new(pb::WorkerPingResponse {
+                    worker_id: "hang".into(),
+                    backend: "mock".into(),
+                    kernel_release: "test".into(),
+                    ready: true,
+                    max_slots: 1,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+                self.entered.notify_one();
+                std::future::pending::<()>().await;
+                unreachable!()
+            }
+        }
+        let entered_hang = Arc::new(tokio::sync::Notify::new());
+        let hang_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_port = hang_l.local_addr().unwrap().port();
+        let eh = entered_hang.clone();
+        let hang_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(HangWorker {
+                        entered: eh,
+                    }),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(hang_l))
+                .await;
+        });
+        let cancel_deleted = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let cd_srv = cancel_deleted.clone();
+        let k8s_c_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "sb-hang", "podIPs": ["127.0.0.1"] }
+                        }
+                    }))
+                })
+                .delete(
+                    move |axum::extract::Path(name): axum::extract::Path<String>| {
+                        let cd = cd_srv.clone();
+                        async move {
+                            cd.lock().await.push(name);
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            );
+        let k8s_cl = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_c_addr = k8s_cl.local_addr().unwrap();
+        let k8s_c_srv = tokio::spawn(async move {
+            let _ = axum::serve(k8s_cl, k8s_c_app).await;
+        });
+        let cancel_runner = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: format!("http://{k8s_c_addr}"),
+                    namespace: "ci".into(),
+                    warm_pool: "warm-pool".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: hang_port,
+                    control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                    claim_timeout: Duration::from_secs(3),
+                    worker_auth_token: None,
+                },
+                reg_rot,
+            )
+            .unwrap(),
+        );
+        let cr_run = cancel_runner.clone();
+        let ws_dir = dir.path().to_path_buf();
+        let abort_task = tokio::spawn(async move {
+            let _ = cr_run
+                .execute_step_with_context(
+                    &ws_dir,
+                    &crate::cluster::tests::mk_test_step("hang", vec!["true"]),
+                    &StepDispatchContext {
+                        run_id: Some("run-abort".into()),
+                        repo_id: "fike/sumex".into(),
+                        risk_level: "HIGH".into(),
+                        ..Default::default()
+                    },
+                )
+                .await;
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered_hang.notified())
+            .await
+            .expect("HangWorker must receive execute_remote_step");
+        abort_task.abort();
+        let _ = abort_task.await;
+        let dl = tokio::time::Instant::now() + Duration::from_secs(2);
+        while cancel_deleted.lock().await.is_empty() {
+            assert!(
+                tokio::time::Instant::now() < dl,
+                "ActiveClaimRpcGuard::drop must evict claim and issue DELETE on abort"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let lease_empty = {
+            let map = cancel_runner.run_leases.lock().await;
+            map.get("run-abort")
+                .is_none_or(|l| l.state.lock().unwrap().active.is_empty())
+        };
+        assert!(lease_empty, "aborted claim must be evicted from run_leases");
+        cancel_runner
+            .drain_claim_cleanups(Duration::from_secs(2))
+            .await;
+        hang_srv.abort();
+        k8s_c_srv.abort();
     }
 }

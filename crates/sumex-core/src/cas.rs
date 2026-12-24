@@ -3818,6 +3818,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
         let _ = cas.put_blob(b"wal-checkpoint-payload").await.unwrap();
+        cas.upsert_run(&StoredRun {
+            run_id: "r-wal".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 1,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let wal_path = dir.path().join("sumex.db-wal");
+        assert!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0) > 0,
+            "expected non-empty sumex.db-wal before checkpoint"
+        );
         cas.checkpoint_wal_truncate().await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0),
+            0,
+            "checkpoint_wal_truncate must truncate sumex.db-wal to 0 bytes"
+        );
     }
 }

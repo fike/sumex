@@ -925,9 +925,9 @@ impl WorkerRegistry {
         // behind it to backfill onto those head-excluded workers without starving the head.
         if !head_excluded.is_empty() {
             let mut backfill_excluded = excluded_workers.clone();
-            for w in state.workers.values() {
-                if (pool == "*" || w.pool == pool) && !head_excluded.contains(&w.worker_id) {
-                    backfill_excluded.insert(w.worker_id.clone());
+            for wid in state.workers.keys() {
+                if !head_excluded.contains(wid) {
+                    backfill_excluded.insert(wid.clone());
                 }
             }
             if let Some(lease) = self.try_reserve_resources_inner(

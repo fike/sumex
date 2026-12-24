@@ -1655,9 +1655,8 @@ async fn run_server_with_shutdown(
             }
         };
         let drain_async = async {
-            if !cp_drain.drain_async_runs(Duration::from_secs(15)).await {
-                tracing::warn!("timed out waiting for async submit_patch runs to drain");
-            }
+            let drained = cp_drain.drain_async_runs(Duration::from_secs(15)).await;
+            tracing::info!(drained, "finished draining async submit_patch runs");
         };
         tokio::join!(
             drain_gc,

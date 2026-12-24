@@ -15342,11 +15342,13 @@ export default definePipeline({
         let tc = tok_calls.clone();
         let patch_calls = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
         let post_calls = Arc::new(AtomicUsize::new(0));
-        let (pc_patch, pc_post, tb_repo, tb_list) = (
+        let unauth_hits = Arc::new(AtomicUsize::new(0));
+        let (pc_patch, pc_post, tb_repo, tb_list, uh_srv) = (
             patch_calls.clone(),
             post_calls.clone(),
             tok_b.clone(),
             tok_b.clone(),
+            unauth_hits.clone(),
         );
         let app = Router::new()
             .route(
@@ -15435,6 +15437,16 @@ export default definePipeline({
                         (StatusCode::CREATED, Json(serde_json::json!({ "id": 9999 })))
                     }
                 }),
+            )
+            .route(
+                "/repos/acme/unauth/commits/{sha}/check-runs",
+                get(move || {
+                    let uh = uh_srv.clone();
+                    async move {
+                        uh.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -15510,6 +15522,16 @@ export default definePipeline({
         assert_eq!(patches.len(), 1);
         assert_eq!(patches[0].0, "4242");
         assert_eq!(patches[0].1["conclusion"], "success");
+
+        let unauth_map = poller
+            .list_in_flight_check_runs("acme/unauth", "sha401")
+            .await;
+        assert!(unauth_map.is_empty());
+        assert_eq!(
+            unauth_hits.load(Ordering::SeqCst),
+            2,
+            "persistent 401 must stop after exactly 1 refresh retry"
+        );
         srv.abort();
     }
 }

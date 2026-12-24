@@ -882,6 +882,10 @@ fn has_sufficient_seed_disk_space(seed_root: &Path, min_free_bytes: u64) -> bool
         .is_none_or(|space| space.available_bytes >= min_free_bytes)
 }
 
+fn is_marker_age_fresh(age: std::time::Duration, min_interval: std::time::Duration) -> bool {
+    !min_interval.is_zero() && age < min_interval
+}
+
 fn is_marker_file_fresh(marker_path: &Path, min_interval: std::time::Duration) -> bool {
     if min_interval.is_zero() {
         return false;
@@ -891,7 +895,7 @@ fn is_marker_file_fresh(marker_path: &Path, min_interval: std::time::Duration) -
         .filter(|m| m.file_type().is_file())
         .and_then(|m| m.modified().ok())
         .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .is_some_and(|age| age < min_interval)
+        .is_some_and(|age| is_marker_age_fresh(age, min_interval))
 }
 
 pub(super) async fn maybe_publish_cargo_target_seed(
@@ -918,10 +922,9 @@ pub(super) async fn maybe_publish_cargo_target_seed(
         let mut guard = last_publish
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !cfg.min_interval.is_zero()
-            && guard
-                .get(&rate_key)
-                .is_some_and(|prev| is_seed_publish_rate_limited(prev.elapsed(), cfg.min_interval))
+        if guard
+            .get(&rate_key)
+            .is_some_and(|prev| is_seed_publish_rate_limited(prev.elapsed(), cfg.min_interval))
         {
             return Some(SeedHydrationReport {
                 outcome: SeedHydrationOutcome::Skipped,
@@ -2570,6 +2573,19 @@ mod tests {
 
     #[test]
     fn pr_r1_should_skip_seed_entry_and_publish_with_options_guards() {
+        assert_eq!(MIN_SEED_PUBLISH_FREE_BYTES, 536_870_912);
+        assert!(is_marker_age_fresh(
+            std::time::Duration::from_secs(9),
+            std::time::Duration::from_secs(10)
+        ));
+        assert!(!is_marker_age_fresh(
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(10)
+        ));
+        assert!(!is_marker_age_fresh(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO
+        ));
         for skip in ["mutants.out", "mutants.out.old", "doc", "tmp"] {
             assert!(
                 should_skip_seed_entry(std::ffi::OsStr::new(skip)),
@@ -2718,5 +2734,53 @@ mod tests {
             assert!(!published.join("doc").exists());
             assert!(!published.join("tmp").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn pr_r1_maybe_publish_clears_claim_on_sem_busy_and_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src-target");
+        std::fs::create_dir_all(src.join("debug")).unwrap();
+        std::fs::write(src.join("debug/a.rlib"), b"a").unwrap();
+        let seed_root = tmp.path().join("seed-root");
+        let mut step = mk_step("publish", vec!["true"]);
+        step.stage = Stage::PostMerge;
+        let ctx = StepDispatchContext {
+            repo_id: "acme/app".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            hydrate_cargo_target_seed: true,
+            ..Default::default()
+        };
+        let last_publish = Mutex::new(HashMap::new());
+        let cfg = CargoTargetSeedPublishConfig {
+            seed_root: seed_root.clone(),
+            toolchain_fingerprint: "rustc-0123456789abcdef".into(),
+            min_interval: std::time::Duration::from_secs(60),
+        };
+
+        // (a) Semaphore busy -> Skipped and claimed_at entry cleared.
+        let sem_hold = std::sync::Arc::clone(&SEED_PUBLISH_SEM)
+            .try_acquire_owned()
+            .unwrap();
+        let busy_rep = maybe_publish_cargo_target_seed(&cfg, &src, &step, &ctx, 0, &last_publish)
+            .await
+            .unwrap();
+        assert_eq!(busy_rep.outcome, SeedHydrationOutcome::Skipped);
+        assert!(last_publish.lock().unwrap().is_empty());
+        drop(sem_hold);
+
+        // (b) Publish error (invalid fingerprint) -> Error and claimed_at entry cleared.
+        let bad_cfg = CargoTargetSeedPublishConfig {
+            seed_root,
+            toolchain_fingerprint: "../bad".into(),
+            min_interval: std::time::Duration::from_secs(60),
+        };
+        let err_rep =
+            maybe_publish_cargo_target_seed(&bad_cfg, &src, &step, &ctx, 0, &last_publish)
+                .await
+                .unwrap();
+        assert_eq!(err_rep.outcome, SeedHydrationOutcome::Error);
+        assert!(last_publish.lock().unwrap().is_empty());
     }
 }
