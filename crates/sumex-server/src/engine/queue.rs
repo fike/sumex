@@ -429,6 +429,11 @@ impl StepConcurrencyQueue {
                 state.total_in_flight = state.total_in_flight.saturating_sub(1);
             }
             self.dispatch_group(&mut state, group);
+            if state.groups.get(group).is_some_and(|g| {
+                g.in_flight == 0 && g.queues.is_empty() && g.granted_tickets.is_empty()
+            }) {
+                state.groups.remove(group);
+            }
         }
         if persisted {
             self.spawn_store_remove(ticket_id);
@@ -462,6 +467,11 @@ impl StepConcurrencyQueue {
                         state.total_queued = state.total_queued.saturating_sub(1);
                     }
                 }
+            }
+            if state.groups.get(group).is_some_and(|g| {
+                g.in_flight == 0 && g.queues.is_empty() && g.granted_tickets.is_empty()
+            }) {
+                state.groups.remove(group);
             }
         }
         if persisted {
@@ -1285,5 +1295,58 @@ mod tests {
         let p_b = waiter_b.await.unwrap();
         assert_eq!(p_b.group(), "g3");
         p_b.release_async().await;
+    }
+
+    #[tokio::test]
+    async fn pr_r1_prunes_empty_concurrency_groups_on_release_and_cancel() {
+        let store = Arc::new(InMemoryStepQueueStore::default());
+        let q = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: BTreeMap::from([("grp-rel".into(), 1), ("grp-cancel".into(), 1)]),
+                queue_wait_timeout: Duration::from_secs(1),
+                ..StepQueueConfig::default()
+            },
+            store,
+        ));
+        let p = q
+            .acquire(mk_req("repo-1", "pr#1", "run-1", "grp-rel"), None, &|_| {})
+            .await
+            .unwrap();
+        assert!(q.state.lock().unwrap().groups.contains_key("grp-rel"));
+        p.release_async().await;
+        assert!(
+            !q.state.lock().unwrap().groups.contains_key("grp-rel"),
+            "empty group entry must be pruned on release"
+        );
+
+        let hold = q
+            .acquire(
+                mk_req("repo-0", "pr#0", "hold", "grp-cancel"),
+                None,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let qc = q.clone();
+        let waiter = tokio::spawn(async move {
+            qc.acquire(
+                mk_req("repo-2", "pr#2", "waiter", "grp-cancel"),
+                Some(rx),
+                &|_| {},
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(q.state.lock().unwrap().groups.contains_key("grp-cancel"));
+        tx.send(true).unwrap();
+        let _ = waiter.await.unwrap();
+        assert!(q.state.lock().unwrap().groups.contains_key("grp-cancel"));
+        hold.release_async().await;
+        assert!(
+            !q.state.lock().unwrap().groups.contains_key("grp-cancel"),
+            "empty group entry must be pruned once last waiter cancelled and holder released"
+        );
+        assert!(q.state.lock().unwrap().groups.is_empty());
     }
 }

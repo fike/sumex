@@ -264,6 +264,30 @@ pub(super) fn strip_sha256_prefix(digest: &str) -> &str {
     digest.strip_prefix("sha256:").unwrap_or(digest)
 }
 
+/// RAII guard pinning L1 CAS digests against concurrent LRU eviction.
+pub struct L1DigestPinGuard {
+    pinned: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    digests: Vec<String>,
+}
+
+impl Drop for L1DigestPinGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for hex in &self.digests {
+            if let Some(count) = guard.get_mut(hex) {
+                if *count <= 1 {
+                    guard.remove(hex);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Worker-local content-addressable store avoiding repeated transfers across incremental runs.
 pub struct L1CasStore {
     pub(super) root_dir: PathBuf,
@@ -272,6 +296,7 @@ pub struct L1CasStore {
     pub(super) blob_count: AtomicU64,
     max_bytes: u64,
     publish_lock: std::sync::Mutex<()>,
+    pinned_digests: std::sync::Arc<std::sync::Mutex<HashMap<String, usize>>>,
 }
 
 impl L1CasStore {
@@ -297,7 +322,29 @@ impl L1CasStore {
             blob_count: AtomicU64::new(count),
             max_bytes: 0,
             publish_lock: std::sync::Mutex::new(()),
+            pinned_digests: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
+    }
+
+    /// Pins `digests` in-memory so concurrent `evict_lru_to_quota` sweeps cannot delete them
+    /// while a step workspace is fetching or materializing them.
+    pub fn pin_digests(&self, digests: &[String]) -> L1DigestPinGuard {
+        let mut guard = self
+            .pinned_digests
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for hex in digests {
+            let norm = strip_sha256_prefix(hex).to_ascii_lowercase();
+            *guard.entry(norm).or_insert(0) += 1;
+        }
+        let stored = digests
+            .iter()
+            .map(|h| strip_sha256_prefix(h).to_ascii_lowercase())
+            .collect();
+        L1DigestPinGuard {
+            pinned: std::sync::Arc::clone(&self.pinned_digests),
+            digests: stored,
+        }
     }
 
     /// Sets the maximum L1 CAS disk quota in bytes (`0` disables LRU eviction).
@@ -564,6 +611,14 @@ impl L1CasStore {
         for group in ordered {
             if current_bytes <= limit {
                 break;
+            }
+            let is_pinned = self
+                .pinned_digests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains_key(&group.stem);
+            if is_pinned {
+                continue;
             }
             let mut removed_canonical = false;
             for (path, size, is_canonical) in group.paths {

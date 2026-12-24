@@ -15206,6 +15206,7 @@ export default definePipeline({
         #[derive(Default)]
         struct HydrationSpyRunner {
             seen: std::sync::Mutex<Vec<bool>>,
+            seen_repos: std::sync::Mutex<Vec<String>>,
         }
         #[async_trait::async_trait]
         impl sumex_runner::SandboxRunner for HydrationSpyRunner {
@@ -15231,6 +15232,7 @@ export default definePipeline({
                     .lock()
                     .unwrap()
                     .push(ctx.hydrate_cargo_target_seed);
+                self.seen_repos.lock().unwrap().push(ctx.repo_id.clone());
                 Ok(sumex_runner::StepExecutionOutput {
                     exit_code: 0,
                     stdout: Vec::new(),
@@ -15313,5 +15315,201 @@ export default definePipeline({
             .await
             .unwrap();
         assert_eq!(*spy.seen.lock().unwrap(), vec![true]);
+        assert_eq!(*spy.seen_repos.lock().unwrap(), vec!["acme/trunk"]);
+    }
+
+    #[tokio::test]
+    async fn pr_r1_policy_check_patch_reuse_and_401_refresh_on_branch_and_checks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let key_out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+        let pem_bytes = key_out.stdout;
+
+        let tok_a = format!("ghs_{}", "a".repeat(32));
+        let tok_b = format!("ghs_{}", "b".repeat(32));
+        let tok_a_srv = tok_a.clone();
+        let tok_b_srv = tok_b.clone();
+        let tok_calls = Arc::new(AtomicUsize::new(0));
+        let tc = tok_calls.clone();
+        let patch_calls = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+        let post_calls = Arc::new(AtomicUsize::new(0));
+        let (pc_patch, pc_post, tb_repo, tb_list) = (
+            patch_calls.clone(),
+            post_calls.clone(),
+            tok_b.clone(),
+            tok_b.clone(),
+        );
+        let app = Router::new()
+            .route(
+                "/app/installations/101/access_tokens",
+                post(move || {
+                    let tc = tc.clone();
+                    let a = tok_a_srv.clone();
+                    let b = tok_b_srv.clone();
+                    async move {
+                        let tok = if tc.fetch_add(1, Ordering::SeqCst) == 0 {
+                            a
+                        } else {
+                            b
+                        };
+                        (
+                            StatusCode::CREATED,
+                            Json(serde_json::json!({
+                                "token": tok,
+                                "expires_at": "2099-01-01T00:00:00Z"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/r",
+                get(move |headers: axum::http::HeaderMap| {
+                    let tb = tb_repo.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == format!("Bearer {tb}") {
+                            Json(serde_json::json!({ "default_branch": "trunk" })).into_response()
+                        } else {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/r/commits/{sha}/check-runs",
+                get(move |headers: axum::http::HeaderMap| {
+                    let tb = tb_list.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if auth == format!("Bearer {tb}") {
+                            Json(serde_json::json!({
+                                "check_runs": [{
+                                    "id": 4242,
+                                    "name": "Sumex Policy",
+                                    "status": "in_progress",
+                                    "app": { "id": 777 }
+                                }]
+                            }))
+                            .into_response()
+                        } else {
+                            StatusCode::UNAUTHORIZED.into_response()
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/r/check-runs/{id}",
+                axum::routing::patch(
+                    move |axum::extract::Path(id): axum::extract::Path<String>,
+                          Json(body): Json<serde_json::Value>| {
+                        let pc = pc_patch.clone();
+                        async move {
+                            pc.lock().await.push((id, body));
+                            Json(serde_json::json!({ "id": 4242 })).into_response()
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/repos/acme/r/check-runs",
+                post(move || {
+                    let pc = pc_post.clone();
+                    async move {
+                        pc.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::CREATED, Json(serde_json::json!({ "id": 9999 })))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/r".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "777".into(),
+                    private_key_pem: pem_bytes,
+                    installation_id: Some(101),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        let stale = poller.resolve_auth_token("acme/r").await.unwrap();
+        assert_eq!(stale.as_deref(), Some(tok_a.as_str()));
+        assert_eq!(
+            poller
+                .resolve_default_branch("acme/r", stale.as_deref())
+                .await,
+            "trunk"
+        );
+
+        let res = crate::engine::RunResult {
+            run_id: "r-pol".into(),
+            repo_id: "acme/r".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 10,
+            policy: sumex_policy::PolicyEvaluation {
+                decision: sumex_policy::PolicyDecision::AutoMerge,
+                risk_level: sumex_policy::RiskLevel::Low,
+                blast_radius_score: 0.1,
+                violations: vec![],
+            },
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: None,
+        };
+        poller
+            .report_policy_check("acme/r", "abc123", &res, None)
+            .await;
+        assert_eq!(post_calls.load(Ordering::SeqCst), 0);
+        let patches = patch_calls.lock().await;
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].0, "4242");
+        assert_eq!(patches[0].1["conclusion"], "success");
+        srv.abort();
     }
 }

@@ -646,8 +646,31 @@ fn compute_memory_headroom_bytes(
     (0, 0)
 }
 
-fn sample_worker_pressure(
-    disk_probe_path: &Path,
+fn worst_case_disk_space(paths: &[PathBuf]) -> Option<sumex_runner::FilesystemSpace> {
+    let mut worst: Option<(f64, sumex_runner::FilesystemSpace)> = None;
+    for path in paths {
+        let Some(space) = sumex_runner::filesystem_space_bytes(path) else {
+            continue;
+        };
+        let used_ratio = if space.total_bytes != 0 {
+            space.total_bytes.saturating_sub(space.available_bytes) as f64
+                / space.total_bytes as f64
+        } else {
+            0.0
+        };
+        let replace = match worst {
+            None => true,
+            Some((cur_ratio, _)) => used_ratio > cur_ratio,
+        };
+        if replace {
+            worst = Some((used_ratio, space));
+        }
+    }
+    worst.map(|(_, s)| s)
+}
+
+fn sample_worker_pressure_paths(
+    disk_probe_paths: &[PathBuf],
     cargo_target_bytes: u64,
 ) -> pb::WorkerPressureTelemetry {
     let psi_cpu = std::fs::read_to_string("/proc/pressure/cpu")
@@ -682,7 +705,7 @@ fn sample_worker_pressure(
         cgroup_stat.as_deref(),
         meminfo.as_deref(),
     );
-    let fs_space = sumex_runner::filesystem_space_bytes(disk_probe_path);
+    let fs_space = worst_case_disk_space(disk_probe_paths);
     pb::WorkerPressureTelemetry {
         psi_cpu_some_avg10: psi_cpu,
         psi_io_some_avg10: psi_io,
@@ -694,6 +717,14 @@ fn sample_worker_pressure(
         disk_total_bytes: fs_space.map_or(0, |s| s.total_bytes),
         cargo_target_bytes,
     }
+}
+
+#[cfg(test)]
+fn sample_worker_pressure(
+    disk_probe_path: &Path,
+    cargo_target_bytes: u64,
+) -> pb::WorkerPressureTelemetry {
+    sample_worker_pressure_paths(&[disk_probe_path.to_path_buf()], cargo_target_bytes)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -730,14 +761,13 @@ fn classify_try_lock_error(err: std::fs::TryLockError) -> SlotLockStatus {
 
 fn acquire_idle_slot_lock(lock_path: &Path) -> SlotLockStatus {
     let file = match std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(lock_path)
     {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return SlotLockStatus::Unlocked(None);
-        }
         Err(_) => return SlotLockStatus::Active,
     };
     match file.try_lock() {
@@ -786,6 +816,7 @@ struct GcCandidate {
     path: PathBuf,
     lock_path: Option<PathBuf>,
     release_slot_dir: Option<PathBuf>,
+    size_bytes: u64,
     mtime: SystemTime,
     priority: u8,
 }
@@ -820,12 +851,11 @@ fn remove_gc_candidate(
         }
         return None;
     }
-    let reclaimed = dir_size_and_mtime(&candidate.path).0;
     let removed = std::fs::remove_dir_all(&candidate.path).is_ok();
     if let Some(ref f) = lock_guard {
         let _ = f.unlock();
     }
-    removed.then_some(reclaimed)
+    removed.then_some(candidate.size_bytes)
 }
 
 fn sweep_cargo_target_dir(
@@ -842,17 +872,19 @@ fn sweep_cargo_target_dir(
         return CargoTargetGcReport::default();
     };
 
-    let bytes_before = dir_size_and_mtime(cargo_root).0;
-    let mut report = CargoTargetGcReport {
-        bytes_before,
-        ..CargoTargetGcReport::default()
-    };
+    let mut bytes_before = 0u64;
+    let mut active_skipped = 0u64;
     let mut candidates = Vec::new();
     let mut scope_dirs = Vec::new();
 
     for entry in entries.filter_map(Result::ok) {
         let path = entry.path();
         if !is_real_dir(&path) {
+            if let Ok(meta) = std::fs::symlink_metadata(&path)
+                && meta.file_type().is_file()
+            {
+                bytes_before = bytes_before.saturating_add(meta.len());
+            }
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -864,19 +896,28 @@ fn sweep_cargo_target_dir(
             for child in children.filter_map(Result::ok) {
                 let child_path = child.path();
                 if !is_real_dir(&child_path) {
+                    if let Ok(meta) = std::fs::symlink_metadata(&child_path)
+                        && meta.file_type().is_file()
+                    {
+                        bytes_before = bytes_before.saturating_add(meta.len());
+                    }
                     continue;
                 }
                 let child_name = child.file_name().to_string_lossy().into_owned();
                 let Some(slot_id) = child_name.strip_prefix("slot-") else {
+                    bytes_before = bytes_before.saturating_add(dir_size_and_mtime(&child_path).0);
                     continue;
                 };
                 if slot_id.is_empty() || !slot_id.bytes().all(|b| b.is_ascii_digit()) {
+                    bytes_before = bytes_before.saturating_add(dir_size_and_mtime(&child_path).0);
                     continue;
                 }
                 let lock_path = path.join(format!(".slot-{slot_id}.lock"));
                 match acquire_idle_slot_lock(&lock_path) {
                     SlotLockStatus::Active => {
-                        report.active_skipped = report.active_skipped.saturating_add(1);
+                        let (slot_size, _) = dir_size_and_mtime(&child_path);
+                        bytes_before = bytes_before.saturating_add(slot_size);
+                        active_skipped = active_skipped.saturating_add(1);
                         continue;
                     }
                     SlotLockStatus::Unlocked(guard) => {
@@ -887,39 +928,75 @@ fn sweep_cargo_target_dir(
                 }
                 let cov_path = child_path.join("llvm-cov-target");
                 if is_real_dir(&cov_path) {
-                    let (_, mtime) = dir_size_and_mtime(&cov_path);
+                    let (cov_size, mtime) = dir_size_and_mtime(&cov_path);
                     candidates.push(GcCandidate {
                         path: cov_path,
                         lock_path: Some(lock_path.clone()),
                         release_slot_dir: None,
+                        size_bytes: cov_size,
                         mtime,
                         priority: 0,
                     });
                 }
-                let (_, slot_mtime) = dir_size_and_mtime(&child_path);
+                let (slot_size, slot_mtime) = dir_size_and_mtime(&child_path);
+                bytes_before = bytes_before.saturating_add(slot_size);
                 candidates.push(GcCandidate {
                     path: child_path.clone(),
                     lock_path: Some(lock_path),
                     release_slot_dir: Some(child_path),
+                    size_bytes: slot_size,
                     mtime: slot_mtime,
                     priority: 1,
                 });
             }
         } else {
-            let (_, mtime) = dir_size_and_mtime(&path);
+            let (entry_size, mtime) = dir_size_and_mtime(&path);
+            bytes_before = bytes_before.saturating_add(entry_size);
             let priority = u8::from(name != "llvm-cov-target");
             candidates.push(GcCandidate {
                 path,
                 lock_path: None,
                 release_slot_dir: None,
+                size_bytes: entry_size,
                 mtime,
                 priority,
             });
         }
     }
 
+    let mut report = CargoTargetGcReport {
+        bytes_before,
+        active_skipped,
+        ..CargoTargetGcReport::default()
+    };
+
     let mut current_bytes = bytes_before;
     let mut removed_paths = std::collections::HashSet::new();
+    let mut removed_cov_bytes: std::collections::HashMap<PathBuf, u64> =
+        std::collections::HashMap::new();
+
+    let record_removal =
+        |c: &GcCandidate,
+         reclaimed: u64,
+         current_bytes: &mut u64,
+         report: &mut CargoTargetGcReport,
+         removed_paths: &mut std::collections::HashSet<PathBuf>,
+         removed_cov_bytes: &mut std::collections::HashMap<PathBuf, u64>| {
+            let effective = if c.release_slot_dir.is_some() {
+                reclaimed.saturating_sub(removed_cov_bytes.remove(&c.path).unwrap_or(0))
+            } else {
+                if c.lock_path.is_some()
+                    && let Some(parent) = c.path.parent()
+                {
+                    removed_cov_bytes.insert(parent.to_path_buf(), reclaimed);
+                }
+                reclaimed
+            };
+            *current_bytes = current_bytes.saturating_sub(effective);
+            report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(effective);
+            report.entries_removed = report.entries_removed.saturating_add(1);
+            removed_paths.insert(c.path.clone());
+        };
 
     // Pass 1: age-based pruning of stale idle directories (llvm-cov-target first).
     if !idle_max_age.is_zero()
@@ -934,10 +1011,14 @@ fn sweep_cargo_target_dir(
             if c.mtime < cutoff
                 && let Some(reclaimed) = remove_gc_candidate(c, release_slot)
             {
-                current_bytes = current_bytes.saturating_sub(reclaimed);
-                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(reclaimed);
-                report.entries_removed = report.entries_removed.saturating_add(1);
-                removed_paths.insert(c.path.clone());
+                record_removal(
+                    c,
+                    reclaimed,
+                    &mut current_bytes,
+                    &mut report,
+                    &mut removed_paths,
+                    &mut removed_cov_bytes,
+                );
             }
         }
     }
@@ -958,10 +1039,14 @@ fn sweep_cargo_target_dir(
                 continue;
             }
             if let Some(reclaimed) = remove_gc_candidate(c, release_slot) {
-                current_bytes = current_bytes.saturating_sub(reclaimed);
-                report.bytes_reclaimed = report.bytes_reclaimed.saturating_add(reclaimed);
-                report.entries_removed = report.entries_removed.saturating_add(1);
-                removed_paths.insert(c.path.clone());
+                record_removal(
+                    c,
+                    reclaimed,
+                    &mut current_bytes,
+                    &mut report,
+                    &mut removed_paths,
+                    &mut removed_cov_bytes,
+                );
             }
         }
     }
@@ -1011,7 +1096,7 @@ fn sweep_cargo_target_dir(
         }
     }
 
-    let bytes_after = dir_size_and_mtime(cargo_root).0;
+    let bytes_after = current_bytes;
     report.bytes_after = bytes_after;
     report
 }
@@ -1646,7 +1731,16 @@ async fn run_worker_with_shutdown(
         let reg_req = register_req.clone();
         let auth_tok = effective_auth_token.clone();
         let client_tls = grpc_client_tls.clone();
-        let disk_probe_path = args.data_dir.clone();
+        let mut disk_probe_paths = vec![args.data_dir.clone()];
+        if let Some(ref p) = args.toolchains_dir {
+            disk_probe_paths.push(p.clone());
+        }
+        if let Some(ref p) = args.sccache_dir {
+            disk_probe_paths.push(p.clone());
+        }
+        if let Some(ref p) = args.cargo_target_seed_publish_dir {
+            disk_probe_paths.push(p.clone());
+        }
         let cargo_bytes_hb = cargo_target_bytes.clone();
         let mut hb_shutdown = Some(shutdown_rx.clone());
 
@@ -1671,8 +1765,14 @@ async fn run_worker_with_shutdown(
             let mut interval = tokio::time::interval(Duration::from_secs(hb_secs));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
+                let slot_rel = node.slot_released_notify.notified();
+                tokio::pin!(slot_rel);
+                slot_rel.as_mut().enable();
                 tokio::select! {
                     _ = interval.tick() => {}
+                    () = &mut slot_rel => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                     () = sumex_server::engine::wait_for_shutdown(&mut hb_shutdown) => break,
                 }
                 if node.is_draining() {
@@ -1682,8 +1782,8 @@ async fn run_worker_with_shutdown(
                     worker_id: wid.clone(),
                     active_slots: node.active_slots_count(),
                     l1_cached_blobs: l1.blob_count(),
-                    pressure: Some(sample_worker_pressure(
-                        &disk_probe_path,
+                    pressure: Some(sample_worker_pressure_paths(
+                        &disk_probe_paths,
                         cargo_bytes_hb.load(Ordering::Relaxed),
                     )),
                 };
@@ -2369,7 +2469,7 @@ mod tests {
         assert!(!is_real_dir(&dir.path().join("missing")));
         assert!(matches!(
             acquire_idle_slot_lock(&dir.path().join("missing.lock")),
-            SlotLockStatus::Unlocked(None)
+            SlotLockStatus::Unlocked(Some(_))
         ));
         // Passing a directory path yields EISDIR on write open -> Active (not NotFound).
         assert!(matches!(
@@ -2671,7 +2771,7 @@ mod tests {
         ));
         assert!(matches!(
             acquire_idle_slot_lock(&stale_path),
-            SlotLockStatus::Unlocked(None)
+            SlotLockStatus::Unlocked(Some(_))
         ));
     }
 
@@ -3027,5 +3127,47 @@ mod tests {
             .expect("live seed publish config expected");
         assert!(live_pub_cfg.toolchain_fingerprint.starts_with("rustc-"));
         assert_eq!(live_pub_cfg.min_interval, Duration::from_secs(120));
+    }
+
+    #[test]
+    fn pr_r1_worst_case_disk_space_and_gc_no_double_subtract_cov_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist");
+        assert!(worst_case_disk_space(&[]).is_none());
+        assert!(worst_case_disk_space(std::slice::from_ref(&missing)).is_none());
+        assert!(worst_case_disk_space(&[missing, tmp.path().to_path_buf()]).is_some());
+
+        let cargo_root = tmp.path().join("cargo-target");
+        let slot0 = cargo_root.join("repo-dc").join("slot-0");
+        let cov_dir = slot0.join("llvm-cov-target");
+        std::fs::create_dir_all(&cov_dir).unwrap();
+        std::fs::write(cov_dir.join("cov.bin"), vec![b'c'; 600]).unwrap();
+        std::fs::write(slot0.join("build.bin"), vec![b'b'; 500]).unwrap();
+
+        // Quota=1 forces pruning llvm-cov-target (600B) AND slot-0 (1100B total, 500B remaining).
+        let quota_rep = sweep_cargo_target_dir(
+            &cargo_root,
+            1,
+            Duration::from_secs(0),
+            SystemTime::now(),
+            &|_| true,
+        );
+        assert_eq!(quota_rep.bytes_before, 1100);
+        assert_eq!(quota_rep.bytes_reclaimed, 1100);
+        assert_eq!(quota_rep.bytes_after, 0);
+        assert_eq!(quota_rep.entries_removed, 2);
+        assert!(!slot0.exists());
+
+        // Age-based removal of both cov_dir and slot-0 must likewise reclaim 1100B, not 1700B.
+        std::fs::create_dir_all(&cov_dir).unwrap();
+        std::fs::write(cov_dir.join("cov.bin"), vec![b'c'; 600]).unwrap();
+        std::fs::write(slot0.join("build.bin"), vec![b'b'; 500]).unwrap();
+        let future = SystemTime::now() + Duration::from_secs(3600);
+        let age_rep =
+            sweep_cargo_target_dir(&cargo_root, 0, Duration::from_secs(60), future, &|_| true);
+        assert_eq!(age_rep.bytes_before, 1100);
+        assert_eq!(age_rep.bytes_reclaimed, 1100);
+        assert_eq!(age_rep.bytes_after, 0);
+        assert_eq!(age_rep.entries_removed, 2);
     }
 }

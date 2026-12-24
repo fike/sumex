@@ -653,6 +653,7 @@ struct CoordinatorState {
     entries: HashMap<String, MergeEntryMeta>,
     lane_promoted: HashMap<(String, String), VecDeque<PromotedLayer>>,
     lane_head_oid: HashMap<(String, String), String>,
+    lane_merge_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
 }
 
 /// Coordinates wakeups, per-epoch invalidation cancels, metadata, and promoted layers
@@ -775,7 +776,22 @@ impl SpeculativeQueueCoordinator {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.lane_promoted.remove(lane_key);
             st.lane_head_oid.remove(lane_key);
+            st.lane_merge_locks.remove(lane_key);
         }
+    }
+
+    pub async fn lock_lane_merge(
+        &self,
+        lane_key: &(String, String),
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.lane_merge_locks
+                .entry(lane_key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        mutex.lock_owned().await
     }
 
     pub fn notify_waiters(&self) {
@@ -1510,17 +1526,25 @@ mod tests {
         });
         wait_notify(&p1_started, "p1_started").await;
 
-        let res2 = with_timeout(
-            "res2_cascade",
-            eng.execute_patch_with_events_and_id(
-                mk_submission(&repo, &base_oid, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+        let eng2 = eng.clone();
+        let repo2 = repo.clone();
+        let base2 = base_oid.clone();
+        let h2 = tokio::spawn(async move {
+            eng2.execute_patch_with_events_and_id(
+                mk_submission(&repo2, &base2, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
                 None,
                 Some("P2".into()),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(res2.state, "PASSED");
+            )
+            .await
+        });
+        with_timeout("p2_waiting_head", async {
+            while eng.merge_queue.lock().unwrap().item_status("P2")
+                != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         assert!(p2_saw_both.load(std::sync::atomic::Ordering::Acquire));
 
         let (active_mid, merged_mid, rejected_mid) = eng.merge_queue.lock().unwrap().snapshot();
@@ -1535,7 +1559,9 @@ mod tests {
 
         p1_release.notify_one();
         let res1 = with_timeout("h1_cascade", h1).await.unwrap().unwrap();
+        let res2 = with_timeout("h2_cascade", h2).await.unwrap().unwrap();
         assert_eq!(res1.state, "PASSED");
+        assert_eq!(res2.state, "PASSED");
         assert_ne!(res1.virtual_tree_hash, res2.virtual_tree_hash);
 
         let (active_end, merged_end, rejected_end) = eng.merge_queue.lock().unwrap().snapshot();
@@ -1666,16 +1692,25 @@ mod tests {
         let res2 = with_timeout("h2_mid_fail", h2).await.unwrap().unwrap();
         assert_eq!(res2.state, "FAILED");
 
+        with_timeout("p3_respec_waiting_head", async {
+            while !p3_respec_ok.load(std::sync::atomic::Ordering::Acquire)
+                || eng.merge_queue.lock().unwrap().item_status("P3")
+                    != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        p1_release.notify_one();
+        let res1 = with_timeout("h1_mid_fail", h1).await.unwrap().unwrap();
         let res3 = with_timeout("h3_respec", h3).await.unwrap().unwrap();
+        assert_eq!(res1.state, "PASSED");
         assert_eq!(res3.state, "PASSED");
         assert!(
             p3_respec_ok.load(std::sync::atomic::Ordering::Acquire),
             "P3 must automatically re-run on [P1+P3] without P2"
         );
-
-        p1_release.notify_one();
-        let res1 = with_timeout("h1_mid_fail", h1).await.unwrap().unwrap();
-        assert_eq!(res1.state, "PASSED");
 
         let (active, merged, rejected) = eng.merge_queue.lock().unwrap().snapshot();
         assert!(active.is_empty());
@@ -1916,27 +1951,34 @@ mod tests {
             })
         };
         wait_notify(&p1_started, "h1_started").await;
-        let res_h2 = with_timeout(
-            "h2_hold",
-            eng_hold.execute_patch_with_events_and_id(
-                mk_submission(
-                    &repo_hold,
-                    &base_hold,
-                    "a2",
-                    "",
-                    vec![
-                        mk_upsert("security/f3.txt", "3\n"),
-                        mk_upsert("f4.txt", "4\n"),
-                    ],
-                ),
-                None,
-                Some("H2".into()),
-            ),
-        )
-        .await
-        .unwrap();
-        assert_eq!(res_h2.state, "PASSED");
-        assert_eq!(res_h2.policy.decision, PolicyDecision::HumanReviewRequired);
+        let h2 = {
+            let (eng, repo, base) = (eng_hold.clone(), repo_hold.clone(), base_hold.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(
+                        &repo,
+                        &base,
+                        "a2",
+                        "",
+                        vec![
+                            mk_upsert("security/f3.txt", "3\n"),
+                            mk_upsert("f4.txt", "4\n"),
+                        ],
+                    ),
+                    None,
+                    Some("H2".into()),
+                )
+                .await
+            })
+        };
+        with_timeout("h2_waiting_head", async {
+            while eng_hold.merge_queue.lock().unwrap().item_status("H2")
+                != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         p1_release.notify_one();
         assert_eq!(
             with_timeout("h1_hold_done", h1)
@@ -1946,6 +1988,9 @@ mod tests {
                 .state,
             "PASSED"
         );
+        let res_h2 = with_timeout("h2_hold", h2).await.unwrap().unwrap();
+        assert_eq!(res_h2.state, "PASSED");
+        assert_eq!(res_h2.policy.decision, PolicyDecision::HumanReviewRequired);
         assert_eq!(
             run_git(&repo_hold, &["rev-parse", "refs/heads/main"]),
             base_hold
@@ -1997,26 +2042,25 @@ mod tests {
             })
         };
         wait_notify(&ok1_started, "g1_started").await;
-        assert_eq!(
-            with_timeout(
-                "g2_commit",
-                eng_ok.execute_patch_with_events_and_id(
-                    mk_submission(
-                        &repo_ok,
-                        &base_ok,
-                        "a2",
-                        "",
-                        vec![mk_upsert("ok2.txt", "2\n")]
-                    ),
+        let g2 = {
+            let (eng, repo, base) = (eng_ok.clone(), repo_ok.clone(), base_ok.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a2", "", vec![mk_upsert("ok2.txt", "2\n")]),
                     None,
                     Some("G2".into()),
-                ),
-            )
-            .await
-            .unwrap()
-            .state,
-            "PASSED"
-        );
+                )
+                .await
+            })
+        };
+        with_timeout("g2_waiting_head", async {
+            while eng_ok.merge_queue.lock().unwrap().item_status("G2")
+                != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         ok1_release.notify_one();
         assert_eq!(
             with_timeout("g1_commit_done", g1)
@@ -2024,6 +2068,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .state,
+            "PASSED"
+        );
+        assert_eq!(
+            with_timeout("g2_commit", g2).await.unwrap().unwrap().state,
             "PASSED"
         );
 
@@ -2458,5 +2506,91 @@ mod tests {
             "PASSED"
         );
         assert!(eng_t.merge_queue.lock().unwrap().snapshot().0.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pr_r1_passed_waiting_head_respeculates_when_head_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+
+        let p1_started = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let p2_saw_only_p2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (p1s, p1r, p2solo) = (
+            p1_started.clone(),
+            p1_release.clone(),
+            p2_saw_only_p2.clone(),
+        );
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let has_p1 = ws.join("p1.txt").exists();
+                let has_p2 = ws.join("p2.txt").exists();
+                let (p1s, p1r, p2solo) = (p1s.clone(), p1r.clone(), p2solo.clone());
+                Box::pin(async move {
+                    if has_p1 && !has_p2 {
+                        p1s.notify_one();
+                        p1r.notified().await;
+                        return 1;
+                    }
+                    if !has_p1 && has_p2 {
+                        p2solo.store(true, std::sync::atomic::Ordering::Release);
+                    }
+                    0
+                })
+            }),
+        });
+        let (eng, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data"),
+            runner,
+            MergeQueueConfig::default(),
+            Arc::new(NoopMergeExecutor),
+        );
+        let h1 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                    None,
+                    Some("P1".into()),
+                )
+                .await
+            })
+        };
+        wait_notify(&p1_started, "p1_started").await;
+
+        let h2 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                    None,
+                    Some("P2".into()),
+                )
+                .await
+            })
+        };
+        with_timeout("p2_waiting_head", async {
+            while eng.merge_queue.lock().unwrap().item_status("P2")
+                != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        p1_release.notify_one();
+        let res1 = with_timeout("h1_fail", h1).await.unwrap().unwrap();
+        let res2 = with_timeout("h2_respec", h2).await.unwrap().unwrap();
+        assert_eq!(res1.state, "FAILED");
+        assert_eq!(res2.state, "PASSED");
+        assert!(p2_saw_only_p2.load(std::sync::atomic::Ordering::Acquire));
+        let (active, merged, rejected) = eng.merge_queue.lock().unwrap().snapshot();
+        assert!(active.is_empty());
+        assert_eq!(merged, vec!["P2"]);
+        assert_eq!(rejected, vec!["P1"]);
     }
 }

@@ -464,6 +464,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                         pool = %self.pool,
                         "worker unavailable; retrying step on peer worker"
                     );
+                    let jitter_ms = 50 + ((attempt as u64) * 25).min(100);
+                    tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
                 }
             }
         }

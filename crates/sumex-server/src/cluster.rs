@@ -3770,7 +3770,7 @@ mod tests {
             max_slots: 1,
             capacity_vcpus: 4,
             capacity_memory_mb: 4096,
-            boot_nonce: String::new(),
+            boot_nonce: "boot-w1".into(),
         };
         registry.register_worker(&req_w1);
         let lease1 = registry
@@ -3937,7 +3937,11 @@ mod tests {
         ));
 
         for _ in 0..200 {
-            let guard = ActiveSlotCounterGuard::enter(&w_svc.active_slots, &w_svc.drain_notify);
+            let guard = ActiveSlotCounterGuard::enter_with_release_notify(
+                &w_svc.active_slots,
+                &w_svc.drain_notify,
+                None,
+            );
             let svc_wait = w_svc.clone();
             let waiter =
                 tokio::spawn(async move { svc_wait.wait_for_drain(Duration::from_secs(30)).await });
@@ -8844,6 +8848,7 @@ mod issue_112_k8s_token_tests {
 
         struct ToggleWorker {
             ping_ready: Arc<AtomicBool>,
+            ping_fail_once: Arc<AtomicBool>,
             fail_exec: Arc<AtomicBool>,
             seen_run_ids: Arc<std::sync::Mutex<Vec<String>>>,
         }
@@ -8858,7 +8863,8 @@ mod issue_112_k8s_token_tests {
                     worker_id: "kata-mock".into(),
                     backend: "local_isolated".into(),
                     kernel_release: "6.12-kata".into(),
-                    ready: self.ping_ready.load(Ordering::SeqCst),
+                    ready: self.ping_ready.load(Ordering::SeqCst)
+                        && !self.ping_fail_once.swap(false, Ordering::SeqCst),
                     max_slots: 0,
                 }))
             }
@@ -8906,6 +8912,7 @@ mod issue_112_k8s_token_tests {
                 .add_service(
                     pb::worker_node_service_server::WorkerNodeServiceServer::new(ToggleWorker {
                         ping_ready,
+                        ping_fail_once: Arc::new(AtomicBool::new(false)),
                         fail_exec,
                         seen_run_ids: seen_run_ids_srv,
                     }),
@@ -9185,16 +9192,19 @@ mod issue_112_k8s_token_tests {
 
         // 6. Mid-run ping ready=false replaces dead claim cleanly.
         let ping_ready2 = Arc::new(AtomicBool::new(true));
+        let ping_fail_once2 = Arc::new(AtomicBool::new(false));
         let fail_exec2 = Arc::new(AtomicBool::new(false));
         let w2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let w2_port = w2_listener.local_addr().unwrap().port();
         let pr2 = ping_ready2.clone();
+        let pfo2 = ping_fail_once2.clone();
         let fe2 = fail_exec2.clone();
         let w2_srv = tokio::spawn(async move {
             tonic::transport::Server::builder()
                 .add_service(
                     pb::worker_node_service_server::WorkerNodeServiceServer::new(ToggleWorker {
                         ping_ready: pr2,
+                        ping_fail_once: pfo2,
                         fail_exec: fe2,
                         seen_run_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
                     }),
@@ -9242,8 +9252,8 @@ mod issue_112_k8s_token_tests {
             .unwrap();
         assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 7);
         assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 6);
-        // Simulate unhealthy pod -> next step replaces claim
-        ping_ready2.store(false, Ordering::SeqCst);
+        // Simulate unhealthy pod -> next step replaces claim with a healthy replacement.
+        ping_fail_once2.store(true, Ordering::SeqCst);
         runner2
             .execute_step_with_context(
                 ws.path(),
@@ -9258,8 +9268,42 @@ mod issue_112_k8s_token_tests {
             .unwrap();
         assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 8);
         assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 7);
-        // Simulate RPC failure -> tears down active claim immediately
+        // Simulate permanently unready replacement pod -> fails closed and deletes claim.
+        ping_ready2.store(false, Ordering::SeqCst);
+        let unready_err = runner2
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "rec-2-unready",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r3,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            unready_err.to_string().contains("failed readiness ping"),
+            "unexpected unready error: {unready_err}"
+        );
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 9);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 9);
+        // Re-seed healthy claim and simulate RPC failure -> tears down active claim immediately.
         ping_ready2.store(true, Ordering::SeqCst);
+        runner2
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(
+                    "rec-3-seed",
+                    sumex_core::Stage::PrePr,
+                    sumex_core::IsolationTier::Auto,
+                ),
+                &ctx_r3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 10);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 9);
         fail_exec2.store(true, Ordering::SeqCst);
         let err = runner2
             .execute_step_with_context(
@@ -9274,7 +9318,7 @@ mod issue_112_k8s_token_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("simulated pod crash"));
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 8);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 10);
         // Drop-spawned lease release must execute asynchronously BEFORE drain_claim_cleanups.
         runner2
             .execute_step_with_context(
@@ -9288,11 +9332,11 @@ mod issue_112_k8s_token_tests {
             )
             .await
             .unwrap();
-        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 9);
+        assert_eq!(k8s_state.creates.load(Ordering::SeqCst), 11);
         runner2.spawn_release_run_lease("run_recover".into());
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
-            if k8s_state.deletes.load(Ordering::SeqCst) == 9
+            if k8s_state.deletes.load(Ordering::SeqCst) == 11
                 && !runner2.has_run_lease("run_recover").await
             {
                 break;
@@ -9362,7 +9406,7 @@ mod issue_112_k8s_token_tests {
             runner2.drain_claim_cleanups(Duration::from_secs(5)).await,
             0
         );
-        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 9);
+        assert_eq!(k8s_state.deletes.load(Ordering::SeqCst), 11);
 
         w2_srv.abort();
         worker_srv.abort();
@@ -10626,10 +10670,10 @@ mod issue_112_k8s_token_tests {
         .into_inner();
         assert_eq!(ping_three.max_slots, 3);
 
-        // (b) dispatch_slots_for_worker maps 0 -> None and N > 0 -> Semaphore(N).
-        assert!(dispatch_slots_for_worker(0).is_none());
-        assert_eq!(dispatch_slots_for_worker(1).unwrap().available_permits(), 1);
-        assert_eq!(dispatch_slots_for_worker(3).unwrap().available_permits(), 3);
+        // (b) dispatch_slots_for_worker fails closed: maps 0 -> Semaphore(1) and N > 0 -> Semaphore(N).
+        assert_eq!(dispatch_slots_for_worker(0).available_permits(), 1);
+        assert_eq!(dispatch_slots_for_worker(1).available_permits(), 1);
+        assert_eq!(dispatch_slots_for_worker(3).available_permits(), 3);
 
         #[derive(Clone)]
         struct PacingK8sState {
@@ -11315,7 +11359,7 @@ mod issue_112_k8s_token_tests {
             Arc::new(ActiveRunClaim {
                 sandbox_name: name.into(),
                 client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch),
-                dispatch_slots: dispatch_slots_for_worker(max_slots),
+                dispatch_slots: Some(dispatch_slots_for_worker(max_slots)),
                 in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
                 _in_flight_guard: ClaimsInFlightGuard::enter(counter),
                 guard,
@@ -11335,7 +11379,12 @@ mod issue_112_k8s_token_tests {
             select_claim_with_free_slot(&[Arc::clone(&ca), Arc::clone(&cb), Arc::clone(&cc)])
                 .unwrap();
         assert_eq!(sel3.sandbox_name, "sb-c");
-        assert!(p3.is_none());
+        assert!(p3.is_some());
+        assert!(
+            select_claim_with_free_slot(&[Arc::clone(&ca), Arc::clone(&cb), Arc::clone(&cc)])
+                .is_none()
+        );
+        drop(p3);
         drop(hold_b);
 
         // Shared mock K8s API with optional create gate for release-during-boot & cancellation tests.
@@ -12194,5 +12243,312 @@ mod issue_112_k8s_token_tests {
         pool_b.drain_claim_cleanups(Duration::from_secs(5)).await;
         k8s_srv.abort();
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pr_r1_l1_pin_boot_nonce_heartbeat_fifo_drain_and_pool_b_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+
+        // 1. L1CasStore::pin_digests protects pinned blobs from LRU eviction until dropped.
+        let digest = cas.put_blob(b"pin-protected-bytes").await.unwrap();
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        l1.put_verified(&digest, b"pin-protected-bytes").unwrap();
+        let pin_guard = l1.pin_digests(std::slice::from_ref(&digest));
+        let rep_pinned = l1.evict_lru_to_limit(1);
+        assert_eq!(rep_pinned.entries_removed, 0);
+        assert_eq!(l1.blob_count(), 1);
+        drop(pin_guard);
+        let rep_unpinned = l1.evict_lru_to_limit(1);
+        assert_eq!(rep_unpinned.entries_removed, 1);
+        assert_eq!(l1.blob_count(), 0);
+
+        // 2. Empty boot_nonce must NOT preserve generation/in-flight across TTL re-registration.
+        let reg = Arc::new(WorkerRegistry::new(cas.clone(), 1_000));
+        let req_empty = pb::RegisterWorkerRequest {
+            worker_id: "w-empty".into(),
+            endpoint: "http://127.0.0.1:53011".into(),
+            pool: "p-empty".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: String::new(),
+        };
+        reg.register_worker(&req_empty);
+        let held = reg
+            .acquire_worker_slot("p-empty", "org/repo", Duration::from_millis(100))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1_050)).await;
+        reg.register_worker(&req_empty);
+        assert_eq!(reg.snapshot().workers[0].in_flight, 0);
+        drop(held);
+
+        // 3. Healthy heartbeat resets consecutive_transport_failures to 0.
+        let reg_hb = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+        let req_hb = pb::RegisterWorkerRequest {
+            worker_id: "w-hb".into(),
+            endpoint: "http://127.0.0.1:53012".into(),
+            pool: "p-hb".into(),
+            backend: "local_isolated".into(),
+            max_slots: 1,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: "hb-1".into(),
+        };
+        reg_hb.register_worker(&req_hb);
+        let hb_gen = reg_hb
+            .state
+            .lock()
+            .unwrap()
+            .worker_generations
+            .get("w-hb")
+            .unwrap()
+            .generation;
+        assert!(!reg_hb.record_worker_transport_failure("w-hb", hb_gen));
+        assert!(reg_hb.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-hb".into(),
+            active_slots: 0,
+            l1_cached_blobs: 0,
+            pressure: None,
+        }));
+        assert!(
+            !reg_hb.record_worker_transport_failure("w-hb", hb_gen),
+            "heartbeat must reset consecutive_transport_failures"
+        );
+        assert_eq!(reg_hb.active_worker_count("p-hb"), 1);
+
+        // 4. FIFO backfill lets waiter B run on w1 excluded by head waiter A while preserving w2 for A.
+        let reg_bf = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+        for (wid, port) in [("w1", 53021), ("w2", 53022)] {
+            reg_bf.register_worker(&pb::RegisterWorkerRequest {
+                worker_id: wid.into(),
+                endpoint: format!("http://127.0.0.1:{port}"),
+                pool: "p-bf".into(),
+                backend: "local_isolated".into(),
+                max_slots: 1,
+                capacity_vcpus: 2,
+                capacity_memory_mb: 1024,
+                boot_nonce: wid.into(),
+            });
+        }
+        let mut ex_w1 = std::collections::HashSet::new();
+        ex_w1.insert("w1".to_string());
+        let hold_w2 = reg_bf
+            .acquire_worker_resources_queued_bounded_excluding(
+                "p-bf",
+                "org/repo",
+                StepResourceDemand::default(),
+                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+                &ex_w1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(hold_w2.worker_id, "w2");
+
+        let reg_a = reg_bf.clone();
+        let ex_a = ex_w1.clone();
+        let waiter_a = tokio::spawn(async move {
+            reg_a
+                .acquire_worker_resources_queued_bounded_excluding(
+                    "p-bf",
+                    "org/repo",
+                    StepResourceDemand::default(),
+                    Duration::from_secs(2),
+                    Some(Duration::from_secs(2)),
+                    &ex_a,
+                )
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let lease_b = tokio::time::timeout(
+            Duration::from_millis(500),
+            reg_bf.acquire_worker_resources_queued_bounded(
+                "p-bf",
+                "org/repo",
+                StepResourceDemand::default(),
+                Duration::from_secs(2),
+                Some(Duration::from_secs(2)),
+            ),
+        )
+        .await
+        .expect("waiter B must backfill onto head-excluded w1")
+        .unwrap();
+        assert_eq!(lease_b.worker_id, "w1");
+        drop(hold_w2);
+        let lease_a = tokio::time::timeout(Duration::from_millis(500), waiter_a)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease_a.worker_id, "w2");
+        drop(lease_a);
+        drop(lease_b);
+
+        // 5. WorkerNodeServiceImpl drain wakes waiter blocked on slot_sem with Unavailable;
+        //    ActiveSlotCounterGuard notifies slot_released_notify on drop.
+        let wsvc = Arc::new(WorkerNodeServiceImpl::new(
+            "w-drain".into(),
+            Arc::new(LocalIsolatedRunner),
+            l1.clone(),
+            1,
+        ));
+        let slot_permit = Arc::clone(&wsvc.slot_sem).acquire_owned().await.unwrap();
+        let rel_notified = wsvc.slot_released_notify.notified();
+        tokio::pin!(rel_notified);
+        rel_notified.as_mut().enable();
+        {
+            let _g = ActiveSlotCounterGuard::enter_with_release_notify(
+                &wsvc.active_slots,
+                &wsvc.drain_notify,
+                Some(&wsvc.slot_released_notify),
+            );
+        }
+        tokio::time::timeout(Duration::from_millis(200), &mut rel_notified)
+            .await
+            .expect("ActiveSlotCounterGuard drop must notify slot_released_notify");
+        let wsvc_wait = wsvc.clone();
+        let step_json =
+            serde_json::to_string(&crate::cluster::tests::mk_test_step("d", vec!["true"])).unwrap();
+        let drain_waiter = tokio::spawn(async move {
+            pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+                wsvc_wait.as_ref(),
+                Request::new(pb::ExecuteRemoteStepRequest {
+                    run_id: "r-drain".into(),
+                    workspace_token: "ws-drain".into(),
+                    step_spec_json: step_json,
+                    ..Default::default()
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        wsvc.start_drain();
+        let drain_err = tokio::time::timeout(Duration::from_millis(500), drain_waiter)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(drain_err.code(), tonic::Code::Unavailable);
+        drop(slot_permit);
+
+        // 6. WaiterCountGuard::enter_with_notify wakes global_permit_notify ONLY on 1 -> 0.
+        let wc = Arc::new(AtomicUsize::new(0));
+        let wn = Arc::new(tokio::sync::Notify::new());
+        let w1 = WaiterCountGuard::enter_with_notify(Arc::clone(&wc), Arc::clone(&wn));
+        let w2 = WaiterCountGuard::enter_with_notify(Arc::clone(&wc), Arc::clone(&wn));
+        let wn_fut = wn.notified();
+        tokio::pin!(wn_fut);
+        wn_fut.as_mut().enable();
+        drop(w2);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut wn_fut)
+                .await
+                .is_err(),
+            "2 -> 1 must not wake global_permit_notify"
+        );
+        drop(w1);
+        tokio::time::timeout(Duration::from_millis(200), &mut wn_fut)
+            .await
+            .expect("1 -> 0 must wake global_permit_notify");
+
+        // 7. reap_orphaned_claims skips an expired claim name currently tracked in run_leases.
+        let deleted_claims = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let dc_srv = deleted_claims.clone();
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-active",
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "100",
+                                        "sumex.dev/ttl-secs": "10"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-orphan",
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "100",
+                                        "sumex.dev/ttl-secs": "10"
+                                    }
+                                }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+                axum::routing::delete(
+                    move |axum::extract::Path(name): axum::extract::Path<String>| {
+                        let dc = dc_srv.clone();
+                        async move {
+                            dc.lock().await.push(name);
+                            StatusCode::OK
+                        }
+                    },
+                ),
+            );
+        let k8s_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_l.local_addr().unwrap();
+        let k8s_srv = tokio::spawn(async move {
+            let _ = axum::serve(k8s_l, k8s_app).await;
+        });
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            reg_hb,
+        )
+        .unwrap();
+        let dummy_ch = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut active_guard = SandboxClaimGuard::new(
+            reqwest::Client::new(),
+            runner.claim_item_url("sumex-claim-active"),
+            runner.tokens.clone(),
+            "sumex-claim-active".into(),
+        );
+        active_guard.disarm();
+        let lease = Arc::new(RunSandboxLease {
+            state: std::sync::Mutex::new(RunLeaseInner {
+                released: false,
+                active: vec![Arc::new(ActiveRunClaim {
+                    sandbox_name: "sb-active".into(),
+                    client: pb::worker_node_service_client::WorkerNodeServiceClient::new(dummy_ch),
+                    dispatch_slots: Some(dispatch_slots_for_worker(1)),
+                    in_flight_steps: Arc::new(AtomicUsize::new(0)),
+                    _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
+                    guard: active_guard,
+                })],
+                pending_claims: 0,
+            }),
+            notify: tokio::sync::Notify::new(),
+        });
+        runner
+            .run_leases
+            .lock()
+            .await
+            .insert("run-active".into(), lease);
+        let reaped = runner.reap_orphaned_claims(2000).await.unwrap();
+        assert_eq!(reaped, 1);
+        assert_eq!(*deleted_claims.lock().await, vec!["sumex-claim-orphan"]);
+        k8s_srv.abort();
     }
 }
