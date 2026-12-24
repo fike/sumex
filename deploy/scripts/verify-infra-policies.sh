@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Verifies Helm unit tests, pinned image digests, Kubernetes schemas (kubeconform),
-# OPA/Rego policy bundles (conftest), Trivy config scanning, and Hadolint checks.
+# OPA/Rego policy bundles (conftest), Uirapia IaC scanning, and Hadolint checks.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -28,7 +28,7 @@ require_cmd() {
   fi
 }
 
-for cmd in helm kubeconform conftest trivy hadolint; do
+for cmd in helm kubeconform conftest uirapia hadolint; do
   require_cmd "$cmd"
 done
 
@@ -129,19 +129,11 @@ conftest test --parser dockerfile -p deploy/policies/container \
   deploy/docker/Dockerfile.server \
   deploy/docker/Dockerfile.worker
 
-echo "[6/7] Scanning infrastructure and Dockerfiles with Trivy config..."
-TRIVY_CACHE="${TRIVY_CACHE_DIR:-}"
-if [[ -z "$TRIVY_CACHE" && -d /usr/local/share/trivy-cache ]]; then
-  TRIVY_CACHE="/usr/local/share/trivy-cache"
-fi
-TRIVY_ARGS=(config --skip-check-update --skip-version-check --disable-telemetry --severity "HIGH,CRITICAL" --exit-code 1)
-if [[ -n "$TRIVY_CACHE" ]]; then
-  TRIVY_ARGS+=(--cache-dir "$TRIVY_CACHE")
-fi
-trivy "${TRIVY_ARGS[@]}" deploy
-trivy "${TRIVY_ARGS[@]}" "$RENDERED_DIR"
+echo "[6/7] Scanning infrastructure and rendered Helm manifests with Uirapia..."
+uirapia scan --git-history=never --fail-on high deploy
+uirapia scan --git-history=never --fail-on high "$RENDERED_DIR"
 
 echo "[7/7] Linting Dockerfiles with hadolint..."
 hadolint deploy/docker/Dockerfile.server deploy/docker/Dockerfile.worker deploy/docker/Dockerfile.tools
 
-echo "All infrastructure, Helm, OPA/Rego, Trivy, and Hadolint gates passed."
+echo "All infrastructure, Helm, OPA/Rego, Uirapia, and Hadolint gates passed."

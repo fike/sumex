@@ -892,7 +892,7 @@ export default definePipeline({
         "deploy/scripts/verify-infra-policies.sh",
         ".hadolint.yaml",
       ],
-      env_allowlist: ["HELM_PLUGINS", "KUBECONFORM_SCHEMA_DIR", "TRIVY_CACHE_DIR"],
+      env_allowlist: ["HELM_PLUGINS", "KUBECONFORM_SCHEMA_DIR"],
       resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
     }),
     step("verify-docker-compose-static", {

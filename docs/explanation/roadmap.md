@@ -44,7 +44,7 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 - **Policy Tooling & Fuzzing:**
   Add `sumex policy check` and `sumex policy eval` CLI subcommands to validate and dry-run `.cedar` bundles against sample patches before deployment, paired with a dedicated `cargo-fuzz` target for schema/policy evaluation.
 - **CI IaC Gate Consolidation (Optional):**
-  Evaluate migrating static Kubernetes/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest` + `trivy`) into native `uirapia` rules to eliminate external Go/OPA tooling from CI without altering runtime boundaries.
+  Evaluate migrating static Kubernetes/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest`, following the Trivy-to-Uirapia migration) into native `uirapia` rules to eliminate external Go/OPA tooling from CI without altering runtime boundaries.
 
 ---
 
