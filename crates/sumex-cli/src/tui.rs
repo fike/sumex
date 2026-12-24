@@ -1615,6 +1615,39 @@ mod tests {
         assert_eq!(st.focus, FocusPane::Diagnostics);
         assert!(handle_scroll_key(
             &mut st,
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 1);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 2);
+        assert!(!handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+            2
+        ));
+        assert!(!handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 2);
+        st.diag_scroll = 0;
+        st.diag_page_step = 0;
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.diag_scroll, 2);
+        st.diag_scroll = 0;
+        st.diag_page_step = 4;
+        assert!(handle_scroll_key(
+            &mut st,
             &KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
             2
         ));
@@ -1704,6 +1737,17 @@ mod tests {
             2
         ));
         assert_eq!(st.step_scroll, 0);
+        assert!(!handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE),
+            2
+        ));
+        assert!(!handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.step_scroll, 0);
         assert!(handle_scroll_key(
             &mut st,
             &KeyEvent::new(KeyCode::End, KeyModifiers::NONE),
@@ -1780,10 +1824,27 @@ mod tests {
         let txt_top = buffer_text(&term);
         assert!(txt_top.contains("HUMAN_REVIEW_REQUIRED"), "{txt_top}");
         assert!(txt_top.contains("Contributors: deploy/x.yaml"), "{txt_top}");
-        assert!(txt_top.contains("DAG Steps *"), "{txt_top}");
+        assert!(txt_top.contains("DAG Steps * ["), "{txt_top}");
+        assert!(!txt_top.contains("Distilled Diagnostics *"), "{txt_top}");
         assert!(ui_state.step_max_scroll > 0);
         assert!(ui_state.step_page_step > 0);
         assert!(ui_state.diag_page_step > 0);
+
+        let mut single_step_resp = resp.clone();
+        single_step_resp.steps.truncate(1);
+        let mut diag_focus_state = TuiState {
+            focus: FocusPane::Diagnostics,
+            ..TuiState::default()
+        };
+        term.draw(|f| draw_run_ui_with_state(f, &single_step_resp, &mut diag_focus_state))
+            .unwrap();
+        let txt_single = buffer_text(&term);
+        assert!(
+            txt_single.contains("Distilled Diagnostics *"),
+            "{txt_single}"
+        );
+        assert!(!txt_single.contains("DAG Steps *"), "{txt_single}");
+        assert!(!txt_single.contains("DAG Steps ["), "{txt_single}");
 
         ui_state.step_scroll = ui_state.step_max_scroll;
         term.draw(|f| draw_run_ui_with_state(f, &resp, &mut ui_state))

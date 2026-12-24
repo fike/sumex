@@ -2341,6 +2341,8 @@ name: Polyglot
 jobs:
   checks:
     steps:
+      - name: rust
+        run: cargo test
       - name: js
         run: npx jest --ci
       - name: ts
@@ -2355,7 +2357,12 @@ jobs:
         run: ./gradlew test
 "#;
         let (ts, count) = convert_github_actions_yaml(yaml).unwrap();
-        assert_eq!(count, 6);
+        assert_eq!(count, 7);
+        assert_eq!(
+            ts.matches("CARGO_TARGET_DIR").count(),
+            1,
+            "CARGO_TARGET_DIR must only be allowlisted on the Rust step:\n{ts}"
+        );
         assert!(ts.contains("distiller: \"jest\""), "{ts}");
         assert!(ts.contains("distiller: \"junit\""), "{ts}");
         assert!(

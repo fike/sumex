@@ -714,37 +714,49 @@ fn check_runner_firecracker() -> DoctorCheck {
     }
 }
 
+fn lsm_has_landlock(raw: &str) -> bool {
+    raw.split(',').any(|e| e.trim() == "landlock")
+}
+
+fn kernel_sandbox_check_from_flags(
+    has_landlock: bool,
+    has_cgroups_v2: bool,
+    has_user_ns: bool,
+) -> DoctorCheck {
+    if has_landlock && has_cgroups_v2 && has_user_ns {
+        pass(
+            "kernel_sandbox",
+            "security",
+            "Linux Landlock + cgroups v2 + user namespaces available",
+        )
+    } else {
+        let mut missing = Vec::new();
+        if !has_landlock {
+            missing.push("landlock");
+        }
+        if !has_cgroups_v2 {
+            missing.push("cgroups-v2");
+        }
+        if !has_user_ns {
+            missing.push("user-ns");
+        }
+        warn(
+            "kernel_sandbox",
+            "security",
+            format!("kernel sandbox features missing: {}", missing.join(", ")),
+            "enable missing features or use `--kernel-isolation best-effort` / Firecracker/Kata",
+        )
+    }
+}
+
 fn check_kernel_sandbox() -> DoctorCheck {
     #[cfg(target_os = "linux")]
     {
-        let has_landlock = std::fs::read_to_string("/sys/kernel/security/lsm")
-            .is_ok_and(|s| s.split(',').any(|e| e.trim() == "landlock"));
+        let has_landlock =
+            std::fs::read_to_string("/sys/kernel/security/lsm").is_ok_and(|s| lsm_has_landlock(&s));
         let has_cgroups_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
         let has_user_ns = Path::new("/proc/self/ns/user").exists();
-        if has_landlock && has_cgroups_v2 && has_user_ns {
-            pass(
-                "kernel_sandbox",
-                "security",
-                "Linux Landlock + cgroups v2 + user namespaces available",
-            )
-        } else {
-            let mut missing = Vec::new();
-            if !has_landlock {
-                missing.push("landlock");
-            }
-            if !has_cgroups_v2 {
-                missing.push("cgroups-v2");
-            }
-            if !has_user_ns {
-                missing.push("user-ns");
-            }
-            warn(
-                "kernel_sandbox",
-                "security",
-                format!("kernel sandbox features missing: {}", missing.join(", ")),
-                "enable missing features or use `--kernel-isolation best-effort` / Firecracker/Kata",
-            )
-        }
+        kernel_sandbox_check_from_flags(has_landlock, has_cgroups_v2, has_user_ns)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1189,9 +1201,42 @@ mod tests {
             );
         }
 
+        // Non-chunked response whose unrelated header mentions "chunked" must NOT be chunk-decoded.
+        let decoy_header_port = spawn_raw(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nX-Note: chunked\r\n\r\n{\"status\":\"ok\",\"version\":\"1\"}",
+        )
+        .await;
+        let decoy_chk = probe_http_healthz(
+            &format!("http://127.0.0.1:{decoy_header_port}"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(decoy_chk.status, CheckStatus::Warn, "{}", decoy_chk.summary);
+        assert!(
+            decoy_chk.summary.contains("mismatch"),
+            "decoy X-Note: chunked must not trigger chunk decoding: {}",
+            decoy_chk.summary
+        );
+
         let sb = check_kernel_sandbox();
         assert_eq!(sb.id, "kernel_sandbox");
         assert_eq!(sb.category, "security");
+        assert!(lsm_has_landlock("selinux,landlock,bpf"));
+        assert!(!lsm_has_landlock("selinux,bpf"));
+        assert_eq!(
+            kernel_sandbox_check_from_flags(true, true, true).status,
+            CheckStatus::Pass
+        );
+        let miss_ll = kernel_sandbox_check_from_flags(false, true, true);
+        assert_eq!(miss_ll.status, CheckStatus::Warn);
+        assert_eq!(miss_ll.summary, "kernel sandbox features missing: landlock");
+        let miss_cg = kernel_sandbox_check_from_flags(true, false, true);
+        assert_eq!(
+            miss_cg.summary,
+            "kernel sandbox features missing: cgroups-v2"
+        );
+        let miss_ns = kernel_sandbox_check_from_flags(true, true, false);
+        assert_eq!(miss_ns.summary, "kernel sandbox features missing: user-ns");
         let tools = check_container_and_k8s_tools();
         assert!(tools.iter().any(|c| c.id == "tool_cosign"));
     }

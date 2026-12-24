@@ -15881,7 +15881,7 @@ export default definePipeline({
                 duration_ms: 5,
                 exit_code: 0,
                 flaky_detected: false,
-                raw_log_cas_hash: String::new(),
+                raw_log_cas_hash: "sha256:exact".into(),
                 runner_backend: "local".into(),
                 vm_boot_ms: 0,
                 worker_id: None,
@@ -15891,12 +15891,12 @@ export default definePipeline({
             },
             crate::engine::RunStepResult {
                 step_id: "unsafe-url".into(),
-                state: "PASSED".into(),
+                state: "FAILED".into(),
                 cache_hit: "NONE".into(),
                 duration_ms: 5,
-                exit_code: 0,
+                exit_code: 1,
                 flaky_detected: false,
-                raw_log_cas_hash: String::new(),
+                raw_log_cas_hash: "sha256:over".into(),
                 runner_backend: "local".into(),
                 vm_boot_ms: 0,
                 worker_id: None,
@@ -15911,16 +15911,36 @@ export default definePipeline({
             "https://github.com/acme/d1/runs/10".to_string(),
         );
         urls.insert("unsafe-url".to_string(), "javascript:alert(1)".to_string());
+        let exact_log = "A".repeat(3500);
+        let over_log = "B".repeat(3501);
+        let mut logs = HashMap::new();
+        logs.insert("sha256:exact".to_string(), exact_log.clone());
+        logs.insert("sha256:over".to_string(), over_log.clone());
         let step_md = poller
-            .build_evidence_markdown_with_review_logs_and_urls(
-                &res,
-                9,
-                None,
-                &HashMap::new(),
-                &urls,
-            )
+            .build_evidence_markdown_with_review_logs_and_urls(&res, 9, None, &logs, &urls)
             .await;
         assert!(!step_md.contains("Cosign Bundle:"), "{step_md}");
+        assert!(step_md.contains("| ✅ `PASSED` |"), "{step_md}");
+        assert!(step_md.contains("| ❌ `FAILED` |"), "{step_md}");
+        let log_ev = step_md
+            .split("#### Log Evidence")
+            .nth(1)
+            .expect("missing Log Evidence section");
+        assert!(
+            log_ev.contains(&exact_log),
+            "3500-byte log must not truncate"
+        );
+        assert!(
+            !log_ev.contains(&over_log),
+            "3501-byte log must truncate tail"
+        );
+        assert_eq!(
+            log_ev
+                .matches("... (truncated, showing last 3500 bytes) ...")
+                .count(),
+            1,
+            "{log_ev}"
+        );
         assert!(
             step_md.contains("[`safe(a&b)`](https://github.com/acme/d1/runs/10)"),
             "{step_md}"
@@ -15966,8 +15986,13 @@ export default definePipeline({
             policy: "HumanReviewRequired".into(),
             ..entry.clone()
         };
-        let hist = sticky_comment::render_sticky_history_block(&[entry, legacy_entry]);
+        let auto_entry = sticky_comment::StickyRunEntry {
+            policy: "AUTO_MERGE".into(),
+            ..entry.clone()
+        };
+        let hist = sticky_comment::render_sticky_history_block(&[entry, legacy_entry, auto_entry]);
         assert_eq!(hist.matches("⚠️ `PASSED`").count(), 2, "{hist}");
+        assert_eq!(hist.matches("✅ `PASSED`").count(), 1, "{hist}");
 
         srv.abort();
     }

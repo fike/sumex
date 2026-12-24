@@ -2289,7 +2289,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn wave_d1_watch_remaining_java_stacks_lockfiles_and_stream_run_updates() {
-        // 1. WatchDebounce::remaining
+        // 1. Canonical gRPC message size ceiling and WatchDebounce::remaining
+        assert_eq!(MAX_GRPC_MESSAGE_BYTES, 67_108_864);
         let mut deb = WatchDebounce::new(500);
         let base = tokio::time::Instant::now();
         assert_eq!(deb.remaining(base), None);
@@ -2353,7 +2354,13 @@ mod tests {
             .connect_lazy();
         let client = pb::control_plane_client::ControlPlaneClient::new(channel);
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let poll_start = tokio::time::Instant::now();
         stream_run_updates(client, "r-d1".into(), None, tx).await;
+        let poll_elapsed = poll_start.elapsed();
+        assert!(
+            poll_elapsed >= std::time::Duration::from_millis(15_000),
+            "expected 10 errors with backoff sleeps, got {poll_elapsed:?}"
+        );
         match rx.recv().await.unwrap() {
             tui::LiveUpdate::StreamClosed(Some(msg)) => {
                 assert!(msg.contains("lost connection"), "{msg}");
