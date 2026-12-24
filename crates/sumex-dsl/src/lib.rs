@@ -1156,6 +1156,12 @@ mod tests {
                 "step '{step_id}' must include 'fuzz/corpus/**/*' in inputs for fuzz_corpus_smoke"
             );
         }
+        let pages_step = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "publish-gh-pages")
+            .expect("expected step 'publish-gh-pages' in repo .sumex/pipeline.ts");
+        assert_eq!(pages_step.isolation, sumex_core::IsolationTier::Warm);
 
         let sdk_ts =
             std::fs::read_to_string(manifest_dir.join("../../sdks/typescript/src/index.ts"))

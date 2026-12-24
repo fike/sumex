@@ -595,12 +595,12 @@ export default definePipeline({
     }),
     step("publish-gh-pages", {
       stage: "post_merge",
+      isolation: "warm",
       depends_on: ["verify-site", "sast-uirapia"],
       cache_policy: "disabled",
       env_allowlist: [
         "SUMEX_PAGES_REMOTE",
         "SUMEX_PAGES_BRANCH",
-        "SSH_AUTH_SOCK",
         "SUMEX_GIT_AUTHOR_NAME",
         "SUMEX_GIT_AUTHOR_EMAIL",
       ],
@@ -693,7 +693,8 @@ export default definePipeline({
         "-j",
         "1",
         "--timeout",
-        "60",
+        "120",
+        "--cargo-test-arg=--lib",
       ],
       inputs: [
         "Cargo.toml",
@@ -732,7 +733,8 @@ export default definePipeline({
         "-j",
         "1",
         "--timeout",
-        "60",
+        "120",
+        "--cargo-test-arg=--lib",
       ],
       inputs: [
         "Cargo.toml",
@@ -771,7 +773,8 @@ export default definePipeline({
         "-j",
         "1",
         "--timeout",
-        "60",
+        "120",
+        "--cargo-test-arg=--lib",
       ],
       inputs: [
         "Cargo.toml",

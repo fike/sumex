@@ -112,6 +112,7 @@ pub struct GitHubPoller {
     pub(in crate::github) cursors: RwLock<PollerCursorState>,
     pub(in crate::github) cursor_persist_lock: Arc<tokio::sync::Mutex<()>>,
     pub(in crate::github) pr_failures: RwLock<HashMap<(String, u64, String), PrFailureBackoff>>,
+    pub(in crate::github) ref_failures: RwLock<HashMap<(String, String), PrFailureBackoff>>,
     pub(in crate::github) active_pr_runs:
         Arc<std::sync::Mutex<HashMap<(String, u64), ActivePrRun>>>,
     pub(in crate::github) max_pr_failure_attempts: u32,
@@ -207,6 +208,7 @@ impl GitHubPoller {
             cursors: RwLock::new(loaded_cursors),
             cursor_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
             pr_failures: RwLock::new(HashMap::new()),
+            ref_failures: RwLock::new(HashMap::new()),
             active_pr_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             max_pr_failure_attempts: actor::MAX_PR_FAILURE_ATTEMPTS,
             pr_failure_initial_backoff_ms: actor::PR_FAILURE_INITIAL_BACKOFF_MS,
@@ -14574,6 +14576,616 @@ export default definePipeline({{
             .expect("poller_d must shut down cleanly")
             .unwrap();
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn poller_branch_and_tag_failure_backoff_circuit_breaker_and_reset() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use sumex_runner::{RunnerError, SandboxRunner, StepExecutionOutput};
+
+        // 1. Direct unit tests for record_failure_backoff boundaries.
+        let mut map: HashMap<String, PrFailureBackoff> = HashMap::new();
+        let policy = FailureBackoffPolicy {
+            max_entries: 2,
+            max_attempts: 3,
+            initial_backoff_ms: 1_000,
+        };
+        assert_eq!(
+            record_failure_backoff(&mut map, "k1".into(), policy, false, 100),
+            1
+        );
+        assert_eq!(map.get("k1").unwrap().next_retry_ms, 1_100);
+        assert_eq!(
+            record_failure_backoff(&mut map, "k2".into(), policy, false, 150),
+            1
+        );
+        // k2 has earlier next_retry_ms (1_150 > 1_100 -> lower first); update k2 at capacity without evicting k1.
+        assert_eq!(
+            record_failure_backoff(&mut map, "k2".into(), policy, false, 150),
+            2
+        );
+        assert_eq!(map.len(), 2);
+        assert!(map.contains_key("k1"));
+        assert_eq!(map.get("k2").unwrap().next_retry_ms, 2_150);
+        // Insert k3 at capacity -> evicts oldest next_retry_ms (k1: 1_100).
+        assert_eq!(
+            record_failure_backoff(&mut map, "k3".into(), policy, false, 50),
+            1
+        );
+        assert_eq!(map.len(), 2);
+        assert!(!map.contains_key("k1"));
+        assert!(map.contains_key("k2"));
+        assert!(map.contains_key("k3"));
+        // Also when len > max_entries, inserting a new key evicts oldest (k3: 1_050).
+        map.insert(
+            "k0".into(),
+            PrFailureBackoff {
+                attempts: 1,
+                next_retry_ms: 5_000,
+            },
+        );
+        assert_eq!(
+            record_failure_backoff(&mut map, "k4".into(), policy, false, 500),
+            1
+        );
+        assert!(!map.contains_key("k3"));
+        // Exponential shift progression: attempt 3 -> 4x, attempt 8 -> clamped to 64x.
+        assert_eq!(
+            record_failure_backoff(&mut map, "k2".into(), policy, false, 1_000),
+            3
+        );
+        assert_eq!(map.get("k2").unwrap().next_retry_ms, 5_000);
+        map.get_mut("k2").unwrap().attempts = 7;
+        assert_eq!(
+            record_failure_backoff(&mut map, "k2".into(), policy, false, 1_000),
+            8
+        );
+        assert_eq!(map.get("k2").unwrap().next_retry_ms, 65_000);
+        // Cap at MAX_RATE_LIMIT_BACKOFF_MS.
+        let high_policy = FailureBackoffPolicy {
+            max_entries: 4,
+            max_attempts: 3,
+            initial_backoff_ms: MAX_RATE_LIMIT_BACKOFF_MS,
+        };
+        assert_eq!(
+            record_failure_backoff(&mut map, "kcap".into(), high_policy, false, 10),
+            1
+        );
+        assert_eq!(
+            record_failure_backoff(&mut map, "kcap".into(), high_policy, false, 10),
+            2
+        );
+        assert_eq!(
+            map.get("kcap").unwrap().next_retry_ms,
+            10 + MAX_RATE_LIMIT_BACKOFF_MS
+        );
+        // Non-retryable timeout jumps immediately to max_attempts.
+        assert_eq!(
+            record_failure_backoff(&mut map, "kto".into(), policy, true, 10),
+            3
+        );
+
+        // 2. Local bare repo with pre_pr, post_merge, and release stages for poll_default_branch & poll_release_tags.
+        struct ToggleRunner {
+            mode: Mutex<Result<(), String>>,
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for ToggleRunner {
+            fn backend_name(&self) -> &'static str {
+                "toggle_mock"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match self.mode.lock().unwrap().clone() {
+                    Ok(()) => Ok(StepExecutionOutput {
+                        exit_code: 0,
+                        stdout: b"ok".to_vec(),
+                        stderr: vec![],
+                        duration_ms: 1,
+                        vm_boot_ms: 0,
+                        runner_backend: "toggle_mock".into(),
+                        worker_id: None,
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: None,
+                        compile_cache_seed_ms: 0,
+                    }),
+                    Err(msg) => Err(RunnerError::Remote(msg)),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join(".sumex")).unwrap();
+        std::fs::write(
+            src.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ref-backoff",
+  steps: [
+    step("pm", { stage: "post_merge", cache_policy: "disabled", command: ["true"] }),
+    step("rel", { stage: "release", cache_policy: "disabled", command: ["true"] })
+  ]
+});"#,
+        )
+        .unwrap();
+        let git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&src, &["init", "-b", "main"]);
+        git(&src, &["config", "user.name", "Test"]);
+        git(&src, &["config", "user.email", "t@example.com"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-m", "c1"]);
+        let sha1 = git(&src, &["rev-parse", "HEAD"]);
+        std::fs::write(src.join("f.txt"), "v2\n").unwrap();
+        git(&src, &["add", "f.txt"]);
+        git(&src, &["commit", "-m", "c2"]);
+        let sha2 = git(&src, &["rev-parse", "HEAD"]);
+        std::fs::write(src.join("f.txt"), "v3\n").unwrap();
+        git(&src, &["add", "f.txt"]);
+        git(&src, &["commit", "-m", "c3"]);
+        let sha3 = git(&src, &["rev-parse", "HEAD"]);
+        let bare = dir.path().join("acme/demo.git");
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--bare",
+                src.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let branch_sha = Arc::new(Mutex::new(sha1.clone()));
+        let tags_payload = Arc::new(Mutex::new(vec![("v1.0.0".to_string(), sha1.clone())]));
+        let status_calls = Arc::new(AtomicUsize::new(0));
+        let b_sha = branch_sha.clone();
+        let t_pay = tags_payload.clone();
+        let s_calls = status_calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/repos/acme/demo/branches/main",
+                axum::routing::get(move || {
+                    let s = b_sha.lock().unwrap().clone();
+                    async move {
+                        (
+                            [(axum::http::header::ETAG, format!("\"etag-b-{s}\""))],
+                            axum::Json(serde_json::json!({ "commit": { "sha": s } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/tags",
+                axum::routing::get(move || {
+                    let items: Vec<_> = t_pay
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|(n, s)| serde_json::json!({ "name": n, "commit": { "sha": s } }))
+                        .collect();
+                    async move {
+                        (
+                            [(axum::http::header::ETAG, "\"etag-tags-1\"".to_string())],
+                            axum::Json(items),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/statuses/{sha}",
+                axum::routing::post(move || {
+                    s_calls.fetch_add(1, Ordering::SeqCst);
+                    async { (StatusCode::CREATED, axum::Json(serde_json::json!({}))) }
+                }),
+            )
+            .route(
+                "/repos/acme/demo/check-runs",
+                axum::routing::post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({
+                            "id": 101,
+                            "html_url": "https://example.invalid/checks/101"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/demo/check-runs/{id}",
+                axum::routing::patch(|| async {
+                    (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "id": 101,
+                            "html_url": "https://example.invalid/checks/101"
+                        })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let runner = Arc::new(ToggleRunner {
+            mode: Mutex::new(Err("transient boom".into())),
+            calls: AtomicUsize::new(0),
+        });
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            runner.clone(),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: dir.path().to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+        poller
+            .default_branches
+            .write()
+            .await
+            .insert("acme/demo".into(), ("main".into(), unix_now_ms()));
+
+        // (a) Branch transient failure -> attempt 1, ETag cleared, cooling down skips retry & clears pre-seeded ETag.
+        let b_etag_key = "branch:acme/demo:main".to_string();
+        let b_key_1 = ("acme/demo".to_string(), format!("branch:{sha1}"));
+        let other_repo_branch = ("acme/other".to_string(), "branch:old".to_string());
+        let same_repo_tag = ("acme/demo".to_string(), "tag:v0.1.0:abc".to_string());
+        let stale_repo_branch = ("acme/demo".to_string(), "branch:stale".to_string());
+        {
+            let mut rf = poller.ref_failures.write().await;
+            rf.insert(
+                other_repo_branch.clone(),
+                PrFailureBackoff {
+                    attempts: 1,
+                    next_retry_ms: 0,
+                },
+            );
+            rf.insert(
+                same_repo_tag.clone(),
+                PrFailureBackoff {
+                    attempts: 1,
+                    next_retry_ms: 0,
+                },
+            );
+            rf.insert(
+                stale_repo_branch.clone(),
+                PrFailureBackoff {
+                    attempts: 1,
+                    next_retry_ms: 0,
+                },
+            );
+        }
+        poller
+            .etags
+            .write()
+            .await
+            .insert(b_etag_key.clone(), "\"stale\"".into());
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+        assert!(!poller.etags.read().await.contains_key(&b_etag_key));
+        {
+            let rf = poller.ref_failures.read().await;
+            assert_eq!(rf.get(&b_key_1).map(|b| b.attempts), Some(1));
+            assert!(rf.contains_key(&other_repo_branch));
+            assert!(rf.contains_key(&same_repo_tag));
+            assert!(!rf.contains_key(&stale_repo_branch));
+        }
+
+        // CoolingDown: skips execution AND removes any cached ETag.
+        poller
+            .etags
+            .write()
+            .await
+            .insert(b_etag_key.clone(), "\"stale\"".into());
+        let calls_before_cd = runner.calls.load(Ordering::SeqCst);
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_before_cd);
+        assert!(!poller.etags.read().await.contains_key(&b_etag_key));
+
+        // Exhaust via attempts 2 and 3 -> attempt 2 keeps ETag absent, attempt 3 caches ETag, next poll skips.
+        poller
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&b_key_1)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller
+            .etags
+            .write()
+            .await
+            .insert(b_etag_key.clone(), "\"stale\"".into());
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&b_key_1)
+                .map(|b| b.attempts),
+            Some(2)
+        );
+        assert!(!poller.etags.read().await.contains_key(&b_etag_key));
+
+        poller
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&b_key_1)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&b_key_1)
+                .map(|b| b.attempts),
+            Some(3)
+        );
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get(&b_etag_key)
+                .map(String::as_str),
+            Some(format!("\"etag-b-{sha1}\"").as_str())
+        );
+
+        let calls_exhausted = runner.calls.load(Ordering::SeqCst);
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_exhausted);
+        assert!(poller.etags.read().await.contains_key(&b_etag_key));
+
+        // New branch SHA prunes old branch failure, and non-retryable step timeout exhausts on attempt 1.
+        *branch_sha.lock().unwrap() = sha2.clone();
+        *runner.mode.lock().unwrap() =
+            Err("pool_b worker 'kata-1': step 'publish-gh-pages' timed out after 120000ms".into());
+        let b_key_2 = ("acme/demo".to_string(), format!("branch:{sha2}"));
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&b_key_2)
+                .map(|b| b.attempts),
+            Some(3)
+        );
+        assert!(!poller.ref_failures.read().await.contains_key(&b_key_1));
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&other_repo_branch)
+        );
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&same_repo_tag)
+        );
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get(&b_etag_key)
+                .map(String::as_str),
+            Some(format!("\"etag-b-{sha2}\"").as_str())
+        );
+
+        // Recovery clears failure entry and advances branch_heads.
+        *branch_sha.lock().unwrap() = sha3.clone();
+        *runner.mode.lock().unwrap() = Err("transient again".into());
+        let b_key_3 = ("acme/demo".to_string(), format!("branch:{sha3}"));
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&b_key_3)
+                .map(|b| b.attempts),
+            Some(1)
+        );
+        poller
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&b_key_3)
+            .unwrap()
+            .next_retry_ms = 0;
+        *runner.mode.lock().unwrap() = Ok(());
+        poller.poll_default_branch("acme/demo", None).await.unwrap();
+        assert!(!poller.ref_failures.read().await.contains_key(&b_key_3));
+        assert_eq!(
+            poller
+                .cursors
+                .read()
+                .await
+                .branch_heads
+                .get("acme/demo")
+                .map(String::as_str),
+            Some(sha3.as_str())
+        );
+
+        // (b) Release tag transient failure, cooldown, exhaustion, recovery, and non-retryable step timeout.
+        let t_etag_key = "tags:acme/demo".to_string();
+        let t_key_1 = ("acme/demo".to_string(), format!("tag:v1.0.0:{sha1}"));
+        *runner.mode.lock().unwrap() = Err("tag transient".into());
+        poller
+            .etags
+            .write()
+            .await
+            .insert(t_etag_key.clone(), "\"stale-t\"".into());
+        let calls_t0 = runner.calls.load(Ordering::SeqCst);
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_t0 + 1);
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&t_key_1)
+                .map(|b| b.attempts),
+            Some(1)
+        );
+        assert!(!poller.etags.read().await.contains_key(&t_etag_key));
+
+        // CoolingDown skips execution and keeps ETag uncached.
+        poller
+            .etags
+            .write()
+            .await
+            .insert(t_etag_key.clone(), "\"stale-t\"".into());
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_t0 + 1);
+        assert!(!poller.etags.read().await.contains_key(&t_etag_key));
+
+        // Exhaust on attempts 2 and 3 -> attempt 3 caches tags ETag and next poll skips.
+        poller
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&t_key_1)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert!(!poller.etags.read().await.contains_key(&t_etag_key));
+        poller
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&t_key_1)
+            .unwrap()
+            .next_retry_ms = 0;
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&t_key_1)
+                .map(|b| b.attempts),
+            Some(3)
+        );
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get(&t_etag_key)
+                .map(String::as_str),
+            Some("\"etag-tags-1\"")
+        );
+        let calls_t_ex = runner.calls.load(Ordering::SeqCst);
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(runner.calls.load(Ordering::SeqCst), calls_t_ex);
+
+        // Recovery on tag v1.0.1 after 1 transient failure clears ref_failures and records seen_tags.
+        *tags_payload.lock().unwrap() = vec![("v1.0.1".to_string(), sha2.clone())];
+        let t_key_2 = ("acme/demo".to_string(), format!("tag:v1.0.1:{sha2}"));
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&t_key_2)
+                .map(|b| b.attempts),
+            Some(1)
+        );
+        poller
+            .ref_failures
+            .write()
+            .await
+            .get_mut(&t_key_2)
+            .unwrap()
+            .next_retry_ms = 0;
+        *runner.mode.lock().unwrap() = Ok(());
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert!(!poller.ref_failures.read().await.contains_key(&t_key_2));
+        assert!(
+            poller
+                .cursors
+                .read()
+                .await
+                .seen_tags
+                .get("acme/demo")
+                .is_some_and(|s| s.contains(&"v1.0.1".to_string()))
+        );
+
+        // Non-retryable step timeout on tag v1.0.2 exhausts on attempt 1 and caches ETag.
+        poller.etags.write().await.remove(&t_etag_key);
+        *tags_payload.lock().unwrap() = vec![("v1.0.2".to_string(), sha3.clone())];
+        *runner.mode.lock().unwrap() =
+            Err("pool_b worker 'kata-1': step 'rel' timed out after 120000ms".into());
+        let t_key_3 = ("acme/demo".to_string(), format!("tag:v1.0.2:{sha3}"));
+        poller.poll_release_tags("acme/demo", None).await.unwrap();
+        assert_eq!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .get(&t_key_3)
+                .map(|b| b.attempts),
+            Some(3)
+        );
+        assert_eq!(
+            poller
+                .etags
+                .read()
+                .await
+                .get(&t_etag_key)
+                .map(String::as_str),
+            Some("\"etag-tags-1\"")
+        );
+        assert!(status_calls.load(Ordering::SeqCst) > 0);
         srv.abort();
     }
 }

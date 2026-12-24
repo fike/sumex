@@ -234,6 +234,54 @@ pub(super) struct PrFailureBackoff {
     pub(super) next_retry_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RefBackoffDecision {
+    Proceed,
+    CoolingDown,
+    Exhausted,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FailureBackoffPolicy {
+    pub(super) max_entries: usize,
+    pub(super) max_attempts: u32,
+    pub(super) initial_backoff_ms: u64,
+}
+
+pub(super) fn record_failure_backoff<K: Eq + std::hash::Hash + Clone>(
+    failures: &mut HashMap<K, PrFailureBackoff>,
+    fail_key: K,
+    policy: FailureBackoffPolicy,
+    non_retryable_timeout: bool,
+    now_ms: u64,
+) -> u32 {
+    if failures.len() >= policy.max_entries
+        && !failures.contains_key(&fail_key)
+        && let Some(oldest) = failures
+            .iter()
+            .min_by_key(|(_, v)| v.next_retry_ms)
+            .map(|(k, _)| k.clone())
+    {
+        failures.remove(&oldest);
+    }
+    let entry = failures.entry(fail_key).or_insert(PrFailureBackoff {
+        attempts: 0,
+        next_retry_ms: 0,
+    });
+    entry.attempts = if non_retryable_timeout {
+        policy.max_attempts
+    } else {
+        entry.attempts.saturating_add(1)
+    };
+    let exp_shift = entry.attempts.saturating_sub(1).min(6);
+    let delay_ms = policy
+        .initial_backoff_ms
+        .saturating_mul(1u64 << exp_shift)
+        .min(MAX_RATE_LIMIT_BACKOFF_MS);
+    entry.next_retry_ms = now_ms.saturating_add(delay_ms);
+    entry.attempts
+}
+
 pub(super) fn push_capped<T>(buf: &mut Vec<T>, item: T, max_len: usize) {
     buf.push(item);
     if buf.len() > max_len {
@@ -1288,31 +1336,17 @@ impl GitHubPoller {
                                 super::checks::is_non_retryable_step_timeout(&redacted_err);
                             let attempts = {
                                 let mut failures = self.pr_failures.write().await;
-                                if failures.len() >= MAX_PR_FAILURE_ENTRIES
-                                    && !failures.contains_key(&fail_key)
-                                    && let Some(oldest) = failures
-                                        .iter()
-                                        .min_by_key(|(_, v)| v.next_retry_ms)
-                                        .map(|(k, _)| k.clone())
-                                {
-                                    failures.remove(&oldest);
-                                }
-                                let entry = failures.entry(fail_key).or_insert(PrFailureBackoff {
-                                    attempts: 0,
-                                    next_retry_ms: 0,
-                                });
-                                entry.attempts = if non_retryable_timeout {
-                                    self.max_pr_failure_attempts
-                                } else {
-                                    entry.attempts.saturating_add(1)
-                                };
-                                let exp_shift = entry.attempts.saturating_sub(1).min(6);
-                                let delay_ms = self
-                                    .pr_failure_initial_backoff_ms
-                                    .saturating_mul(1u64 << exp_shift)
-                                    .min(MAX_RATE_LIMIT_BACKOFF_MS);
-                                entry.next_retry_ms = unix_now_ms().saturating_add(delay_ms);
-                                entry.attempts
+                                record_failure_backoff(
+                                    &mut failures,
+                                    fail_key,
+                                    FailureBackoffPolicy {
+                                        max_entries: MAX_PR_FAILURE_ENTRIES,
+                                        max_attempts: self.max_pr_failure_attempts,
+                                        initial_backoff_ms: self.pr_failure_initial_backoff_ms,
+                                    },
+                                    non_retryable_timeout,
+                                    unix_now_ms(),
+                                )
                             };
                             if attempts < self.max_pr_failure_attempts {
                                 all_succeeded.store(false, Ordering::Release);
@@ -1352,6 +1386,38 @@ impl GitHubPoller {
             self.process_fetched_open_prs(repo, token, fetched).await;
         }
         Ok(())
+    }
+
+    pub(super) async fn check_ref_failure_backoff(
+        &self,
+        fail_key: &(String, String),
+    ) -> RefBackoffDecision {
+        let Some(backoff) = self.ref_failures.read().await.get(fail_key).copied() else {
+            return RefBackoffDecision::Proceed;
+        };
+        if backoff.attempts >= self.max_pr_failure_attempts {
+            return RefBackoffDecision::Exhausted;
+        }
+        if is_pr_backoff_active(unix_now_ms(), backoff.next_retry_ms) {
+            return RefBackoffDecision::CoolingDown;
+        }
+        RefBackoffDecision::Proceed
+    }
+
+    async fn record_ref_failure(&self, fail_key: (String, String), redacted_err: &str) -> u32 {
+        let non_retryable_timeout = super::checks::is_non_retryable_step_timeout(redacted_err);
+        let mut failures = self.ref_failures.write().await;
+        record_failure_backoff(
+            &mut failures,
+            fail_key,
+            FailureBackoffPolicy {
+                max_entries: MAX_PR_FAILURE_ENTRIES,
+                max_attempts: self.max_pr_failure_attempts,
+                initial_backoff_ms: self.pr_failure_initial_backoff_ms,
+            },
+            non_retryable_timeout,
+            unix_now_ms(),
+        )
     }
 
     pub(super) async fn poll_default_branch(&self, repo: &str, token: Option<&str>) -> Result<()> {
@@ -1462,11 +1528,31 @@ impl GitHubPoller {
             return Ok(());
         }
 
+        let fail_key = (repo.to_string(), format!("branch:{sha}"));
+        self.ref_failures
+            .write()
+            .await
+            .retain(|(r, k), _| !(r == repo && k.starts_with("branch:") && k != &fail_key.1));
+        match self.check_ref_failure_backoff(&fail_key).await {
+            RefBackoffDecision::Exhausted => {
+                if let Some(etag) = response_etag {
+                    self.etags.write().await.insert(etag_key, etag);
+                }
+                return Ok(());
+            }
+            RefBackoffDecision::CoolingDown => {
+                self.etags.write().await.remove(&etag_key);
+                return Ok(());
+            }
+            RefBackoffDecision::Proceed => {}
+        }
+
         match self
             .process_branch_push(repo, &branch, &sha, prev.as_deref())
             .await
         {
             Ok(()) => {
+                self.ref_failures.write().await.remove(&fail_key);
                 insert_cursor_branch_head(
                     &mut self.cursors.write().await.branch_heads,
                     repo.to_string(),
@@ -1478,8 +1564,24 @@ impl GitHubPoller {
                 }
             }
             Err(e) => {
-                self.etags.write().await.remove(&etag_key);
-                warn!(repo = %repo, branch = %branch, sha = %sha, error = %e, "failed processing branch push");
+                let redacted_err = self.sanitize_error(&format!("{e:#}"), active_token.as_deref());
+                let attempts = self.record_ref_failure(fail_key, &redacted_err).await;
+                if attempts >= self.max_pr_failure_attempts {
+                    if let Some(etag) = response_etag {
+                        self.etags.write().await.insert(etag_key, etag);
+                    }
+                } else {
+                    self.etags.write().await.remove(&etag_key);
+                }
+                warn!(
+                    repo = %repo,
+                    branch = %branch,
+                    sha = %sha,
+                    attempts,
+                    max_attempts = self.max_pr_failure_attempts,
+                    error = %redacted_err,
+                    "failed processing branch push"
+                );
             }
         }
         Ok(())
@@ -1562,18 +1664,43 @@ impl GitHubPoller {
                 continue;
             }
 
+            let fail_key = (
+                repo.to_string(),
+                format!("tag:{}:{}", tag.name, tag.commit.sha),
+            );
+            match self.check_ref_failure_backoff(&fail_key).await {
+                RefBackoffDecision::Exhausted => continue,
+                RefBackoffDecision::CoolingDown => {
+                    all_succeeded = false;
+                    continue;
+                }
+                RefBackoffDecision::Proceed => {}
+            }
+
             match self
                 .process_release_tag(repo, &tag.name, &tag.commit.sha)
                 .await
             {
                 Ok(()) => {
+                    self.ref_failures.write().await.remove(&fail_key);
                     insert_cursor_tag(&mut self.cursors.write().await.seen_tags, repo, tag.name);
                     self.persist_cursors().await;
                 }
                 Err(e) => {
-                    all_succeeded = false;
                     let redacted = self.sanitize_error(&format!("{e:#}"), token);
-                    warn!(repo = %repo, tag = %tag.name, sha = %tag.commit.sha, error = %redacted, "failed processing release tag");
+                    let attempts = self.record_ref_failure(fail_key, &redacted).await;
+                    if attempts < self.max_pr_failure_attempts {
+                        all_succeeded = false;
+                    }
+                    warn!(
+                        repo = %repo,
+                        tag = %tag.name,
+                        sha = %tag.commit.sha,
+                        attempts,
+                        max_attempts = self.max_pr_failure_attempts,
+                        error = %redacted,
+                        "failed processing release tag"
+                    );
                 }
             }
         }

@@ -297,6 +297,29 @@ b_floor="$(cd "$NO_GIT_WS" && env -u CARGO_BUILD_JOBS -u CARGO_TARGET_DIR PATH="
 grep -q "build_jobs=1" <<< "$b_floor"
 grep -q "CHILD_CARGO_BUILD_JOBS=1" <<< "$b_floor"
 
+# Verify repeatable --cargo-test-arg forwarding (both = and space forms) via shim and real execution.
+FAKE_ARG_BIN="${TMP_DIR}/fake-arg-bin"
+mkdir -p "$FAKE_ARG_BIN"
+cat > "${FAKE_ARG_BIN}/cargo" <<'EOF'
+#!/bin/bash
+if [[ "${1:-}" == "mutants" && "${2:-}" == "--version" ]]; then
+  echo "cargo-mutants 0.0.0"
+  exit 0
+fi
+if [[ "${1:-}" == "mutants" ]]; then
+  printf 'ARGS=%s\n' "$*"
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "${FAKE_ARG_BIN}/cargo"
+arg_shim_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo --cargo-test-arg=--lib --cargo-test-arg --nocapture --package mutants-diff-fixture)"
+grep -q -- "--cargo-test-arg=--lib" <<< "$arg_shim_out"
+grep -q -- "--cargo-test-arg=--nocapture" <<< "$arg_shim_out"
+
+(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --cargo-test-arg=--lib -j 1 --timeout 30 --package mutants-diff-fixture >/dev/null)
+(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --cargo-test-arg --lib -j 1 --timeout 30 --package mutants-diff-fixture >/dev/null)
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."
