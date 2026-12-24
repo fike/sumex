@@ -12812,4 +12812,171 @@ mod issue_112_k8s_token_tests {
         hang_srv.abort();
         k8s_c_srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_294_pool_b_slot_wait_resets_on_lease_progress_and_times_out_when_stalled() {
+        assert_eq!(DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS, 1800);
+
+        struct SleepWorker {
+            step_sleep_ms: Arc<std::sync::atomic::AtomicU64>,
+            stalled_entered: Arc<tokio::sync::Notify>,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for SleepWorker {
+            async fn ping(
+                &self,
+                _req: Request<pb::WorkerPingRequest>,
+            ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+                Ok(Response::new(pb::WorkerPingResponse {
+                    worker_id: "sleep-worker".into(),
+                    backend: "mock".into(),
+                    kernel_release: "test".into(),
+                    ready: true,
+                    max_slots: 1,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                req: Request<pb::ExecuteRemoteStepRequest>,
+            ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+                let spec: StepSpec =
+                    serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+                if spec.id == "stall-1" {
+                    self.stalled_entered.notify_one();
+                }
+                let ms = self.step_sleep_ms.load(Ordering::Acquire);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: ms,
+                    vm_boot_ms: 0,
+                    runner_backend: "remote:local_isolated".into(),
+                    worker_id: "sleep-worker".into(),
+                    ..Default::default()
+                }))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path()).await.unwrap();
+        let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let step_sleep_ms = Arc::new(std::sync::atomic::AtomicU64::new(180));
+        let stalled_entered = Arc::new(tokio::sync::Notify::new());
+        let w_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_port = w_l.local_addr().unwrap().port();
+        let (sm, se) = (step_sleep_ms.clone(), stalled_entered.clone());
+        let w_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(SleepWorker {
+                        step_sleep_ms: sm,
+                        stalled_entered: se,
+                    }),
+                )
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_l))
+                .await;
+        });
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "sb-sleep", "podIPs": ["127.0.0.1"] }
+                        }
+                    }))
+                })
+                .delete(|| async { StatusCode::OK }),
+            );
+        let k8s_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_addr = k8s_l.local_addr().unwrap();
+        let k8s_srv = tokio::spawn(async move {
+            let _ = axum::serve(k8s_l, k8s_app).await;
+        });
+
+        let runner = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: format!("http://{k8s_addr}"),
+                    namespace: "ci".into(),
+                    warm_pool: "wp".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: w_port,
+                    control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                    claim_timeout: Duration::from_secs(3),
+                    worker_auth_token: None,
+                },
+                reg,
+            )
+            .unwrap()
+            .with_max_concurrent_claims(1)
+            .with_claim_queue_timeout(Duration::from_millis(300)),
+        );
+        let ctx = StepDispatchContext {
+            run_id: Some("run-294".into()),
+            repo_id: "fike/sumex".into(),
+            risk_level: "HIGH".into(),
+            ..Default::default()
+        };
+
+        // Case 1: 3 concurrent steps x 180ms on a 1-slot claim exceed 300ms total (~360ms wait
+        // for the 3rd step), so all 3 succeed only if wait_deadline resets on lease_notified.
+        let p1 = crate::cluster::tests::mk_test_step("prog-1", vec!["true"]);
+        let p2 = crate::cluster::tests::mk_test_step("prog-2", vec!["true"]);
+        let p3 = crate::cluster::tests::mk_test_step("prog-3", vec!["true"]);
+        let (r1, r2, r3) = tokio::join!(
+            runner.execute_step_with_context(dir.path(), &p1, &ctx),
+            runner.execute_step_with_context(dir.path(), &p2, &ctx),
+            runner.execute_step_with_context(dir.path(), &p3, &ctx),
+        );
+        assert!(r1.is_ok(), "prog-1 failed: {r1:?}");
+        assert!(r2.is_ok(), "prog-2 failed: {r2:?}");
+        assert!(r3.is_ok(), "prog-3 failed: {r3:?}");
+
+        // Case 2: Single step stalled for 550ms (> 300ms) with no progress causes queued sibling
+        // to fail fast with Pool B slot timeout while the running step completes cleanly.
+        step_sleep_ms.store(550, Ordering::Release);
+        let (rr1, rr2) = (runner.clone(), runner.clone());
+        let (d1, d2) = (dir.path().to_path_buf(), dir.path().to_path_buf());
+        let (c1, c2) = (ctx.clone(), ctx.clone());
+        let s1 = tokio::spawn(async move {
+            rr1.execute_step_with_context(
+                &d1,
+                &crate::cluster::tests::mk_test_step("stall-1", vec!["true"]),
+                &c1,
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), stalled_entered.notified())
+            .await
+            .expect("stall-1 must acquire the slot first");
+        let s2_err = rr2
+            .execute_step_with_context(
+                &d2,
+                &crate::cluster::tests::mk_test_step("stall-2", vec!["true"]),
+                &c2,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            s2_err.contains("timed out waiting 300ms for Pool B slot"),
+            "unexpected timeout error: {s2_err}"
+        );
+        assert!(s1.await.unwrap().is_ok());
+
+        runner.release_run_lease("run-294").await;
+        runner.drain_claim_cleanups(Duration::from_secs(2)).await;
+        w_srv.abort();
+        k8s_srv.abort();
+    }
 }
