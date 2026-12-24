@@ -72,6 +72,7 @@ pub(crate) struct TrustedExecutionOptions {
     pub pr_key: Option<String>,
     pub pr_number: Option<u64>,
     pub head_sha: Option<String>,
+    pub authoritative_trunk_push: bool,
 }
 
 /// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).

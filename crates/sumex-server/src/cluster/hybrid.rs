@@ -18,15 +18,15 @@ pub(super) fn step_prefers_ephemeral_vm(
     risk_level: &str,
     require_ephemeral_vm: bool,
 ) -> bool {
-    if step_requires_ephemeral_vm(step, require_ephemeral_vm) {
+    if step_requires_ephemeral_vm(step, require_ephemeral_vm)
+        || risk_level.eq_ignore_ascii_case("HIGH")
+    {
         return true;
     }
     match step.isolation {
         IsolationTier::EphemeralVm => true,
         IsolationTier::Warm => false,
-        IsolationTier::Auto => {
-            risk_level.eq_ignore_ascii_case("HIGH") || step.stage == Stage::Release
-        }
+        IsolationTier::Auto => step.stage == Stage::Release,
     }
 }
 

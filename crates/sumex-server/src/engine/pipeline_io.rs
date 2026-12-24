@@ -8,7 +8,7 @@ use sumex_distill::DistilledDiagnostics;
 use sumex_policy::SecretVault;
 use tracing::warn;
 
-pub(super) fn read_confined_pipeline_ts(ws_root: &Path) -> Result<String> {
+pub(crate) fn read_confined_pipeline_ts(ws_root: &Path) -> Result<String> {
     let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(ws_root, cap_std::ambient_authority())
         .context("open workspace root")?;
     let sumex_meta = match ws_cap_dir.symlink_metadata(".sumex") {

@@ -4842,6 +4842,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "cap-std",
  "hex",
  "libc",
  "serde",

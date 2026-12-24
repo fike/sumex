@@ -224,6 +224,15 @@ mod tests {
         step.isolation = IsolationTier::Warm;
         assert_eq!(
             tiered.select_tier(&step, "HIGH").backend_name(),
+            "k8s_agent_sandbox_kata"
+        );
+        step.stage = Stage::PrePr;
+        assert_eq!(
+            tiered.select_tier(&step, "MEDIUM").backend_name(),
+            "local_isolated"
+        );
+        assert_eq!(
+            tiered.select_tier(&step, "LOW").backend_name(),
             "local_isolated"
         );
 
@@ -1736,7 +1745,9 @@ mod tests {
         let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
         let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
-            WorkerRegistryGrpcService::new(registry.clone()).with_auth_token(Some(token.into())),
+            WorkerRegistryGrpcService::new(registry.clone())
+                .with_auth_token(Some(token.into()))
+                .with_fetch_only_auth_token(Some("kata-fetch-only-token".into())),
         );
         tokio::spawn(async move {
             let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
@@ -1821,6 +1832,52 @@ mod tests {
                 .unwrap_err()
                 .code(),
             tonic::Code::Unauthenticated
+        );
+        // Fetch-only Pool B token must be rejected on RegisterWorker, Heartbeat, and DeregisterWorker.
+        assert_eq!(
+            reg_client
+                .register_worker(
+                    with_bearer_auth(reg_req.clone(), Some("kata-fetch-only-token")).unwrap(),
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            reg_client
+                .heartbeat(with_bearer_auth(hb_req.clone(), Some("kata-fetch-only-token")).unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            reg_client
+                .deregister_worker(
+                    with_bearer_auth(dereg_req.clone(), Some("kata-fetch-only-token")).unwrap(),
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        // Fetch-only Pool B token must succeed on FetchBlobs.
+        let fetch_ok = reg_client
+            .fetch_blobs(
+                with_bearer_auth(
+                    pb::FetchBlobsRequest {
+                        workspace_token: "unknown-token".into(),
+                        sha256_digests: vec![],
+                    },
+                    Some("kata-fetch-only-token"),
+                )
+                .unwrap(),
+            )
+            .await;
+        assert!(
+            fetch_ok.is_ok() || fetch_ok.unwrap_err().code() != tonic::Code::Unauthenticated,
+            "fetch-only token must pass auth check on FetchBlobs"
         );
         let fetch_req = pb::FetchBlobsRequest {
             workspace_token: "ws".into(),
@@ -4740,24 +4797,37 @@ mod tests {
         let exec_cas_path = l1.object_path(&exec_hex).unwrap();
         std::fs::set_permissions(&exec_cas_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        // 1. Matching read-only modes (0o444 / 0o555) hardlink even when read_only_lowerdir == false
+        // 1. Local runner (read_only_lowerdir == false) MUST copy even read-only modes (0o444 / 0o555)
+        // so a same-UID step cannot `chmod u+w` and poison the shared L1 CAS inode.
         let ro_dst = ws_dir.path().join("ro.txt");
         assert_eq!(
             materialize_blob_file(&ro_cas_path, &ro_dst, 0o444, false).unwrap(),
-            MaterializeStrategy::HardLink
+            MaterializeStrategy::Copy
         );
         let ro_src_meta = std::fs::metadata(&ro_cas_path).unwrap();
         let ro_dst_meta = std::fs::metadata(&ro_dst).unwrap();
-        assert_eq!(ro_dst_meta.ino(), ro_src_meta.ino());
-        assert!(ro_src_meta.nlink() >= 2);
+        assert_ne!(ro_dst_meta.ino(), ro_src_meta.ino());
         assert_eq!(ro_src_meta.permissions().mode() & 0o777, 0o444);
+        assert_eq!(ro_dst_meta.permissions().mode() & 0o777, 0o444);
+        let ro_orig_bytes = std::fs::read(&ro_cas_path).unwrap();
+        std::fs::set_permissions(&ro_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::write(&ro_dst, b"poisoned-by-local-step").unwrap();
+        assert_eq!(std::fs::read(&ro_cas_path).unwrap(), ro_orig_bytes);
+        assert_eq!(
+            std::fs::metadata(&ro_cas_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444
+        );
 
         let rx_dst = ws_dir.path().join("rx.sh");
         assert_eq!(
             materialize_blob_file(&rx_cas_path, &rx_dst, 0o555, false).unwrap(),
-            MaterializeStrategy::HardLink
+            MaterializeStrategy::Copy
         );
-        assert_eq!(
+        assert_ne!(
             std::fs::metadata(&rx_dst).unwrap().ino(),
             std::fs::metadata(&rx_cas_path).unwrap().ino()
         );
@@ -4868,7 +4938,7 @@ mod tests {
         };
 
         let (local_ws, _, _) = local_svc.materialize_workspace(&req).await.unwrap();
-        assert_eq!(
+        assert_ne!(
             std::fs::metadata(local_ws.path().join("ro.txt"))
                 .unwrap()
                 .ino(),
@@ -4912,7 +4982,7 @@ mod tests {
 
         // 1. Variant mode classification matrix.
         assert_eq!(cacheable_variant_mode(0o444, false), None);
-        assert_eq!(cacheable_variant_mode(0o555, false), Some(0o555));
+        assert_eq!(cacheable_variant_mode(0o555, false), None);
         assert_eq!(cacheable_variant_mode(0o555, true), Some(0o555));
         assert_eq!(cacheable_variant_mode(0o644, false), None);
         assert_eq!(cacheable_variant_mode(0o644, true), Some(0o644));
@@ -5065,7 +5135,7 @@ mod tests {
             std::fs::metadata(&var_644).unwrap().ino()
         );
 
-        // LocalIsolatedRunner hardlinks 0o444 & 0o555, copies 0o644 & 0o755 without creating variants.
+        // LocalIsolatedRunner copies all modes (including 0o444 & 0o555) without creating variants.
         let data_b = b"abcdefghij"; // 10 bytes
         let hex_b = sumex_core::cas::sha256_hex(data_b);
         l1.put_verified(&hex_b, data_b).unwrap();
@@ -5111,20 +5181,19 @@ mod tests {
         let (loc_ws, _, _) = local_svc.materialize_workspace(&req_loc).await.unwrap();
         let canon_b = l1.object_path(&hex_b).unwrap();
         let shard_b = canon_b.parent().unwrap();
-        assert_eq!(
+        assert_ne!(
             std::fs::metadata(loc_ws.path().join("ro.txt"))
                 .unwrap()
                 .ino(),
             std::fs::metadata(&canon_b).unwrap().ino()
         );
-        assert_eq!(
+        assert_ne!(
             std::fs::metadata(loc_ws.path().join("rx.sh"))
                 .unwrap()
                 .ino(),
-            std::fs::metadata(shard_b.join(format!("{hex_b}.m555")))
-                .unwrap()
-                .ino()
+            std::fs::metadata(&canon_b).unwrap().ino()
         );
+        assert!(!shard_b.join(format!("{hex_b}.m555")).exists());
         assert_ne!(
             std::fs::metadata(loc_ws.path().join("rw.rs"))
                 .unwrap()

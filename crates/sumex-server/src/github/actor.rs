@@ -2002,6 +2002,7 @@ impl GitHubPoller {
                     pr_key: Some(format!("pr#{}", pr.number)),
                     pr_number: Some(pr.number),
                     head_sha: Some(pr.head.sha.clone()),
+                    authoritative_trunk_push: false,
                 },
             ));
             let mut watch_fut = std::pin::pin!(async {
@@ -2316,6 +2317,7 @@ impl GitHubPoller {
                 },
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
+                    authoritative_trunk_push: true,
                     ..Default::default()
                 },
             )

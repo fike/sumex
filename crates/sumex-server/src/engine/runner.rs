@@ -1689,6 +1689,7 @@ impl SumexEngine {
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
         let force_high_risk_isolation = options.force_high_risk_isolation;
+        let authoritative_trunk_push = options.authoritative_trunk_push;
         let action_platform = resolve_action_platform();
         let step_pr_key = options
             .pr_key
@@ -1982,6 +1983,9 @@ impl SumexEngine {
                 );
                 let hydrate_cargo_target_seed = compute_hydrate_cargo_target_seed(
                     allow_compiler_cache_write,
+                    authoritative_trunk_push,
+                    sub.preapplied_diff,
+                    sub.extra_files.is_empty(),
                     &sub.stages,
                     &step,
                 );
@@ -2856,10 +2860,16 @@ fn compute_allow_compiler_cache_write(
 
 fn compute_hydrate_cargo_target_seed(
     allow_compiler_cache_write: bool,
+    authoritative_trunk_push: bool,
+    preapplied_diff: bool,
+    extra_files_empty: bool,
     run_stages: &[sumex_core::Stage],
     step: &sumex_core::StepSpec,
 ) -> bool {
     allow_compiler_cache_write
+        && authoritative_trunk_push
+        && preapplied_diff
+        && extra_files_empty
         && (step.stage == sumex_core::Stage::PostMerge
             || run_stages.contains(&sumex_core::Stage::PostMerge))
         && !run_stages.contains(&sumex_core::Stage::Release)
@@ -3171,6 +3181,9 @@ mod merge_queue_runner_tests {
         assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
         assert!(!compute_hydrate_cargo_target_seed(
             true,
+            true,
+            true,
+            true,
             &[sumex_core::Stage::PostMerge],
             &step
         ));
@@ -3180,6 +3193,9 @@ mod merge_queue_runner_tests {
         assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
         assert!(!compute_hydrate_cargo_target_seed(
             true,
+            true,
+            true,
+            true,
             &[sumex_core::Stage::PostMerge],
             &step
         ));
@@ -3187,33 +3203,94 @@ mod merge_queue_runner_tests {
         step.stage = sumex_core::Stage::PrePr;
         assert!(!compute_hydrate_cargo_target_seed(
             false,
+            true,
+            true,
+            true,
             &[sumex_core::Stage::PostMerge],
             &step
         ));
         assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            false,
+            true,
+            true,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            false,
+            true,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
+            false,
+            &[sumex_core::Stage::PostMerge],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
             true,
             &[sumex_core::Stage::PrePr],
             &step
         ));
         assert!(compute_hydrate_cargo_target_seed(
             true,
+            true,
+            true,
+            true,
             &[sumex_core::Stage::PostMerge],
             &step
         ));
         assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
             true,
             &[sumex_core::Stage::PostMerge, sumex_core::Stage::Release],
             &step
         ));
 
         step.stage = sumex_core::Stage::PostMerge;
-        assert!(compute_hydrate_cargo_target_seed(true, &[], &step));
+        assert!(compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
+            true,
+            &[],
+            &step
+        ));
         assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            false,
+            true,
+            true,
+            &[],
+            &step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
             true,
             &[sumex_core::Stage::Release],
             &step
         ));
-        assert!(!compute_hydrate_cargo_target_seed(false, &[], &step));
+        assert!(!compute_hydrate_cargo_target_seed(
+            false,
+            true,
+            true,
+            true,
+            &[],
+            &step
+        ));
 
         let reg = crate::metrics::MetricsRegistry::new();
         let mk_out = |hits: u64, misses: u64, outcome: Option<&str>, ms: u64| {

@@ -588,10 +588,7 @@ fn discover_targets_blocking(
     let mut seen_paths = HashSet::new();
 
     if let Some(root) = repo_root {
-        let direct = root.join(".sumex").join("pipeline.ts");
-        if direct.exists()
-            && let Ok(ts) = std::fs::read_to_string(&direct)
-        {
+        if let Ok(ts) = crate::engine::read_confined_pipeline_ts(root) {
             let (canon, key) = canonical_target_key(root);
             if seen_paths.insert(canon) {
                 targets.push(ScheduledTarget {
@@ -607,10 +604,7 @@ fn discover_targets_blocking(
                 if !path.is_dir() {
                     continue;
                 }
-                let p = path.join(".sumex").join("pipeline.ts");
-                if p.exists()
-                    && let Ok(ts) = std::fs::read_to_string(&p)
-                {
+                if let Ok(ts) = crate::engine::read_confined_pipeline_ts(&path) {
                     let (canon, key) = canonical_target_key(&path);
                     if seen_paths.insert(canon) {
                         targets.push(ScheduledTarget {
@@ -687,20 +681,84 @@ fn git_rev_parse_head(repo_dir: &Path) -> String {
     git_rev_parse_head_opt(repo_dir).unwrap_or_else(|| "HEAD".to_string())
 }
 
+fn parse_regular_pipeline_blob_oid(ls_tree_stdout: &str) -> Option<&str> {
+    let mut lines = ls_tree_stdout.lines().filter(|l| !l.trim().is_empty());
+    let line = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    let (meta, path) = line.split_once('\t')?;
+    if path != ".sumex/pipeline.ts" {
+        return None;
+    }
+    let mut parts = meta.split_whitespace();
+    let mode = parts.next()?;
+    let obj_type = parts.next()?;
+    let oid = parts.next()?;
+    if parts.next().is_some()
+        || !matches!(mode, "100644" | "100755")
+        || obj_type != "blob"
+        || oid.is_empty()
+        || !oid.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(oid)
+}
+
 fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
     if sumex_core::SafeGitRev::parse(rev).is_err() {
         return None;
     }
-    let spec = format!("{rev}:.sumex/pipeline.ts");
-    let out = git_command(repo_dir)
-        .args(["show", &spec, "--"])
+    let ls_out = git_command(repo_dir)
+        .args(["ls-tree", "--", rev, ".sumex/pipeline.ts"])
         .output()
         .ok()?;
-    if out.status.success() {
-        Some(String::from_utf8_lossy(&out.stdout).to_string())
-    } else {
-        None
+    if !ls_out.status.success() {
+        return None;
     }
+    let ls_text = std::str::from_utf8(&ls_out.stdout).ok()?;
+    let oid = parse_regular_pipeline_blob_oid(ls_text)?;
+
+    let size_out = git_command(repo_dir)
+        .args(["cat-file", "-s", oid])
+        .output()
+        .ok()?;
+    if !size_out.status.success() {
+        return None;
+    }
+    let size: u64 = std::str::from_utf8(&size_out.stdout)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    let max_bytes = sumex_dsl::MAX_PIPELINE_TS_BYTES;
+    if size > max_bytes as u64 {
+        return None;
+    }
+
+    let mut child = git_command(repo_dir)
+        .args(["cat-file", "blob", oid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let mut buf = Vec::new();
+    let read_res = stdout.take(max_bytes as u64 + 1).read_to_end(&mut buf);
+    if read_res.is_err() || buf.len() > max_bytes {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 #[cfg(test)]
@@ -1178,5 +1236,100 @@ export default definePipeline({
             .await
             .expect("wait_for_idle must wake cleanly")
             .unwrap();
+    }
+
+    #[test]
+    fn s1_scheduler_confines_worktree_and_git_pipeline_reads() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.ts");
+        std::fs::write(&outside, "secret").unwrap();
+
+        // 1. Symlinked worktree .sumex/pipeline.ts is rejected.
+        let sym_repo = tmp.path().join("sym-repo");
+        std::fs::create_dir_all(sym_repo.join(".sumex")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, sym_repo.join(".sumex/pipeline.ts")).unwrap();
+        #[cfg(unix)]
+        assert!(discover_targets_blocking(Some(&sym_repo), None).is_empty());
+
+        // 2. Oversized worktree .sumex/pipeline.ts is rejected.
+        let big_repo = tmp.path().join("big-repo");
+        std::fs::create_dir_all(big_repo.join(".sumex")).unwrap();
+        std::fs::write(
+            big_repo.join(".sumex/pipeline.ts"),
+            "a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 1),
+        )
+        .unwrap();
+        assert!(discover_targets_blocking(Some(&big_repo), None).is_empty());
+
+        // 3. Git symlink (120000), oversized blob, and valid regular blob.
+        let ok_oid = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!("100644 blob {ok_oid}\t.sumex/pipeline.ts\n")),
+            Some(ok_oid)
+        );
+        assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!("100755 blob {ok_oid}\t.sumex/pipeline.ts\n")),
+            Some(ok_oid)
+        );
+        assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!("120000 blob {ok_oid}\t.sumex/pipeline.ts\n")),
+            None
+        );
+        assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!("100644 blob {ok_oid}\tother.ts\n")),
+            None
+        );
+        assert_eq!(
+            parse_regular_pipeline_blob_oid(&format!(
+                "100644 blob {ok_oid}\t.sumex/pipeline.ts\n100644 blob {ok_oid}\t.sumex/pipeline.ts\n"
+            )),
+            None
+        );
+
+        let git_repo = tmp.path().join("git-repo");
+        std::fs::create_dir_all(git_repo.join(".sumex")).unwrap();
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(&git_repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-q", "-b", "main"]);
+        run_git(&["config", "user.email", "test@sumex.local"]);
+        run_git(&["config", "user.name", "Sumex Test"]);
+
+        std::fs::write(git_repo.join(".sumex/pipeline.ts"), "export default {};\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "regular"]);
+        let regular_sha = git_rev_parse_head(&git_repo);
+        assert_eq!(
+            git_show_pipeline_at(&git_repo, &regular_sha).as_deref(),
+            Some("export default {};\n")
+        );
+
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(git_repo.join(".sumex/pipeline.ts")).unwrap();
+            std::os::unix::fs::symlink("/etc/passwd", git_repo.join(".sumex/pipeline.ts")).unwrap();
+            run_git(&["add", "."]);
+            run_git(&["commit", "-q", "-m", "symlink"]);
+            let sym_sha = git_rev_parse_head(&git_repo);
+            assert_eq!(git_show_pipeline_at(&git_repo, &sym_sha), None);
+        }
+
+        let _ = std::fs::remove_file(git_repo.join(".sumex/pipeline.ts"));
+        std::fs::write(
+            git_repo.join(".sumex/pipeline.ts"),
+            "b".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 1),
+        )
+        .unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "oversized"]);
+        let big_sha = git_rev_parse_head(&git_repo);
+        assert_eq!(git_show_pipeline_at(&git_repo, &big_sha), None);
     }
 }

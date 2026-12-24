@@ -18,6 +18,7 @@ use ulid::Ulid;
 
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
 const MAX_ASYNC_RUN_HISTORY: usize = 1024;
+pub const DEFAULT_MAX_ACTIVE_ASYNC_RUNS: usize = 64;
 
 struct AsyncRunState {
     state: String,
@@ -63,12 +64,66 @@ impl Drop for AsyncRunGuard {
     }
 }
 
+struct ActiveAsyncSlotReservation {
+    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
+    drain_notify: Arc<tokio::sync::Notify>,
+    armed: bool,
+}
+
+impl ActiveAsyncSlotReservation {
+    fn try_acquire(
+        active_async_runs: &Arc<std::sync::atomic::AtomicUsize>,
+        drain_notify: &Arc<tokio::sync::Notify>,
+        max_active: usize,
+    ) -> Option<Self> {
+        let mut cur = active_async_runs.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if cur >= max_active {
+                return None;
+            }
+            match active_async_runs.compare_exchange_weak(
+                cur,
+                cur + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(Self {
+                        active_async_runs: Arc::clone(active_async_runs),
+                        drain_notify: Arc::clone(drain_notify),
+                        armed: true,
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ActiveAsyncSlotReservation {
+    fn drop(&mut self) {
+        if self.armed
+            && self
+                .active_async_runs
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+                == 1
+        {
+            self.drain_notify.notify_waiters();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ControlPlaneService {
     engine: Arc<SumexEngine>,
     async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
     active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
     drain_notify: Arc<tokio::sync::Notify>,
+    max_active_async_runs: usize,
 }
 
 impl ControlPlaneService {
@@ -78,7 +133,13 @@ impl ControlPlaneService {
             async_runs: Arc::new(std::sync::RwLock::new(HashMap::new())),
             active_async_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             drain_notify: Arc::new(tokio::sync::Notify::new()),
+            max_active_async_runs: DEFAULT_MAX_ACTIVE_ASYNC_RUNS,
         }
+    }
+
+    pub fn with_max_active_async_runs(mut self, max: usize) -> Self {
+        self.max_active_async_runs = max.max(1);
+        self
     }
 
     /// Waits up to `timeout` for all accepted async `submit_patch` runs to finish.
@@ -407,6 +468,17 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         let accepted_at_unix_ms = unix_now_ms();
 
         if !req.wait_for_completion {
+            let mut slot_reservation = ActiveAsyncSlotReservation::try_acquire(
+                &self.active_async_runs,
+                &self.drain_notify,
+                self.max_active_async_runs,
+            )
+            .ok_or_else(|| {
+                Status::resource_exhausted(format!(
+                    "too many concurrent async submit_patch runs (limit={})",
+                    self.max_active_async_runs
+                ))
+            })?;
             let run_id = format!("run_{}", Ulid::generate());
             let queued_policy = default_queued_policy();
             let queued_row = StoredRun {
@@ -453,8 +525,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
             // subscribers never fall through to SQLite and emit a premature QUEUED completion.
             let _ = self.engine.register_events(&run_id);
 
-            self.active_async_runs
-                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            slot_reservation.disarm();
             let async_guard = AsyncRunGuard {
                 async_runs: Arc::clone(&self.async_runs),
                 engine: Arc::clone(&self.engine),
@@ -1669,5 +1740,84 @@ export default definePipeline({
             .store(0, std::sync::atomic::Ordering::Release);
         svc.drain_notify.notify_waiters();
         assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn s1_async_submit_patch_enforces_concurrency_cap_before_db_insert() {
+        use crate::engine::pb::control_plane_server::ControlPlane as _;
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let svc = ControlPlaneService::new(engine).with_max_active_async_runs(1);
+        svc.active_async_runs
+            .store(1, std::sync::atomic::Ordering::Release);
+        let mk_req = || {
+            Request::new(pb::SubmitPatchRequest {
+                repo_id: "acme/cap".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![],
+                actor: Some(pb::Actor {
+                    kind: pb::actor::Kind::Agent as i32,
+                    identity: "bot".into(),
+                    session_id: "cap-sess".into(),
+                    ..Default::default()
+                }),
+                target_steps: vec![],
+                stage: "pre_pr".into(),
+                wait_for_completion: false,
+                speculative_queue: false,
+            })
+        };
+        let err = svc.submit_patch(mk_req()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::ResourceExhausted);
+        assert_eq!(cas.count_session_runs("cap-sess").await.unwrap(), 0);
+
+        // Releasing the slot lets the next async submit_patch proceed.
+        svc.active_async_runs
+            .store(0, std::sync::atomic::Ordering::Release);
+        let resp = svc.submit_patch(mk_req()).await.unwrap().into_inner();
+        assert!(!resp.run_id.is_empty());
+        assert!(
+            svc.drain_async_runs(std::time::Duration::from_secs(5))
+                .await
+        );
+
+        // Reservation drop decrements counter and notifies drain waiters.
+        let r =
+            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 1)
+                .unwrap();
+        assert_eq!(
+            svc.active_async_runs
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        drop(r);
+        assert_eq!(
+            svc.active_async_runs
+                .load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+        let mut r2 =
+            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 1)
+                .unwrap();
+        r2.disarm();
+        drop(r2);
+        assert_eq!(
+            svc.active_async_runs
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        svc.active_async_runs
+            .store(0, std::sync::atomic::Ordering::Release);
     }
 }

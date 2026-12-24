@@ -23,6 +23,7 @@ struct SockFprog {
 pub const BPF_LD_W_ABS: u16 = 0x20;
 pub const BPF_JMP_JEQ_K: u16 = 0x15;
 pub const BPF_JMP_JGE_K: u16 = 0x35;
+pub const BPF_JMP_JSET_K: u16 = 0x45;
 pub const BPF_RET_K: u16 = 0x06;
 
 pub const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
@@ -31,6 +32,9 @@ pub const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
 pub const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
 pub const AUDIT_ARCH_AARCH64: u32 = 0xC000_00B7;
 pub const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+pub const SECCOMP_DATA_ARG0_LO_OFFSET: u32 = 16;
+/// Bitmask covering `CLONE_NEWNS | CLONE_NEWCGROUP | CLONE_NEWUTS | CLONE_NEWIPC | CLONE_NEWUSER | CLONE_NEWPID | CLONE_NEWNET`.
+pub const CLONE_NEW_NAMESPACE_MASK: u32 = 0x7E02_0000;
 
 /// Builds a classic BPF seccomp filter that enforces `expected_arch` and rejects every syscall
 /// number in `denied_syscalls` with `SECCOMP_RET_ERRNO + errno_val`.
@@ -38,6 +42,19 @@ pub fn build_seccomp_bpf(
     expected_arch: u32,
     denied_syscalls: &[u32],
     errno_val: u16,
+) -> Result<Vec<SockFilter>, String> {
+    build_seccomp_bpf_with_guards(expected_arch, denied_syscalls, errno_val, &[], 0, None)
+}
+
+/// Builds a classic BPF seccomp filter enforcing `expected_arch`, optional `ENOSYS` fallbacks
+/// (e.g. `clone3`), optional `clone(flags)` namespace-bit blocking, and an exact-match denylist.
+pub fn build_seccomp_bpf_with_guards(
+    expected_arch: u32,
+    denied_syscalls: &[u32],
+    errno_val: u16,
+    enosys_syscalls: &[u32],
+    enosys_errno: u16,
+    clone_ns_guard: Option<(u32, u32)>,
 ) -> Result<Vec<SockFilter>, String> {
     if denied_syscalls.len() > usize::from(u8::MAX) {
         return Err(format!(
@@ -47,7 +64,8 @@ pub fn build_seccomp_bpf(
         ));
     }
     let deny_ret = SECCOMP_RET_ERRNO + u32::from(errno_val);
-    let mut filter = Vec::with_capacity(denied_syscalls.len() + 8);
+    let enosys_ret = SECCOMP_RET_ERRNO + u32::from(enosys_errno);
+    let mut filter = Vec::with_capacity(denied_syscalls.len() + enosys_syscalls.len() * 2 + 13);
     // Load `seccomp_data.arch` (offset 4).
     filter.push(SockFilter {
         code: BPF_LD_W_ABS,
@@ -89,6 +107,52 @@ pub fn build_seccomp_bpf(
             jt: 0,
             jf: 0,
             k: deny_ret,
+        });
+    }
+    for &nr in enosys_syscalls {
+        filter.push(SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 1,
+            k: nr,
+        });
+        filter.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: enosys_ret,
+        });
+    }
+    if let Some((clone_nr, ns_mask)) = clone_ns_guard {
+        filter.push(SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: 0,
+            jf: 4,
+            k: clone_nr,
+        });
+        filter.push(SockFilter {
+            code: BPF_LD_W_ABS,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_DATA_ARG0_LO_OFFSET,
+        });
+        filter.push(SockFilter {
+            code: BPF_JMP_JSET_K,
+            jt: 0,
+            jf: 1,
+            k: ns_mask,
+        });
+        filter.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: deny_ret,
+        });
+        filter.push(SockFilter {
+            code: BPF_RET_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
         });
     }
     let total = denied_syscalls.len();
@@ -178,6 +242,11 @@ fn target_arch_and_denylist() -> (u32, Vec<u32>) {
         libc::SYS_io_uring_setup,
         libc::SYS_io_uring_enter,
         libc::SYS_io_uring_register,
+        libc::SYS_pidfd_getfd,
+        libc::SYS_personality,
+        libc::SYS_vmsplice,
+        #[cfg(target_arch = "x86_64")]
+        libc::SYS_modify_ldt,
     ];
     let list = raw
         .iter()
@@ -216,10 +285,17 @@ impl PreparedSeccomp {
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         {
             let count = denied.len();
-            let filter = build_seccomp_bpf(arch, &denied, libc::EPERM as u16)?;
+            let filter = build_seccomp_bpf_with_guards(
+                arch,
+                &denied,
+                libc::EPERM as u16,
+                &[libc::SYS_clone3 as u32],
+                libc::ENOSYS as u16,
+                Some((libc::SYS_clone as u32, CLONE_NEW_NAMESPACE_MASK)),
+            )?;
             Ok(Self {
                 filter,
-                summary: format!("denylist({count})"),
+                summary: format!("denylist({count})+clone_guard"),
             })
         }
     }
@@ -268,6 +344,10 @@ mod tests {
     use super::*;
 
     fn eval_bpf(filter: &[SockFilter], arch: u32, nr: u32) -> u32 {
+        eval_bpf_with_arg0(filter, arch, nr, 0)
+    }
+
+    fn eval_bpf_with_arg0(filter: &[SockFilter], arch: u32, nr: u32, arg0_lo: u32) -> u32 {
         let mut pc = 0usize;
         let mut acc = 0u32;
         for _ in 0..filter.len().saturating_add(4) {
@@ -278,6 +358,7 @@ mod tests {
                     acc = match ins.k {
                         0 => nr,
                         4 => arch,
+                        SECCOMP_DATA_ARG0_LO_OFFSET => arg0_lo,
                         other => panic!("unexpected seccomp_data offset {other}"),
                     };
                 }
@@ -287,6 +368,10 @@ mod tests {
                 }
                 BPF_JMP_JGE_K => {
                     let jump = if acc >= ins.k { ins.jt } else { ins.jf };
+                    pc += usize::from(jump);
+                }
+                BPF_JMP_JSET_K => {
+                    let jump = if (acc & ins.k) != 0 { ins.jt } else { ins.jf };
                     pc += usize::from(jump);
                 }
                 BPF_RET_K => return ins.k,
@@ -371,7 +456,57 @@ mod tests {
             // SAFETY: read-only seccomp mode query.
             assert!(parse_pr_get_seccomp_rc(unsafe { syscall_pr_get_seccomp() }));
             let built = PreparedSeccomp::build().unwrap();
-            assert_eq!(built.summary(), "denylist(45)");
+            #[cfg(target_arch = "x86_64")]
+            let (arch, expected_count) = (AUDIT_ARCH_X86_64, 49);
+            #[cfg(target_arch = "aarch64")]
+            let (arch, expected_count) = (AUDIT_ARCH_AARCH64, 48);
+            assert_eq!(
+                built.summary(),
+                format!("denylist({expected_count})+clone_guard")
+            );
+            assert_eq!(
+                eval_bpf(&built.filter, arch, libc::SYS_clone3 as u32),
+                SECCOMP_RET_ERRNO | libc::ENOSYS as u32
+            );
+            assert_eq!(
+                eval_bpf_with_arg0(&built.filter, arch, libc::SYS_clone as u32, 0),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_bpf_with_arg0(
+                    &built.filter,
+                    arch,
+                    libc::SYS_clone as u32,
+                    (libc::CLONE_VM | libc::CLONE_THREAD) as u32,
+                ),
+                SECCOMP_RET_ALLOW
+            );
+            for ns_flag in [
+                libc::CLONE_NEWNS,
+                libc::CLONE_NEWCGROUP,
+                libc::CLONE_NEWUTS,
+                libc::CLONE_NEWIPC,
+                libc::CLONE_NEWUSER,
+                libc::CLONE_NEWPID,
+                libc::CLONE_NEWNET,
+            ] {
+                assert_eq!(
+                    eval_bpf_with_arg0(&built.filter, arch, libc::SYS_clone as u32, ns_flag as u32,),
+                    SECCOMP_RET_ERRNO | libc::EPERM as u32
+                );
+            }
+            for nr in [
+                libc::SYS_pidfd_getfd,
+                libc::SYS_personality,
+                libc::SYS_vmsplice,
+                #[cfg(target_arch = "x86_64")]
+                libc::SYS_modify_ldt,
+            ] {
+                assert_eq!(
+                    eval_bpf(&built.filter, arch, nr as u32),
+                    SECCOMP_RET_ERRNO | libc::EPERM as u32
+                );
+            }
         }
     }
 }
