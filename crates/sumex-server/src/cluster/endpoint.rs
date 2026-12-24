@@ -26,6 +26,7 @@ pub const DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_K8S_CLAIM_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_K8S_MAX_CONCURRENT_CLAIMS: usize = 2;
+pub const DEFAULT_K8S_MAX_CLAIMS_PER_RUN: usize = 1;
 
 /// Applies bounded connect/RPC timeouts and TCP/HTTP2 keepalive defaults to a Tonic `Endpoint`.
 pub fn apply_grpc_endpoint_defaults(endpoint: Endpoint, rpc_timeout: Duration) -> Endpoint {

@@ -442,6 +442,14 @@ struct Args {
     )]
     k8s_max_concurrent_claims: usize,
 
+    /// Maximum concurrent Pool B Kubernetes `SandboxClaim`s leased by a single run (capped by --k8s-max-concurrent-claims; must be >= 1)
+    #[arg(
+        long,
+        env = "SUMEX_K8S_MAX_CLAIMS_PER_RUN",
+        default_value_t = sumex_server::cluster::DEFAULT_K8S_MAX_CLAIMS_PER_RUN
+    )]
+    k8s_max_claims_per_run: usize,
+
     /// Seconds a Pool B `SandboxClaim` may remain unreconciled (empty status) before fast-failing (0 = disabled)
     #[arg(
         long,
@@ -797,6 +805,9 @@ fn build_optional_k8s_runner_with_tls(
     if args.k8s_max_concurrent_claims == 0 {
         anyhow::bail!("--k8s-max-concurrent-claims must be >= 1");
     }
+    if args.k8s_max_claims_per_run == 0 {
+        anyhow::bail!("--k8s-max-claims-per-run must be >= 1");
+    }
     let (bearer_token, token_file) = if let Some(tok) = &args.k8s_token {
         let trimmed = tok.trim();
         if trimmed.is_empty() {
@@ -840,6 +851,7 @@ fn build_optional_k8s_runner_with_tls(
     )?
     .with_grpc_tls(grpc_client_tls)
     .with_max_concurrent_claims(args.k8s_max_concurrent_claims)
+    .with_max_claims_per_run(args.k8s_max_claims_per_run)
     .with_unreconciled_grace_timeout(Duration::from_secs(args.k8s_unreconciled_grace_secs))
     .with_circuit_breaker(
         args.k8s_circuit_breaker_threshold,
@@ -1000,6 +1012,9 @@ fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
     }
     if args.k8s_max_concurrent_claims == 0 {
         anyhow::bail!("--k8s-max-concurrent-claims must be >= 1");
+    }
+    if args.k8s_max_claims_per_run == 0 {
+        anyhow::bail!("--k8s-max-claims-per-run must be >= 1");
     }
     if args.max_queued_steps == 0 {
         anyhow::bail!("--max-queued-steps must be >= 1");
@@ -2048,6 +2063,75 @@ mod cluster_timeout_tests {
             build_err
                 .to_string()
                 .contains("--k8s-max-concurrent-claims"),
+            "unexpected build error: {build_err}"
+        );
+    }
+
+    #[test]
+    fn issue_274_parses_validates_and_wires_k8s_max_claims_per_run() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert_eq!(defaults.k8s_max_claims_per_run, 1);
+        validate_cluster_timeout_args(&defaults).unwrap();
+
+        let cas_dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cas = rt.block_on(CasStore::open(cas_dir.path())).unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        let custom = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-max-concurrent-claims",
+            "4",
+            "--k8s-max-claims-per-run",
+            "3",
+        ])
+        .unwrap();
+        assert_eq!(custom.k8s_max_claims_per_run, 3);
+        validate_cluster_timeout_args(&custom).unwrap();
+        let k8s = build_optional_k8s_runner_with_tls(
+            &custom,
+            "http://127.0.0.1:50051",
+            &registry,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .expect("expected k8s runner");
+        assert_eq!(k8s.max_claims_per_run(), 3);
+
+        let zero = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "kata-pool",
+            "--k8s-max-claims-per-run",
+            "0",
+        ])
+        .unwrap();
+        let val_err = validate_cluster_timeout_args(&zero).unwrap_err();
+        assert!(
+            val_err.to_string().contains("--k8s-max-claims-per-run"),
+            "unexpected validation error: {val_err}"
+        );
+        let build_err = match build_optional_k8s_runner_with_tls(
+            &zero,
+            "http://127.0.0.1:50051",
+            &registry,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected zero k8s max claims per run to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            build_err.to_string().contains("--k8s-max-claims-per-run"),
             "unexpected build error: {build_err}"
         );
     }
