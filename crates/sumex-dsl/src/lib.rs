@@ -1188,20 +1188,63 @@ mod tests {
                 .any(|p| p == ".sumex/pipeline.ts"),
             "test-mutation-dsl must not include '.sumex/pipeline.ts' in interface_inputs"
         );
-        for core_id in [
-            "test-mutation-core-0",
-            "test-mutation-core-1",
-            "test-mutation-core-2",
-            "test-mutation-core-3",
-            "test-mutation-core-4",
-            "test-mutation-core-5",
+        for diff_id in [
+            "test-mutation-diff",
+            "test-mutation-diff-1",
+            "test-mutation-diff-2",
         ] {
-            let core_step = dag
+            let diff_step = dag
                 .steps
                 .iter()
-                .find(|s| s.id == core_id)
-                .unwrap_or_else(|| panic!("expected step '{core_id}' in repo .sumex/pipeline.ts"));
-            assert_eq!(core_step.isolation, sumex_core::IsolationTier::Warm);
+                .find(|s| s.id == diff_id)
+                .unwrap_or_else(|| panic!("expected step '{diff_id}' in repo .sumex/pipeline.ts"));
+            assert_eq!(diff_step.stage, sumex_core::Stage::PrePr);
+            assert!(
+                !diff_step.command.iter().any(|arg| arg == "-p"),
+                "step '{diff_id}' must cover the full workspace without '-p' crate filters"
+            );
+            assert!(
+                diff_step
+                    .command
+                    .iter()
+                    .any(|arg| arg == "--cargo-test-arg=--lib"),
+                "step '{diff_id}' must pass '--cargo-test-arg=--lib'"
+            );
+            assert!(
+                diff_step
+                    .command
+                    .iter()
+                    .any(|arg| arg == "--cargo-test-arg=--bins"),
+                "step '{diff_id}' must pass '--cargo-test-arg=--bins'"
+            );
+        }
+        for (sweep_id, expected_dep) in [
+            ("test-mutation-diff-crate", "test-mutation-diff"),
+            ("test-mutation", "test-mutation-diff-crate"),
+            ("test-mutation-core-0", "test-mutation"),
+            ("test-mutation-core-3", "test-mutation-core-0"),
+            ("test-mutation-dsl", "test-mutation-diff-1"),
+            ("test-mutation-runner-env", "test-mutation-dsl"),
+            ("test-mutation-policy-1", "test-mutation-runner-env"),
+            ("test-mutation-core-1", "test-mutation-policy-1"),
+            ("test-mutation-core-4", "test-mutation-core-1"),
+            ("test-mutation-distill-core", "test-mutation-diff-2"),
+            ("test-mutation-policy-2", "test-mutation-distill-core"),
+            ("test-mutation-core-2", "test-mutation-policy-2"),
+            ("test-mutation-core-5", "test-mutation-core-2"),
+        ] {
+            let sweep_step = dag
+                .steps
+                .iter()
+                .find(|s| s.id == sweep_id)
+                .unwrap_or_else(|| panic!("expected step '{sweep_id}' in repo .sumex/pipeline.ts"));
+            assert_eq!(sweep_step.stage, sumex_core::Stage::PostMerge);
+            assert_eq!(sweep_step.isolation, sumex_core::IsolationTier::Warm);
+            assert_eq!(
+                sweep_step.depends_on,
+                vec![expected_dep.to_string()],
+                "step '{sweep_id}' must stay chained in its non-overlapping mutation lane"
+            );
         }
 
         let sdk_ts =
