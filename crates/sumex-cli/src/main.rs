@@ -2368,4 +2368,29 @@ mod tests {
             other => panic!("expected StreamClosed(Some), got {other:?}"),
         }
     }
+
+    #[test]
+    fn wave_d1_main_entrypoint_rejects_invalid_cli_args() {
+        if std::env::var_os("SUMEX_CLI_TEST_INVOKE_MAIN").is_some() {
+            let _ = super::main();
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .env("SUMEX_CLI_TEST_INVOKE_MAIN", "1")
+            .args([
+                "--exact",
+                "tests::wave_d1_main_entrypoint_rejects_invalid_cli_args",
+                "--nocapture",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "main() must parse CLI args and reject test-harness flags"
+        );
+        assert_eq!(out.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("--exact"), "unexpected stderr: {stderr}");
+    }
 }
