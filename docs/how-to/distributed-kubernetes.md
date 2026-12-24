@@ -121,6 +121,10 @@ kataPool:
   warmReplicas: 2
   # null defaults to max(warmReplicas, 1) so FIFO queueing prevents SandboxClaim contention
   maxConcurrentClaims: null
+  # Set > 1 to allow independent waves within one HIGH-risk PR to scale out across multiple Kata claims (yields automatically when another run waits)
+  maxClaimsPerRun: 1
+  # Concurrent step slots per Kata worker pod (slot-isolated CARGO_TARGET_DIR; size cpu/memory/cacheSizeLimit to ~4 vCPU / 4Gi RAM / >=4Gi per slot when > 1)
+  maxSlots: 1
   runtimeClassName: kata-clh-runtime-rs
   grpcTls:
     enabled: true

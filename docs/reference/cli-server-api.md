@@ -125,10 +125,11 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--k8s-worker-port` | `SUMEX_K8S_WORKER_PORT` | `50052` | gRPC `WorkerNodeService` port inside claimed Pool B Kata pods |
 | `--k8s-claim-timeout-secs` | `SUMEX_K8S_CLAIM_TIMEOUT_SECS` | `120` | Maximum seconds to wait for a Pool B Kubernetes `SandboxClaim` to become Ready with a pod IP (must be `>= 1`) |
 | `--k8s-max-concurrent-claims` | `SUMEX_K8S_MAX_CONCURRENT_CLAIMS` | `2` | Maximum concurrent Pool B `SandboxClaim`s in flight; excess steps wait in a FIFO queue before claim creation so `--k8s-claim-timeout-secs` only measures pod readiness (must be `>= 1`) |
+| `--k8s-max-claims-per-run` | `SUMEX_K8S_MAX_CLAIMS_PER_RUN` | `1` | Maximum concurrent Pool B `SandboxClaim`s leased by a single `run_id` (capped by `--k8s-max-concurrent-claims`; surplus claims yield automatically when another run waits; must be `>= 1`) |
 | `--k8s-unreconciled-grace-secs` | `SUMEX_K8S_UNRECONCILED_GRACE_SECS` | `30` | Seconds a Pool B `SandboxClaim` may remain unreconciled (empty `status`) before fast-failing (`0` disables) |
 | `--k8s-circuit-breaker-threshold` | `SUMEX_K8S_CIRCUIT_BREAKER_THRESHOLD` | `3` | Consecutive Pool B availability failures before opening the circuit breaker (`0` disables) |
 | `--k8s-circuit-breaker-backoff-secs` | `SUMEX_K8S_CIRCUIT_BREAKER_BACKOFF_SECS` | `30` | Base exponential backoff seconds while the Pool B circuit breaker is open (capped at `300s`) |
-| `--k8s-run-scoped-leases` | `SUMEX_K8S_RUN_SCOPED_LEASES` | `true` | Reuse one ephemeral Pool B Kata `SandboxClaim` per `run_id` across serialized non-release steps so disposable `emptyDir` caches (`--share-cargo-target`) stay warm within a single run (`stage: "release"` and `isolation: "ephemeral_vm"` always use 1 VM per step) |
+| `--k8s-run-scoped-leases` | `SUMEX_K8S_RUN_SCOPED_LEASES` | `true` | Reuse up to `--k8s-max-claims-per-run` ephemeral Pool B Kata `SandboxClaim`s per `run_id` across non-release steps so disposable `emptyDir` caches (`--share-cargo-target`) stay warm within a single run (`stage: "release"` and `isolation: "ephemeral_vm"` always use 1 VM per step) |
 
 ### 2.4 Outbound GitHub Poller & LLM-as-a-Judge Evals
 

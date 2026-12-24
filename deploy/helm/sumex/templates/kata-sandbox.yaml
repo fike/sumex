@@ -1,4 +1,7 @@
 {{- if .Values.kataPool.enabled -}}
+{{- if lt (int64 .Values.kataPool.maxSlots) 1 -}}
+{{- fail "kataPool.maxSlots must be >= 1" -}}
+{{- end -}}
 {{- if and .Values.kataPool.grpcTls.enabled (not (or .Values.kataPool.grpcTls.existingSecret .Values.kataPool.grpcTls.certManager.enabled)) -}}
 {{- fail "kataPool.grpcTls.enabled requires kataPool.grpcTls.existingSecret or kataPool.grpcTls.certManager.enabled" -}}
 {{- end -}}
@@ -223,7 +226,7 @@ spec:
             {{- end }}
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
-            - "--max-slots=1"
+            - "--max-slots={{ .Values.kataPool.maxSlots | int64 }}"
             {{- if .Values.kataPool.shareCargoTarget }}
             - "--share-cargo-target"
             {{- end }}

@@ -22,6 +22,9 @@
 {{- if and (not (kindIs "invalid" .Values.kataPool.maxConcurrentClaims)) (lt (int64 .Values.kataPool.maxConcurrentClaims) 1) -}}
 {{- fail "kataPool.maxConcurrentClaims must be >= 1 when set" -}}
 {{- end -}}
+{{- if lt (int64 .Values.kataPool.maxClaimsPerRun) 1 -}}
+{{- fail "kataPool.maxClaimsPerRun must be >= 1" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -104,6 +107,7 @@ spec:
             {{- $maxClaims = int64 $maxClaims -}}
             {{- end }}
             - "--k8s-max-concurrent-claims={{ $maxClaims }}"
+            - "--k8s-max-claims-per-run={{ .Values.kataPool.maxClaimsPerRun | int64 }}"
             - "--k8s-run-scoped-leases={{ .Values.kataPool.runScopedLeases }}"
             {{- end }}
             {{- if .Values.controlPlane.github.repos }}

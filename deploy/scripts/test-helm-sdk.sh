@@ -197,6 +197,7 @@ assert "--cluster-no-worker-timeout-secs=900" in cp_args, f"expected controlPlan
 assert "--cluster-queue-timeout-secs=3600" in cp_args, f"expected controlPlane.clusterQueueTimeoutSecs wired in args: {cp_args}"
 assert "--k8s-claim-timeout-secs=180" in cp_args, f"expected kataPool.claimTimeoutSecs wired in args: {cp_args}"
 assert "--k8s-max-concurrent-claims=2" in cp_args, f"expected default kataPool.maxConcurrentClaims=warmReplicas(2) in args: {cp_args}"
+assert "--k8s-max-claims-per-run=1" in cp_args, f"expected default kataPool.maxClaimsPerRun=1 in args: {cp_args}"
 assert "--k8s-run-scoped-leases=true" in cp_args, f"expected default kataPool.runScopedLeases=true in args: {cp_args}"
 assert "--gc-interval-secs=1200000" in cp_args, f"gc.intervalSecs rendered unexpectedly (scientific notation?): {cp_args}"
 assert "--gc-max-age-secs=6048000" in cp_args, f"gc.maxAgeSecs rendered unexpectedly (scientific notation?): {cp_args}"
@@ -242,6 +243,7 @@ assert ("UDP", 53) in kata_egress_ports and ("TCP", 53) in kata_egress_ports, (
 kata_pod = kata["spec"]["podTemplate"]["spec"]
 kata_ctr = kata_pod["containers"][0]
 assert kata_pod.get("automountServiceAccountToken") is False, "kata automountServiceAccountToken must be false"
+assert "--max-slots=1" in kata_ctr.get("args", []), f"expected default kataPool.maxSlots=1 in args: {kata_ctr.get('args', [])}"
 assert "--share-cargo-target" in kata_ctr.get("args", []), f"expected default kataPool.shareCargoTarget=true in args: {kata_ctr.get('args', [])}"
 assert_tmp_mount(kata_pod, kata_ctr, "full kata")
 assert env_map(kata_ctr)["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
@@ -373,7 +375,9 @@ for bad_timeout in \
   "controlPlane.clusterNoWorkerTimeoutSecs=0" \
   "controlPlane.clusterQueueTimeoutSecs=0" \
   "kataPool.claimTimeoutSecs=0" \
-  "kataPool.maxConcurrentClaims=0"; do
+  "kataPool.maxConcurrentClaims=0" \
+  "kataPool.maxClaimsPerRun=0" \
+  "kataPool.maxSlots=0"; do
   if run_helm template sumex "$CHART_REL" --namespace sumex-system --set "$bad_timeout" >/dev/null 2>&1; then
     echo "error: expected Helm validation failure for ${bad_timeout}" >&2
     exit 1
@@ -393,8 +397,12 @@ grep -q -- "--k8s-max-concurrent-claims=1" <<< "$KATA_CLAIMS_WARM0_YAML"
 KATA_CLAIMS_OVERRIDE_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set kataPool.enabled=true \
   --set kataPool.warmReplicas=2 \
-  --set kataPool.maxConcurrentClaims=5)"
+  --set kataPool.maxConcurrentClaims=5 \
+  --set kataPool.maxClaimsPerRun=2 \
+  --set kataPool.maxSlots=2)"
 grep -q -- "--k8s-max-concurrent-claims=5" <<< "$KATA_CLAIMS_OVERRIDE_YAML"
+grep -q -- "--k8s-max-claims-per-run=2" <<< "$KATA_CLAIMS_OVERRIDE_YAML"
+grep -q -- "--max-slots=2" <<< "$KATA_CLAIMS_OVERRIDE_YAML"
 
 # Issue #89: Portable Pool B Kata offlineCache (PVC existingClaim & OCI imageVolume) + extension hooks
 KATA_PVC_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \

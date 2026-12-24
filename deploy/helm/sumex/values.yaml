@@ -249,7 +249,11 @@ kataPool:
   warmReplicas: 2
   # Maximum concurrent Pool B SandboxClaims dispatched by sumex-server (null defaults to max(warmReplicas, 1))
   maxConcurrentClaims: null
-  # Reuse one ephemeral Kata SandboxClaim per run_id across serialized non-release steps (Stage::Release and IsolationTier::EphemeralVm always use 1 VM per step)
+  # Maximum concurrent Pool B SandboxClaims leased by a single run (capped by maxConcurrentClaims; surplus claims yield automatically when another run waits)
+  maxClaimsPerRun: 1
+  # Concurrent step slots inside each Kata worker pod (uses slot-isolated CARGO_TARGET_DIR; size resources to ~4 vCPU / 4Gi RAM / >=4Gi cacheSizeLimit per slot when > 1)
+  maxSlots: 1
+  # Reuse one or more ephemeral Kata SandboxClaims per run_id across non-release steps (Stage::Release and IsolationTier::EphemeralVm always use 1 VM per step)
   runScopedLeases: true
   # Share CARGO_TARGET_DIR inside the ephemeral per-run emptyDir so serialized steps in the same run avoid cold rebuilds
   shareCargoTarget: true
