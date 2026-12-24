@@ -4,13 +4,17 @@
 # `lld` linking on Linux when available, without requiring them on developer hosts.
 set -euo pipefail
 
+SUMEX_MUTANTS_HELPER_VERSION="0.3.0"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 USE_LLD="${SUMEX_MUTANTS_USE_LLD:-auto}"
+SHARDING="${SUMEX_MUTANTS_SHARDING:-round-robin}"
 ALLOW_SHARED_TARGET_JOBS="${SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 FORWARD_ARGS=()
 HAS_EXPLICIT_TEST_TOOL=0
+HAS_SHARD=0
+HAS_EXPLICIT_SHARDING=0
 EFFECTIVE_JOBS="1"
 if [[ "${CARGO_MUTANTS_JOBS:-}" =~ ^[0-9]+$ && "${CARGO_MUTANTS_JOBS}" -gt 0 ]]; then
   EFFECTIVE_JOBS="${CARGO_MUTANTS_JOBS}"
@@ -39,6 +43,10 @@ clamp_jobs_arg() {
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --version)
+      echo "sumex-mutants ${SUMEX_MUTANTS_HELPER_VERSION}"
+      exit 0
+      ;;
     --test-tool)
       require_arg "$1" "$#"
       TEST_TOOL="$2"
@@ -46,6 +54,28 @@ while [[ $# -gt 0 ]]; do
       ;;
     --test-tool=*)
       TEST_TOOL="${1#--test-tool=}"
+      shift
+      ;;
+    --sharding)
+      require_arg "$1" "$#"
+      SHARDING="$2"
+      HAS_EXPLICIT_SHARDING=1
+      shift 2
+      ;;
+    --sharding=*)
+      SHARDING="${1#--sharding=}"
+      HAS_EXPLICIT_SHARDING=1
+      shift
+      ;;
+    --shard)
+      require_arg "$1" "$#"
+      HAS_SHARD=1
+      FORWARD_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --shard=*)
+      HAS_SHARD=1
+      FORWARD_ARGS+=("$1")
       shift
       ;;
     -j|--jobs)
@@ -69,6 +99,12 @@ while [[ $# -gt 0 ]]; do
       while [[ $# -gt 0 ]]; do
         if [[ "$1" == "--test-tool" || "$1" == --test-tool=* ]]; then
           HAS_EXPLICIT_TEST_TOOL=1
+        fi
+        if [[ "$1" == "--shard" || "$1" == --shard=* ]]; then
+          HAS_SHARD=1
+        fi
+        if [[ "$1" == "--sharding" || "$1" == --sharding=* ]]; then
+          HAS_EXPLICIT_SHARDING=1
         fi
         FORWARD_ARGS+=("$1")
         shift
@@ -113,6 +149,15 @@ case "$USE_LLD" in
     ;;
   *)
     echo "error: invalid SUMEX_MUTANTS_USE_LLD value '${USE_LLD}' (expected auto, 1, or 0)" >&2
+    exit 1
+    ;;
+esac
+
+case "$SHARDING" in
+  round-robin|slice)
+    ;;
+  *)
+    echo "error: invalid --sharding / SUMEX_MUTANTS_SHARDING value '${SHARDING}' (expected round-robin or slice)" >&2
     exit 1
     ;;
 esac
@@ -184,7 +229,12 @@ CMD_ARGS=()
 if [[ "$HAS_EXPLICIT_TEST_TOOL" -eq 0 ]]; then
   CMD_ARGS+=(--test-tool "$EFFECTIVE_TOOL")
 fi
+SHARDING_LOG=""
+if [[ "$HAS_SHARD" -eq 1 || "$HAS_EXPLICIT_SHARDING" -eq 1 ]]; then
+  CMD_ARGS+=(--sharding "$SHARDING")
+  SHARDING_LOG=" sharding=${SHARDING}"
+fi
 CMD_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
 
-echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}"
+echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
 exec cargo mutants "${CMD_ARGS[@]}"

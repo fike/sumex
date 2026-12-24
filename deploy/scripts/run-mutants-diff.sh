@@ -3,6 +3,7 @@
 # Runs incremental `cargo mutants --in-diff` over Rust changes in a diff or git working tree.
 set -euo pipefail
 
+SUMEX_MUTANTS_HELPER_VERSION="0.3.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIFF_FILE="${SUMEX_DIFF_FILE:-}"
 BASE_REF="${SUMEX_DIFF_BASE:-}"
@@ -10,6 +11,7 @@ ALLOW_NO_GIT=0
 JOBS="${SUMEX_MUTANTS_JOBS:-4}"
 TIMEOUT="${SUMEX_MUTANTS_TIMEOUT:-30}"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
+SHARDING="${SUMEX_MUTANTS_SHARDING:-round-robin}"
 BASELINE=""
 BUILD_TIMEOUT=""
 MIN_MUTANTS_PER_SHARD=""
@@ -22,7 +24,7 @@ NO_WORKSPACE=0
 
 usage() {
   cat <<'EOF'
-Usage: run-mutants-diff.sh [OPTIONS]
+Usage: run-mutants-diff.sh|sumex-mutants-diff [OPTIONS]
 
 Runs workspace-wide incremental `cargo mutants --in-diff` against changed Rust files.
 
@@ -33,15 +35,17 @@ Options:
   --jobs, -j <N>          Parallel cargo-mutants worker jobs (default: 4)
   --timeout <SECS>        Per-mutant timeout in seconds (default: 30)
   --test-tool <MODE>      Test runner mode: auto, cargo, or nextest (default: auto)
+  --sharding <MODE>       Sharding strategy: round-robin or slice (default: round-robin)
   --baseline <MODE>       Baseline strategy passed to cargo mutants (run or skip)
   --build-timeout <SECS>  Per-mutant build timeout in seconds passed to cargo mutants
   --min-mutants-per-shard <N>
-                          Collapse --shard K/N when total diff mutants is small (skips empty/excess shards)
+                          Collapse --shard K/N when total diff mutants is small (default: 8)
   --shard <K/N>           Run only shard K of N (passed through to cargo mutants)
   --package, -p <CRATE>   Limit mutation testing to specific package (repeatable)
   --cargo-test-arg <ARG>  Pass an extra argument to cargo test/nextest (repeatable)
   --manifest-path <PATH>  Path to Cargo.toml (implies no --workspace flag)
   --list-only             List mutants matched by the diff without running tests
+  --version               Print helper version and exit
   -h, --help              Show this help message
 EOF
 }
@@ -103,6 +107,19 @@ while [[ $# -gt 0 ]]; do
     --test-tool=*)
       TEST_TOOL="${1#--test-tool=}"
       shift
+      ;;
+    --sharding)
+      require_arg "$1" "$#"
+      SHARDING="$2"
+      shift 2
+      ;;
+    --sharding=*)
+      SHARDING="${1#--sharding=}"
+      shift
+      ;;
+    --version)
+      echo "sumex-mutants-diff ${SUMEX_MUTANTS_HELPER_VERSION}"
+      exit 0
       ;;
     --baseline)
       require_arg "$1" "$#"
@@ -182,6 +199,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ "$SHARDING" != "round-robin" && "$SHARDING" != "slice" ]]; then
+  echo "error: invalid --sharding value '${SHARDING}' (expected round-robin or slice)" >&2
+  exit 1
+fi
+
 if [[ -n "$BASELINE" && "$BASELINE" != "run" && "$BASELINE" != "skip" ]]; then
   echo "error: invalid --baseline value '${BASELINE}' (expected run or skip)" >&2
   exit 1
@@ -192,12 +214,13 @@ if [[ -n "$BUILD_TIMEOUT" && ! "$BUILD_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
-if [[ -n "$MIN_MUTANTS_PER_SHARD" && ! "$MIN_MUTANTS_PER_SHARD" =~ ^[1-9][0-9]*$ ]]; then
-  echo "error: invalid --min-mutants-per-shard value '${MIN_MUTANTS_PER_SHARD}' (expected positive integer)" >&2
+EFFECTIVE_MIN_PER_SHARD="${MIN_MUTANTS_PER_SHARD:-${SUMEX_MUTANTS_MIN_PER_SHARD:-8}}"
+if [[ ! "$EFFECTIVE_MIN_PER_SHARD" =~ ^[1-9][0-9]*$ ]]; then
+  echo "error: invalid --min-mutants-per-shard / SUMEX_MUTANTS_MIN_PER_SHARD value '${EFFECTIVE_MIN_PER_SHARD}' (expected positive integer)" >&2
   exit 1
 fi
 
-if [[ -n "$SHARD" && -n "$MIN_MUTANTS_PER_SHARD" ]]; then
+if [[ -n "$SHARD" ]]; then
   if [[ ! "$SHARD" =~ ^[0-9]+/[1-9][0-9]*$ ]]; then
     echo "error: invalid --shard value '${SHARD}' (expected K/N)" >&2
     exit 1
@@ -271,8 +294,25 @@ command -v cargo-mutants >/dev/null 2>&1 || cargo mutants --version >/dev/null 2
   exit 1
 }
 
+resolve_mutants_runner() {
+  if [[ -x "${SCRIPT_DIR}/run-mutants.sh" ]]; then
+    printf '%s\n' "${SCRIPT_DIR}/run-mutants.sh"
+    return 0
+  fi
+  if [[ -x "${SCRIPT_DIR}/sumex-mutants" ]]; then
+    printf '%s\n' "${SCRIPT_DIR}/sumex-mutants"
+    return 0
+  fi
+  if command -v sumex-mutants >/dev/null 2>&1; then
+    command -v sumex-mutants
+    return 0
+  fi
+  echo "error: companion runner (run-mutants.sh or sumex-mutants) not found" >&2
+  exit 1
+}
+
 EFFECTIVE_SHARD="$SHARD"
-if [[ "$LIST_ONLY" -eq 0 && -n "$MIN_MUTANTS_PER_SHARD" ]]; then
+if [[ "$LIST_ONLY" -eq 0 ]]; then
   LIST_CMD=(mutants --no-shuffle --in-diff "$EFFECTIVE_DIFF" --list)
   if [[ -n "$MANIFEST_PATH" ]]; then
     LIST_CMD+=(--manifest-path "$MANIFEST_PATH")
@@ -293,7 +333,7 @@ if [[ "$LIST_ONLY" -eq 0 && -n "$MIN_MUTANTS_PER_SHARD" ]]; then
   if [[ -n "$SHARD" ]]; then
     SHARD_K=$((10#${SHARD%/*}))
     SHARD_N=$((10#${SHARD#*/}))
-    ACTIVE_SHARDS=$(( (TOTAL_MUTANTS + MIN_MUTANTS_PER_SHARD - 1) / MIN_MUTANTS_PER_SHARD ))
+    ACTIVE_SHARDS=$(( (TOTAL_MUTANTS + EFFECTIVE_MIN_PER_SHARD - 1) / EFFECTIVE_MIN_PER_SHARD ))
     if (( ACTIVE_SHARDS < 1 )); then
       ACTIVE_SHARDS=1
     fi
@@ -301,18 +341,19 @@ if [[ "$LIST_ONLY" -eq 0 && -n "$MIN_MUTANTS_PER_SHARD" ]]; then
       ACTIVE_SHARDS="$SHARD_N"
     fi
     if (( SHARD_K >= ACTIVE_SHARDS )); then
-      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${MIN_MUTANTS_PER_SHARD}); shard ${SHARD} skipped."
+      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${EFFECTIVE_MIN_PER_SHARD}); shard ${SHARD} skipped."
       exit 0
     fi
     EFFECTIVE_SHARD="${SHARD_K}/${ACTIVE_SHARDS}"
     if [[ "$EFFECTIVE_SHARD" != "$SHARD" ]]; then
-      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${MIN_MUTANTS_PER_SHARD}); remapping shard ${SHARD} -> ${EFFECTIVE_SHARD}."
+      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${EFFECTIVE_MIN_PER_SHARD}); remapping shard ${SHARD} -> ${EFFECTIVE_SHARD}."
     fi
   fi
 fi
 
+MUTANTS_RUNNER="$(resolve_mutants_runner)"
 CMD=(
-  "${SCRIPT_DIR}/run-mutants.sh"
+  "$MUTANTS_RUNNER"
   --test-tool "$TEST_TOOL"
   --no-shuffle
   -j "$JOBS"
@@ -345,7 +386,7 @@ if [[ "$LIST_ONLY" -eq 1 ]]; then
 fi
 
 if [[ -n "$EFFECTIVE_SHARD" ]]; then
-  CMD+=(--shard "$EFFECTIVE_SHARD")
+  CMD+=(--sharding "$SHARDING" --shard "$EFFECTIVE_SHARD")
 fi
 
 for arg in "${CARGO_TEST_ARGS[@]+"${CARGO_TEST_ARGS[@]}"}"; do
