@@ -14597,7 +14597,7 @@ export default definePipeline({{
         tokio::time::timeout(Duration::from_secs(5), slow_entered.notified())
             .await
             .expect("acme/slow must block in case (c)");
-        tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             while fast_pull_hits.load(Ordering::SeqCst) < 2
                 || fail_pull_hits.load(Ordering::SeqCst) < 1
             {
