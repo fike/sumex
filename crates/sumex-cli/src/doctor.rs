@@ -186,6 +186,23 @@ fn format_host_header(host: &str, port: u16) -> String {
     }
 }
 
+fn decode_chunked_body(raw: &str) -> Option<String> {
+    let mut rest = raw;
+    let mut out = Vec::new();
+    loop {
+        let (size_line, after_size) = rest.split_once("\r\n")?;
+        let hex_part = size_line.split(';').next()?.trim();
+        let size = usize::from_str_radix(hex_part, 16).ok()?;
+        if size == 0 {
+            break;
+        }
+        let chunk = after_size.get(..size)?;
+        out.extend_from_slice(chunk.as_bytes());
+        rest = after_size.get(size..)?.strip_prefix("\r\n")?;
+    }
+    String::from_utf8(out).ok()
+}
+
 pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> DoctorCheck {
     let trimmed = http_url.trim().trim_end_matches('/');
     if trimmed.starts_with("https://") {
@@ -264,13 +281,14 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
     })
     .await;
 
+    let display_url = format!("{trimmed}/healthz");
     let raw = match exchange {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(e)) => {
             return fail(
                 "server_http_healthz",
                 "server",
-                format!("HTTP /healthz unreachable at {trimmed}{path}: {e}"),
+                format!("HTTP /healthz unreachable at {display_url}: {e}"),
                 "start `sumex-server` or pass `--http-url` matching `--http-addr`",
             );
         }
@@ -278,7 +296,7 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
             return fail(
                 "server_http_healthz",
                 "server",
-                format!("HTTP /healthz timed out at {trimmed}{path}"),
+                format!("HTTP /healthz timed out at {display_url}"),
                 "verify `sumex-server` is responsive and pass `--http-url` if using a custom port",
             );
         }
@@ -289,7 +307,7 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
         return fail(
             "server_http_healthz",
             "server",
-            format!("invalid HTTP response from {trimmed}{path}"),
+            format!("invalid HTTP response from {display_url}"),
             "verify `--http-url` points to `sumex-server`'s HTTP/MCP port (default 8080)",
         );
     };
@@ -299,16 +317,39 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
         return fail(
             "server_http_healthz",
             "server",
-            format!("HTTP /healthz returned '{status_line}' at {trimmed}{path}"),
+            format!("HTTP /healthz returned '{status_line}' at {display_url}"),
             "verify `--http-url` points to `sumex-server`'s HTTP/MCP listener",
         );
     }
+    let is_chunked = head.lines().any(|line| {
+        if let Some((k, v)) = line.split_once(':') {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        } else {
+            false
+        }
+    });
+    let decoded_body = if is_chunked {
+        match decode_chunked_body(body) {
+            Some(decoded) => decoded,
+            None => {
+                return warn(
+                    "server_http_healthz",
+                    "server",
+                    format!("HTTP 200 at {display_url}, but chunked body could not be decoded"),
+                    "verify `--http-url` is not pointing at a different local service",
+                );
+            }
+        }
+    } else {
+        body.to_string()
+    };
 
-    let Ok(val) = serde_json::from_str::<Value>(body.trim()) else {
+    let Ok(val) = serde_json::from_str::<Value>(decoded_body.trim()) else {
         return warn(
             "server_http_healthz",
             "server",
-            format!("HTTP 200 at {trimmed}{path}, but response body is not valid JSON"),
+            format!("HTTP 200 at {display_url}, but response body is not valid JSON"),
             "verify `--http-url` is not pointing at a different local service",
         );
     };
@@ -323,7 +364,7 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
         return fail(
             "server_http_healthz",
             "server",
-            format!("HTTP /healthz reported unexpected status JSON at {trimmed}{path}"),
+            format!("HTTP /healthz reported unexpected status JSON at {display_url}"),
             "inspect `sumex-server` logs for startup or health issues",
         );
     }
@@ -332,7 +373,7 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
             "server_http_healthz",
             "server",
             format!(
-                "HTTP /healthz ok at {trimmed}{path} (server v{srv_ver}, CLI v{cli_ver} mismatch)"
+                "HTTP /healthz ok at {display_url} (server v{srv_ver}, CLI v{cli_ver} mismatch)"
             ),
             "upgrade `sumex` or `sumex-server` so CLI and control plane versions match",
         );
@@ -341,7 +382,7 @@ pub(crate) async fn probe_http_healthz(http_url: &str, timeout: Duration) -> Doc
     pass(
         "server_http_healthz",
         "server",
-        format!("HTTP /healthz ok at {trimmed}{path} (v{srv_ver})"),
+        format!("HTTP /healthz ok at {display_url} (v{srv_ver})"),
     )
 }
 
@@ -595,6 +636,14 @@ pub(crate) fn check_auth_and_tls(
     } else {
         "loopback HTTP"
     };
+    if token.is_some_and(|t| t.trim().is_empty()) {
+        return warn(
+            "auth_tls",
+            "security",
+            "empty bearer token provided via `--token` / `SUMEX_AUTH_TOKEN`",
+            "pass a non-empty secret token or unset the flag/env var for unauthenticated loopback dev",
+        );
+    }
     let auth_state = if token.is_some_and(|t| !t.is_empty()) {
         "bearer token set"
     } else {
@@ -665,6 +714,49 @@ fn check_runner_firecracker() -> DoctorCheck {
     }
 }
 
+fn check_kernel_sandbox() -> DoctorCheck {
+    #[cfg(target_os = "linux")]
+    {
+        let has_landlock = std::fs::read_to_string("/sys/kernel/security/lsm")
+            .is_ok_and(|s| s.split(',').any(|e| e.trim() == "landlock"));
+        let has_cgroups_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
+        let has_user_ns = Path::new("/proc/self/ns/user").exists();
+        if has_landlock && has_cgroups_v2 && has_user_ns {
+            pass(
+                "kernel_sandbox",
+                "security",
+                "Linux Landlock + cgroups v2 + user namespaces available",
+            )
+        } else {
+            let mut missing = Vec::new();
+            if !has_landlock {
+                missing.push("landlock");
+            }
+            if !has_cgroups_v2 {
+                missing.push("cgroups-v2");
+            }
+            if !has_user_ns {
+                missing.push("user-ns");
+            }
+            warn(
+                "kernel_sandbox",
+                "security",
+                format!("kernel sandbox features missing: {}", missing.join(", ")),
+                "enable missing features or use `--kernel-isolation best-effort` / Firecracker/Kata",
+            )
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        warn(
+            "kernel_sandbox",
+            "security",
+            "Linux kernel sandbox (Landlock/seccomp/cgroups v2) unavailable on this OS",
+            "use remote Linux workers or Kata/Firecracker for kernel isolation",
+        )
+    }
+}
+
 fn check_container_and_k8s_tools() -> Vec<DoctorCheck> {
     let docker = match check_command_version("docker", &["--version"]) {
         Some(ver) => pass("tool_docker", "runners", ver),
@@ -684,7 +776,16 @@ fn check_container_and_k8s_tools() -> Vec<DoctorCheck> {
             "install kubectl only if operating `--runner k8s-sandbox` clusters",
         ),
     };
-    vec![docker, kubectl]
+    let cosign = match check_command_version("cosign", &["version"]) {
+        Some(ver) => pass("tool_cosign", "security", ver),
+        None => warn(
+            "tool_cosign",
+            "security",
+            "cosign not found (optional)",
+            "install cosign only if signing SLSA provenance bundles (`--provenance-signing`)",
+        ),
+    };
+    vec![docker, kubectl, cosign]
 }
 
 pub(crate) async fn run_doctor(
@@ -730,6 +831,7 @@ pub(crate) async fn run_doctor(
     }
     checks.push(http_check);
 
+    checks.push(check_kernel_sandbox());
     checks.push(check_runner_overlay());
     checks.push(check_runner_firecracker());
     checks.extend(check_container_and_k8s_tools());
@@ -1010,5 +1112,87 @@ mod tests {
         assert_eq!(parsed["ok"], false);
         assert_eq!(parsed["checks"][0]["status"], "pass");
         assert_eq!(parsed["checks"][1]["status"], "fail");
+    }
+
+    #[tokio::test]
+    async fn wave_d1_chunked_healthz_display_url_empty_token_sandbox_and_cosign() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert_eq!(
+            decode_chunked_body("7;ext=1\r\n{\"ok\":t\r\n5\r\nrue}\n\r\n0\r\n\r\n").as_deref(),
+            Some("{\"ok\":true}\n")
+        );
+        assert_eq!(decode_chunked_body("zz\r\nhi\r\n0\r\n\r\n"), None);
+        assert_eq!(decode_chunked_body("5\r\nabc"), None);
+        assert_eq!(decode_chunked_body("3\r\nabcX0\r\n\r\n"), None);
+
+        let spawn_raw = |resp: &'static str| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            port
+        };
+
+        let ok_chunked_port = spawn_raw(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1d\r\n{\"status\":\"ok\",\"version\":\"1\"}\r\n0\r\n\r\n",
+        )
+        .await;
+        let ok_chk = probe_http_healthz(
+            &format!("http://127.0.0.1:{ok_chunked_port}/api"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(ok_chk.status, CheckStatus::Warn, "{}", ok_chk.summary);
+        assert!(
+            ok_chk.summary.contains("/api/healthz"),
+            "{}",
+            ok_chk.summary
+        );
+        assert!(
+            !ok_chk.summary.contains("/api/api/healthz"),
+            "{}",
+            ok_chk.summary
+        );
+
+        let bad_chunked_port =
+            spawn_raw("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nnot-hex\r\n\r\n").await;
+        let bad_chk = probe_http_healthz(
+            &format!("http://127.0.0.1:{bad_chunked_port}"),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(bad_chk.status, CheckStatus::Warn);
+        assert!(
+            bad_chk
+                .summary
+                .contains("chunked body could not be decoded"),
+            "{}",
+            bad_chk.summary
+        );
+
+        let no_tls = CliGrpcTlsOptions::default();
+        for empty in ["", "   "] {
+            let auth = check_auth_and_tls("http://127.0.0.1:50051", Some(empty), &no_tls);
+            assert_eq!(auth.status, CheckStatus::Warn);
+            assert!(
+                auth.summary.contains("empty bearer token"),
+                "{}",
+                auth.summary
+            );
+        }
+
+        let sb = check_kernel_sandbox();
+        assert_eq!(sb.id, "kernel_sandbox");
+        assert_eq!(sb.category, "security");
+        let tools = check_container_and_k8s_tools();
+        assert!(tools.iter().any(|c| c.id == "tool_cosign"));
     }
 }
