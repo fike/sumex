@@ -31,8 +31,7 @@ fn is_canonical_object_name(name: &str) -> bool {
 
 pub(super) fn cacheable_variant_mode(sanitized_mode: u32, read_only_lowerdir: bool) -> Option<u32> {
     match sanitized_mode {
-        0o555 => Some(0o555),
-        0o644 | 0o755 if read_only_lowerdir => Some(sanitized_mode),
+        0o555 | 0o644 | 0o755 if read_only_lowerdir => Some(sanitized_mode),
         _ => None,
     }
 }

@@ -10,6 +10,9 @@ pub(super) const DENIED_ALLOWLIST_ENV_VARS: &[&str] = &[
     "GH_TOKEN",
     "SUMEX_AUTH_TOKEN",
     "SUMEX_WORKER_AUTH_TOKEN",
+    "SUMEX_KATA_WORKER_AUTH_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+    "ACTIONS_ID_TOKEN_REQUEST_URL",
     "SUMEX_EVAL_API_KEY",
     "SUMEX_K8S_TOKEN",
     "SUMEX_K8S_TOKEN_FILE",
@@ -107,6 +110,12 @@ pub(super) const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "BASH_FUNC_",
     "CARGO_REGISTRIES_",
     "SCCACHE_",
+    "ACTIONS_ID_TOKEN_",
+    "AWS_",
+    "AZURE_",
+    "GCP_",
+    "GOOGLE_",
+    "KUBERNETES_",
 ];
 
 pub(super) const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[

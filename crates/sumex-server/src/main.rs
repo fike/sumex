@@ -127,6 +127,10 @@ struct Args {
     #[arg(long, env = "SUMEX_WORKER_AUTH_TOKEN")]
     worker_auth_token: Option<String>,
 
+    /// Dedicated fetch-only Bearer token for passive Pool B sandboxes (`FetchBlobs` only)
+    #[arg(long, env = "SUMEX_KATA_WORKER_AUTH_TOKEN")]
+    kata_worker_auth_token: Option<String>,
+
     /// Optional comma-separated host/suffix/CIDR allowlist for RegisterWorker endpoints
     #[arg(
         long = "allowed-worker-hosts",
@@ -843,8 +847,9 @@ fn build_optional_k8s_runner_with_tls(
             control_plane_advertise_url: advertise_url.to_string(),
             claim_timeout: Duration::from_secs(args.k8s_claim_timeout_secs),
             worker_auth_token: args
-                .worker_auth_token
+                .kata_worker_auth_token
                 .clone()
+                .or_else(|| args.worker_auth_token.clone())
                 .or_else(|| args.auth_token.clone()),
         },
         registry.clone(),
@@ -910,6 +915,10 @@ fn build_secret_vault_with(
         ("SUMEX_GITHUB_TOKEN", args.github_token.as_deref()),
         ("SUMEX_AUTH_TOKEN", args.auth_token.as_deref()),
         ("SUMEX_WORKER_AUTH_TOKEN", args.worker_auth_token.as_deref()),
+        (
+            "SUMEX_KATA_WORKER_AUTH_TOKEN",
+            args.kata_worker_auth_token.as_deref(),
+        ),
         ("SUMEX_EVAL_API_KEY", args.eval_api_key.as_deref()),
         ("SUMEX_K8S_TOKEN", args.k8s_token.as_deref()),
     ] {
@@ -981,6 +990,7 @@ fn detect_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
     const SECRET_FLAGS: &[&str] = &[
         "--auth-token",
         "--worker-auth-token",
+        "--kata-worker-auth-token",
         "--github-token",
         "--eval-api-key",
         "--k8s-token",
@@ -1147,6 +1157,7 @@ async fn run_server_with_shutdown(
 ) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
     validate_auth_token_arg(args.worker_auth_token.as_deref())?;
+    validate_auth_token_arg(args.kata_worker_auth_token.as_deref())?;
     let effective_worker_token = args
         .worker_auth_token
         .clone()
@@ -1556,6 +1567,7 @@ async fn run_server_with_shutdown(
         pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
             WorkerRegistryGrpcService::new(worker_registry)
                 .with_auth_token(effective_worker_token.clone())
+                .with_fetch_only_auth_token(args.kata_worker_auth_token.clone())
                 .with_require_tls(worker_registry_requires_tls(
                     grpc_tls_enabled,
                     grpc_client_tls_enabled,
@@ -2975,26 +2987,41 @@ mod tests {
     fn wave_a2_parses_worker_auth_token_and_allowed_worker_hosts() {
         let client_tok = format!("cl_{}", "c".repeat(20));
         let worker_tok = format!("wk_{}", "w".repeat(20));
+        let kata_tok = format!("kt_{}", "k".repeat(20));
         let args = Args::try_parse_from([
             "sumex-server",
             "--auth-token",
             &client_tok,
             "--worker-auth-token",
             &worker_tok,
+            "--kata-worker-auth-token",
+            &kata_tok,
             "--allowed-worker-hosts",
             "10.0.0.0/8,.svc.cluster.local",
         ])
         .unwrap();
         assert_eq!(args.worker_auth_token.as_deref(), Some(worker_tok.as_str()));
         assert_eq!(
+            args.kata_worker_auth_token.as_deref(),
+            Some(kata_tok.as_str())
+        );
+        assert_eq!(
             args.allowed_worker_hosts,
             vec!["10.0.0.0/8", ".svc.cluster.local"]
         );
-        let argv = vec!["sumex-server".into(), "--worker-auth-token=secret".into()];
-        assert_eq!(detect_cli_secret_flags(&argv), vec!["--worker-auth-token"]);
+        let argv = vec![
+            "sumex-server".into(),
+            "--worker-auth-token=secret".into(),
+            "--kata-worker-auth-token=secret".into(),
+        ];
+        assert_eq!(
+            detect_cli_secret_flags(&argv),
+            vec!["--worker-auth-token", "--kata-worker-auth-token"]
+        );
         let vault = build_secret_vault(&args).unwrap();
-        let scrubbed = vault.redact_str(&format!("wk={worker_tok}"));
+        let scrubbed = vault.redact_str(&format!("wk={worker_tok} kt={kata_tok}"));
         assert!(!scrubbed.contains(&worker_tok));
+        assert!(!scrubbed.contains(&kata_tok));
         assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
         assert!(should_warn_shared_worker_token(true, None, Some("cl")));
         assert!(!should_warn_shared_worker_token(false, None, Some("cl")));

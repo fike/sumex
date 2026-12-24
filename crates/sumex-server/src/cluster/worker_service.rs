@@ -785,8 +785,9 @@ pub enum MaterializeStrategy {
 }
 
 /// Safely materializes a CAS blob file from `src` to `dst`, hardlinking only when `src`
-/// already has exact `mode & 0o777` permissions and is read-only or destined for a read-only
-/// OverlayFS lowerdir; otherwise falls back to copying and applying the sanitized Unix mode.
+/// already has exact `mode & 0o777` permissions and is destined for a read-only OverlayFS
+/// lowerdir; otherwise falls back to copying and applying the sanitized Unix mode so a
+/// same-UID step process on `--runner=local` cannot `chmod u+w` and poison the shared L1 CAS inode.
 pub fn materialize_blob_file(
     src: &Path,
     dst: &Path,
@@ -799,10 +800,9 @@ pub fn materialize_blob_file(
         use std::os::unix::fs::PermissionsExt;
         let src_meta = std::fs::symlink_metadata(src)?;
         let src_mode = src_meta.permissions().mode() & 0o777;
-        let is_read_only = (sanitized_mode & 0o222) == 0;
         if src_meta.file_type().is_file()
             && src_mode == sanitized_mode
-            && (is_read_only || read_only_lowerdir)
+            && read_only_lowerdir
             && std::fs::hard_link(src, dst).is_ok()
         {
             return Ok(MaterializeStrategy::HardLink);

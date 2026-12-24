@@ -11,6 +11,9 @@
 {{- if ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.kataPool.grpcTls.enabled)) -}}
 {{- fail "controlPlane.grpcTls.enabled and kataPool.grpcTls.enabled must match when kataPool.enabled is true" -}}
 {{- end -}}
+{{- if and .Values.kataPool.offlineCache.enabled (not .Values.kataPool.offlineCache.readOnly) -}}
+{{- fail "kataPool.offlineCache.readOnly must be true for untrusted Pool B sandboxes" -}}
+{{- end -}}
 {{- if .Values.kataPool.offlineCache.enabled -}}
 {{- $hasPvc := not (empty .Values.kataPool.offlineCache.existingClaim) -}}
 {{- $hasImg := not (empty .Values.kataPool.offlineCache.imageVolume.image) -}}
@@ -215,7 +218,7 @@ spec:
               mountPath: /tmp
             - name: offline-cache
               mountPath: {{ .Values.kataPool.offlineCache.mountPath | quote }}
-              readOnly: {{ .Values.kataPool.offlineCache.readOnly }}
+              readOnly: true
               {{- if .Values.kataPool.offlineCache.subPath }}
               subPath: {{ .Values.kataPool.offlineCache.subPath | quote }}
               {{- end }}
@@ -236,6 +239,10 @@ spec:
             {{- end }}
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
+            - "--kernel-isolation={{ .Values.kataPool.kernelIsolation }}"
+            {{- if .Values.kataPool.sandboxIsolateNetwork }}
+            - "--sandbox-isolate-network"
+            {{- end }}
             - "--max-slots={{ .Values.kataPool.maxSlots | int64 }}"
             {{- if .Values.kataPool.shareCargoTarget }}
             - "--share-cargo-target"
@@ -272,7 +279,21 @@ spec:
               value: "true"
             {{- end }}
             {{- end }}
-            {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+            {{- if .Values.kataPool.auth.existingSecret }}
+            - name: SUMEX_WORKER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.kataPool.auth.existingSecret }}
+                  key: {{ .Values.kataPool.auth.secretKey }}
+                  optional: false
+            {{- else if or .Values.controlPlane.auth.workerExistingSecret .Values.controlPlane.auth.workerToken }}
+            - name: SUMEX_WORKER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-worker-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.workerExistingSecret }}
+                  key: {{ .Values.controlPlane.auth.workerSecretKey }}
+                  optional: false
+            {{- else if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
             - name: SUMEX_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:
@@ -309,7 +330,7 @@ spec:
             {{- if .Values.kataPool.offlineCache.enabled }}
             - name: offline-cache
               mountPath: {{ .Values.kataPool.offlineCache.mountPath | quote }}
-              readOnly: {{ .Values.kataPool.offlineCache.readOnly }}
+              readOnly: true
               {{- if .Values.kataPool.offlineCache.subPath }}
               subPath: {{ .Values.kataPool.offlineCache.subPath | quote }}
               {{- end }}
@@ -350,7 +371,7 @@ spec:
           {{- if .Values.kataPool.offlineCache.existingClaim }}
           persistentVolumeClaim:
             claimName: {{ .Values.kataPool.offlineCache.existingClaim | quote }}
-            readOnly: {{ .Values.kataPool.offlineCache.readOnly }}
+            readOnly: true
           {{- else if .Values.kataPool.offlineCache.imageVolume.image }}
           image:
             reference: {{ .Values.kataPool.offlineCache.imageVolume.image | quote }}

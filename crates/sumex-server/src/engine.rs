@@ -20,6 +20,7 @@ pub use merge_queue_exec::{
     MergeExecutionReceipt, MergeExecutionStatus, MergeExecutor, MergeQueueConfig,
     NoopMergeExecutor, PolicyStackLayer, evaluate_combined_stack_policy,
 };
+pub(crate) use pipeline_io::read_confined_pipeline_ts;
 pub use proto_conv::{policy_to_pb, run_result_to_completed_event, state_str_to_pb, step_to_pb};
 pub use queue::{
     ConcurrencyScheduler, DEFAULT_CONCURRENCY_GROUP_LIMIT, DEFAULT_DRR_QUANTUM,

@@ -37,6 +37,10 @@ controlPlane:
     secretKey: auth-token
     # Only used if existingSecret is empty and a non-empty token is supplied at install time.
     token: ""
+    # Separate secret/token for Pool A worker <-> control-plane RPCs (recommended over sharing `auth-token`).
+    workerExistingSecret: ""
+    workerSecretKey: worker-auth-token
+    workerToken: ""
     # Non-loopback 0.0.0.0 binds fail closed at runtime unless existingSecret/token is set
     # (or mTLS for gRPC-only) or this insecure dev-only opt-in is explicitly enabled.
     allowUnauthenticated: false
@@ -168,6 +172,9 @@ workerPool:
 
   pool: warm
   runner: local
+  # Linux kernel isolation mode for `--runner=local`: best-effort | strict | off
+  kernelIsolation: best-effort
+  sandboxIsolateNetwork: false
   maxSlots: 4
   heartbeatSecs: 5
   drainTimeoutSecs: 30
@@ -273,6 +280,13 @@ kataPool:
   # Share CARGO_TARGET_DIR inside the ephemeral per-run emptyDir so serialized steps in the same run avoid cold rebuilds
   shareCargoTarget: true
   runtimeClassName: kata-clh-runtime-rs
+  # Linux kernel isolation mode for `--runner=local`: best-effort | strict | off
+  kernelIsolation: best-effort
+  sandboxIsolateNetwork: false
+  # Optional fetch-only Secret for Pool B sandboxes (`FetchBlobs` only; never authorizes RegisterWorker).
+  auth:
+    existingSecret: ""
+    secretKey: kata-worker-auth-token
   workerPort: 50052
   claimTimeoutSecs: 120
   cacheSizeLimit: 2Gi

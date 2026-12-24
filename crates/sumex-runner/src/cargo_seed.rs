@@ -268,7 +268,13 @@ fn owner_writable_mode(mode: u32, is_dir: bool) -> Option<u32> {
 #[cfg(unix)]
 fn ensure_owner_writable(path: &Path, is_dir: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path)?;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to modify permissions on symlink",
+        ));
+    }
     let mut perms = meta.permissions();
     if let Some(new_mode) = owner_writable_mode(perms.mode(), is_dir) {
         perms.set_mode(new_mode);
@@ -277,8 +283,146 @@ fn ensure_owner_writable(path: &Path, is_dir: bool) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
+fn ensure_cap_dir_owner_writable(dir: &cap_std::fs::Dir) -> std::io::Result<()> {
+    use cap_std::fs::PermissionsExt as _;
+    let meta = dir.dir_metadata()?;
+    let mut perms = meta.permissions();
+    if let Some(new_mode) = owner_writable_mode(perms.mode(), true) {
+        perms.set_mode(new_mode);
+        dir.set_permissions(".", perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_cap_dir_owner_writable(_dir: &cap_std::fs::Dir) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_cap_file_owner_writable(file: &cap_std::fs::File) -> std::io::Result<()> {
+    use cap_std::fs::PermissionsExt as _;
+    let meta = file.metadata()?;
+    let mut perms = meta.permissions();
+    if let Some(new_mode) = owner_writable_mode(perms.mode(), false) {
+        perms.set_mode(new_mode);
+        file.set_permissions(perms)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn ensure_cap_file_owner_writable(_file: &cap_std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Returns the external seeded-marker path stored beside `slot_dir` so untrusted
+/// step code running inside `slot_dir` cannot delete or tamper with it.
+pub fn seeded_marker_path_for_slot(slot_dir: &Path) -> Option<PathBuf> {
+    let parent = slot_dir.parent()?;
+    let name = slot_dir.file_name()?;
+    Some(parent.join(format!(".{}.sumex-seeded", name.to_string_lossy())))
+}
+
 #[cfg(not(unix))]
 fn ensure_owner_writable(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn handle_create_dir_result(res: std::io::Result<()>) -> std::io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn copy_seed_tree_confined(
+    canon_root: &Path,
+    src_dir: &Path,
+    dst_cap_dir: &cap_std::fs::Dir,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > MAX_SEED_SYMLINK_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "seed directory nesting exceeded safety limit",
+        ));
+    }
+    ensure_cap_dir_owner_writable(dst_cap_dir)?;
+
+    for entry_res in std::fs::read_dir(src_dir)? {
+        let entry = entry_res?;
+        let name = entry.file_name();
+        if should_skip_seed_entry(&name) {
+            continue;
+        }
+        let src_path = entry.path();
+        let meta = std::fs::symlink_metadata(&src_path)?;
+        let existing_meta = dst_cap_dir.symlink_metadata(&name).ok();
+        if existing_meta
+            .as_ref()
+            .is_some_and(|m| m.file_type().is_symlink())
+        {
+            dst_cap_dir.remove_file(&name)?;
+        }
+        if meta.file_type().is_symlink() {
+            let raw_target = validate_seed_symlink_confined(canon_root, &src_path)?;
+            if let Ok(m) = dst_cap_dir.symlink_metadata(&name) {
+                if m.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to replace directory with seed symlink",
+                    ));
+                }
+                dst_cap_dir.remove_file(&name)?;
+            }
+            #[cfg(unix)]
+            dst_cap_dir.symlink(&raw_target, &name)?;
+            #[cfg(not(unix))]
+            {
+                let _ = raw_target;
+            }
+            continue;
+        }
+        if meta.is_dir() {
+            if let Ok(m) = dst_cap_dir.symlink_metadata(&name)
+                && !m.is_dir()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing to traverse non-directory destination in seed staging",
+                ));
+            }
+            handle_create_dir_result(dst_cap_dir.create_dir(&name))?;
+            let check_meta = dst_cap_dir.symlink_metadata(&name)?;
+            if !check_meta.is_dir() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "refusing symlinked destination directory during seed staging",
+                ));
+            }
+            let child_dst = dst_cap_dir.open_dir(&name)?;
+            copy_seed_tree_confined(canon_root, &src_path, &child_dst, depth + 1)?;
+        } else if meta.is_file() {
+            if let Ok(m) = dst_cap_dir.symlink_metadata(&name) {
+                if m.is_dir() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "refusing to replace directory with seed file",
+                    ));
+                }
+                dst_cap_dir.remove_file(&name)?;
+            }
+            let mut src_file = std::fs::File::open(&src_path)?;
+            let mut opts = cap_std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            let mut dst_file = dst_cap_dir.open_with(&name, &opts)?;
+            std::io::copy(&mut src_file, &mut dst_file)?;
+            ensure_cap_file_owner_writable(&dst_file)?;
+        }
+    }
     Ok(())
 }
 
@@ -288,49 +432,18 @@ fn copy_seed_tree(
     dst_dir: &Path,
     depth: usize,
 ) -> std::io::Result<()> {
-    if depth > MAX_SEED_SYMLINK_DEPTH {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "seed directory nesting exceeded safety limit",
-        ));
+    if let Ok(meta) = std::fs::symlink_metadata(dst_dir) {
+        if !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing symlinked or non-directory slot_dir during seed staging",
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(dst_dir)?;
     }
-    std::fs::create_dir_all(dst_dir)?;
-    ensure_owner_writable(dst_dir, true)?;
-
-    for entry_res in std::fs::read_dir(src_dir)? {
-        let entry = entry_res?;
-        let name = entry.file_name();
-        if should_skip_seed_entry(&name) {
-            continue;
-        }
-        let src_path = entry.path();
-        let dst_path = dst_dir.join(&name);
-        let meta = std::fs::symlink_metadata(&src_path)?;
-        if meta.file_type().is_symlink() {
-            let raw_target = validate_seed_symlink_confined(canon_root, &src_path)?;
-            if std::fs::symlink_metadata(&dst_path).is_ok() {
-                let _ = std::fs::remove_file(&dst_path);
-            }
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&raw_target, &dst_path)?;
-            #[cfg(not(unix))]
-            {
-                let _ = raw_target;
-            }
-            continue;
-        }
-        if meta.is_dir() {
-            copy_seed_tree(canon_root, &src_path, &dst_path, depth + 1)?;
-        } else if meta.is_file() {
-            if std::fs::symlink_metadata(&dst_path).is_ok() {
-                let _ = ensure_owner_writable(&dst_path, false);
-                let _ = std::fs::remove_file(&dst_path);
-            }
-            std::fs::copy(&src_path, &dst_path)?;
-            ensure_owner_writable(&dst_path, false)?;
-        }
-    }
-    Ok(())
+    let dst_cap_dir = cap_std::fs::Dir::open_ambient_dir(dst_dir, cap_std::ambient_authority())?;
+    copy_seed_tree_confined(canon_root, src_dir, &dst_cap_dir, depth)
 }
 
 /// Returns `true` when `path` is a `merged` directory nested directly under a slot's `.overlay/<tmp>/` tree.
@@ -381,6 +494,21 @@ pub(super) fn stage_seed_into_slot(
     active_overlays: &Mutex<HashMap<PathBuf, OverlayMount>>,
 ) -> (PathBuf, CargoTargetSeedReport) {
     let t0 = Instant::now();
+    if let Ok(meta) = std::fs::symlink_metadata(slot_dir)
+        && !meta.is_dir()
+    {
+        warn!(
+            slot_dir = %slot_dir.display(),
+            "refusing symlinked or non-directory Cargo target slot"
+        );
+        return (
+            slot_dir.to_path_buf(),
+            CargoTargetSeedReport {
+                outcome: CargoTargetSeedOutcome::Error,
+                duration_ms: t0.elapsed().as_millis() as u64,
+            },
+        );
+    }
     let slot_key = normalize_slot_key(slot_dir);
     {
         let guard = active_overlays
@@ -396,7 +524,9 @@ pub(super) fn stage_seed_into_slot(
             );
         }
     }
-    if slot_dir.join(SEEDED_MARKER_FILENAME).exists() {
+    let marker_path = seeded_marker_path_for_slot(slot_dir)
+        .unwrap_or_else(|| slot_dir.join(SEEDED_MARKER_FILENAME));
+    if std::fs::symlink_metadata(&marker_path).is_ok_and(|m| m.file_type().is_file()) {
         return (
             slot_dir.to_path_buf(),
             CargoTargetSeedReport {
@@ -457,6 +587,21 @@ pub(super) fn stage_seed_into_slot(
             );
         }
         let overlay_parent = slot_dir.join(OVERLAY_SUBDIR);
+        if let Ok(meta) = std::fs::symlink_metadata(&overlay_parent)
+            && !meta.is_dir()
+        {
+            warn!(
+                overlay_parent = %overlay_parent.display(),
+                "refusing symlinked or non-directory .overlay path in Cargo target slot"
+            );
+            return (
+                slot_dir.to_path_buf(),
+                CargoTargetSeedReport {
+                    outcome: CargoTargetSeedOutcome::Error,
+                    duration_ms: t0.elapsed().as_millis() as u64,
+                },
+            );
+        }
         match OverlayMount::try_mount_in(&seed_dir, &overlay_parent) {
             Ok(mount) => {
                 let merged = mount.merged_dir.clone();
@@ -534,7 +679,7 @@ pub(super) fn stage_seed_into_slot(
         );
     }
 
-    let _ = std::fs::write(slot_dir.join(SEEDED_MARKER_FILENAME), b"seeded\n");
+    let _ = std::fs::write(&marker_path, b"seeded\n");
     (
         slot_dir.to_path_buf(),
         CargoTargetSeedReport {
@@ -1286,12 +1431,172 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt;
             let dst_file = slot_eq.join("debug/deps/a.rlib");
-            std::fs::remove_file(slot_eq.join(SEEDED_MARKER_FILENAME)).unwrap();
+            std::fs::remove_file(seeded_marker_path_for_slot(&slot_eq).unwrap()).unwrap();
             let mut p = std::fs::metadata(&dst_file).unwrap().permissions();
             p.set_mode(0o444);
             std::fs::set_permissions(&dst_file, p).unwrap();
             let (_, rep_ovw) = stage_seed_into_slot(&slot_eq, &cfg_eq, &repo_scope, &overlays);
             assert_eq!(rep_ovw.outcome, CargoTargetSeedOutcome::HitCopy);
+
+            // External seeded marker survives deletion inside slot_dir.
+            let _ = std::fs::remove_file(&dst_file);
+            let (_, rep_still_seeded) =
+                stage_seed_into_slot(&slot_eq, &cfg_eq, &repo_scope, &overlays);
+            assert_eq!(
+                rep_still_seeded.outcome,
+                CargoTargetSeedOutcome::AlreadySeeded
+            );
+
+            // Pre-planted symlink inside slot_dir must NOT overwrite or chmod outside target.
+            let outside_file = tmp.path().join("outside-victim.txt");
+            std::fs::write(&outside_file, b"untouched").unwrap();
+            let mut op = std::fs::metadata(&outside_file).unwrap().permissions();
+            op.set_mode(0o444);
+            std::fs::set_permissions(&outside_file, op).unwrap();
+            let attack_slot = tmp.path().join("slot-attack");
+            std::fs::create_dir_all(attack_slot.join("debug/deps")).unwrap();
+            std::os::unix::fs::symlink(&outside_file, attack_slot.join("debug/deps/a.rlib"))
+                .unwrap();
+            let (_, rep_atk) = stage_seed_into_slot(&attack_slot, &cfg_eq, &repo_scope, &overlays);
+            assert_eq!(rep_atk.outcome, CargoTargetSeedOutcome::HitCopy);
+            assert_eq!(std::fs::read(&outside_file).unwrap(), b"untouched");
+            assert_eq!(
+                std::fs::metadata(&outside_file)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+            assert!(
+                !std::fs::symlink_metadata(attack_slot.join("debug/deps/a.rlib"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+
+            // Pre-planted symlink at .overlay or slot_dir itself is rejected.
+            let ovl_atk_slot = tmp.path().join("slot-ovl-atk");
+            std::fs::create_dir_all(&ovl_atk_slot).unwrap();
+            let outside_dir = tmp.path().join("outside-dir");
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, ovl_atk_slot.join(OVERLAY_SUBDIR)).unwrap();
+            let cfg_ovl = CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::OverlayOnly,
+                max_copy_bytes: 6,
+                toolchain_fingerprint: fp.clone(),
+            };
+            let (_, rep_ovl_atk) =
+                stage_seed_into_slot(&ovl_atk_slot, &cfg_ovl, &repo_scope, &overlays);
+            assert_eq!(rep_ovl_atk.outcome, CargoTargetSeedOutcome::Error);
+
+            let slot_link = tmp.path().join("slot-symlink");
+            std::os::unix::fs::symlink(&outside_dir, &slot_link).unwrap();
+            let (_, rep_slot_link) =
+                stage_seed_into_slot(&slot_link, &cfg_eq, &repo_scope, &overlays);
+            assert_eq!(rep_slot_link.outcome, CargoTargetSeedOutcome::Error);
+
+            // ensure_owner_writable refuses symlinks directly.
+            let link_target_ro = tmp.path().join("link-ro.txt");
+            std::fs::write(&link_target_ro, b"ro").unwrap();
+            let mut lp = std::fs::metadata(&link_target_ro).unwrap().permissions();
+            lp.set_mode(0o444);
+            std::fs::set_permissions(&link_target_ro, lp).unwrap();
+            let link_path = tmp.path().join("ro.link");
+            std::os::unix::fs::symlink(&link_target_ro, &link_path).unwrap();
+            assert!(ensure_owner_writable(&link_path, false).is_err());
+            assert_eq!(
+                std::fs::metadata(&link_target_ro)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o444
+            );
+
+            // cap-std owner-writable helpers promote 0o555 dir -> 0o755 and 0o444 file -> 0o644.
+            let ro_dir = tmp.path().join("ro-cap-dir");
+            std::fs::create_dir_all(&ro_dir).unwrap();
+            let ro_file = ro_dir.join("ro.bin");
+            std::fs::write(&ro_file, b"ro").unwrap();
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let cap_ro_dir =
+                cap_std::fs::Dir::open_ambient_dir(&ro_dir, cap_std::ambient_authority()).unwrap();
+            ensure_cap_dir_owner_writable(&cap_ro_dir).unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            let cap_ro_file = cap_ro_dir.open("ro.bin").unwrap();
+            ensure_cap_file_owner_writable(&cap_ro_file).unwrap();
+            assert_eq!(
+                std::fs::metadata(&ro_file).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+
+            // handle_create_dir_result swallows AlreadyExists and propagates other errors.
+            assert!(handle_create_dir_result(Ok(())).is_ok());
+            assert!(
+                handle_create_dir_result(Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "exists"
+                )))
+                .is_ok()
+            );
+            assert!(
+                handle_create_dir_result(Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "denied"
+                )))
+                .is_err()
+            );
+
+            // copy_seed_tree rejects symlink, regular file, and ENOTDIR parent destinations.
+            assert_eq!(
+                copy_seed_tree(&published, &published, &slot_link, 0)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(!outside_dir.join("debug").exists());
+            assert_eq!(
+                copy_seed_tree(&published, &published, &outside_file, 0)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+            assert!(
+                copy_seed_tree(&published, &published, &outside_file.join("child"), 0).is_err()
+            );
+
+            // Real directory at .overlay passes validation in Auto mode (unlike regular file or symlink).
+            let ovl_file_slot = tmp.path().join("slot-ovl-file");
+            std::fs::create_dir_all(&ovl_file_slot).unwrap();
+            std::fs::write(ovl_file_slot.join(OVERLAY_SUBDIR), b"not-a-dir").unwrap();
+            let (_, rep_ovl_file) =
+                stage_seed_into_slot(&ovl_file_slot, &cfg_ovl, &repo_scope, &overlays);
+            assert_eq!(rep_ovl_file.outcome, CargoTargetSeedOutcome::Error);
+
+            let ovl_real_dir_slot = tmp.path().join("slot-ovl-real-dir");
+            std::fs::create_dir_all(ovl_real_dir_slot.join(OVERLAY_SUBDIR)).unwrap();
+            let cfg_auto = CargoTargetSeedConfig {
+                seed_root: seed_root.clone(),
+                mode: CargoTargetSeedMode::Auto,
+                max_copy_bytes: 6,
+                toolchain_fingerprint: fp.clone(),
+            };
+            let (_, rep_ovl_real) =
+                stage_seed_into_slot(&ovl_real_dir_slot, &cfg_auto, &repo_scope, &overlays);
+            assert!(
+                matches!(
+                    rep_ovl_real.outcome,
+                    CargoTargetSeedOutcome::HitOverlay | CargoTargetSeedOutcome::HitCopy
+                ),
+                "unexpected outcome for valid .overlay dir: {:?}",
+                rep_ovl_real.outcome
+            );
         }
 
         let slot_lt = tmp.path().join("slot-lt");

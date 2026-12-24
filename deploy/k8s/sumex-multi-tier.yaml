@@ -198,6 +198,7 @@ spec:
             - "--drain-timeout-secs=30"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
+            - "--kernel-isolation=best-effort"
             - "--heartbeat-secs=5"
           env:
             - name: POD_IP
@@ -315,6 +316,7 @@ spec:
             - "--allowed-control-plane-url=http://sumex-control-plane.sumex-system.svc.cluster.local:50051"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner=local"
+            - "--kernel-isolation=best-effort"
             - "--max-slots=1"
             - "--share-cargo-target"
           env:

@@ -238,3 +238,33 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "workerPool.compilerCache.existingClaim is required when workerPool.compilerCache.readOnly is true"
+
+  - it: defaults workerPool kernelIsolation to best-effort and separates worker auth secret
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      controlPlane.auth.existingSecret: client-auth
+      controlPlane.auth.workerExistingSecret: pool-a-auth
+      controlPlane.auth.workerSecretKey: wk-tok
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--kernel-isolation=best-effort"
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_WORKER_AUTH_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: pool-a-auth
+                key: wk-tok
+                optional: false
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_AUTH_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: client-auth
+                key: auth-token
+                optional: false

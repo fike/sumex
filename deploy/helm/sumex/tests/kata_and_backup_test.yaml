@@ -421,3 +421,40 @@ tests:
             image:
               reference: ghcr.io/fike/sccache-seed:v1
               pullPolicy: IfNotPresent
+
+  - it: defaults kataPool kernelIsolation to best-effort and wires fetch-only auth secret
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      controlPlane.auth.existingSecret: client-auth
+      controlPlane.auth.workerExistingSecret: pool-a-auth
+      kataPool.auth.existingSecret: pool-b-fetch
+      kataPool.auth.secretKey: fetch-tok
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--kernel-isolation=best-effort"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].env
+          content:
+            name: SUMEX_WORKER_AUTH_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: pool-b-fetch
+                key: fetch-tok
+                optional: false
+
+  - it: rejects writable kataPool offlineCache
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.offlineCache.enabled: true
+      kataPool.offlineCache.existingClaim: offline-pvc
+      kataPool.offlineCache.readOnly: false
+    asserts:
+      - failedTemplate:
+          errorMessage: "kataPool.offlineCache.readOnly must be true for untrusted Pool B sandboxes"

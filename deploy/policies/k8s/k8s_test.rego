@@ -9,6 +9,7 @@ _hardened_sc := {
 	"readOnlyRootFilesystem": true,
 	"runAsNonRoot": true,
 	"runAsUser": 10001,
+	"seccompProfile": {"type": "RuntimeDefault"},
 	"capabilities": {"drop": ["ALL"]},
 }
 
@@ -425,4 +426,188 @@ test_sandbox_seed_publish_dir_denied if {
 	}
 	some msg in res
 	contains(msg, "--cargo-target-seed-publish-dir")
+}
+
+test_secret_omitted_default_mode_denied if {
+	res := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{"name": "sumex-server", "resources": _default_resources, "securityContext": _hardened_sc}],
+				"volumes": [{"name": "gh-key", "secret": {"secretName": "s"}}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "defaultMode 420")
+}
+
+test_host_namespaces_and_caps_add_and_missing_seccomp_denied if {
+	res := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"hostNetwork": true,
+				"hostPID": true,
+				"hostIPC": true,
+				"containers": [{
+					"name": "sumex-server",
+					"resources": _default_resources,
+					"securityContext": {
+						"privileged": false,
+						"allowPrivilegeEscalation": false,
+						"readOnlyRootFilesystem": true,
+						"runAsNonRoot": true,
+						"runAsUser": 10001,
+						"capabilities": {"drop": ["ALL"], "add": ["NET_ADMIN"]},
+					},
+				}],
+			}},
+		},
+	}
+	some m1 in res
+	contains(m1, "capabilities.add")
+	some m2 in res
+	contains(m2, "hostNetwork")
+	some m3 in res
+	contains(m3, "hostPID")
+	some m4 in res
+	contains(m4, "hostIPC")
+	some m5 in res
+	contains(m5, "seccompProfile.type")
+}
+
+test_sandbox_offline_cache_writable_denied if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+					"volumeMounts": [{"name": "offline-cache", "mountPath": "/var/cache/sumex-offline", "readOnly": false}],
+				}],
+				"volumes": [{"name": "offline-cache", "persistentVolumeClaim": {"claimName": "offline-pvc"}}],
+			}},
+		},
+	}
+	some m1 in res
+	contains(m1, "volumeMount 'offline-cache' must set readOnly: true")
+	some m2 in res
+	contains(m2, "PVC volume 'offline-cache' must set persistentVolumeClaim.readOnly: true")
+}
+
+test_sandbox_env_vars_checked_by_rule_16 if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"env": [
+						{"name": "SUMEX_WORKER_SCCACHE_DIR", "value": "/var/cache/sccache"},
+						{"name": "SUMEX_WORKER_CARGO_TARGET_SEED_PUBLISH_DIR", "value": "/var/cache/seed"},
+					],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some m1 in res
+	contains(m1, "--sccache-dir requires --sccache-read-only")
+	some m2 in res
+	contains(m2, "--cargo-target-seed-publish-dir")
+
+	res_ok := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"env": [
+						{"name": "SUMEX_WORKER_SCCACHE_DIR", "value": "/var/cache/sccache"},
+						{"name": "SUMEX_WORKER_SCCACHE_READ_ONLY", "value": "true"},
+					],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	count(res_ok) == 0
+}
+
+test_worker_local_runner_requires_kernel_isolation if {
+	res_missing := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-worker-warm", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"args": ["--runner=local"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some m1 in res_missing
+	contains(m1, "--runner=local requires --kernel-isolation")
+
+	res_off := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"args": ["--runner=local", "--kernel-isolation=off"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some m2 in res_off
+	contains(m2, "--runner=local requires --kernel-isolation")
+
+	res_ok := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-worker-warm", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"args": ["--runner=local", "--kernel-isolation=best-effort"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	count(res_ok) == 0
 }

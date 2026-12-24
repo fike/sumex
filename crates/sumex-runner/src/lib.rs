@@ -1357,6 +1357,15 @@ mod tests {
             "VAULT_TOKEN",
             "DATABASE_URL",
             "SSH_AUTH_SOCK",
+            "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+            "ACTIONS_ID_TOKEN_REQUEST_URL",
+            "ACTIONS_ID_TOKEN_CUSTOM",
+            "SUMEX_KATA_WORKER_AUTH_TOKEN",
+            "AWS_DEFAULT_REGION",
+            "AZURE_TENANT_ID",
+            "GCP_PROJECT",
+            "GOOGLE_CLOUD_PROJECT",
+            "KUBERNETES_SERVICE_HOST",
         ];
         for key in denied_keys {
             assert!(
@@ -1787,7 +1796,12 @@ mod tests {
 
         // 2. Seccomp-BPF filter sets NoNewPrivs=1 and Seccomp=2.
         if caps.seccomp_available {
-            assert_eq!(report.seccomp, LayerStatus::Enforced("denylist(45)".into()));
+            let expected_sc = if cfg!(target_arch = "x86_64") {
+                "denylist(49)+clone_guard"
+            } else {
+                "denylist(48)+clone_guard"
+            };
+            assert_eq!(report.seccomp, LayerStatus::Enforced(expected_sc.into()));
             let out_sc = runner
                 .execute_step(ws.path(), &mk_step(vec!["cat", "/proc/self/status"], 5000))
                 .await

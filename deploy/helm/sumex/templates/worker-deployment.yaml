@@ -80,6 +80,10 @@ spec:
             - "--drain-timeout-secs={{ .Values.workerPool.drainTimeoutSecs | int64 }}"
             - "--data-dir=/var/lib/sumex-worker"
             - "--runner={{ .Values.workerPool.runner }}"
+            - "--kernel-isolation={{ .Values.workerPool.kernelIsolation }}"
+            {{- if .Values.workerPool.sandboxIsolateNetwork }}
+            - "--sandbox-isolate-network"
+            {{- end }}
             - "--heartbeat-secs={{ .Values.workerPool.heartbeatSecs | int64 }}"
             {{- if .Values.workerPool.shareCargoTarget }}
             - "--share-cargo-target"
@@ -112,7 +116,14 @@ spec:
                   fieldPath: status.podIP
             - name: TMPDIR
               value: /tmp
-            {{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+            {{- if or .Values.controlPlane.auth.workerExistingSecret .Values.controlPlane.auth.workerToken }}
+            - name: SUMEX_WORKER_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-worker-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.workerExistingSecret }}
+                  key: {{ .Values.controlPlane.auth.workerSecretKey }}
+                  optional: false
+            {{- else if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
             - name: SUMEX_AUTH_TOKEN
               valueFrom:
                 secretKeyRef:

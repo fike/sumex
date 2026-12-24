@@ -1456,6 +1456,7 @@ pub(crate) fn worker_endpoint_host_allowed(endpoint: &str, allowed_hosts: &[Stri
 pub struct WorkerRegistryGrpcService {
     pub(super) registry: Arc<WorkerRegistry>,
     pub(super) auth_token: Option<String>,
+    pub(super) fetch_only_auth_token: Option<String>,
     pub(super) require_tls: bool,
     pub(super) allowed_worker_hosts: Vec<String>,
 }
@@ -1465,6 +1466,7 @@ impl WorkerRegistryGrpcService {
         Self {
             registry,
             auth_token: None,
+            fetch_only_auth_token: None,
             require_tls: false,
             allowed_worker_hosts: Vec::new(),
         }
@@ -1472,6 +1474,14 @@ impl WorkerRegistryGrpcService {
 
     pub fn with_auth_token(mut self, token: Option<String>) -> Self {
         self.auth_token = token;
+        self
+    }
+
+    /// Configures a dedicated fetch-only Bearer token (used by passive Pool B sandboxes)
+    /// that authorizes `FetchBlobs` only and is rejected by `RegisterWorker`, `Heartbeat`,
+    /// and `DeregisterWorker`.
+    pub fn with_fetch_only_auth_token(mut self, token: Option<String>) -> Self {
+        self.fetch_only_auth_token = token;
         self
     }
 
@@ -1487,6 +1497,25 @@ impl WorkerRegistryGrpcService {
 
     pub(super) fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
         check_grpc_bearer_auth(self.auth_token.as_deref(), req)
+    }
+
+    pub(super) fn check_fetch_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
+        if self.auth_token.is_none() && self.fetch_only_auth_token.is_none() {
+            return Ok(());
+        }
+        if self.auth_token.is_some()
+            && check_grpc_bearer_auth(self.auth_token.as_deref(), req).is_ok()
+        {
+            return Ok(());
+        }
+        if self.fetch_only_auth_token.is_some()
+            && check_grpc_bearer_auth(self.fetch_only_auth_token.as_deref(), req).is_ok()
+        {
+            return Ok(());
+        }
+        Err(Status::unauthenticated(
+            "missing or invalid worker bearer token",
+        ))
     }
 }
 
@@ -1550,7 +1579,7 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         &self,
         request: Request<pb::FetchBlobsRequest>,
     ) -> Result<Response<pb::FetchBlobsResponse>, Status> {
-        self.check_auth(&request)?;
+        self.check_fetch_auth(&request)?;
         let req = request.into_inner();
         let blobs = self
             .registry
