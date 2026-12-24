@@ -1206,6 +1206,9 @@ mod tests {
         ResourceLimits, Stage, StepSpec,
     };
 
+    static SEED_PUBLISH_TEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
     fn mk_step(id: &str, cmd: Vec<&str>) -> StepSpec {
         StepSpec {
             id: id.into(),
@@ -2389,6 +2392,7 @@ mod tests {
 
     #[tokio::test]
     async fn issue_273_auto_seed_hydration_guards_multi_profile_and_rate_limit() {
+        let _seed_publish_guard = SEED_PUBLISH_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let ws = tempfile::tempdir().unwrap();
         let seed_root = tmp.path().join("seeds");
@@ -2738,6 +2742,7 @@ mod tests {
 
     #[tokio::test]
     async fn pr_r1_maybe_publish_clears_claim_on_sem_busy_and_error() {
+        let _seed_publish_guard = SEED_PUBLISH_TEST_LOCK.lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src-target");
         std::fs::create_dir_all(src.join("debug")).unwrap();
@@ -2761,7 +2766,8 @@ mod tests {
 
         // (a) Semaphore busy -> Skipped and claimed_at entry cleared.
         let sem_hold = std::sync::Arc::clone(&SEED_PUBLISH_SEM)
-            .try_acquire_owned()
+            .acquire_owned()
+            .await
             .unwrap();
         let busy_rep = maybe_publish_cargo_target_seed(&cfg, &src, &step, &ctx, 0, &last_publish)
             .await

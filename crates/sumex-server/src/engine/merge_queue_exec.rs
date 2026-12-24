@@ -1545,6 +1545,10 @@ mod tests {
             }
         })
         .await;
+        assert_eq!(
+            eng.merge_queue.lock().unwrap().item_status("P2"),
+            Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+        );
         assert!(p2_saw_both.load(std::sync::atomic::Ordering::Acquire));
 
         let (active_mid, merged_mid, rejected_mid) = eng.merge_queue.lock().unwrap().snapshot();
@@ -1979,6 +1983,11 @@ mod tests {
             }
         })
         .await;
+        assert_eq!(
+            eng_hold.merge_queue.lock().unwrap().item_status("H2"),
+            Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+        );
+        assert!(!h2.is_finished());
         p1_release.notify_one();
         assert_eq!(
             with_timeout("h1_hold_done", h1)
@@ -2061,6 +2070,10 @@ mod tests {
             }
         })
         .await;
+        assert_eq!(
+            eng_ok.merge_queue.lock().unwrap().item_status("G2"),
+            Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+        );
         ok1_release.notify_one();
         assert_eq!(
             with_timeout("g1_commit_done", g1)
