@@ -137,6 +137,40 @@ How `audit-rustsec.sh` works:
 
 ## 4. Extending Pool B for Additional Toolchains
 
+### Automatic Post-Merge `CARGO_TARGET_DIR` Seed Hydration & Read-Only `sccache`
+
+In addition to manual hydration via `./deploy/scripts/hydrate-cargo-target-seed.sh`, trusted **Pool A** workers can automatically publish updated multi-profile (`debug`, `release`, `llvm-cov-target`) seeds after passing `post_merge` steps (rate-limited per `(repo_id, rustc_fingerprint)`):
+
+```yaml
+workerPool:
+  shareCargoTarget: true
+  compilerCache:
+    enabled: true
+    existingClaim: sumex-sccache-pvc
+    maxSize: 20G
+  cargoTargetSeedPublish:
+    enabled: true
+    existingClaim: sumex-target-seed-pvc
+    minIntervalSecs: 300
+
+kataPool:
+  enabled: true
+  shareCargoTarget: true
+  compileCacheSeed:
+    enabled: true
+    existingClaim: sumex-target-seed-pvc
+  compilerCache:
+    enabled: true
+    existingClaim: sumex-sccache-pvc
+```
+
+Security invariants enforced in code, Helm, and OPA/Rego (`deploy/policies/k8s/k8s.rego` Rule 16):
+
+- `sumex-server` sets `allow_compiler_cache_write=false` and `hydrate_cargo_target_seed=false` for `HIGH`-risk, `force_high_risk_isolation`, `IsolationTier::EphemeralVm`, and `Stage::Release` steps, and `K8sSandboxPoolRunner` hardcodes both flags to `false` on every Pool B wire request.
+- `kataPool.compilerCache` always mounts `readOnly: true` on both `volumeMount` and PVC/OCI `imageVolume`, and always passes `--sccache-read-only` (foreground `sccache` inside the step's Landlock/seccomp sandbox with `SCCACHE_DIR` read-only and `SCCACHE_LOCAL_RW_MODE=READ_ONLY`).
+- `SandboxTemplate` manifests may never pass `--cargo-target-seed-publish-dir`.
+- Writable Pool A PVCs automatically switch the worker `Deployment` strategy to `Recreate` to avoid RWO Multi-Attach deadlocks.
+
 For Go (`GOMODCACHE`), Maven, or npm offline caches in Pool B Pods, attach additional init staging or read-only volumes with `kataPool.extraInitContainers`, `kataPool.extraVolumes`, and `kataPool.extraVolumeMounts`:
 
 ```yaml

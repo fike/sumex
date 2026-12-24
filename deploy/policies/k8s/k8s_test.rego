@@ -356,3 +356,73 @@ test_sandbox_compile_cache_seed_writable_pvc_denied if {
 	some msg in res
 	contains(msg, "persistentVolumeClaim.readOnly: true")
 }
+
+test_sandbox_compiler_cache_readonly_passes if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"args": ["--sccache-dir=/var/cache/sumex-sccache", "--sccache-read-only"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+					"volumeMounts": [{"name": "compiler-cache", "mountPath": "/var/cache/sumex-sccache", "readOnly": true}],
+				}],
+				"volumes": [{"name": "compiler-cache", "persistentVolumeClaim": {"claimName": "sccache-pvc", "readOnly": true}}],
+			}},
+		},
+	}
+	count(res) == 0
+}
+
+test_sandbox_compiler_cache_writable_and_missing_readonly_flag_denied if {
+	res_mount := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"args": ["--sccache-dir=/var/cache/sumex-sccache"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+					"volumeMounts": [{"name": "compiler-cache", "mountPath": "/var/cache/sumex-sccache", "readOnly": false}],
+				}],
+				"volumes": [{"name": "compiler-cache", "persistentVolumeClaim": {"claimName": "sccache-pvc"}}],
+			}},
+		},
+	}
+	some m1 in res_mount
+	contains(m1, "volumeMount 'compiler-cache' must set readOnly: true")
+	some m2 in res_mount
+	contains(m2, "PVC volume 'compiler-cache' must set persistentVolumeClaim.readOnly: true")
+	some m3 in res_mount
+	contains(m3, "--sccache-dir requires --sccache-read-only")
+}
+
+test_sandbox_seed_publish_dir_denied if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"args": ["--cargo-target-seed-publish-dir=/var/cache/sumex-target-seed"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "--cargo-target-seed-publish-dir")
+}

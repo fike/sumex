@@ -101,16 +101,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 ARG TARGETARCH
 ARG CARGO_NEXTEST_VERSION=0.9.154
+ARG SCCACHE_VERSION=0.23.0
 
 RUN set -eu; \
     case "${TARGETARCH}" in \
       amd64) \
         NEXTEST_TRIPLE="x86_64-unknown-linux-gnu"; \
         NEXTEST_SHA256="4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31"; \
+        SCCACHE_TRIPLE="x86_64-unknown-linux-musl"; \
+        SCCACHE_SHA256="14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb"; \
         ;; \
       arm64) \
         NEXTEST_TRIPLE="aarch64-unknown-linux-gnu"; \
         NEXTEST_SHA256="991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80"; \
+        SCCACHE_TRIPLE="aarch64-unknown-linux-musl"; \
+        SCCACHE_SHA256="1fbb6f1e11cd2ffff123b448c45d4b436f79f308a7134a9f1bfb3f1138109007"; \
         ;; \
       *) \
         echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; \
@@ -125,6 +130,13 @@ RUN set -eu; \
     tar -xzf /tmp/cargo-nextest.tar.gz -C /usr/local/cargo/bin cargo-nextest; \
     chmod 0755 /usr/local/cargo/bin/cargo-nextest; \
     rm -f /tmp/cargo-nextest.tar.gz /tmp/cargo-nextest.sha256; \
+    curl -fsSL -o /tmp/sccache.tar.gz \
+      "https://github.com/mozilla/sccache/releases/download/v${SCCACHE_VERSION}/sccache-v${SCCACHE_VERSION}-${SCCACHE_TRIPLE}.tar.gz"; \
+    printf '%s  /tmp/sccache.tar.gz\n' "${SCCACHE_SHA256}" > /tmp/sccache.sha256; \
+    sha256sum -c /tmp/sccache.sha256; \
+    tar -xzf /tmp/sccache.tar.gz --strip-components=1 -C /usr/local/cargo/bin "sccache-v${SCCACHE_VERSION}-${SCCACHE_TRIPLE}/sccache"; \
+    chmod 0755 /usr/local/cargo/bin/sccache; \
+    rm -f /tmp/sccache.tar.gz /tmp/sccache.sha256; \
     mkdir -p /var/lib/sumex-worker/.cargo; \
     printf '%s\n' \
       '[target.x86_64-unknown-linux-gnu]' \

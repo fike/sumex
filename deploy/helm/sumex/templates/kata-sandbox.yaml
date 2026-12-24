@@ -38,6 +38,16 @@
 {{- fail "kataPool.compileCacheSeed.existingClaim and kataPool.compileCacheSeed.imageVolume.image are mutually exclusive" -}}
 {{- end -}}
 {{- end -}}
+{{- if .Values.kataPool.compilerCache.enabled -}}
+{{- $ccHasPvc := not (empty .Values.kataPool.compilerCache.existingClaim) -}}
+{{- $ccHasImg := not (empty .Values.kataPool.compilerCache.imageVolume.image) -}}
+{{- if and (not $ccHasPvc) (not $ccHasImg) -}}
+{{- fail "kataPool.compilerCache.enabled requires either kataPool.compilerCache.existingClaim or kataPool.compilerCache.imageVolume.image" -}}
+{{- end -}}
+{{- if and $ccHasPvc $ccHasImg -}}
+{{- fail "kataPool.compilerCache.existingClaim and kataPool.compilerCache.imageVolume.image are mutually exclusive" -}}
+{{- end -}}
+{{- end -}}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
 metadata:
@@ -235,6 +245,10 @@ spec:
             - "--cargo-target-seed-mode={{ .Values.kataPool.compileCacheSeed.mode }}"
             - "--cargo-target-seed-max-copy-mb={{ .Values.kataPool.compileCacheSeed.maxCopyMb | int64 }}"
             {{- end }}
+            {{- if .Values.kataPool.compilerCache.enabled }}
+            - "--sccache-dir={{ .Values.kataPool.compilerCache.mountPath }}"
+            - "--sccache-read-only"
+            {{- end }}
             {{- if .Values.kataPool.grpcTls.enabled }}
             - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.certFile }}"
             - "--grpc-tls-key=/etc/sumex/tls/{{ .Values.kataPool.grpcTls.keyFile }}"
@@ -308,6 +322,14 @@ spec:
               subPath: {{ .Values.kataPool.compileCacheSeed.subPath | quote }}
               {{- end }}
             {{- end }}
+            {{- if .Values.kataPool.compilerCache.enabled }}
+            - name: compiler-cache
+              mountPath: {{ .Values.kataPool.compilerCache.mountPath | quote }}
+              readOnly: true
+              {{- if .Values.kataPool.compilerCache.subPath }}
+              subPath: {{ .Values.kataPool.compilerCache.subPath | quote }}
+              {{- end }}
+            {{- end }}
             {{- if .Values.kataPool.grpcTls.enabled }}
             - name: grpc-tls
               mountPath: /etc/sumex/tls
@@ -345,6 +367,18 @@ spec:
           image:
             reference: {{ .Values.kataPool.compileCacheSeed.imageVolume.image | quote }}
             pullPolicy: {{ .Values.kataPool.compileCacheSeed.imageVolume.pullPolicy }}
+          {{- end }}
+        {{- end }}
+        {{- if .Values.kataPool.compilerCache.enabled }}
+        - name: compiler-cache
+          {{- if .Values.kataPool.compilerCache.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.kataPool.compilerCache.existingClaim | quote }}
+            readOnly: true
+          {{- else if .Values.kataPool.compilerCache.imageVolume.image }}
+          image:
+            reference: {{ .Values.kataPool.compilerCache.imageVolume.image | quote }}
+            pullPolicy: {{ .Values.kataPool.compilerCache.imageVolume.pullPolicy }}
           {{- end }}
         {{- end }}
         {{- if .Values.kataPool.grpcTls.enabled }}

@@ -157,3 +157,84 @@ tests:
       workerPool.pdb.minAvailable: null
     asserts:
       - failedTemplate: {}
+
+  - it: enables workerPool compilerCache and cargoTargetSeedPublish with Recreate strategy
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      workerPool.shareCargoTarget: true
+      workerPool.compilerCache.enabled: true
+      workerPool.compilerCache.existingClaim: sccache-pvc
+      workerPool.compilerCache.maxSize: 20G
+      workerPool.cargoTargetSeedPublish.enabled: true
+      workerPool.cargoTargetSeedPublish.existingClaim: target-seed-pvc
+      workerPool.cargoTargetSeedPublish.minIntervalSecs: 180
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-dir=/var/cache/sumex-sccache"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-max-size=20G"
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-read-only"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cargo-target-seed-publish-dir=/var/cache/sumex-target-seed"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--cargo-target-seed-publish-min-interval-secs=180"
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: compiler-cache
+            mountPath: /var/cache/sumex-sccache
+            readOnly: false
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: compiler-cache
+            persistentVolumeClaim:
+              claimName: sccache-pvc
+              readOnly: false
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: compile-cache-seed-publish
+            persistentVolumeClaim:
+              claimName: target-seed-pvc
+
+  - it: enables read-only workerPool compilerCache without forcing Recreate strategy
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      workerPool.compilerCache.enabled: true
+      workerPool.compilerCache.readOnly: true
+      workerPool.compilerCache.existingClaim: sccache-ro-pvc
+    asserts:
+      - notExists:
+          path: spec.strategy
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-read-only"
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: compiler-cache
+            persistentVolumeClaim:
+              claimName: sccache-ro-pvc
+              readOnly: true
+
+  - it: rejects read-only workerPool compilerCache without existingClaim
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      workerPool.compilerCache.enabled: true
+      workerPool.compilerCache.readOnly: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "workerPool.compilerCache.existingClaim is required when workerPool.compilerCache.readOnly is true"

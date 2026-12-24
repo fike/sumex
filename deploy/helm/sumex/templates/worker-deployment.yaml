@@ -11,6 +11,18 @@
 {{- if ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.workerPool.grpcTls.enabled)) -}}
 {{- fail "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true" -}}
 {{- end -}}
+{{- if and .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.readOnly (empty .Values.workerPool.compilerCache.existingClaim) -}}
+{{- fail "workerPool.compilerCache.existingClaim is required when workerPool.compilerCache.readOnly is true" -}}
+{{- end -}}
+{{- if .Values.workerPool.cargoTargetSeedPublish.enabled -}}
+{{- if not .Values.workerPool.shareCargoTarget -}}
+{{- fail "workerPool.cargoTargetSeedPublish.enabled requires workerPool.shareCargoTarget=true" -}}
+{{- end -}}
+{{- if empty .Values.workerPool.cargoTargetSeedPublish.existingClaim -}}
+{{- fail "workerPool.cargoTargetSeedPublish.enabled requires workerPool.cargoTargetSeedPublish.existingClaim" -}}
+{{- end -}}
+{{- end -}}
+{{- $hasWritableWorkerPvc := or .Values.workerPool.cargoTargetSeedPublish.enabled (and .Values.workerPool.compilerCache.enabled (not (empty .Values.workerPool.compilerCache.existingClaim)) (not .Values.workerPool.compilerCache.readOnly)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -21,6 +33,10 @@ metadata:
     app.kubernetes.io/name: {{ include "sumex.name" . }}
     app.kubernetes.io/component: worker-pool
 spec:
+  {{- if $hasWritableWorkerPvc }}
+  strategy:
+    type: Recreate
+  {{- end }}
   {{- if and (not .Values.workerPool.autoscaling.hpa.enabled) (not .Values.workerPool.autoscaling.keda.enabled) }}
   replicas: {{ .Values.workerPool.replicas | int64 }}
   {{- end }}
@@ -67,6 +83,17 @@ spec:
             - "--heartbeat-secs={{ .Values.workerPool.heartbeatSecs | int64 }}"
             {{- if .Values.workerPool.shareCargoTarget }}
             - "--share-cargo-target"
+            {{- end }}
+            {{- if .Values.workerPool.compilerCache.enabled }}
+            - "--sccache-dir={{ .Values.workerPool.compilerCache.mountPath }}"
+            - "--sccache-max-size={{ .Values.workerPool.compilerCache.maxSize }}"
+            {{- if .Values.workerPool.compilerCache.readOnly }}
+            - "--sccache-read-only"
+            {{- end }}
+            {{- end }}
+            {{- if .Values.workerPool.cargoTargetSeedPublish.enabled }}
+            - "--cargo-target-seed-publish-dir={{ .Values.workerPool.cargoTargetSeedPublish.mountPath }}"
+            - "--cargo-target-seed-publish-min-interval-secs={{ .Values.workerPool.cargoTargetSeedPublish.minIntervalSecs | int64 }}"
             {{- end }}
             {{- if .Values.workerPool.grpcTls.enabled }}
             - "--grpc-tls-cert=/etc/sumex/tls/{{ .Values.workerPool.grpcTls.certFile }}"
@@ -126,6 +153,21 @@ spec:
               mountPath: /var/lib/sumex-worker
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.workerPool.compilerCache.enabled }}
+            - name: compiler-cache
+              mountPath: {{ .Values.workerPool.compilerCache.mountPath | quote }}
+              readOnly: {{ .Values.workerPool.compilerCache.readOnly }}
+              {{- if .Values.workerPool.compilerCache.subPath }}
+              subPath: {{ .Values.workerPool.compilerCache.subPath | quote }}
+              {{- end }}
+            {{- end }}
+            {{- if .Values.workerPool.cargoTargetSeedPublish.enabled }}
+            - name: compile-cache-seed-publish
+              mountPath: {{ .Values.workerPool.cargoTargetSeedPublish.mountPath | quote }}
+              {{- if .Values.workerPool.cargoTargetSeedPublish.subPath }}
+              subPath: {{ .Values.workerPool.cargoTargetSeedPublish.subPath | quote }}
+              {{- end }}
+            {{- end }}
             {{- if .Values.workerPool.grpcTls.enabled }}
             - name: grpc-tls
               mountPath: /etc/sumex/tls
@@ -141,6 +183,22 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.workerPool.tmpSizeLimit | quote }}
+        {{- if .Values.workerPool.compilerCache.enabled }}
+        - name: compiler-cache
+          {{- if .Values.workerPool.compilerCache.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.workerPool.compilerCache.existingClaim | quote }}
+            readOnly: {{ .Values.workerPool.compilerCache.readOnly }}
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.workerPool.cacheSizeLimit | quote }}
+          {{- end }}
+        {{- end }}
+        {{- if .Values.workerPool.cargoTargetSeedPublish.enabled }}
+        - name: compile-cache-seed-publish
+          persistentVolumeClaim:
+            claimName: {{ .Values.workerPool.cargoTargetSeedPublish.existingClaim | quote }}
+        {{- end }}
         {{- if .Values.workerPool.grpcTls.enabled }}
         - name: grpc-tls
           secret:

@@ -654,6 +654,43 @@ if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPo
   echo "error: Helm accepted both kataPool.compileCacheSeed.existingClaim and imageVolume.image simultaneously" >&2
   exit 1
 fi
+SCCACHE_POOL_YAML="$(run_helm template sumex "$CHART_REL" \
+  --set workerPool.shareCargoTarget=true \
+  --set workerPool.compilerCache.enabled=true \
+  --set workerPool.compilerCache.existingClaim=sccache-pvc \
+  --set workerPool.compilerCache.maxSize=20G \
+  --set workerPool.cargoTargetSeedPublish.enabled=true \
+  --set workerPool.cargoTargetSeedPublish.existingClaim=seed-pvc \
+  --set workerPool.cargoTargetSeedPublish.minIntervalSecs=180 \
+  --set kataPool.enabled=true \
+  --set kataPool.compilerCache.enabled=true \
+  --set kataPool.compilerCache.existingClaim=sccache-pvc)"
+grep -q -- "--sccache-dir=/var/cache/sumex-sccache" <<< "$SCCACHE_POOL_YAML"
+grep -q -- "--sccache-max-size=20G" <<< "$SCCACHE_POOL_YAML"
+grep -q -- "--sccache-read-only" <<< "$SCCACHE_POOL_YAML"
+grep -q -- "--cargo-target-seed-publish-dir=/var/cache/sumex-target-seed" <<< "$SCCACHE_POOL_YAML"
+grep -q -- "--cargo-target-seed-publish-min-interval-secs=180" <<< "$SCCACHE_POOL_YAML"
+grep -q "type: Recreate" <<< "$SCCACHE_POOL_YAML"
+if run_helm template sumex "$CHART_REL" --set workerPool.shareCargoTarget=false --set workerPool.cargoTargetSeedPublish.enabled=true --set workerPool.cargoTargetSeedPublish.existingClaim=seed-pvc >/dev/null 2>&1; then
+  echo "error: Helm accepted workerPool.cargoTargetSeedPublish.enabled=true when shareCargoTarget=false" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.shareCargoTarget=true --set workerPool.cargoTargetSeedPublish.enabled=true >/dev/null 2>&1; then
+  echo "error: Helm accepted workerPool.cargoTargetSeedPublish.enabled=true without existingClaim" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.compilerCache.enabled=true --set workerPool.compilerCache.readOnly=true >/dev/null 2>&1; then
+  echo "error: Helm accepted read-only workerPool.compilerCache without existingClaim" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.compilerCache.enabled=true >/dev/null 2>&1; then
+  echo "error: Helm accepted kataPool.compilerCache.enabled=true without existingClaim or imageVolume.image" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPool.compilerCache.enabled=true --set kataPool.compilerCache.existingClaim=c1 --set kataPool.compilerCache.imageVolume.image=img:v1 >/dev/null 2>&1; then
+  echo "error: Helm accepted both kataPool.compilerCache.existingClaim and imageVolume.image simultaneously" >&2
+  exit 1
+fi
 }
 
 suite_hydrate_and_audit_scripts() {

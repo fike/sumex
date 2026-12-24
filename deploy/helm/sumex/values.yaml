@@ -175,6 +175,21 @@ workerPool:
   shareCargoTarget: false
   cacheSizeLimit: 10Gi
   tmpSizeLimit: 2Gi
+  # Opt-in sccache compiler cache for Pool A workers (use readOnly: true for untrusted pools).
+  compilerCache:
+    enabled: false
+    mountPath: /var/cache/sumex-sccache
+    maxSize: 10G
+    readOnly: false
+    existingClaim: ""
+    subPath: ""
+  # Opt-in automatic post-merge CARGO_TARGET_DIR seed hydration (requires shareCargoTarget=true and existingClaim).
+  cargoTargetSeedPublish:
+    enabled: false
+    mountPath: /var/cache/sumex-target-seed
+    minIntervalSecs: 300
+    existingClaim: ""
+    subPath: ""
   grpcTls:
     enabled: false
     existingSecret: ""
@@ -305,6 +320,15 @@ kataPool:
     mountPath: /var/cache/sumex-target-seed
     mode: auto
     maxCopyMb: 2048
+    existingClaim: ""
+    subPath: ""
+    imageVolume:
+      image: ""
+      pullPolicy: IfNotPresent
+  # Opt-in read-only sccache compiler cache for Pool B Kata sandboxes (always mounted readOnly: true with --sccache-read-only).
+  compilerCache:
+    enabled: false
+    mountPath: /var/cache/sumex-sccache
     existingClaim: ""
     subPath: ""
     imageVolume:
