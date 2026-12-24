@@ -524,9 +524,13 @@ if (cd "$NO_GIT_WS" && "$RUNNER" --allow-no-git --diff-file "$TMP_DIR" >/dev/nul
   exit 1
 fi
 
-# 5. Concatenated -j2 flag, quoted .rs diff header, and process substitution / FIFO --diff-file.
-j2_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo -j2 --package mutants-diff-fixture)"
+# 5. Concatenated -j2 flag (isolated from CARGO_TARGET_DIR and clamped when CARGO_TARGET_DIR is set), quoted .rs diff header, and process substitution / FIFO --diff-file.
+j2_out="$(cd "$NO_GIT_WS" && env -u CARGO_TARGET_DIR -u CARGO_MUTANTS_JOBS -u SUMEX_MUTANTS_JOBS -u SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo -j2 --package mutants-diff-fixture)"
 grep -q -- "-j 2" <<< "$j2_out"
+
+j2_clamped_out="$(cd "$NO_GIT_WS" && env -u CARGO_MUTANTS_JOBS -u SUMEX_MUTANTS_JOBS -u SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS CARGO_TARGET_DIR="${TMP_DIR}/shared-target" PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo -j2 --package mutants-diff-fixture)"
+grep -q "clamping jobs (2 -> 1)" <<< "$j2_clamped_out"
+grep -q -- "-j 1" <<< "$j2_clamped_out"
 
 QUOTED_DIFF="${TMP_DIR}/quoted.diff"
 printf '+++ "b/src/with space.rs"\t2026-12-24 00:00:00.000000000 +0000\n@@ -1 +1 @@\n-old\n+new\n' > "$QUOTED_DIFF"
