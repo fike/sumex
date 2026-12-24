@@ -20,7 +20,7 @@ Never dump thousands of lines of raw compiler output into context when `sumex-di
 
 ## 2. Remediate `PolicyEngine` Verdicts Safely
 
-Inspect `policy.decision` and `policy.violations` on the run status:
+Inspect `policy.decision`, `policy.violations`, `policy.blast_radius_contributors`, and `eval_verdicts` on the run status (`get_run_status` / `sumex status`):
 
 1. **`PolicyDecision::BLOCK` (`SECRET_LEAK_*`):**
    - Stage 1 hard-blocks diffs adding AWS keys, GitHub tokens, OpenAI-style API keys, or private key PEM blocks before any step executes.

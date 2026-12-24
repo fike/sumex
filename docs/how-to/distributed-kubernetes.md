@@ -152,6 +152,18 @@ When `workerPool.autoscaling.keda.enabled=true`, the chart renders a `keda.sh/v1
 
 For environments that prefer declarative raw manifests or host-level service units over Helm:
 
+### Helm Chart Control-Plane Governance & Reliability Values (Ahead of `v0.3.0`)
+
+The Helm chart (`deploy/helm/sumex/values.yaml`, validated by `values.schema.json`) exposes the following `sumex-server` runtime settings:
+
+- **Kernel Isolation & Concurrency:** `controlPlane.maxConcurrentRuns` (`16`), `controlPlane.kernelIsolation` (`""` | `best-effort` | `strict` | `off`), `controlPlane.sandboxIsolateNetwork` (`false`), and `controlPlane.sandboxCgroupParent` (`""`).
+- **GC, Auth & OTel:** `controlPlane.gc.minBlobAgeSecs` (`300`), `controlPlane.gc.runsMaxAgeSecs` (`2592000`), `controlPlane.auth.allowedWorkerHosts` (`[]`), and `controlPlane.metrics.otlpEndpoint` (`""`).
+- **GitHub & Evals:** `controlPlane.github.recheckComments` (`true`), `controlPlane.github.botActors` (`[]`), and `controlPlane.eval.allowedModels` (`[]`).
+- **Provenance Signing (`controlPlane.provenance`):** `signing` (`disabled` | `cosign-keyless` | `cosign-key`), `cosignBin` (`cosign`), `existingSecret` (required when `signing: cosign-key`), `cosignKeyKey` (`cosign.key`), `tsaUrl`, `rekorUrl`, and `failClosed` (`false`).
+- **Merge Queue & Step Queue:** `controlPlane.mergeQueue` (`depth: 4`, `autoMergeMode: disabled`, `autoMergeBranch: main`, `githubMergeMethod: squash`) and `controlPlane.stepQueue` (`concurrencyGroupLimits: []`, `maxQueuedSteps: 256`, `waitTimeoutSecs: 1800`).
+- **Policy Guardrails (`controlPlane.policy`):** `requireTestsOnSrcChange` (`false`), `blockPipelineEditsByAgent` (`true`), `detectRewardHacking` (`true`), `blockSecrets` (`true`), and `sensitivePathPrefixes` (`[]`).
+- **Pool B Resilience (`kataPool`):** `unreconciledGraceSecs` (`30`), `circuitBreakerThreshold` (`3`), and `circuitBreakerBackoffSecs` (`30`).
+
 - **Bare-Metal `systemd` Control Plane Unit:** [deploy/systemd/sumex-server.service](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) (hardened service template for Linux hosts running `overlay` or `firecracker` runners).
 - **Firecracker Bare-Metal Prerequisites (`--runner firecracker`):** Requires host `/dev/kvm` read/write access for the service account, the `firecracker` binary (`/usr/local/bin/firecracker`, override `--fc-bin`), an uncompressed Linux kernel image (`/var/lib/sumex/fc/vmlinux`, `--fc-kernel`), an ext4 rootfs image (`/var/lib/sumex/fc/rootfs.ext4`, `--fc-rootfs`, mounted read-only by Firecracker while workspaces run in `/tmp` tmpfs; buildable via `deploy/scripts/build-rootfs.sh`), and optionally a warm snapshot directory (`/var/lib/sumex/fc-snaps`, `--fc-snapshot-dir`). Tune slot concurrency with `--fc-slots` (default `4`). *(Note: `v0.2.0` uses fixed `1 vCPU` / `128 MiB` snapshot settings.)*
 - **Multi-Tier Kubernetes Reference Manifest:** [deploy/k8s/sumex-multi-tier.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-multi-tier.yaml) (`sumex-server` Control Plane, Pool A warm `sumex-worker` Deployment, and Pool B Kata `SandboxWarmPool`).

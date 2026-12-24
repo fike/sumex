@@ -33,5 +33,5 @@ Prefer the **Sumex MCP** (`http://127.0.0.1:8080/mcp`) when connected:
 ## 3. Interpret Cache Hits, Policy & Verdict
 
 1. **Exact CAS (`0 ms`):** Both MCP and CLI (`--json` and text) return `EXACT_CAS` when step `inputs` matched an existing content-addressed action digest—no compute was needed.
-2. **AST Early Cutoff (`0 ms`):** Both MCP and CLI return `AST_EARLY_CUTOFF` when comments or formatting changed, but upstream `tree-sitter` structural AST hashes (`rust` / `typescript`) remained identical, skipping downstream waves safely.
+2. **AST Early Cutoff (`0 ms`):** Both MCP and CLI return `AST_EARLY_CUTOFF` when comments or formatting changed, but upstream `tree-sitter` structural AST hashes (`rust`, `typescript`, `python`, `go`, `java`) remained identical, skipping downstream waves safely.
 3. **Failures or Policy Blocks:** If `state` is not `"PASSED"` or `policy.decision` is `"BLOCK"`, invoke `get_distilled_diagnostics` (or activate the `sumex-triage-diagnostics` skill) to fix the root cause before committing.

@@ -55,15 +55,17 @@ Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
   - `fmt`: `cargo fmt --all -- --check`
   - `check`: `cargo check --workspace --message-format=json`
   - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
-  - `test-unit`: `cargo test --workspace --lib`
-  - `test-e2e`: `cargo test --workspace --tests`
+  - `test-unit`: `cargo test --workspace --lib --bins`
+  - `test-e2e`: `cargo test --workspace --test '*'`
+  - `test-mutation-dsl`: `cargo mutants -p sumex-dsl --no-shuffle -j 4 --timeout 30` (0 surviving mutants)
   - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30` (0 surviving mutants, scoped `EXACT_CAS` inheritance via `interface_inputs`)
-  - `test-mutation-core-{0,1,2}`: `cargo mutants -p sumex-core --no-shuffle --shard {0,1,2}/3 -j 4 --timeout 30` (0 surviving mutants, scoped `EXACT_CAS` inheritance via `interface_inputs`)
-  - `test-mutation-diff`: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
+  - `test-mutation-core-{0..5}`: `cargo mutants -p sumex-core --no-shuffle --shard {0..5}/6 -j 4 --timeout 30 --cargo-test-arg=--lib` (`post_merge` via `./deploy/scripts/run-mutants.sh`)
+  - `test-mutation-diff`: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (auto-uses `cargo-nextest` + `lld` and `SUMEX_DIFF_FILE` in `pre_pr`, paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
   - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
   - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys)
   - `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
   - `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
+  - `verify-versions`: `./deploy/scripts/verify-versions.sh` (checks version parity across `Cargo.toml`, `sdks/typescript/package.json`, `deploy/helm/sumex/Chart.yaml`, and `CHANGELOG.md`)
   - `verify-install` / `verify-cross-build`: `./deploy/scripts/test-install.sh` and `./deploy/scripts/test-cross-build.sh` (`cross-build.sh`)
   - `verify-scorecard-compare` / `verify-helm-sdk` / `verify-infra-policies` / `verify-docker-compose-static` / `lint-shell` / `lint-actions`: release-gate verification scripts (`run-scorecard.sh`, Helm/SDK, Conftest/Trivy/Hadolint, Compose static checks, ShellCheck & actionlint)
   - `audit-rustsec` / `deny-rust`: `./deploy/scripts/audit-rustsec.sh` and `./deploy/scripts/check-cargo-deny.sh` ([`deny.toml`](./deny.toml))
