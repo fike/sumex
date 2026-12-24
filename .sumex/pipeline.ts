@@ -13,6 +13,10 @@ export default definePipeline({
     step("check", {
       command: ["cargo", "check", "--workspace", "--message-format=json"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/**/Cargo.toml", "crates/**/*.rs", "proto/**/*.proto", "integrations/**/*"],
+      env: {
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_PROFILE_TEST_DEBUG: "0",
+      },
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
@@ -21,6 +25,10 @@ export default definePipeline({
       depends_on: ["check"],
       command: ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
       inputs: ["Cargo.toml", "Cargo.lock", "clippy.toml", "crates/**/Cargo.toml", "crates/**/*.rs", "proto/**/*.proto", "integrations/**/*"],
+      env: {
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_PROFILE_TEST_DEBUG: "0",
+      },
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 180000 },
@@ -29,6 +37,7 @@ export default definePipeline({
       depends_on: ["check"],
       command: ["cargo", "test", "--workspace", "--lib", "--bins"],
       inputs: [
+        ".sumex/pipeline.ts",
         "Cargo.toml",
         "Cargo.lock",
         "crates/**/Cargo.toml",
@@ -38,6 +47,10 @@ export default definePipeline({
         "sdks/typescript/src/**/*.ts",
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
+      env: {
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_PROFILE_TEST_DEBUG: "0",
+      },
       env_allowlist: ["CARGO_TARGET_DIR"],
       flakiness: { retry_on_fail: true, max_retries: 2 },
       distiller: "cargo",
@@ -54,6 +67,10 @@ export default definePipeline({
         "proto/**/*.proto",
         "integrations/**/*",
       ],
+      env: {
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_PROFILE_TEST_DEBUG: "0",
+      },
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 360000 },
@@ -72,6 +89,10 @@ export default definePipeline({
         "fuzz/corpus/**/*",
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
+      env: {
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_PROFILE_TEST_DEBUG: "0",
+      },
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 420000 },
@@ -79,7 +100,7 @@ export default definePipeline({
     step("test-mutation-diff-crate", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-diff", "--no-shuffle", "-j", "1", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-diff", "--no-shuffle", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600"],
       inputs: ["Cargo.toml", "Cargo.lock", "crates/sumex-diff/Cargo.toml", "crates/sumex-diff/**/*.rs", "deploy/scripts/run-mutants.sh"],
       interface_inputs: ["Cargo.toml", "Cargo.lock", "crates/sumex-diff/Cargo.toml", "crates/sumex-diff/**/*.rs", "deploy/scripts/run-mutants.sh"],
       ast_early_cutoff: { enabled: true, languages: ["rust"] },
@@ -89,9 +110,8 @@ export default definePipeline({
     step("test-mutation-dsl", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-dsl", "--no-shuffle", "-j", "1", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-dsl", "--no-shuffle", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600"],
       inputs: [
-        ".sumex/pipeline.ts",
         "Cargo.toml",
         "Cargo.lock",
         "crates/sumex-diff/Cargo.toml",
@@ -104,7 +124,6 @@ export default definePipeline({
         "deploy/scripts/run-mutants.sh",
       ],
       interface_inputs: [
-        ".sumex/pipeline.ts",
         "Cargo.toml",
         "Cargo.lock",
         "crates/sumex-diff/Cargo.toml",
@@ -123,7 +142,7 @@ export default definePipeline({
     step("test-mutation", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-policy", "--no-shuffle", "--shard", "0/3", "-j", "1", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-policy", "--no-shuffle", "--shard", "0/3", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -153,7 +172,7 @@ export default definePipeline({
     step("test-mutation-policy-1", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-policy", "--no-shuffle", "--shard", "1/3", "-j", "1", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-policy", "--no-shuffle", "--shard", "1/3", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -183,7 +202,7 @@ export default definePipeline({
     step("test-mutation-policy-2", {
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-policy", "--no-shuffle", "--shard", "2/3", "-j", "1", "--timeout", "60"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-policy", "--no-shuffle", "--shard", "2/3", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -212,10 +231,11 @@ export default definePipeline({
     }),
     step("test-mutation-core-0", {
       stage: "post_merge",
+      isolation: "warm",
       cache_policy: "disabled",
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "0/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "0/6", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -239,10 +259,11 @@ export default definePipeline({
     }),
     step("test-mutation-core-1", {
       stage: "post_merge",
+      isolation: "warm",
       cache_policy: "disabled",
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "1/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "1/6", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -266,10 +287,11 @@ export default definePipeline({
     }),
     step("test-mutation-core-2", {
       stage: "post_merge",
+      isolation: "warm",
       cache_policy: "disabled",
       concurrency_group: "mutation",
       depends_on: ["test-unit"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "2/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "2/6", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -293,10 +315,11 @@ export default definePipeline({
     }),
     step("test-mutation-core-3", {
       stage: "post_merge",
+      isolation: "warm",
       cache_policy: "disabled",
       concurrency_group: "mutation",
       depends_on: ["test-mutation-core-0"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "3/6", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -320,10 +343,11 @@ export default definePipeline({
     }),
     step("test-mutation-core-4", {
       stage: "post_merge",
+      isolation: "warm",
       cache_policy: "disabled",
       concurrency_group: "mutation",
       depends_on: ["test-mutation-core-1"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "4/6", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -347,10 +371,11 @@ export default definePipeline({
     }),
     step("test-mutation-core-5", {
       stage: "post_merge",
+      isolation: "warm",
       cache_policy: "disabled",
       concurrency_group: "mutation",
       depends_on: ["test-mutation-core-2"],
-      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60", "--cargo-test-arg=--lib"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "--shard", "5/6", "-j", "1", "--timeout", "60", "--baseline", "skip", "--build-timeout", "600", "--cargo-test-arg=--lib"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -386,6 +411,10 @@ export default definePipeline({
         "1",
         "--timeout",
         "60",
+        "--baseline",
+        "skip",
+        "--build-timeout",
+        "600",
       ],
       inputs: [
         "Cargo.toml",
@@ -433,6 +462,10 @@ export default definePipeline({
         "1",
         "--timeout",
         "60",
+        "--baseline",
+        "skip",
+        "--build-timeout",
+        "600",
       ],
       inputs: [
         "Cargo.toml",
@@ -471,6 +504,10 @@ export default definePipeline({
         "crates/sumex-core/Cargo.toml",
         "crates/sumex-core/**/*.rs",
       ],
+      env: {
+        CARGO_PROFILE_DEV_DEBUG: "0",
+        CARGO_PROFILE_TEST_DEBUG: "0",
+      },
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
       resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
@@ -694,6 +731,12 @@ export default definePipeline({
         "1",
         "--timeout",
         "120",
+        "--baseline",
+        "skip",
+        "--build-timeout",
+        "600",
+        "--min-mutants-per-shard",
+        "12",
         "--cargo-test-arg=--lib",
       ],
       inputs: [
@@ -734,6 +777,12 @@ export default definePipeline({
         "1",
         "--timeout",
         "120",
+        "--baseline",
+        "skip",
+        "--build-timeout",
+        "600",
+        "--min-mutants-per-shard",
+        "12",
         "--cargo-test-arg=--lib",
       ],
       inputs: [
@@ -774,6 +823,12 @@ export default definePipeline({
         "1",
         "--timeout",
         "120",
+        "--baseline",
+        "skip",
+        "--build-timeout",
+        "600",
+        "--min-mutants-per-shard",
+        "12",
         "--cargo-test-arg=--lib",
       ],
       inputs: [

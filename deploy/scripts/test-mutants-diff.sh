@@ -320,6 +320,100 @@ grep -q -- "--cargo-test-arg=--nocapture" <<< "$arg_shim_out"
 (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --cargo-test-arg=--lib -j 1 --timeout 30 --package mutants-diff-fixture >/dev/null)
 (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --cargo-test-arg --lib -j 1 --timeout 30 --package mutants-diff-fixture >/dev/null)
 
+# Verify --baseline, --build-timeout, and --min-mutants-per-shard validation, forwarding, 0-mutant skip, and shard collapsing.
+for bad_args in \
+  "--baseline bogus" \
+  "--build-timeout 0" \
+  "--min-mutants-per-shard 0" \
+  "--shard 3/3 --min-mutants-per-shard 2"
+do
+  # shellcheck disable=SC2086
+  if (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git $bad_args >/dev/null 2>&1); then
+    echo "error: expected failure for invalid args: ${bad_args}" >&2
+    exit 1
+  fi
+done
+
+COMMENT_DIFF="${TMP_DIR}/comment-only.diff"
+cat > "${NO_GIT_WS}/src/lib.rs" <<'EOF'
+// comment-only edit
+pub fn stable_identity(x: i32) -> i32 {
+    x
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_identity_and_add() {
+        assert_eq!(stable_identity(7), 7);
+        assert_eq!(add_pair(3, 5), 8);
+        assert_eq!(add_pair(0, 5), 5);
+    }
+}
+EOF
+cp "${NO_GIT_WS}/src/lib.rs" "${REPO}/src/lib.rs"
+(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$COMMENT_DIFF")
+# Wait: diff vs main still contains add_pair; generate a comment-only diff against HEAD instead.
+(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null git add src/lib.rs && GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "add pair")
+printf '// trailing comment\n' >> "${REPO}/src/lib.rs"
+(cd "$REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 HEAD > "$COMMENT_DIFF")
+cp "${REPO}/src/lib.rs" "${NO_GIT_WS}/src/lib.rs"
+zero_out="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$COMMENT_DIFF" "$RUNNER" --allow-no-git --min-mutants-per-shard 12 --shard 0/3 --package mutants-diff-fixture)"
+grep -q "Diff matches 0 mutants; skipping cargo mutants." <<< "$zero_out"
+
+# Restore STRONG_DIFF source so --in-diff matches 5 mutants cleanly.
+cat > "${NO_GIT_WS}/src/lib.rs" <<'EOF'
+pub fn stable_identity(x: i32) -> i32 {
+    x
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_identity_and_add() {
+        assert_eq!(stable_identity(7), 7);
+        assert_eq!(add_pair(3, 5), 8);
+        assert_eq!(add_pair(0, 5), 5);
+    }
+}
+EOF
+
+bb_shim_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" SUMEX_DIFF_FILE="$STRONG_DIFF" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo --baseline skip --build-timeout 120 --package mutants-diff-fixture)"
+grep -q -- "--baseline skip" <<< "$bb_shim_out"
+grep -q -- "--build-timeout 120" <<< "$bb_shim_out"
+
+col1_0="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --baseline skip --build-timeout 120 --cargo-test-arg=--lib --min-mutants-per-shard 12 --shard 0/3 -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "remapping shard 0/3 -> 0/1" <<< "$col1_0"
+grep -q "5 mutants tested" <<< "$col1_0"
+
+col1_1="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --min-mutants-per-shard 12 --shard 1/3 --package mutants-diff-fixture)"
+grep -q "Collapsing 5 mutant(s) into 1 active shard(s)" <<< "$col1_1"
+grep -q "shard 1/3 skipped" <<< "$col1_1"
+
+col1_2="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --min-mutants-per-shard 12 --shard 2/3 --package mutants-diff-fixture)"
+grep -q "Collapsing 5 mutant(s) into 1 active shard(s)" <<< "$col1_2"
+grep -q "shard 2/3 skipped" <<< "$col1_2"
+
+col2_0="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --baseline skip --build-timeout 120 --min-mutants-per-shard 3 --shard 0/3 -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "remapping shard 0/3 -> 0/2" <<< "$col2_0"
+col2_1="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --test-tool cargo --baseline skip --build-timeout 120 --min-mutants-per-shard 3 --shard 1/3 -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "remapping shard 1/3 -> 1/2" <<< "$col2_1"
+col2_2="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --min-mutants-per-shard 3 --shard 2/3 --package mutants-diff-fixture)"
+grep -q "Collapsing 5 mutant(s) into 2 active shard(s)" <<< "$col2_2"
+grep -q "shard 2/3 skipped" <<< "$col2_2"
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."

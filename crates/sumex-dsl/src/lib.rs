@@ -1163,6 +1163,47 @@ mod tests {
             .expect("expected step 'publish-gh-pages' in repo .sumex/pipeline.ts");
         assert_eq!(pages_step.isolation, sumex_core::IsolationTier::Warm);
 
+        let test_unit = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "test-unit")
+            .expect("expected step 'test-unit' in repo .sumex/pipeline.ts");
+        assert!(
+            test_unit.inputs.iter().any(|p| p == ".sumex/pipeline.ts"),
+            "test-unit must include '.sumex/pipeline.ts' in inputs"
+        );
+        let dsl_mutants = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "test-mutation-dsl")
+            .expect("expected step 'test-mutation-dsl' in repo .sumex/pipeline.ts");
+        assert!(
+            !dsl_mutants.inputs.iter().any(|p| p == ".sumex/pipeline.ts"),
+            "test-mutation-dsl must not include '.sumex/pipeline.ts' in inputs"
+        );
+        assert!(
+            !dsl_mutants
+                .interface_inputs
+                .iter()
+                .any(|p| p == ".sumex/pipeline.ts"),
+            "test-mutation-dsl must not include '.sumex/pipeline.ts' in interface_inputs"
+        );
+        for core_id in [
+            "test-mutation-core-0",
+            "test-mutation-core-1",
+            "test-mutation-core-2",
+            "test-mutation-core-3",
+            "test-mutation-core-4",
+            "test-mutation-core-5",
+        ] {
+            let core_step = dag
+                .steps
+                .iter()
+                .find(|s| s.id == core_id)
+                .unwrap_or_else(|| panic!("expected step '{core_id}' in repo .sumex/pipeline.ts"));
+            assert_eq!(core_step.isolation, sumex_core::IsolationTier::Warm);
+        }
+
         let sdk_ts =
             std::fs::read_to_string(manifest_dir.join("../../sdks/typescript/src/index.ts"))
                 .expect("read sdks/typescript/src/index.ts");
