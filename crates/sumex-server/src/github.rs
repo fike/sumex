@@ -15343,12 +15343,14 @@ export default definePipeline({
         let patch_calls = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
         let post_calls = Arc::new(AtomicUsize::new(0));
         let unauth_hits = Arc::new(AtomicUsize::new(0));
-        let (pc_patch, pc_post, tb_repo, tb_list, uh_srv) = (
+        let ok_list_hits = Arc::new(AtomicUsize::new(0));
+        let (pc_patch, pc_post, tb_repo, tb_list, uh_srv, ol_srv) = (
             patch_calls.clone(),
             post_calls.clone(),
             tok_b.clone(),
             tok_b.clone(),
             unauth_hits.clone(),
+            ok_list_hits.clone(),
         );
         let app = Router::new()
             .route(
@@ -15447,6 +15449,16 @@ export default definePipeline({
                         StatusCode::UNAUTHORIZED.into_response()
                     }
                 }),
+            )
+            .route(
+                "/repos/acme/ok/commits/{sha}/check-runs",
+                get(move || {
+                    let ol = ol_srv.clone();
+                    async move {
+                        ol.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({ "check_runs": [] })).into_response()
+                    }
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -15531,6 +15543,17 @@ export default definePipeline({
             unauth_hits.load(Ordering::SeqCst),
             2,
             "persistent 401 must stop after exactly 1 refresh retry"
+        );
+        assert!(
+            poller
+                .list_in_flight_check_runs("acme/ok", "sha200")
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            ok_list_hits.load(Ordering::SeqCst),
+            1,
+            "200 OK check-runs listing must not trigger 401 retry"
         );
         srv.abort();
     }

@@ -1539,8 +1539,8 @@ impl GitHubPoller {
             if !visited.insert(url.clone()) {
                 break;
             }
-            let mut retried_401 = false;
-            let resp = loop {
+            let mut resp = None;
+            for attempt in 0..2 {
                 let mut req = client
                     .get(&url)
                     .header("Accept", "application/vnd.github+json")
@@ -1549,25 +1549,25 @@ impl GitHubPoller {
                     req = req.bearer_auth(tok);
                 }
                 let Ok(r) = req.send().await else {
-                    break None;
+                    break;
                 };
-                if r.status() == reqwest::StatusCode::UNAUTHORIZED
+                if attempt == 0
+                    && r.status() == reqwest::StatusCode::UNAUTHORIZED
                     && self.config.app_auth.is_some()
-                    && !retried_401
                 {
-                    retried_401 = true;
                     self.invalidate_auth_token(repo).await;
                     token = match self.resolve_auth_token(repo).await {
                         Ok(t) => t,
                         Err(e) => {
                             warn!(repo = %repo, error = %e, "failed refreshing GitHub auth token after 401 listing check runs");
-                            break None;
+                            break;
                         }
                     };
                     continue;
                 }
-                break Some(r);
-            };
+                resp = Some(r);
+                break;
+            }
             let Some(resp) = resp else {
                 break;
             };
