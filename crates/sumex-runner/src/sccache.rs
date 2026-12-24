@@ -44,9 +44,6 @@ pub fn is_valid_sccache_max_size(raw: &str) -> bool {
         return false;
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-        return false;
-    }
     let digit_end = trimmed
         .bytes()
         .position(|b| !b.is_ascii_digit())
@@ -68,11 +65,10 @@ pub fn is_valid_sccache_max_size(raw: &str) -> bool {
 
 /// Resolves the configured `sccache` binary path directly or via `PATH`.
 pub fn resolve_sccache_binary(configured: &Path, path_env: Option<&str>) -> Option<PathBuf> {
-    let raw = configured.as_os_str();
-    if raw.is_empty() || raw.to_string_lossy().contains('\0') {
+    if configured.as_os_str().is_empty() {
         return None;
     }
-    let has_dir_sep = configured.components().count() > 1 || configured.is_absolute();
+    let has_dir_sep = configured.components().count() > 1;
     if has_dir_sep {
         return configured.is_file().then(|| configured.to_path_buf());
     }
@@ -386,7 +382,8 @@ mod tests {
             assert!(is_valid_sccache_max_size(ok), "expected valid: {ok}");
         }
         for bad in [
-            "", "   ", "0", "0G", "-5G", "+5G", "10X", "10 G", "G", "10G\n", "10GiBB",
+            "", "   ", "0", "0G", "-5G", "+5G", "10X", "10 G", "1 0G", "G", "10G\n", "10G\t",
+            "10GiBB",
         ] {
             assert!(!is_valid_sccache_max_size(bad), "expected invalid: {bad:?}");
         }
@@ -394,12 +391,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path().join("fake-sccache");
         std::fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let sub_dir = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        let sub_bin = sub_dir.join("fake-sccache");
+        std::fs::write(&sub_bin, b"#!/bin/sh\n").unwrap();
         assert_eq!(resolve_sccache_binary(&bin, None), Some(bin.clone()));
         assert_eq!(
             resolve_sccache_binary(Path::new("fake-sccache"), tmp.path().to_str()),
             Some(bin.clone())
         );
         assert_eq!(resolve_sccache_binary(Path::new(""), None), None);
+        assert_eq!(resolve_sccache_binary(Path::new(""), bin.to_str()), None);
+        assert_eq!(
+            resolve_sccache_binary(Path::new("sub/fake-sccache"), tmp.path().to_str()),
+            None
+        );
         assert_eq!(
             resolve_sccache_binary(Path::new("fake-sccache"), Some("/nonexistent-dir")),
             None
@@ -664,5 +670,60 @@ exit 0
         assert_eq!(String::from_utf8_lossy(&out_fb.stdout), "none");
         assert_eq!(out_fb.compiler_cache_hits, 0);
         assert_eq!(out_fb.compiler_cache_misses, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ignores_sccache_stats_json_when_show_stats_exits_nonzero() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("sccache-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let fake_bin = tmp.path().join("sccache-bad-stats");
+        let script = r#"#!/bin/sh
+if [ "${SCCACHE_START_SERVER:-0}" = "1" ]; then
+  : > "${SCCACHE_SERVER_UDS}"
+  trap 'rm -f "${SCCACHE_SERVER_UDS}"; exit 0' TERM INT
+  while [ -e "${SCCACHE_SERVER_UDS}" ]; do
+    sleep 0.02
+  done
+  exit 0
+fi
+if [ "${1:-}" = "--show-stats" ]; then
+  printf '{"stats":{"cache_hits":5,"cache_misses":2}}\n'
+  exit 1
+fi
+if [ "${1:-}" = "--stop-server" ]; then
+  rm -f "${SCCACHE_SERVER_UDS}"
+  exit 0
+fi
+exit 0
+"#;
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = SccacheConfig {
+            binary: fake_bin,
+            cache_dir,
+            max_size: "1G".into(),
+            force_read_only: false,
+        };
+        let step = mk_step("noop", vec!["true"]);
+        let ctx = StepDispatchContext {
+            repo_id: "fike/sumex".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let runner = LocalIsolatedRunner::with_extra_env(BTreeMap::new()).with_sccache(cfg);
+        let out = runner
+            .execute_step_with_context(ws.path(), &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.compiler_cache_hits, 0);
+        assert_eq!(out.compiler_cache_misses, 0);
     }
 }
