@@ -80,6 +80,14 @@ tests:
           path: spec.podTemplate.spec.initContainers[0].command[2]
           pattern: "chmod -R u\\+w \"\\$\\{CARGO_HOME\\}/advisory-dbs/advisory-db-3157b0e258782691\""
       - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "/var/lib/sumex-worker/\\.cargo/config\\.toml"
+      - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "\\[target\\\\\\."
+      - documentIndex: 0
         equal:
           path: spec.podTemplate.spec.containers[0].securityContext.readOnlyRootFilesystem
           value: true
@@ -87,6 +95,14 @@ tests:
         contains:
           path: spec.podTemplate.spec.containers[0].args
           content: "--max-slots=1"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--l1-cas-max-gb=1"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--max-cargo-target-gb=2"
       - documentIndex: 0
         contains:
           path: spec.podTemplate.spec.containers[0].args

@@ -146,6 +146,11 @@ spec:
                 cp -R "${CACHE_CARGO}/advisory-db" "${CARGO_HOME}/advisory-dbs/advisory-db-3157b0e258782691"
                 chmod -R u+w "${CARGO_HOME}/advisory-dbs/advisory-db-3157b0e258782691"
               fi
+              if [ -f "/var/lib/sumex-worker/.cargo/config.toml" ]; then
+                cp "/var/lib/sumex-worker/.cargo/config.toml" /tmp/sumex-image-cargo-config.toml
+              else
+                rm -f /tmp/sumex-image-cargo-config.toml
+              fi
               if [ "${SUMEX_CARGO_OFFLINE}" = "true" ]; then
                 if [ -f "${CACHE_CARGO}/config.toml" ]; then
                   awk '
@@ -192,6 +197,11 @@ spec:
               elif [ -f "${CACHE_CARGO}/config.toml" ]; then
                 cat "${CACHE_CARGO}/config.toml" > "${CARGO_HOME}/config.toml"
               fi
+              if [ -f /tmp/sumex-image-cargo-config.toml ] && [ -f "${CARGO_HOME}/config.toml" ] && ! grep -qE '^[[:space:]]*\[target\.' "${CARGO_HOME}/config.toml"; then
+                printf '\n' >> "${CARGO_HOME}/config.toml"
+                cat /tmp/sumex-image-cargo-config.toml >> "${CARGO_HOME}/config.toml"
+              fi
+              rm -f /tmp/sumex-image-cargo-config.toml
           env:
             - name: CARGO_HOME
               value: {{ .Values.kataPool.offlineCache.cargoHome | quote }}
@@ -246,6 +256,12 @@ spec:
             - "--max-slots={{ .Values.kataPool.maxSlots | int64 }}"
             {{- if .Values.kataPool.shareCargoTarget }}
             - "--share-cargo-target"
+            {{- end }}
+            {{- if gt (int64 .Values.kataPool.l1CasMaxGb) 0 }}
+            - "--l1-cas-max-gb={{ .Values.kataPool.l1CasMaxGb | int64 }}"
+            {{- end }}
+            {{- if gt (int64 .Values.kataPool.maxCargoTargetGb) 0 }}
+            - "--max-cargo-target-gb={{ .Values.kataPool.maxCargoTargetGb | int64 }}"
             {{- end }}
             {{- if .Values.kataPool.compileCacheSeed.enabled }}
             - "--cargo-target-seed-dir={{ .Values.kataPool.compileCacheSeed.mountPath }}"

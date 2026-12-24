@@ -30,6 +30,9 @@ tests:
       - equal:
           path: spec.template.spec.automountServiceAccountToken
           value: false
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 60
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--runner=hybrid"

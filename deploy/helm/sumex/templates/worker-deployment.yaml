@@ -88,6 +88,12 @@ spec:
             {{- if .Values.workerPool.shareCargoTarget }}
             - "--share-cargo-target"
             {{- end }}
+            {{- if gt (int64 .Values.workerPool.l1CasMaxGb) 0 }}
+            - "--l1-cas-max-gb={{ .Values.workerPool.l1CasMaxGb | int64 }}"
+            {{- end }}
+            {{- if gt (int64 .Values.workerPool.maxCargoTargetGb) 0 }}
+            - "--max-cargo-target-gb={{ .Values.workerPool.maxCargoTargetGb | int64 }}"
+            {{- end }}
             {{- if .Values.workerPool.compilerCache.enabled }}
             - "--sccache-dir={{ .Values.workerPool.compilerCache.mountPath }}"
             - "--sccache-max-size={{ .Values.workerPool.compilerCache.maxSize }}"

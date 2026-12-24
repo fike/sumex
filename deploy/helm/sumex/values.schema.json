@@ -7,6 +7,7 @@
       "required": ["runner", "service"],
       "properties": {
         "replicas": { "type": "integer", "minimum": 1, "maximum": 1 },
+        "terminationGracePeriodSeconds": { "type": "integer", "minimum": 1 },
         "runner": {
           "type": "string",
           "enum": ["local", "overlay", "cluster", "hybrid", "k8s-sandbox"]
@@ -192,6 +193,8 @@
         "drainTimeoutSecs": { "type": "integer", "minimum": 0 },
         "terminationGracePeriodSeconds": { "type": "integer", "minimum": 0 },
         "shareCargoTarget": { "type": "boolean" },
+        "l1CasMaxGb": { "type": "integer", "minimum": 0 },
+        "maxCargoTargetGb": { "type": "integer", "minimum": 0 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
         "compilerCache": {
@@ -340,6 +343,8 @@
         },
         "workerPort": { "type": "integer", "minimum": 1, "maximum": 65535 },
         "claimTimeoutSecs": { "type": "integer", "minimum": 1 },
+        "l1CasMaxGb": { "type": "integer", "minimum": 0 },
+        "maxCargoTargetGb": { "type": "integer", "minimum": 0 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
         "networkPolicyManagement": { "type": "string", "enum": ["Managed", "Unmanaged"] },

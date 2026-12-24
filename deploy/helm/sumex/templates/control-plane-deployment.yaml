@@ -54,6 +54,7 @@ spec:
         app.kubernetes.io/component: control-plane
     spec:
       serviceAccountName: {{ include "sumex.serviceAccountName" . }}
+      terminationGracePeriodSeconds: {{ .Values.controlPlane.terminationGracePeriodSeconds | int64 }}
       {{- if not .Values.kataPool.enabled }}
       automountServiceAccountToken: false
       {{- end }}
