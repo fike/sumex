@@ -1774,9 +1774,15 @@ impl SumexEngine {
         let mut wave_dirty_paths: Vec<String> = Vec::new();
         let mut wave_requires_full_scan = false;
         let mut passed_steps = std::collections::HashSet::<String>::new();
-        let policy_risk_level = format!("{:?}", policy_eval.risk_level).to_uppercase();
         let force_high_risk_isolation = options.force_high_risk_isolation;
         let authoritative_trunk_push = options.authoritative_trunk_push;
+        let dispatch_risk_level = effective_dispatch_risk_level(
+            policy_eval,
+            authoritative_trunk_push,
+            sub.preapplied_diff,
+            sub.extra_files.is_empty(),
+            force_high_risk_isolation,
+        );
         let action_platform = resolve_action_platform();
         let step_pr_key = options
             .pr_key
@@ -2065,7 +2071,7 @@ impl SumexEngine {
                 let allow_cache_write = !force_high_risk_isolation;
                 let allow_compiler_cache_write = compute_allow_compiler_cache_write(
                     force_high_risk_isolation,
-                    &policy_risk_level,
+                    &dispatch_risk_level,
                     &step,
                 );
                 let hydrate_cargo_target_seed = compute_hydrate_cargo_target_seed(
@@ -2079,7 +2085,7 @@ impl SumexEngine {
                 let dispatch_ctx = StepDispatchContext {
                     run_id: Some(run_id.clone()),
                     repo_id: sub.repo_id.clone(),
-                    risk_level: policy_risk_level.clone(),
+                    risk_level: dispatch_risk_level.clone(),
                     require_ephemeral_vm: force_high_risk_isolation,
                     file_hashes: file_index.files().clone(),
                     symlinks: file_index.symlinks().clone(),
@@ -2949,6 +2955,25 @@ impl SumexEngine {
     }
 }
 
+fn effective_dispatch_risk_level(
+    policy_eval: &sumex_policy::PolicyEvaluation,
+    authoritative_trunk_push: bool,
+    preapplied_diff: bool,
+    extra_files_empty: bool,
+    force_high_risk_isolation: bool,
+) -> String {
+    if policy_eval.risk_level == sumex_policy::RiskLevel::High
+        && authoritative_trunk_push
+        && preapplied_diff
+        && extra_files_empty
+        && !force_high_risk_isolation
+        && policy_eval.decision != sumex_policy::PolicyDecision::Block
+    {
+        return "MEDIUM".to_string();
+    }
+    policy_eval.risk_level.as_str().to_string()
+}
+
 fn compute_allow_compiler_cache_write(
     force_high_risk_isolation: bool,
     risk_level: &str,
@@ -3424,5 +3449,128 @@ mod merge_queue_runner_tests {
         assert!(prom.contains(r#"sumex_cargo_target_seed_hydration_total{outcome="published"} 1"#));
         assert!(prom.contains("sumex_cargo_target_seed_hydration_ms_count 1"));
         assert!(prom.contains("sumex_cargo_target_seed_hydration_ms_sum 33"));
+    }
+
+    #[test]
+    fn issue_294_effective_dispatch_risk_level_honors_warm_on_authoritative_trunk_only() {
+        let mk_eval = |risk: sumex_policy::RiskLevel, decision: PolicyDecision| PolicyEvaluation {
+            risk_level: risk,
+            decision,
+            violations: vec![],
+            blast_radius_score: 0.0,
+            blast_radius_contributors: vec![],
+        };
+        let high_review = mk_eval(
+            sumex_policy::RiskLevel::High,
+            PolicyDecision::HumanReviewRequired,
+        );
+        let high_block = mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block);
+        let med_review = mk_eval(
+            sumex_policy::RiskLevel::Medium,
+            PolicyDecision::HumanReviewRequired,
+        );
+        let low_auto = mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge);
+
+        // Non-blocked authoritative trunk push with preapplied diff and no extra_files dispatches as MEDIUM.
+        assert_eq!(
+            effective_dispatch_risk_level(&high_review, true, true, true, false),
+            "MEDIUM"
+        );
+        // Flipping any guard keeps HIGH so PRs, blocks, extra_files, and untrusted forks stay on Pool B.
+        assert_eq!(
+            effective_dispatch_risk_level(&high_review, false, true, true, false),
+            "HIGH"
+        );
+        assert_eq!(
+            effective_dispatch_risk_level(&high_review, true, false, true, false),
+            "HIGH"
+        );
+        assert_eq!(
+            effective_dispatch_risk_level(&high_review, true, true, false, false),
+            "HIGH"
+        );
+        assert_eq!(
+            effective_dispatch_risk_level(&high_review, true, true, true, true),
+            "HIGH"
+        );
+        assert_eq!(
+            effective_dispatch_risk_level(&high_block, true, true, true, false),
+            "HIGH"
+        );
+        // Non-HIGH levels pass through unchanged.
+        assert_eq!(
+            effective_dispatch_risk_level(&med_review, true, true, true, false),
+            "MEDIUM"
+        );
+        assert_eq!(
+            effective_dispatch_risk_level(&low_auto, true, true, true, false),
+            "LOW"
+        );
+
+        // Warm post_merge trunk step gets cache write & seed hydration; Release & EphemeralVm stay isolated.
+        let dispatch_risk = effective_dispatch_risk_level(&high_review, true, true, true, false);
+        let mut pages_step = sumex_core::StepSpec {
+            id: "publish-gh-pages".into(),
+            name: None,
+            stage: sumex_core::Stage::PostMerge,
+            command: vec!["true".into()],
+            commands: vec![],
+            env: Default::default(),
+            workdir: ".".into(),
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            depends_on: vec![],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: Default::default(),
+            distiller: sumex_core::DistillerKind::Generic,
+            resources: sumex_core::ResourceLimits::default(),
+            isolation: sumex_core::IsolationTier::Warm,
+            env_allowlist: vec![],
+            concurrency_group: None,
+            services: vec![],
+        };
+        let allow_pages = compute_allow_compiler_cache_write(false, &dispatch_risk, &pages_step);
+        assert!(allow_pages);
+        assert!(compute_hydrate_cargo_target_seed(
+            allow_pages,
+            true,
+            true,
+            true,
+            &[sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge],
+            &pages_step
+        ));
+
+        pages_step.stage = sumex_core::Stage::Release;
+        assert!(!compute_allow_compiler_cache_write(
+            false,
+            &dispatch_risk,
+            &pages_step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
+            true,
+            &[sumex_core::Stage::Release],
+            &pages_step
+        ));
+
+        pages_step.stage = sumex_core::Stage::PostMerge;
+        pages_step.isolation = sumex_core::IsolationTier::EphemeralVm;
+        assert!(!compute_allow_compiler_cache_write(
+            false,
+            &dispatch_risk,
+            &pages_step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            true,
+            true,
+            true,
+            true,
+            &[sumex_core::Stage::PostMerge],
+            &pages_step
+        ));
     }
 }

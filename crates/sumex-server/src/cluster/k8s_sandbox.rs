@@ -514,7 +514,7 @@ pub const DEFAULT_K8S_UNRECONCILED_GRACE_SECS: u64 = 30;
 pub const DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 pub const DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS: u64 = 30;
 pub const DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS: u64 = 300;
-pub const DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS: u64 = 600;
+pub const DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_K8S_REAPER_INTERVAL_SECS: u64 = 60;
 
 /// Point-in-time Pool B (`K8sSandboxPoolRunner`) health and circuit-breaker snapshot.
@@ -2081,7 +2081,7 @@ impl K8sSandboxPoolRunner {
         } else {
             self.claim_queue_timeout
         };
-        let wait_deadline = Instant::now() + wait_timeout;
+        let mut wait_deadline = Instant::now() + wait_timeout;
 
         let (active, vm_boot_ms, mut slot_guard) = loop {
             let lease_notified = lease.notify.notified();
@@ -2244,7 +2244,9 @@ impl K8sSandboxPoolRunner {
                                 wait_timeout.as_millis()
                             )));
                         }
-                        () = &mut lease_notified => {}
+                        () = &mut lease_notified => {
+                            wait_deadline = Instant::now() + wait_timeout;
+                        }
                         () = &mut global_notified, if listen_global => {}
                     }
                 }
