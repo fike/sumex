@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::cargo_seed::{CargoTargetSeedConfig, CargoTargetSeedReport, stage_seed_into_slot};
+use super::cargo_seed::{
+    CargoTargetSeedConfig, CargoTargetSeedPublishConfig, CargoTargetSeedReport,
+    SeedHydrationReport, maybe_publish_cargo_target_seed, stage_seed_into_slot,
+};
 use super::cargo_slots::{
     CargoTargetSlotAllocator, derive_cargo_repo_scope, scope_extra_env_for_repo,
 };
 use super::overlay::OverlayMount;
 use super::process::execute_in_dir_with_env_and_sandbox;
 use super::sandbox::{KernelIsolationReport, KernelSandboxConfig};
+use super::sccache::{SccacheConfig, prepare_sccache_env};
 use super::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use sumex_core::StepSpec;
 
 /// Phase 1 isolated local runner: executes step commands inside the materialized ephemeral
@@ -26,6 +31,9 @@ impl LocalIsolatedRunner {
             extra_env,
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
             cargo_seed: None,
+            cargo_seed_publish: None,
+            last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
+            sccache: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::off(),
             allowed_branch_hook_origins: Vec::new(),
@@ -39,6 +47,9 @@ impl LocalIsolatedRunner {
             extra_env: BTreeMap::new(),
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
             cargo_seed: None,
+            cargo_seed_publish: None,
+            last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
+            sccache: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
             allowed_branch_hook_origins: Vec::new(),
@@ -53,6 +64,9 @@ pub struct EnvLocalRunner {
     extra_env: BTreeMap<String, String>,
     cargo_slots: Arc<CargoTargetSlotAllocator>,
     cargo_seed: Option<CargoTargetSeedConfig>,
+    cargo_seed_publish: Option<CargoTargetSeedPublishConfig>,
+    last_seed_publish: Arc<Mutex<HashMap<String, Instant>>>,
+    sccache: Option<SccacheConfig>,
     seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
     allowed_branch_hook_origins: Vec<String>,
@@ -69,6 +83,18 @@ impl EnvLocalRunner {
     /// Configures read-only base `CARGO_TARGET_DIR` seeding for ephemeral slots.
     pub fn with_cargo_target_seed(mut self, seed: CargoTargetSeedConfig) -> Self {
         self.cargo_seed = Some(seed);
+        self
+    }
+
+    /// Configures automatic post-merge `CARGO_TARGET_DIR` seed hydration from trusted Pool A runs.
+    pub fn with_cargo_target_seed_publish(mut self, cfg: CargoTargetSeedPublishConfig) -> Self {
+        self.cargo_seed_publish = Some(cfg);
+        self
+    }
+
+    /// Configures opt-in `sccache` compiler caching with Landlock read-only confinement.
+    pub fn with_sccache(mut self, cfg: SccacheConfig) -> Self {
+        self.sccache = Some(cfg);
         self
     }
 
@@ -245,6 +271,8 @@ impl SandboxRunner for EnvLocalRunner {
             &self.seed_overlays,
             &mut scoped_env,
         );
+        let _sccache_sock_dir =
+            prepare_sccache_env(self.sccache.as_ref(), step, ctx, &mut scoped_env);
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
@@ -256,9 +284,23 @@ impl SandboxRunner for EnvLocalRunner {
             &self.allowed_branch_hook_origins,
         )
         .await?;
+        let hydration_report = maybe_hydrate_after_step(
+            self.cargo_seed_publish.as_ref(),
+            slot_guard.as_ref(),
+            &scoped_env,
+            step,
+            ctx,
+            out.exit_code,
+            &self.last_seed_publish,
+        )
+        .await;
         if let Some(sr) = seed_report {
             out.compile_cache_seed_outcome = Some(sr.outcome.as_str().to_string());
             out.compile_cache_seed_ms = sr.duration_ms;
+        }
+        if let Some(hr) = hydration_report {
+            out.seed_hydration_outcome = Some(hr.outcome.as_str().to_string());
+            out.seed_hydration_ms = hr.duration_ms;
         }
         if let Ok(mut guard) = self.last_report.lock() {
             *guard = Some(report);
@@ -283,6 +325,9 @@ impl OverlayIsolatedRunner {
             extra_env,
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
             cargo_seed: None,
+            cargo_seed_publish: None,
+            last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
+            sccache: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
             allowed_branch_hook_origins: Vec::new(),
@@ -296,6 +341,9 @@ impl OverlayIsolatedRunner {
             extra_env: BTreeMap::new(),
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
             cargo_seed: None,
+            cargo_seed_publish: None,
+            last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
+            sccache: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
             allowed_branch_hook_origins: Vec::new(),
@@ -310,6 +358,9 @@ pub struct EnvOverlayRunner {
     extra_env: BTreeMap<String, String>,
     cargo_slots: Arc<CargoTargetSlotAllocator>,
     cargo_seed: Option<CargoTargetSeedConfig>,
+    cargo_seed_publish: Option<CargoTargetSeedPublishConfig>,
+    last_seed_publish: Arc<Mutex<HashMap<String, Instant>>>,
+    sccache: Option<SccacheConfig>,
     seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
     allowed_branch_hook_origins: Vec<String>,
@@ -322,6 +373,9 @@ impl Default for EnvOverlayRunner {
             extra_env: BTreeMap::new(),
             cargo_slots: Arc::new(CargoTargetSlotAllocator::default()),
             cargo_seed: None,
+            cargo_seed_publish: None,
+            last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
+            sccache: None,
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
             allowed_branch_hook_origins: Vec::new(),
@@ -340,6 +394,18 @@ impl EnvOverlayRunner {
     /// Configures read-only base `CARGO_TARGET_DIR` seeding for ephemeral slots.
     pub fn with_cargo_target_seed(mut self, seed: CargoTargetSeedConfig) -> Self {
         self.cargo_seed = Some(seed);
+        self
+    }
+
+    /// Configures automatic post-merge `CARGO_TARGET_DIR` seed hydration from trusted Pool A runs.
+    pub fn with_cargo_target_seed_publish(mut self, cfg: CargoTargetSeedPublishConfig) -> Self {
+        self.cargo_seed_publish = Some(cfg);
+        self
+    }
+
+    /// Configures opt-in `sccache` compiler caching with Landlock read-only confinement.
+    pub fn with_sccache(mut self, cfg: SccacheConfig) -> Self {
+        self.sccache = Some(cfg);
         self
     }
 
@@ -434,6 +500,8 @@ impl SandboxRunner for EnvOverlayRunner {
             &self.seed_overlays,
             &mut scoped_env,
         );
+        let _sccache_sock_dir =
+            prepare_sccache_env(self.sccache.as_ref(), step, ctx, &mut scoped_env);
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
@@ -445,9 +513,23 @@ impl SandboxRunner for EnvOverlayRunner {
             &self.allowed_branch_hook_origins,
         )
         .await?;
+        let hydration_report = maybe_hydrate_after_step(
+            self.cargo_seed_publish.as_ref(),
+            slot_guard.as_ref(),
+            &scoped_env,
+            step,
+            ctx,
+            out.exit_code,
+            &self.last_seed_publish,
+        )
+        .await;
         if let Some(sr) = seed_report {
             out.compile_cache_seed_outcome = Some(sr.outcome.as_str().to_string());
             out.compile_cache_seed_ms = sr.duration_ms;
+        }
+        if let Some(hr) = hydration_report {
+            out.seed_hydration_outcome = Some(hr.outcome.as_str().to_string());
+            out.seed_hydration_ms = hr.duration_ms;
         }
         if let Ok(mut guard) = self.last_report.lock() {
             *guard = Some(report);
@@ -480,6 +562,25 @@ fn maybe_stage_cargo_seed(
         target_dir.to_string_lossy().into_owned(),
     );
     Some(report)
+}
+
+async fn maybe_hydrate_after_step(
+    publish_cfg: Option<&CargoTargetSeedPublishConfig>,
+    slot_guard: Option<&super::cargo_slots::CargoTargetSlotGuard>,
+    scoped_env: &BTreeMap<String, String>,
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+    exit_code: i32,
+    last_publish: &Mutex<HashMap<String, Instant>>,
+) -> Option<SeedHydrationReport> {
+    let cfg = publish_cfg?;
+    let guard = slot_guard?;
+    let effective_target = scoped_env
+        .get("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| guard.slot_dir.clone());
+    maybe_publish_cargo_target_seed(cfg, &effective_target, step, ctx, exit_code, last_publish)
+        .await
 }
 
 pub(super) fn sync_overlay_declared_outputs(
@@ -548,5 +649,17 @@ mod tests {
         assert!(!LocalIsolatedRunner::with_extra_env(BTreeMap::new()).isolates_workspace());
         assert!(OverlayIsolatedRunner.isolates_workspace());
         assert!(OverlayIsolatedRunner::with_extra_env(BTreeMap::new()).isolates_workspace());
+    }
+
+    #[test]
+    fn issue_273_overlay_runner_builder_sets_cargo_target_seed_publish() {
+        let cfg = CargoTargetSeedPublishConfig {
+            seed_root: PathBuf::from("/var/cache/sumex-target-seed"),
+            toolchain_fingerprint: "rustc-0123456789abcdef".into(),
+            min_interval: std::time::Duration::from_secs(120),
+        };
+        let overlay = OverlayIsolatedRunner::with_extra_env(BTreeMap::new())
+            .with_cargo_target_seed_publish(cfg.clone());
+        assert_eq!(overlay.cargo_seed_publish, Some(cfg));
     }
 }

@@ -537,7 +537,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
 
     let trusted_env =
         build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());
-    let step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
+    let mut step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
         std::env::var(k).ok()
     });
     let sandbox = match PreparedStepSandbox::prepare(
@@ -553,6 +553,17 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             services_guard.shutdown().await;
             return Err(err);
         }
+    };
+    let sccache_guard = if trusted_env.contains_key("RUSTC_WRAPPER")
+        && trusted_env.contains_key("SCCACHE_SERVER_UDS")
+    {
+        let guard = super::sccache::SccacheServerGuard::maybe_start(&trusted_env, &sandbox).await;
+        if guard.is_none() {
+            super::sccache::strip_sccache_env(&mut step_env);
+        }
+        guard
+    } else {
+        None
     };
     let report = sandbox.report.clone();
 
@@ -669,6 +680,10 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     }
     .await;
 
+    let sccache_stats = match sccache_guard {
+        Some(guard) => guard.collect_stats_and_stop().await,
+        None => super::sccache::SccacheStats::default(),
+    };
     let redactions = services_guard.redaction_values().to_vec();
     let verify_res = match &exec_res {
         Ok(0) => services_guard.verify_all().await,
@@ -697,7 +712,66 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             blobs_fetched: 0,
             compile_cache_seed_outcome: None,
             compile_cache_seed_ms: 0,
+            compiler_cache_hits: sccache_stats.hits,
+            compiler_cache_misses: sccache_stats.misses,
+            seed_hydration_outcome: None,
+            seed_hydration_ms: 0,
         },
         report,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumex_core::{
+        AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, IsolationTier,
+        ResourceLimits, Stage, StepSpec,
+    };
+
+    #[tokio::test]
+    async fn issue_273_does_not_strip_rustc_wrapper_without_sccache_server_uds() {
+        let ws = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut extra = BTreeMap::new();
+        extra.insert("RUSTC_WRAPPER".into(), "/nonexistent/custom-wrapper".into());
+        let step = StepSpec {
+            id: "print-wrapper".into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: vec!["printenv".into(), "RUSTC_WRAPPER".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: BTreeMap::new(),
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits::default(),
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        let (out, _report) = execute_in_dir_with_env_and_sandbox(
+            "test_local",
+            tmp.path(),
+            ws.path(),
+            &step,
+            &extra,
+            &KernelSandboxConfig::off(),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "/nonexistent/custom-wrapper"
+        );
+    }
 }

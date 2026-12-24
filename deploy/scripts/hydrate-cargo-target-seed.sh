@@ -93,7 +93,7 @@ import uuid
 FNV1A_128_OFFSET = 0x6C62272E07BB014262B821756295C58D
 FNV1A_128_PRIME = 0x0000000001000000000000000000013B
 FNV1A_128_MASK = (1 << 128) - 1
-SKIP_NAMES = {"incremental", ".cargo-lock", ".sumex-seeded"}
+SKIP_NAMES = {"incremental", ".cargo-lock", ".sumex-seeded", ".overlay"}
 MAX_DEPTH = 64
 GENERATIONS_DIR = ".generations"
 RETAINED_GENERATIONS = 3

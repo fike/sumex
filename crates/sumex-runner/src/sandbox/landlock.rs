@@ -209,6 +209,29 @@ pub fn build_landlock_policy_paths(
             push_safe_derived_path(&mut rw_paths, PathBuf::from(val));
         }
     }
+    if let Some(wrapper) = step_env
+        .get("RUSTC_WRAPPER")
+        .filter(|v| !v.trim().is_empty())
+    {
+        push_safe_derived_path(&mut ro_paths, PathBuf::from(wrapper));
+    }
+    if let Some(sccache_dir) = step_env.get("SCCACHE_DIR").filter(|v| !v.trim().is_empty()) {
+        let is_rw = step_env
+            .get("SCCACHE_LOCAL_RW_MODE")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("READ_WRITE"));
+        if is_rw {
+            push_safe_derived_path(&mut rw_paths, PathBuf::from(sccache_dir));
+        } else {
+            push_safe_derived_path(&mut ro_paths, PathBuf::from(sccache_dir));
+        }
+    }
+    if let Some(sock_path) = step_env
+        .get("SCCACHE_SERVER_UDS")
+        .filter(|v| !v.trim().is_empty())
+        && let Some(parent) = Path::new(sock_path).parent()
+    {
+        push_safe_derived_path(&mut rw_paths, parent.to_path_buf());
+    }
     if let Some(maven_opts) = step_env.get("MAVEN_OPTS")
         && let Some(repo_local) = extract_maven_repo_local(maven_opts)
     {
@@ -789,6 +812,46 @@ mod tests {
             Some(PathBuf::from("/opt/m2"))
         );
         assert_eq!(extract_maven_repo_local("-Xmx512m"), None);
+
+        // Issue #273: SCCACHE_DIR is RO unless SCCACHE_LOCAL_RW_MODE=READ_WRITE; socket parent is RW.
+        let sccache_dir = tmp.path().join("sccache");
+        let sccache_sock_dir = tmp.path().join("sccache-sock");
+        std::fs::create_dir_all(&sccache_dir).unwrap();
+        std::fs::create_dir_all(&sccache_sock_dir).unwrap();
+        let sock_file = sccache_sock_dir.join("s.sock");
+
+        let mut sc_default = BTreeMap::new();
+        sc_default.insert(
+            "SCCACHE_DIR".into(),
+            sccache_dir.to_string_lossy().into_owned(),
+        );
+        sc_default.insert(
+            "SCCACHE_SERVER_UDS".into(),
+            sock_file.to_string_lossy().into_owned(),
+        );
+        let p_sc_def = build_landlock_policy_paths(&ws, None, &sc_default, &[], &[]);
+        assert!(p_sc_def.ro_paths.contains(&sccache_dir));
+        assert!(!p_sc_def.rw_paths.contains(&sccache_dir));
+        assert!(p_sc_def.rw_paths.contains(&sccache_sock_dir));
+
+        sc_default.insert("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into());
+        let p_sc_ro = build_landlock_policy_paths(&ws, None, &sc_default, &[], &[]);
+        assert!(p_sc_ro.ro_paths.contains(&sccache_dir));
+        assert!(!p_sc_ro.rw_paths.contains(&sccache_dir));
+
+        sc_default.insert("SCCACHE_LOCAL_RW_MODE".into(), "read_write".into());
+        let p_sc_rw = build_landlock_policy_paths(&ws, None, &sc_default, &[], &[]);
+        assert!(p_sc_rw.rw_paths.contains(&sccache_dir));
+        assert!(!p_sc_rw.ro_paths.contains(&sccache_dir));
+
+        let mut sc_hostile = BTreeMap::new();
+        sc_hostile.insert("SCCACHE_DIR".into(), "/".into());
+        sc_hostile.insert("SCCACHE_LOCAL_RW_MODE".into(), "READ_WRITE".into());
+        sc_hostile.insert("SCCACHE_SERVER_UDS".into(), "/tmp/../etc/s.sock".into());
+        let p_sc_bad = build_landlock_policy_paths(&ws, None, &sc_hostile, &[], &[]);
+        assert!(!p_sc_bad.rw_paths.contains(&PathBuf::from("/")));
+        assert!(!p_sc_bad.ro_paths.contains(&PathBuf::from("/")));
+        assert!(!p_sc_bad.rw_paths.contains(&PathBuf::from("/tmp/../etc")));
 
         #[cfg(target_os = "linux")]
         {
