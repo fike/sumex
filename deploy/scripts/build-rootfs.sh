@@ -9,11 +9,11 @@ OUT="${2:-rootfs-${PROFILE}.ext4}"
 SIZE_MB="${3:-512}"
 
 case "$PROFILE" in
-  minimal) BASE_IMG="alpine:3.20"; PKG_CMD="apk add --no-cache socat bash git" ;;
-  rust)    BASE_IMG="rust:1-alpine"; PKG_CMD="apk add --no-cache socat bash git musl-dev protobuf-dev" ;;
-  node)    BASE_IMG="node:22-alpine"; PKG_CMD="apk add --no-cache socat bash git" ;;
-  go)      BASE_IMG="golang:1.24-alpine"; PKG_CMD="apk add --no-cache socat bash git" ;;
-  java)    BASE_IMG="maven:3.9-eclipse-temurin-17-alpine"; PKG_CMD="apk add --no-cache socat bash git" ;;
+  minimal) BASE_IMG="alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc"; PKG_CMD="apk add --no-cache socat bash git" ;;
+  rust)    BASE_IMG="rust:1-alpine@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32"; PKG_CMD="apk add --no-cache socat bash git musl-dev protobuf-dev" ;;
+  node)    BASE_IMG="node:22-alpine@sha256:83d923b3c7447fd998cbada9d918d67f64efc375a104f4ce681f0e8cd496400"; PKG_CMD="apk add --no-cache socat bash git" ;;
+  go)      BASE_IMG="golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191"; PKG_CMD="apk add --no-cache socat bash git" ;;
+  java)    BASE_IMG="maven:3.9-eclipse-temurin-17-alpine@sha256:b7c8d7298dbabbe750441736cd99a1d120a58083d5af8d2bd75a1624cfdd8f3a"; PKG_CMD="apk add --no-cache socat bash git" ;;
   *) echo "Unknown profile: $PROFILE (expected minimal|rust|node|go|java)"; exit 1 ;;
 esac
 
