@@ -4149,3 +4149,179 @@ async fn issue_304_terminal_check_run_retries_5_and_sticky_comment_retries_and_4
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_307_fetch_paginated_json_with_401_retry_typed_error_paths() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let key_out = Command::new("openssl")
+        .args([
+            "genpkey",
+            "-algorithm",
+            "RSA",
+            "-pkeyopt",
+            "rsa_keygen_bits:2048",
+        ])
+        .output()
+        .expect("openssl genpkey");
+    assert!(key_out.status.success());
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let pem_path = tmp_dir.path().join("app.pem");
+    std::fs::write(&pem_path, &key_out.stdout).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let mode = Arc::new(AtomicUsize::new(0)); // 0 = 401 then 200, 1 = always 401, 2 = 500
+    let st_hits = Arc::clone(&hits);
+    let st_mode = Arc::clone(&mode);
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/demo/installation",
+            get(|| async { Json(serde_json::json!({ "id": 77 })) }),
+        )
+        .route(
+            "/app/installations/77/access_tokens",
+            post(|| async {
+                Json(serde_json::json!({
+                    "token": "fresh-inst-token",
+                    "expires_at": "2099-01-01T00:00:00Z"
+                }))
+            }),
+        )
+        .route(
+            "/repos/acme/demo/items",
+            get(move || {
+                let h = Arc::clone(&st_hits);
+                let m = Arc::clone(&st_mode);
+                async move {
+                    let n = h.fetch_add(1, Ordering::SeqCst);
+                    match m.load(Ordering::SeqCst) {
+                        0 if n == 0 => (StatusCode::UNAUTHORIZED, Json(serde_json::json!([]))),
+                        0 => (
+                            StatusCode::OK,
+                            Json(serde_json::json!([{ "full_name": "acme/demo" }])),
+                        ),
+                        1 => (StatusCode::UNAUTHORIZED, Json(serde_json::json!([]))),
+                        _ => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(serde_json::json!([])),
+                        ),
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cas = CasStore::open(tmp_dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(tmp_dir.path().join("audit.jsonl")).unwrap();
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let app_auth = GitHubAppAuth {
+        app_id: "123".into(),
+        private_key_pem: key_out.stdout,
+        installation_id: Some(77),
+    };
+    let poller_app = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/demo".into()],
+            token: None,
+            app_auth: Some(app_auth),
+            poll_interval_secs: 60,
+            api_base_url: base_url.clone(),
+            git_clone_base_url: base_url.clone(),
+            mirrors_dir: tmp_dir.path().join("mirrors-a"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: true,
+        },
+        engine.clone(),
+    );
+    let items_url = format!("{base_url}/repos/acme/demo/items");
+
+    // 1. App auth + 401 -> retries once and succeeds.
+    hits.store(0, Ordering::SeqCst);
+    mode.store(0, Ordering::SeqCst);
+    let res = poller_app
+        .fetch_paginated_json_with_401_retry::<GhRepoRef>(
+            "acme/demo",
+            &items_url,
+            Some("stale-tok"),
+            None,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(res, PaginatedFetch::Items { items, .. } if items.len() == 1));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 2. App auth + 500 -> does NOT retry (non-401 typed GitHubApiError).
+    hits.store(0, Ordering::SeqCst);
+    mode.store(2, Ordering::SeqCst);
+    let Err(err_500) = poller_app
+        .fetch_paginated_json_with_401_retry::<GhRepoRef>(
+            "acme/demo",
+            &items_url,
+            Some("stale-tok"),
+            None,
+            false,
+            false,
+        )
+        .await
+    else {
+        panic!("expected 500 error");
+    };
+    assert!(matches!(
+        err_500.downcast_ref::<GitHubApiError>(),
+        Some(GitHubApiError::HttpStatus { status, .. }) if *status == StatusCode::INTERNAL_SERVER_ERROR
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // 3. No app auth + 401 -> does NOT retry.
+    let poller_pat = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/demo".into()],
+            token: Some("pat".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: base_url.clone(),
+            git_clone_base_url: base_url,
+            mirrors_dir: tmp_dir.path().join("mirrors-b"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: true,
+        },
+        engine,
+    );
+    hits.store(0, Ordering::SeqCst);
+    mode.store(1, Ordering::SeqCst);
+    let Err(err_401) = poller_pat
+        .fetch_paginated_json_with_401_retry::<GhRepoRef>(
+            "acme/demo",
+            &items_url,
+            Some("pat"),
+            None,
+            false,
+            false,
+        )
+        .await
+    else {
+        panic!("expected 401 error");
+    };
+    assert!(matches!(
+        err_401.downcast_ref::<GitHubApiError>(),
+        Some(GitHubApiError::HttpStatus { status, .. }) if *status == StatusCode::UNAUTHORIZED
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+}

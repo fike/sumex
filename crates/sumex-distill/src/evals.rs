@@ -1193,6 +1193,26 @@ mod tests {
             Some(DistillError::InsecureEndpoint(_))
         ));
 
+        for bad_userinfo in [
+            "http://user@127.0.0.1:8000/v1",
+            "http://:secret@127.0.0.1:8000/v1",
+        ] {
+            let err = validate_eval_config(&EvalConfig {
+                base_url: bad_userinfo.into(),
+                model: "m".into(),
+                api_key: None,
+                allowed_models: vec![],
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<DistillError>(),
+                    Some(DistillError::InvalidEndpoint(_))
+                ),
+                "expected InvalidEndpoint for {bad_userinfo}, got {err}"
+            );
+        }
+
         let disallowed = resolve_allowed_model(
             &EvalConfig {
                 base_url: "http://127.0.0.1:8000/v1".into(),

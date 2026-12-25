@@ -28,6 +28,16 @@ pub(super) struct ChannelCache {
     pub(super) seen_topology_version: u64,
 }
 
+pub(super) fn should_convert_to_total_queue_timeout(
+    attempt: usize,
+    queue_elapsed: Duration,
+    err: &RunnerError,
+) -> bool {
+    attempt > 1
+        && queue_elapsed > Duration::ZERO
+        && matches!(err, RunnerError::PoolQueueTimedOut { .. })
+}
+
 pub(super) fn format_queue_timeout_error(
     pool: &str,
     timeout: Duration,
@@ -398,10 +408,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     lease
                 }
                 Err(err) => {
-                    if attempt > 1
-                        && queue_elapsed > Duration::ZERO
-                        && matches!(err, RunnerError::PoolQueueTimedOut { .. })
-                    {
+                    if should_convert_to_total_queue_timeout(attempt, queue_elapsed, &err) {
                         return Err(self.total_queue_timeout_error());
                     }
                     return Err(err);

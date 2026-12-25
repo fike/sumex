@@ -1623,3 +1623,39 @@ async fn remote_worker_pool_evicts_stale_channels_on_deregister_and_ttl_churn() 
         "errored/draining peer channel must be evicted"
     );
 }
+
+#[test]
+fn issue_307_should_convert_to_total_queue_timeout_truth_table() {
+    use crate::cluster::remote_runner::should_convert_to_total_queue_timeout;
+    let pool_timeout = RunnerError::PoolQueueTimedOut {
+        pool: "warm".into(),
+        timeout_ms: 1000,
+        active_workers: 0,
+        queued_steps: 1,
+    };
+    let other_err = RunnerError::Remote("connection reset".into());
+
+    assert!(should_convert_to_total_queue_timeout(
+        2,
+        Duration::from_millis(1),
+        &pool_timeout
+    ));
+    // Boundary: attempt == 1 must stay false even when queue_elapsed > 0 and PoolQueueTimedOut.
+    assert!(!should_convert_to_total_queue_timeout(
+        1,
+        Duration::from_millis(1),
+        &pool_timeout
+    ));
+    // Boundary: queue_elapsed == ZERO must stay false even when attempt > 1 and PoolQueueTimedOut.
+    assert!(!should_convert_to_total_queue_timeout(
+        2,
+        Duration::ZERO,
+        &pool_timeout
+    ));
+    // Non-PoolQueueTimedOut error must stay false even when attempt > 1 and queue_elapsed > 0.
+    assert!(!should_convert_to_total_queue_timeout(
+        2,
+        Duration::from_millis(1),
+        &other_err
+    ));
+}

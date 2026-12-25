@@ -742,3 +742,22 @@ fn issue_309_exports_remote_compiler_cache_metrics_and_finops() {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
 }
+
+#[test]
+fn issue_307_fixed_histogram_ignores_non_finite_and_negative_values() {
+    let hist = FixedHistogram::new(&[1.0, 10.0]);
+    hist.observe(f64::NAN);
+    hist.observe(f64::INFINITY);
+    hist.observe(f64::NEG_INFINITY);
+    hist.observe(-0.01);
+    let (buckets, count, sum) = hist.snapshot();
+    assert_eq!(count, 0);
+    assert_eq!(sum, 0.0);
+    assert_eq!(buckets, vec![(1.0, 0), (10.0, 0)]);
+
+    hist.observe(0.0);
+    let (buckets, count, sum) = hist.snapshot();
+    assert_eq!(count, 1);
+    assert_eq!(sum, 0.0);
+    assert_eq!(buckets, vec![(1.0, 1), (10.0, 1)]);
+}
