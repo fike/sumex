@@ -3276,7 +3276,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6]
+            vec![1, 2, 3, 4, 5, 6, 7]
         );
         let idx_names: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_runs_state_created') ORDER BY name",
