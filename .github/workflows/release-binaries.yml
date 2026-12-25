@@ -1,0 +1,195 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release Binaries & npm SDK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+
+permissions: {}
+
+jobs:
+  verify-versions:
+    name: Verify version alignment
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify version manifests and drift checks
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "${IS_TAG}" = "true" ]; then
+            ./deploy/scripts/verify-versions.sh --tag "${REF_NAME}"
+          else
+            ./deploy/scripts/verify-versions.sh
+          fi
+          ./deploy/scripts/test-verify-versions.sh
+
+  build-release-artifacts:
+    name: Build release (${{ matrix.target }})
+    needs: verify-versions
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            add_target: "false"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            add_target: "false"
+          - os: macos-15
+            target: aarch64-apple-darwin
+            add_target: "false"
+          - os: macos-15
+            target: x86_64-apple-darwin
+            add_target: "true"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install protobuf compiler and toolchain prerequisites
+        env:
+          RUNNER_OS: ${{ runner.os }}
+          TARGET: ${{ matrix.target }}
+          ADD_TARGET: ${{ matrix.add_target }}
+        run: |
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends protobuf-compiler pkg-config libssl-dev
+          else
+            if ! command -v protoc >/dev/null 2>&1; then
+              brew install protobuf
+            fi
+          fi
+          export PATH="${HOME}/.cargo/bin:${PATH}"
+          if ! command -v rustc >/dev/null 2>&1 || ! python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          m = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
+          raise SystemExit(0 if m and tuple(int(x) for x in m.groups()) >= (1, 98, 0) else 1)
+          PY
+          then
+            rustup toolchain install stable --profile minimal --no-self-update
+            rustup default stable
+          fi
+          if [ "${ADD_TARGET}" = "true" ]; then
+            rustup target add "${TARGET}"
+          fi
+          rustc --version
+          cargo --version
+          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Build, package, and sign release artifacts
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REF_NAME: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)"
+          export SOURCE_DATE_EPOCH
+          if [ "${IS_TAG}" = "true" ]; then
+            ./deploy/scripts/package-release.sh "${REF_NAME}" "${TARGET}" --sign
+          else
+            ./deploy/scripts/package-release.sh --verify "${TARGET}"
+          fi
+
+      - name: Upload packaged release artifact bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish signed GitHub Release
+    needs: build-release-artifacts
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-assets
+          pattern: release-*
+          merge-multiple: true
+
+      - name: Merge and verify consolidated SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS
+          shopt -s nullglob
+          assets=(*.tar.gz *.cdx.json *.slsa.json *.sigstore.json)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "error: no release assets downloaded" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${assets[@]}" | LC_ALL=C sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(release-assets/*.tar.gz release-assets/*.tar.gz.sha256 release-assets/*.cdx.json release-assets/*.slsa.json release-assets/*.sigstore.json release-assets/SHA256SUMS)
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${assets[@]}" --clobber --repo "${REPO}"
+          else
+            gh release create "${TAG}" "${assets[@]}" --repo "${REPO}" --title "Sumex ${TAG}" --generate-notes
+          fi
+
+  publish-npm-sdk:
+    name: Publish @sumex/sdk to npm
+    needs: verify-versions
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: https://registry.npmjs.org
+
+      - name: Test and publish @sumex/sdk with provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm --prefix sdks/typescript test
+          npm --prefix sdks/typescript publish --provenance --access public
