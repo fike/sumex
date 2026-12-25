@@ -136,7 +136,7 @@ impl std::error::Error for ServerOverloadedError {}
 
 /// Returns `true` if `err` represents run admission overload (`ServerOverloadedError`).
 pub fn is_overloaded_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ServerOverloadedError>().is_some()
+    err.chain().any(|c| c.is::<ServerOverloadedError>())
 }
 
 /// Security and admission-control configuration for the HTTP/MCP/SSE router.

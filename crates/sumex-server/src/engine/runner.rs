@@ -66,6 +66,14 @@ pub(super) fn step_mutated_in_place(retry_enabled: bool, isolates_workspace: boo
     !retry_enabled && !isolates_workspace
 }
 
+pub(super) fn should_compute_ast_action_key(
+    cache_policy: &CachePolicy,
+    ast_enabled: bool,
+    all_deps_passed: bool,
+) -> bool {
+    *cache_policy != CachePolicy::Disabled && ast_enabled && all_deps_passed
+}
+
 struct DagExecutionOutcome {
     dag: sumex_core::DagSpec,
     pipeline_sha256: Option<String>,
@@ -1972,7 +1980,11 @@ impl SumexEngine {
                         .transitive_dependencies(&step.id)
                         .iter()
                         .all(|dep| passed_steps.contains(dep));
-                let ast_action_key = if step.ast_early_cutoff.enabled && all_deps_passed {
+                let ast_action_key = if should_compute_ast_action_key(
+                    &step.cache_policy,
+                    step.ast_early_cutoff.enabled,
+                    all_deps_passed,
+                ) {
                     file_index
                         .compute_ast_action_key(
                             &ws.root,
@@ -2475,7 +2487,14 @@ impl SumexEngine {
                                 duration_ms: exec.duration_ms,
                                 outputs: cached_outputs.clone(),
                             };
-                            let _ = cas.put_action_cache(&entry).await;
+                            if let Err(err) = cas.put_action_cache(&entry).await {
+                                warn!(
+                                    run_id = %run_id_c,
+                                    step_id = %step.id,
+                                    error = %err,
+                                    "failed persisting exact action cache entry"
+                                );
+                            }
 
                             if let Some(ast_key) = ast_action_key {
                                 let ast_entry = ActionCacheEntry {
@@ -2486,7 +2505,14 @@ impl SumexEngine {
                                     duration_ms: exec.duration_ms,
                                     outputs: cached_outputs.clone(),
                                 };
-                                let _ = cas.put_action_cache(&ast_entry).await;
+                                if let Err(err) = cas.put_action_cache(&ast_entry).await {
+                                    warn!(
+                                        run_id = %run_id_c,
+                                        step_id = %step.id,
+                                        error = %err,
+                                        "failed persisting AST action cache entry"
+                                    );
+                                }
                             }
                             cached_outputs
                         } else if !step.outputs.is_empty() {

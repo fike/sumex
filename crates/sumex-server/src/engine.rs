@@ -5322,4 +5322,51 @@ export default definePipeline({
             None
         );
     }
+
+    #[test]
+    fn issue_306_overloaded_classifier_and_ast_key_gate() {
+        let direct = anyhow::Error::new(ServerOverloadedError);
+        assert!(is_overloaded_error(&direct));
+        let wrapped = direct.context("submit patch").context("grpc");
+        assert!(is_overloaded_error(&wrapped));
+        let unrelated = anyhow::anyhow!("other").context("outer");
+        assert!(!is_overloaded_error(&unrelated));
+
+        use sumex_core::CachePolicy;
+        assert!(!runner::should_compute_ast_action_key(
+            &CachePolicy::Disabled,
+            true,
+            true
+        ));
+        assert!(!runner::should_compute_ast_action_key(
+            &CachePolicy::ReadOnly,
+            false,
+            true
+        ));
+        assert!(!runner::should_compute_ast_action_key(
+            &CachePolicy::ReadOnly,
+            true,
+            false
+        ));
+        assert!(runner::should_compute_ast_action_key(
+            &CachePolicy::ReadOnly,
+            true,
+            true
+        ));
+        assert!(!runner::should_compute_ast_action_key(
+            &CachePolicy::ReadWrite,
+            false,
+            true
+        ));
+        assert!(!runner::should_compute_ast_action_key(
+            &CachePolicy::ReadWrite,
+            true,
+            false
+        ));
+        assert!(runner::should_compute_ast_action_key(
+            &CachePolicy::ReadWrite,
+            true,
+            true
+        ));
+    }
 }

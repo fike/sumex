@@ -75,13 +75,13 @@ impl std::error::Error for RunCancelledError {}
 
 /// Returns `true` if `err` represents a concurrency-queue saturation or wait-timeout error.
 pub fn is_queue_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<QueueFullError>().is_some()
-        || err.downcast_ref::<QueueWaitTimeoutError>().is_some()
+    err.chain()
+        .any(|c| c.is::<QueueFullError>() || c.is::<QueueWaitTimeoutError>())
 }
 
 /// Returns `true` if `err` represents an explicit run cancellation (`RunCancelledError`).
 pub fn is_run_cancelled_error(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<RunCancelledError>().is_some()
+    err.chain().any(|c| c.is::<RunCancelledError>())
 }
 
 /// Parses `--concurrency-group-limit GROUP=LIMIT` entries into a validated map.
@@ -1373,5 +1373,42 @@ mod tests {
         );
         p2.release_async().await;
         assert!(!q2.state.lock().unwrap().groups.contains_key("grp-2"));
+    }
+
+    #[test]
+    fn issue_306_queue_and_cancel_classifiers_walk_error_chains() {
+        let full = anyhow::Error::new(QueueFullError {
+            group: "mutation".into(),
+            max_depth: 8,
+        });
+        assert!(is_queue_error(&full));
+        assert!(!is_run_cancelled_error(&full));
+        let full_wrapped = full.context("outer").context("top");
+        assert!(is_queue_error(&full_wrapped));
+        assert!(!is_run_cancelled_error(&full_wrapped));
+
+        let timeout = anyhow::Error::new(QueueWaitTimeoutError {
+            group: "mutation".into(),
+            timeout_ms: 1000,
+            active: 2,
+            queued: 1,
+        });
+        assert!(is_queue_error(&timeout));
+        let timeout_wrapped = timeout.context("step admission").context("wave");
+        assert!(is_queue_error(&timeout_wrapped));
+        assert!(!is_run_cancelled_error(&timeout_wrapped));
+
+        let cancelled = anyhow::Error::new(RunCancelledError {
+            reason: "superseded".into(),
+        });
+        assert!(is_run_cancelled_error(&cancelled));
+        assert!(!is_queue_error(&cancelled));
+        let cancelled_wrapped = cancelled.context("during step").context("poller");
+        assert!(is_run_cancelled_error(&cancelled_wrapped));
+        assert!(!is_queue_error(&cancelled_wrapped));
+
+        let unrelated = anyhow::anyhow!("io failure").context("outer");
+        assert!(!is_queue_error(&unrelated));
+        assert!(!is_run_cancelled_error(&unrelated));
     }
 }
