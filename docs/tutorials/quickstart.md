@@ -83,7 +83,7 @@ sumex init
 
 *(Building an AI-agent workflow too? Add `--agents` later when you want Sumex to install its 5 CI/CD skills and MCP configs—see [Next Steps](#next-steps) and the warning in [Sumex Agent Pack](https://github.com/fike/sumex/blob/main/integrations/agent-pack/README.md).)*
 
-`sumex init` auto-detects project manifests (`Cargo.toml`, `package.json`/`tsconfig.json`, `go.mod`, `pyproject.toml`/`pytest.ini`/`requirements.txt`, or falls back to a safe generic smoke step) and writes `.sumex/pipeline.ts` (for example, a **Rust/Cargo** repo produces):
+`sumex init` auto-detects project manifests (`Cargo.toml`, `package.json`/`tsconfig.json`, `go.mod`, `pyproject.toml`/`pytest.ini`/`requirements.txt`, `pom.xml`, `build.gradle`/`build.gradle.kts`, or falls back to a safe generic smoke step) and writes `.sumex/pipeline.ts` (for example, a **Rust/Cargo** repo produces):
 
 ```ts
 import { definePipeline, step } from "@sumex/sdk";
@@ -132,7 +132,7 @@ Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00 violations=none
 
 How to read that summary:
 - **`tree=8f2a9c...`**: Content-addressed digest of the materialized virtual workspace (`HEAD` + uncommitted diff + untracked files, excluding `.git`, `target`, `node_modules`, and `.sumex-data`).
-- **`Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00`**: Pre-execution guardrail verdict meaning low risk with no human review escalation required—**Sumex `v0.2.0` never automatically runs `git merge` or merges PRs for you**. Creating `.sumex/pipeline.ts` manually or with `sumex init` stays `LOW / AUTO_MERGE`, whereas touching `>= 2` sensitive paths raises Blast Radius to `MEDIUM / HUMAN_REVIEW_REQUIRED`.
+- **`Policy: risk=LOW decision=AUTO_MERGE blast_radius=0.00`**: Pre-execution guardrail verdict meaning low risk with no human review escalation required—**automatic merging is opt-in via `--auto-merge-mode` (default `disabled`)**. Creating or modifying `.sumex/pipeline.ts` unconditionally triggers `HIGH / HUMAN_REVIEW_REQUIRED` (`PIPELINE_MODIFIED`, Blast Radius `>= 0.50`) regardless of `actor.kind` until committed.
 - **`cache=NONE`**: Cold execution inside an isolated workspace (`OverlayIsolatedRunner`); cached runs emit canonical `EXACT_CAS` / `AST_EARLY_CUTOFF` labels matching the `/mcp` JSON schema (also available via `sumex run --json` and `sumex status <RUN_ID> --json`).
 
 ---
@@ -235,7 +235,7 @@ How to read that summary:
 | `sumex-server: command not found` | Ran `install.sh` without `--components all`, or `~/.local/bin` missing from `$PATH` | Run `bash install.sh --components all` and `export PATH="$HOME/.local/bin:$PATH"` |
 | `failed to connect to http://127.0.0.1:50051` | Terminal 1 `sumex-server` is not running (or ports `:50051`/`:8080` differ) | Start `sumex-server` in Terminal 1, or pass `--server http://<host>:<port>` |
 | `cargo: No such file` / `could not find Cargo.toml` | Running the default Rust starter in a non-Rust repository | Update `command`/`inputs` in `.sumex/pipeline.ts` or run `sumex import-gha` |
-| `Policy: risk=MEDIUM decision=HUMAN_REVIEW_REQUIRED` on first run | `.sumex/` edits paired with `>= 4` additional files (e.g. `sumex init --agents` writes 19 untracked files) hit Blast Radius `>= 0.5` | Expected governance escalation; commit your setup files or stage only `.sumex/pipeline.ts` |
+| `Policy: risk=HIGH decision=HUMAN_REVIEW_REQUIRED` on first run | Any uncommitted `.sumex/` edit (including `sumex init` or `sumex init --agents`) unconditionally escalates (`PIPELINE_MODIFIED`, Blast Radius `>= 0.50`) | Expected governance escalation; commit your setup files so subsequent diffs return `LOW / AUTO_MERGE` |
 
 ---
 

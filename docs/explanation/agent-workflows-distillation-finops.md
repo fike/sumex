@@ -79,7 +79,7 @@ Just as cloud FinOps tracks infrastructure spend per workload, **Agentic FinOps*
 - **Feedback speed & cache leverage:** `avg_patch_to_feedback_ms`, `cache_hits_exact`, `cache_hits_ast`, and `cache_misses`.
 - **Compute & token savings:** `total_tokens_saved` and `total_compute_vcpu_ms`, aggregated globally and broken down by `by_repo` and `by_agent` (`(actor_id, model_name)`).
 
-### How `v0.2.0` Computes FinOps Metrics (Read Carefully)
+### How Sumex Computes FinOps Metrics (Read Carefully)
 
 So operators interpret dashboards accurately without surprises:
 

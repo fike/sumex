@@ -59,8 +59,8 @@ If you have not read [Execution Tiers, Worker Pools & MicroVM Isolation](../expl
 
 - **Local Host Spillover ("Tier 0" via `--runner hybrid`):** Executes routine steps in local Control Plane slots (`--local-slots`, `--local-vcpus`, `--hybrid-local-backend`) and overflows excess waves automatically to Pool A workers. Set `--hybrid-queue-for-autoscaler` (`controlPlane.hybrid.queueForAutoscaler: true`) so requests queue for Pool A even when `0` workers are registered yet.
 - **Pool A — Warm Long-Lived Workers (`--runner cluster` / `hybrid`):** Persistent `sumex-worker` Pods backed by isolated `emptyDir` / NVMe L1 CAS and persistent toolchain caches (Go build/mod caches, Cargo target, Maven repository, npm, Bun, `uv`, pip, and Playwright browser caches). Consistent hashing (64 virtual nodes per worker) routes repeat repository runs to warm affinity Pods, while per-worker `fetch_lock` coalescing prevents duplicate cold CAS blob fetches.
-- **Pool B — Zero-Trust Ephemeral MicroVMs (`--k8s-warm-pool` / `--runner k8s-sandbox`):** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected for `"HIGH"` risk diffs, `stage: "release"` builds, or explicit `isolation: "ephemeral_vm"` steps. **Important:** When `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` omitted) in `cluster` or `hybrid` mode, those steps **silently fall back** to warm Pool A workers (or Tier 0 local in `hybrid` when `0` workers exist and `queueForAutoscaler=false`).
-- **Elastic Horizontal Autoscaling ("Model C" in `RFC-002`):** Exposes live `cluster.queued_steps`, `cluster.total_workers`, `cluster.total_slots`, and `cluster.in_flight_slots` at `GET /cluster/status` for native chart KEDA `ScaledObject` triggers (`workerPool.autoscaling.keda.enabled=true`). *(Note: the chart's fallback `workerPool.autoscaling.hpa` scales on Pod CPU utilization rather than `queued_steps`, and Prometheus `GET /metrics` exports run/cache/FinOps telemetry rather than `queued_steps`.)*
+- **Pool B — Zero-Trust Ephemeral MicroVMs (`--k8s-warm-pool` / `--runner k8s-sandbox`):** Claims pre-warmed `SandboxWarmPool` Pods (`kubernetes-sigs/agent-sandbox`) using `RuntimeClass: kata-clh-runtime-rs` and deletes each `SandboxClaim` immediately upon step completion. Automatically selected for `"HIGH"` risk diffs, `stage: "release"` builds, untrusted fork PRs, or explicit `isolation: "ephemeral_vm"` steps. **Important:** When `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` omitted) in `cluster` or `hybrid` mode, `isolation: "ephemeral_vm"` and untrusted PRs (`require_ephemeral_vm`) **fail closed** (`RunnerError::Remote`); only trusted `"HIGH"` risk diffs and `isolation: "auto"` + `stage: "release"` steps fall back to warm Pool A workers (or Tier 0 local in `hybrid` when `0` workers exist and `queueForAutoscaler=false`).
+- **Elastic Horizontal Autoscaling ("Model C" in `RFC-002`):** Exposes live `cluster.queued_steps`, `cluster.total_workers`, `cluster.total_slots`, and `cluster.in_flight_slots` at `GET /cluster/status` for native chart KEDA `ScaledObject` triggers (`workerPool.autoscaling.keda.enabled=true`). Prometheus `GET /metrics` also exports `sumex_cluster_queued_steps`, `sumex_cluster_{workers_total,slots_total,in_flight_slots}`, and `sumex_queue_wait_ms`, while the chart's fallback `workerPool.autoscaling.hpa` scales on Pod CPU utilization rather than `queued_steps`.
 
 ### Copy-Pasteable Production `values.yaml` (Hybrid + Pool A KEDA + Pool B Kata)
 
@@ -70,10 +70,11 @@ controlPlane:
   clusterQueueTimeoutSecs: 1800
   hybrid:
     localSlots: 4
-    localBackend: local
+    localBackend: overlay
     queueForAutoscaler: true
   auth:
     existingSecret: sumex-auth          # key: auth-token
+    workerExistingSecret: sumex-worker-auth # key: worker-auth-token (recommended)
   github:
     repos: ["your-org/your-repo"]
     appId: "123456"
@@ -126,6 +127,8 @@ kataPool:
   # Concurrent step slots per Kata worker pod (slot-isolated CARGO_TARGET_DIR; size cpu/memory/cacheSizeLimit to ~4 vCPU / 4Gi RAM / >=4Gi per slot when > 1)
   maxSlots: 1
   runtimeClassName: kata-clh-runtime-rs
+  auth:
+    existingSecret: sumex-kata-auth     # key: kata-worker-auth-token (fetch-only)
   grpcTls:
     enabled: true
     certManager:
@@ -148,24 +151,24 @@ When `workerPool.autoscaling.keda.enabled=true`, the chart renders a `keda.sh/v1
 - **Prometheus `ServiceMonitor` & Consistent SQLite / `audit.jsonl` Backups:** Set `controlPlane.metrics.serviceMonitor.enabled=true` to scrape `/metrics` (automatically attaching `bearerTokenSecret` when auth is enabled), and configure `controlPlane.backup.enabled=true` with a `destinationClaim` PVC to schedule a rootless `CronJob` co-located with the control plane running `sqlite3 ... ".backup ..."` and copying `audit.jsonl`.
 - **Digest-Pinned Scripts:** `deploy/docker/Dockerfile.tools` tracks container digests referenced by helper scripts (`SCORECARD_IMAGE`, `HELM_IMAGE`) for Dependabot updates and is verified against `deploy/scripts/check-image-digests.sh`.
 
-## 3. Bare-Metal `systemd` & Raw Kubernetes Manifests
-
-For environments that prefer declarative raw manifests or host-level service units over Helm:
-
-### Helm Chart Control-Plane Governance & Reliability Values (Ahead of `v0.3.0`)
+### Helm Chart Control-Plane Governance & Reliability Values
 
 The Helm chart (`deploy/helm/sumex/values.yaml`, validated by `values.schema.json`) exposes the following `sumex-server` runtime settings:
 
-- **Kernel Isolation & Concurrency:** `controlPlane.maxConcurrentRuns` (`16`), `controlPlane.kernelIsolation` (`""` | `best-effort` | `strict` | `off`), `controlPlane.sandboxIsolateNetwork` (`false`), and `controlPlane.sandboxCgroupParent` (`""`).
-- **GC, Auth & OTel:** `controlPlane.gc.minBlobAgeSecs` (`300`), `controlPlane.gc.runsMaxAgeSecs` (`2592000`), `controlPlane.auth.allowedWorkerHosts` (`[]`), and `controlPlane.metrics.otlpEndpoint` (`""`).
+- **Kernel Isolation & Concurrency:** `controlPlane.maxConcurrentRuns` (`16`), `controlPlane.kernelIsolation` (`best-effort` | `strict` | `off`), `controlPlane.sandboxIsolateNetwork` (`false`), and `controlPlane.sandboxCgroupParent` (`""`).
+- **GC, Auth & OTel:** `controlPlane.gc.minBlobAgeSecs` (`300`), `controlPlane.gc.runsMaxAgeSecs` (`2592000`), `controlPlane.auth.workerExistingSecret`, `controlPlane.auth.allowedWorkerHosts` (`[]`), and `controlPlane.metrics.otlpEndpoint` (`""`).
 - **GitHub & Evals:** `controlPlane.github.recheckComments` (`true`), `controlPlane.github.botActors` (`[]`), and `controlPlane.eval.allowedModels` (`[]`).
 - **Provenance Signing (`controlPlane.provenance`):** `signing` (`disabled` | `cosign-keyless` | `cosign-key`), `cosignBin` (`cosign`), `existingSecret` (required when `signing: cosign-key`), `cosignKeyKey` (`cosign.key`), `tsaUrl`, `rekorUrl`, and `failClosed` (`false`).
 - **Merge Queue & Step Queue:** `controlPlane.mergeQueue` (`depth: 4`, `autoMergeMode: disabled`, `autoMergeBranch: main`, `githubMergeMethod: squash`) and `controlPlane.stepQueue` (`concurrencyGroupLimits: []`, `maxQueuedSteps: 256`, `waitTimeoutSecs: 1800`).
 - **Policy Guardrails (`controlPlane.policy`):** `requireTestsOnSrcChange` (`false`), `blockPipelineEditsByAgent` (`true`), `detectRewardHacking` (`true`), `blockSecrets` (`true`), and `sensitivePathPrefixes` (`[]`).
-- **Pool B Resilience (`kataPool`):** `unreconciledGraceSecs` (`30`), `circuitBreakerThreshold` (`3`), and `circuitBreakerBackoffSecs` (`30`).
+- **Pool B Resilience (`kataPool`):** `auth.existingSecret` (fetch-only `kata-worker-auth-token`), `unreconciledGraceSecs` (`30`), `circuitBreakerThreshold` (`3`), and `circuitBreakerBackoffSecs` (`30`).
+
+## 3. Bare-Metal `systemd` & Raw Kubernetes Manifests
+
+For environments that prefer declarative raw manifests or host-level service units over Helm:
 
 - **Bare-Metal `systemd` Control Plane Unit:** [deploy/systemd/sumex-server.service](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) (hardened service template for Linux hosts running `overlay` or `firecracker` runners).
-- **Firecracker Bare-Metal Prerequisites (`--runner firecracker`):** Requires host `/dev/kvm` read/write access for the service account, the `firecracker` binary (`/usr/local/bin/firecracker`, override `--fc-bin`), an uncompressed Linux kernel image (`/var/lib/sumex/fc/vmlinux`, `--fc-kernel`), an ext4 rootfs image (`/var/lib/sumex/fc/rootfs.ext4`, `--fc-rootfs`, mounted read-only by Firecracker while workspaces run in `/tmp` tmpfs; buildable via `deploy/scripts/build-rootfs.sh`), and optionally a warm snapshot directory (`/var/lib/sumex/fc-snaps`, `--fc-snapshot-dir`). Tune slot concurrency with `--fc-slots` (default `4`). *(Note: `v0.2.0` uses fixed `1 vCPU` / `128 MiB` snapshot settings.)*
+- **Firecracker Bare-Metal Prerequisites (`--runner firecracker`):** Requires host `/dev/kvm` read/write access for the service account, the `firecracker` binary (`/usr/local/bin/firecracker`, override `--fc-bin`), an uncompressed Linux kernel image (`/var/lib/sumex/fc/vmlinux`, `--fc-kernel`), an ext4 rootfs image (`/var/lib/sumex/fc/rootfs.ext4`, `--fc-rootfs`, mounted read-only by Firecracker while workspaces run in `/tmp` tmpfs; buildable via `deploy/scripts/build-rootfs.sh`), and optionally a warm snapshot directory (`/var/lib/sumex/fc-snaps`, `--fc-snapshot-dir`). Tune slot concurrency with `--fc-slots` (default `4`). *(Note: currently uses fixed `1 vCPU` / `128 MiB` snapshot settings.)*
 - **Multi-Tier Kubernetes Reference Manifest:** [deploy/k8s/sumex-multi-tier.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-multi-tier.yaml) (`sumex-server` Control Plane, Pool A warm `sumex-worker` Deployment, and Pool B Kata `SandboxWarmPool`).
 - **Node-Level Runner DaemonSet:** [deploy/k8s/sumex-daemonset.yaml](https://github.com/fike/sumex/blob/main/deploy/k8s/sumex-daemonset.yaml) (schedules one rootless `sumex-server --runner=overlay` Pod per node with `/dev/fuse`, `/dev/kvm`, and an `fsGroup: 10001` `emptyDir` CAS volume—or optional pre-provisioned `hostPath` `Directory`).
 
@@ -175,7 +178,7 @@ The Helm chart (`deploy/helm/sumex/values.yaml`, validated by `values.schema.jso
 | :--- | :--- | :--- |
 | **`helm install` fails schema/template validation** | Missing paired fields (e.g., `k8s-sandbox` without `kataPool.enabled=true`, `github.appId` without `github.existingSecret`, `grpcTls.enabled` without `existingSecret`/`certManager`, or `terminationGracePeriodSeconds < drainTimeoutSecs`) | Check the schema error message and ensure paired secrets/timeouts match the production example above |
 | **Queued steps time out waiting for workers** | Zero Pool A workers registered within `--cluster-no-worker-timeout-secs` (`600s`) or KEDA scale-from-zero ran with `queueForAutoscaler: false` | Set `controlPlane.hybrid.queueForAutoscaler: true`, inspect `GET /cluster/status`, and verify worker `--control-plane-url` (`https://` if gRPC TLS is enabled) |
-| **High-risk or `ephemeral_vm` steps run on Pool A instead of Kata** | `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` unset) in `cluster`/`hybrid` mode | Set `controlPlane.runner: k8s-sandbox` (fails closed) or enable `kataPool.enabled=true` and verify `RuntimeClass: kata-clh-runtime-rs` on cluster nodes |
+| **Trusted `HIGH` / `release` steps run on Pool A, or `ephemeral_vm` / fork PRs fail with `RunnerError::Remote`** | `kataPool.enabled=false` (`--k8s-warm-pool` / `--k8s-api-url` unset) in `cluster`/`hybrid` mode | Untrusted PRs and explicit `isolation: "ephemeral_vm"` fail closed without Pool B. Set `controlPlane.runner: k8s-sandbox` (fails closed at startup) or enable `kataPool.enabled=true` and verify `RuntimeClass: kata-clh-runtime-rs` on cluster nodes |
 | **Pool B `SandboxClaim` readiness timeouts during parallel waves** | `kataPool.maxConcurrentClaims` (`--k8s-max-concurrent-claims`) exceeds `kataPool.warmReplicas`, or `agent-sandbox-controller` is hung leaving claims unreconciled | Leave `kataPool.maxConcurrentClaims: null` (defaults to `max(kataPool.warmReplicas, 1)`) or match it to `warmReplicas`. Unreconciled claims (empty `status`) fast-fail after `--k8s-unreconciled-grace-secs` (`30s`) and trip the Pool B circuit breaker (`--k8s-circuit-breaker-threshold`, `--k8s-circuit-breaker-backoff-secs`); inspect `sumex_pool_b_*` on `GET /metrics` |
 | **Worker disk exhaustion with `--share-cargo-target`** | Unpruned per-repo `slot-*` or `llvm-cov-target` build caches accumulating across runs | Set `--max-cargo-target-gb`, `--cargo-target-gc-interval-secs` (`300s`), and `--cargo-target-idle-max-age-secs` (`21600s`) on `sumex-worker`, and alert on `sumex_worker_disk_used_ratio` and `sumex_worker_cargo_target_bytes` |
 | **PVC upgrade stuck in `Multi-Attach`** | Overriding `controlPlane.replicas > 1` or bypassing chart `Recreate` strategy on `ReadWriteOnce` storage | Keep `controlPlane.replicas: 1` with `controlPlane.persistence.enabled=true` |

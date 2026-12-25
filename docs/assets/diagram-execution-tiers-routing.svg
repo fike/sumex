@@ -77,7 +77,7 @@
   <text x="728" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Standalone local / overlay</text>
   <text x="728" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Env scrub + PGID kill + timeout</text>
   <text x="728" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">overlay adds CoW (copy on mac)</text>
-  <text x="728" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">No namespaces/cgroups in v0.2</text>
+  <text x="728" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#0f766e">Kernel isolation (overlay def.)</text>
   <rect x="716" y="200" width="212" height="86" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
   <text x="728" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">Model C Autoscaling</text>
   <rect x="879" y="207" width="39" height="18" rx="3" fill="#0d9488"/>
@@ -88,11 +88,11 @@
   <text x="728" y="278" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">(Helm HPA uses Pod CPU only)</text>
   <path d="M 698 243 L 716 243" fill="none" stroke="#0d9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
   <rect x="716" y="304" width="212" height="102" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
-  <text x="728" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Silent Fallback Warning</text>
-  <text x="728" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">If Pool B is unconfigured in</text>
-  <text x="728" y="354" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">cluster or hybrid mode:</text>
-  <text x="728" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">HIGH / release / ephemeral_vm</text>
-  <text x="728" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309">silently fall back to Pool A</text>
+  <text x="728" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Fail-Closed vs. Fallback</text>
+  <text x="728" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Without Pool B configured:</text>
+  <text x="728" y="354" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b91c1c">ephemeral_vm &amp; fork PRs fail</text>
+  <text x="728" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">Trusted HIGH / release</text>
+  <text x="728" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309">fall back to Pool A</text>
   <text x="728" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">(or Tier 0 if 0 Pool A workers)</text>
   <path d="M 698 355 L 716 355" fill="none" stroke="#d97706" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
   <rect x="32" y="424" width="896" height="70" rx="5" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.4"/>
@@ -100,8 +100,8 @@
   <rect x="834" y="431" width="84" height="18" rx="3" fill="#6d28d9"/>
   <text x="876.0" y="443.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">KVM / VSOCK</text>
   <text x="44" y="462" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Needs /dev/kvm, vmlinux &amp; RO rootfs.ext4 (build-rootfs.sh); 4.4 ms restore (52.6 ms E2E) via AF_VSOCK -&gt; socat -&gt; /bin/sh</text>
-  <text x="44" y="478" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">v0.2.0 limits: workspace unpacked in /tmp tmpfs; fixed 1 vCPU / 128 MiB snapshot settings; env_allowlist &amp; ToolchainCacheLayout ignored.</text>
+  <text x="44" y="478" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Current limits: workspace unpacked in /tmp tmpfs; fixed 1 vCPU / 128 MiB snapshot settings; env_allowlist &amp; ToolchainCacheLayout ignored.</text>
   <line x1="32" y1="512" x2="928" y2="512" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="32" y="535" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Only --runner k8s-sandbox fails closed; cluster &amp; hybrid fall back silently if Pool B is omitted</text>
+  <text x="32" y="535" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">ephemeral_vm, fork PRs &amp; k8s-sandbox fail closed; trusted HIGH / release fall back if Pool B is omitted</text>
   <text x="928" y="535" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Zero shared RWX cluster storage</text>
 </svg>

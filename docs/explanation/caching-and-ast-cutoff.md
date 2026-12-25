@@ -78,7 +78,7 @@ When a matching passing entry exists in SQLite:
 
 ![Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff](../assets/diagram-why-dag-and-ast.svg)
 
-Mainstream CI systems do not implement semantic AST caching because a naive implementation is easy to make unsound: if changing a private function body inside a crate skips running *that crate's own tests*, broken code passes CI. Sumex solves this in `v0.2.0` by enforcing a strict soundness boundary between a step's **own code** and **upstream dependency interfaces**.
+Mainstream CI systems do not implement semantic AST caching because a naive implementation is easy to make unsound: if changing a private function body inside a crate skips running *that crate's own tests*, broken code passes CI. Sumex solves this by enforcing a strict soundness boundary between a step's **own code** and **upstream dependency interfaces**.
 
 ### How Soundness Works: `inputs` vs. `interface_inputs`
 
@@ -91,7 +91,7 @@ When `ast_early_cutoff: { enabled: true }` is set on a downstream step (`depends
 
 ### Supported Languages & Extracted Public Constructs
 
-Structural signature extraction is built into `sumex-core` via a declarative `tree_sitter::Query` (`.scm`) language pack registry (`public_api.scm`, `test_integrity.scm`, `enclosing_symbol.scm`) covering **Rust** (`.rs`), **TypeScript / TSX** (`.ts`, `.tsx`), **Python** (`.py`, `.pyi`), **Go** (`.go`), and **Java** (`.java`). Additional grammars can be loaded on demand as SHA-256 verified WASM modules cached in `CasStore` / `toolchains-dir` (`CasGrammarCache`, enabled via `--features sumex-core/wasm-grammars`) without bloating `sumex-cli`:
+Structural signature extraction is built into `sumex-core` via a declarative `tree_sitter::Query` (`.scm`) language pack registry (`public_api.scm`, `test_integrity.scm`, `enclosing_symbol.scm`; `RustCollector`/`TsCollector` coexist alongside `.scm` queries for `public_api`) covering **Rust** (`.rs`), **TypeScript / TSX** (`.ts`, `.tsx`), **Python** (`.py`, `.pyi`), **Go** (`.go`), and **Java** (`.java`). Additional grammars can be loaded at library level as SHA-256 verified WASM modules cached in `CasStore` / `toolchains-dir` (`CasGrammarCache`, enabled via `--features sumex-core/wasm-grammars`) without bloating `sumex-cli`:
 
 - **Rust (`tree-sitter-rust`):** `pub` (including `pub(crate)` / `pub(super)`) `fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `union`, `use` re-exports, `mod` (recursing into inline modules), `#[macro_export] macro_rules!`, inherent `impl` public methods/consts/types, `impl Trait for Type` blocks, `#[no_mangle]`/`#[export_name]`/`#[used]`/`#[link_section]` items, plus transitive private `struct`/`enum`/`trait`/`union`/`type`/`const`/`const fn`/`use` items referenced in public signatures (stripping function bodies and comments).
 - **TypeScript & TSX (`tree-sitter-typescript` / `LANGUAGE_TSX`):** `export` and `export default` declarations, functions, classes and abstract classes (retaining public/protected member signatures while stripping method bodies and ignoring `private` / `#private` members), exported arrow-function and function-expression initializers, `export { ... } from ...` / `export * from ...` / `export * as ns from ...` re-exports, interfaces, type aliases, enums, and namespaces. Setting `languages: ["typescript"]` enables both `.ts` and `.tsx`.
@@ -161,7 +161,7 @@ Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `
 | `PLAYWRIGHT_BROWSERS_PATH` | `playwright-browsers` | Playwright browser binaries |
 | `CARGO_TARGET_DIR` | `cargo-target` | Rust target dir (**opt-in** via `--share-cargo-target`, isolated per repo/flock slot) |
 
-**Scope boundaries in `v0.2.0`:**
+**Scope boundaries:**
 - Active on `sumex-worker` with `--runner local` or `--runner overlay` (not forwarded into Firecracker guest VMs).
 - Active on `sumex-server` **Tier 0** local slots when running `--runner hybrid`, not on standalone `--runner local` or `--runner overlay`.
 - On remote `sumex-worker` processes (`WorkerNodeService::execute_remote_step`), `CargoTargetSlotAllocator` derives Cargo slot scope from `Cargo.toml`/`.sumex/pipeline.ts` hashes on the staged workspace.
