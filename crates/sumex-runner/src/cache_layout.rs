@@ -850,7 +850,12 @@ mod tests {
         // .package-cache* are fresh non-symlink files so writes never mutate orig.
         for cache_file in [".package-cache", ".package-cache-mutate"] {
             let p = eph_path.join(cache_file);
-            assert!(!std::fs::symlink_metadata(&p).unwrap().file_type().is_symlink());
+            assert!(
+                !std::fs::symlink_metadata(&p)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
             assert_eq!(std::fs::read(&p).unwrap().len(), 0);
         }
         drop(eph);

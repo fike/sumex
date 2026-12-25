@@ -524,50 +524,49 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             Cow::Borrowed(extra_env)
         };
 
-    let _ephemeral_cargo_home = if effective_sandbox.is_enabled()
-        && effective_sandbox.enable_landlock
-    {
-        let orig_cargo_home = effective_extra_env
-            .get("CARGO_HOME")
-            .filter(|v| !v.trim().is_empty())
-            .cloned()
-            .or_else(|| {
-                std::env::var("CARGO_HOME")
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-            })
-            .or_else(|| {
-                effective_extra_env
-                    .get("HOME")
-                    .filter(|v| !v.trim().is_empty())
-                    .cloned()
-                    .or_else(|| std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()))
-                    .map(|h| {
-                        PathBuf::from(h)
-                            .join(".cargo")
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-            })
-            .map(PathBuf::from);
-        if let Some(orig) = orig_cargo_home
-            && let Some(eph) =
-                super::cache_layout::stage_ephemeral_cargo_home_with_advisory_dbs(&orig)
-        {
-            let sb = effective_sandbox.to_mut();
-            sb.extra_ro_paths.push(eph.orig_cargo_home_ro.clone());
-            sb.extra_rw_paths.push(eph.advisory_dbs_rw.clone());
-            effective_extra_env.to_mut().insert(
-                "CARGO_HOME".to_string(),
-                eph.cargo_home.to_string_lossy().into_owned(),
-            );
-            Some(eph)
+    let _ephemeral_cargo_home =
+        if effective_sandbox.is_enabled() && effective_sandbox.enable_landlock {
+            let orig_cargo_home = effective_extra_env
+                .get("CARGO_HOME")
+                .filter(|v| !v.trim().is_empty())
+                .cloned()
+                .or_else(|| {
+                    std::env::var("CARGO_HOME")
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                })
+                .or_else(|| {
+                    effective_extra_env
+                        .get("HOME")
+                        .filter(|v| !v.trim().is_empty())
+                        .cloned()
+                        .or_else(|| std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()))
+                        .map(|h| {
+                            PathBuf::from(h)
+                                .join(".cargo")
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                })
+                .map(PathBuf::from);
+            if let Some(orig) = orig_cargo_home
+                && let Some(eph) =
+                    super::cache_layout::stage_ephemeral_cargo_home_with_advisory_dbs(&orig)
+            {
+                let sb = effective_sandbox.to_mut();
+                sb.extra_ro_paths.push(eph.orig_cargo_home_ro.clone());
+                sb.extra_rw_paths.push(eph.advisory_dbs_rw.clone());
+                effective_extra_env.to_mut().insert(
+                    "CARGO_HOME".to_string(),
+                    eph.cargo_home.to_string_lossy().into_owned(),
+                );
+                Some(eph)
+            } else {
+                None
+            }
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
     let trusted_env =
         build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());

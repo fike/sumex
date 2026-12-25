@@ -2535,7 +2535,10 @@ export default definePipeline({
             Some("UNKNOWN"),
         ] {
             assert!(
-                is_untrusted_pr("acme/demo", &mk_pr(Some("acme/demo"), Some("acme/demo"), assoc)),
+                is_untrusted_pr(
+                    "acme/demo",
+                    &mk_pr(Some("acme/demo"), Some("acme/demo"), assoc)
+                ),
                 "expected author_association={assoc:?} to be classified untrusted"
             );
         }
@@ -16262,10 +16265,7 @@ export default definePipeline({
         assert_eq!(dag.steps.len(), 1);
 
         // 2. Oversized blob (> MAX_PIPELINE_TS_BYTES).
-        let huge_ts = format!(
-            "// {}\n",
-            "a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 16)
-        );
+        let huge_ts = format!("// {}\n", "a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 16));
         std::fs::write(repo_dir.join(".sumex/pipeline.ts"), huge_ts).unwrap();
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "oversized"]);
@@ -16274,7 +16274,9 @@ export default definePipeline({
             .await
             .unwrap_err();
         assert!(
-            huge_err.to_string().contains("exceeds maximum allowed size"),
+            huge_err
+                .to_string()
+                .contains("exceeds maximum allowed size"),
             "unexpected error: {huge_err}"
         );
         assert!(

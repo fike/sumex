@@ -3522,11 +3522,7 @@ mod merge_queue_runner_tests {
             PolicyDecision::HumanReviewRequired,
             vec![],
         );
-        let high_block = mk_eval(
-            sumex_policy::RiskLevel::High,
-            PolicyDecision::Block,
-            vec![],
-        );
+        let high_block = mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block, vec![]);
         let med_review = mk_eval(
             sumex_policy::RiskLevel::Medium,
             PolicyDecision::HumanReviewRequired,
@@ -3609,11 +3605,7 @@ mod merge_queue_runner_tests {
             false
         ));
         assert!(compute_allow_warm_trunk_routing(
-            &low_auto,
-            true,
-            true,
-            true,
-            false
+            &low_auto, true, true, true, false
         ));
 
         // HIGH risk is never downgraded to MEDIUM, so compiler cache write & seed hydration stay false for HIGH.
@@ -3653,11 +3645,8 @@ mod merge_queue_runner_tests {
             &pages_step
         ));
 
-        let allow_pages = compute_allow_compiler_cache_write(
-            false,
-            med_review.risk_level.as_str(),
-            &pages_step,
-        );
+        let allow_pages =
+            compute_allow_compiler_cache_write(false, med_review.risk_level.as_str(), &pages_step);
         assert!(allow_pages);
         assert!(compute_hydrate_cargo_target_seed(
             allow_pages,

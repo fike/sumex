@@ -731,14 +731,16 @@ mod tests {
         let outside = TempDir::new().unwrap();
         std::fs::write(outside.path().join("secret.txt"), "nope").unwrap();
         let esc_ws = TempDir::new().unwrap();
-        let esc_target = format!("../{}/secret.txt", outside.path().file_name().unwrap().to_string_lossy());
+        let esc_target = format!(
+            "../{}/secret.txt",
+            outside.path().file_name().unwrap().to_string_lossy()
+        );
         std::os::unix::fs::symlink(&esc_target, esc_ws.path().join("esc-link")).unwrap();
         let esc_err = OverlayMount::copy_fallback(esc_ws.path()).unwrap_err();
         assert_eq!(esc_err.kind(), std::io::ErrorKind::PermissionDenied);
 
         let dangle_ws = TempDir::new().unwrap();
-        std::os::unix::fs::symlink("../../nonexistent", dangle_ws.path().join("dangle"))
-            .unwrap();
+        std::os::unix::fs::symlink("../../nonexistent", dangle_ws.path().join("dangle")).unwrap();
         let dangle_err = OverlayMount::copy_fallback(dangle_ws.path()).unwrap_err();
         assert_eq!(dangle_err.kind(), std::io::ErrorKind::PermissionDenied);
 

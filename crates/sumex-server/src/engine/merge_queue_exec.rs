@@ -461,7 +461,10 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 return MergeExecutionReceipt {
                     status: MergeExecutionStatus::Failed,
                     commit_oid: None,
-                    message: format!("GitHub merge request failed: {}", self.scrub_token(&e.to_string())),
+                    message: format!(
+                        "GitHub merge request failed: {}",
+                        self.scrub_token(&e.to_string())
+                    ),
                 };
             }
         };

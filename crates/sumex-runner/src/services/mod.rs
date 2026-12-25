@@ -1614,8 +1614,6 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(matches!(big_err, RunnerError::ServiceFailed(msg) if msg.contains("limit")));
 
         let dir_err = load_molock_config(Some(dir.path())).unwrap_err();
-        assert!(
-            matches!(dir_err, RunnerError::ServiceFailed(msg) if msg.contains("regular file"))
-        );
+        assert!(matches!(dir_err, RunnerError::ServiceFailed(msg) if msg.contains("regular file")));
     }
 }

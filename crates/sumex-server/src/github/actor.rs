@@ -2325,31 +2325,30 @@ impl GitHubPoller {
             }
         };
 
-        let (unified_diff, extra_policy_violations) =
-            match prev_sha.filter(|p| !p.is_empty() && *p != sha) {
-                Some(prev) => {
-                    match self
-                        .compute_branch_push_diff(
-                            repo,
-                            branch,
-                            &mirror_path,
-                            prev,
-                            sha,
-                            token.as_deref(),
-                        )
-                        .await
-                    {
-                        BranchPushDiff::Complete(diff) => (diff, vec![]),
-                        BranchPushDiff::Truncated { diff, reason } => {
-                            (diff, vec![reason.to_string()])
-                        }
-                        BranchPushDiff::Unavailable(reason) => {
-                            (String::new(), vec![reason.to_string()])
-                        }
+        let (unified_diff, extra_policy_violations) = match prev_sha
+            .filter(|p| !p.is_empty() && *p != sha)
+        {
+            Some(prev) => {
+                match self
+                    .compute_branch_push_diff(
+                        repo,
+                        branch,
+                        &mirror_path,
+                        prev,
+                        sha,
+                        token.as_deref(),
+                    )
+                    .await
+                {
+                    BranchPushDiff::Complete(diff) => (diff, vec![]),
+                    BranchPushDiff::Truncated { diff, reason } => (diff, vec![reason.to_string()]),
+                    BranchPushDiff::Unavailable(reason) => {
+                        (String::new(), vec![reason.to_string()])
                     }
                 }
-                None => (String::new(), vec![]),
-            };
+            }
+            None => (String::new(), vec![]),
+        };
 
         let actor = AuditActor {
             kind: "HUMAN".into(),
