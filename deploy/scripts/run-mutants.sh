@@ -32,6 +32,7 @@ HAS_FORWARDED_SHARDING=0
 HAS_EXPLICIT_LIST=0
 HAS_EXPLICIT_ITERATE=0
 HAS_EXPLICIT_OUTPUT=0
+HAS_EXPLICIT_GITIGNORE=0
 LIST_UNCACHED=0
 BASELINE_MODE=""
 MANIFEST_PATH_ARG=""
@@ -163,6 +164,19 @@ while [[ $# -gt 0 ]]; do
     --output=*)
       HAS_EXPLICIT_OUTPUT=1
       FORWARD_ARGS+=("$1")
+      shift
+      ;;
+    --gitignore)
+      require_arg "$1" "$#"
+      HAS_EXPLICIT_GITIGNORE=1
+      FORWARD_ARGS+=("$1" "$2")
+      EXEC_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --gitignore=*)
+      HAS_EXPLICIT_GITIGNORE=1
+      FORWARD_ARGS+=("$1")
+      EXEC_ARGS+=("$1")
       shift
       ;;
     --baseline)
@@ -418,6 +432,18 @@ if [[ "$HAS_FORWARDED_SHARDING" -eq 0 && ( "$HAS_SHARD" -eq 1 || "$HAS_EXPLICIT_
   SHARDING_LOG=" sharding=${SHARDING}"
 fi
 CMD_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
+
+if [[ -n "$MANIFEST_PATH_ARG" ]]; then
+  AUTO_GITIGNORE_ROOT="$(dirname "$MANIFEST_PATH_ARG")"
+else
+  AUTO_GITIGNORE_ROOT="."
+fi
+if [[ "$HAS_EXPLICIT_GITIGNORE" -eq 0 && -f "${AUTO_GITIGNORE_ROOT}/.gitignore" ]]; then
+  EXEC_ARGS+=(--gitignore true)
+  if [[ "$HAS_EXPLICIT_LIST" -eq 0 ]]; then
+    CMD_ARGS+=(--gitignore true)
+  fi
+fi
 
 HAS_CACHE=0
 if [[ -n "$MUTANT_CACHE_DIR" || -n "$MUTANT_CACHE_SEED" || -n "$MUTANT_CACHE_OUT" ]]; then
