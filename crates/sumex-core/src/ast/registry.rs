@@ -1897,12 +1897,9 @@ describe.todo("later");
     fn issue_326_normal_comments_do_not_match_suppression_or_go_exact() {
         // Ordinary comments must produce 0 suppressions across TS, TSX, Python, and Go.
         assert_eq!(
-            count_test_integrity(
-                AstLanguage::TypeScript,
-                "// normal comment\nconst x = 1;\n",
-            )
-            .unwrap()
-            .suppressions,
+            count_test_integrity(AstLanguage::TypeScript, "// normal comment\nconst x = 1;\n",)
+                .unwrap()
+                .suppressions,
             0
         );
         assert_eq!(
