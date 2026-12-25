@@ -3188,4 +3188,54 @@ mod tests {
 
         server.abort();
     }
+
+    #[tokio::test]
+    async fn issue_303_build_http_client_blocks_redirects_and_sets_user_agent() {
+        let captured_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ua_state = Arc::clone(&captured_ua);
+        let app = axum::Router::new()
+            .route(
+                "/redirect",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let ua_state = Arc::clone(&ua_state);
+                    async move {
+                        let ua = headers
+                            .get(axum::http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        if let Ok(mut guard) = ua_state.lock() {
+                            *guard = ua;
+                        }
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "/target")],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/target",
+                axum::routing::get(|| async { axum::http::StatusCode::OK }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = GitHubApiMergeExecutor::build_http_client().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FOUND);
+        let got_ua = captured_ua.lock().unwrap().clone();
+        assert_eq!(
+            got_ua.as_deref(),
+            Some(concat!("sumex-ci/", env!("CARGO_PKG_VERSION")))
+        );
+
+        server.abort();
+    }
 }
