@@ -1629,7 +1629,7 @@ async fn run_server_with_shutdown(
         grpc_fut,
         async { http_fut.await },
         listener_shutdown,
-        Duration::from_secs(15),
+        Duration::from_secs(10),
     )
     .await?;
 
@@ -1668,10 +1668,21 @@ async fn run_server_with_shutdown(
     })
     .await;
     if let Some(ref k8s) = k8s_runner_handle {
-        let _ = k8s.drain_claim_cleanups(Duration::from_secs(15)).await;
+        let _ = k8s.drain_claim_cleanups(Duration::from_secs(10)).await;
     }
-    if let Err(e) = engine.cas.checkpoint_wal_truncate().await {
-        tracing::warn!(error = %e, "failed to truncate SQLite WAL during shutdown");
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        engine.cas.checkpoint_wal_truncate(),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "failed to truncate SQLite WAL during shutdown");
+        }
+        Err(_) => {
+            tracing::warn!("timed out truncating SQLite WAL during shutdown");
+        }
     }
 
     if let Err(e) = telemetry_guard.shutdown() {

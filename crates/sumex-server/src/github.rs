@@ -17800,4 +17800,244 @@ export default definePipeline({
         let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_304_shutdown_cancels_in_flight_pr_and_branch_check_runs() {
+        use sumex_runner::{RunnerError, SandboxRunner, StepExecutionOutput};
+
+        struct BlockingRunner {
+            entered: Arc<tokio::sync::Notify>,
+            gate: Arc<tokio::sync::Notify>,
+            count: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for BlockingRunner {
+            fn backend_name(&self) -> &'static str {
+                "blocking_shut"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+                if self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    self.entered.notify_waiters();
+                } else {
+                    self.entered.notify_waiters();
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(10), self.gate.notified()).await;
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"done".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "blocking_shut".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/shut");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "shut",
+  steps: [
+    step("ci", { command: ["true"], cache_policy: "disabled" }),
+    step("pm", { stage: "post_merge", command: ["true"], cache_policy: "disabled" }),
+    step("rel", { stage: "release", command: ["true"], cache_policy: "disabled" })
+  ]
+});"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["tag", "v3.0.0"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let s_pr = sha.clone();
+        let s_br = sha.clone();
+
+        let patched = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let pt = patched.clone();
+        let next_id = Arc::new(std::sync::atomic::AtomicU64::new(100));
+        let nid = next_id.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/shut",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/shut/pulls",
+                get(move || {
+                    let s = s_pr.clone();
+                    async move {
+                        axum::Json(serde_json::json!([{
+                            "number": 1,
+                            "title": "shut-pr",
+                            "head": { "sha": s, "ref": "feat/shut", "repo": { "full_name": "acme/shut" } },
+                            "base": { "sha": s, "ref": "main", "repo": { "full_name": "acme/shut" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
+                        }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/shut/branches/main",
+                get(move || {
+                    let s = s_br.clone();
+                    async move { axum::Json(serde_json::json!({ "commit": { "sha": s } })) }
+                }),
+            )
+            .route(
+                "/repos/acme/shut/tags",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/shut/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, axum::Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/shut/check-runs",
+                post(move || {
+                    let nid = nid.clone();
+                    async move {
+                        let id = nid.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "id": id })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/shut/check-runs/{id}",
+                axum::routing::patch(move |axum::Json(v): axum::Json<serde_json::Value>| {
+                    let pt = pt.clone();
+                    async move {
+                        pt.lock().await.push(v);
+                        (StatusCode::OK, axum::Json(serde_json::json!({ "id": 1 })))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/shut/issues/{pr}/comments",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner = Arc::new(BlockingRunner {
+            entered: entered.clone(),
+            gate,
+            count: count.clone(),
+        });
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                runner,
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(shut_rx.clone()),
+        );
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/shut".into()],
+                token: Some(format!("pat_{}", "s".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        ));
+        let loop_handle = poller.clone().spawn_with_shutdown(Some(shut_rx)).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while count.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("both PR and branch runs must start executing");
+
+        shut_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(8), loop_handle)
+            .await
+            .expect("poller must drain cancelled runs on shutdown")
+            .unwrap();
+
+        let (_pre_tx, pre_rx) = tokio::sync::watch::channel(true);
+        let rel_err = poller
+            .process_release_tag_with_cancel("acme/shut", "v3.0.0", &sha, Some(pre_rx))
+            .await
+            .unwrap_err();
+        assert!(crate::engine::is_run_cancelled_error(&rel_err));
+
+        let patches = patched.lock().await;
+        assert!(
+            patches.iter().any(|p| p["conclusion"] == "cancelled"
+                && p["output"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Sumex CI — Cancelled (PR #1)"))),
+            "expected PR Check Run cancelled on shutdown, got {patches:?}"
+        );
+        assert!(
+            patches.iter().any(|p| p["conclusion"] == "cancelled"
+                && p["output"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Sumex CI/CD — Cancelled (main)"))),
+            "expected branch Check Run cancelled on shutdown, got {patches:?}"
+        );
+        assert!(
+            patches.iter().any(|p| p["conclusion"] == "cancelled"
+                && p["output"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Sumex Release — Cancelled (v3.0.0)"))),
+            "expected release Check Run cancelled on shutdown, got {patches:?}"
+        );
+        srv.abort();
+    }
 }

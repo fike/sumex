@@ -336,6 +336,12 @@ impl PipelineScheduler {
                     () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
                 }
             }
+            if tokio::time::timeout(Duration::from_secs(12), self.wait_for_idle())
+                .await
+                .is_err()
+            {
+                warn!("timed out waiting for in-flight scheduled pipeline runs during shutdown");
+            }
         }))
     }
 
@@ -1366,5 +1372,58 @@ export default definePipeline({
         run_git(&["commit", "-q", "-m", "oversized"]);
         let big_sha = git_rev_parse_head(&git_repo);
         assert_eq!(git_show_pipeline_at(&git_repo, &big_sha), None);
+    }
+
+    #[tokio::test]
+    async fn issue_304_scheduler_spawn_drains_in_flight_run_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "drain-sched",
+  schedule: { interval_secs: 60 },
+  steps: [step("slow", { cache_policy: "disabled", command: ["sleep", "0.35"] })]
+});"#,
+        )
+        .unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(repo_dir.clone()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let scheduler = Arc::new(PipelineScheduler::new(engine, Some(repo_dir), None));
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let handle = scheduler.clone().spawn_with_shutdown(1, Some(shut_rx)).unwrap();
+
+        // Wait until the scheduled run is launched and in-flight.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while scheduler.in_flight.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scheduled run must start");
+        assert_eq!(scheduler.telemetry.read().await.triggered_runs, 0);
+
+        shut_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("scheduler must drain and exit cleanly")
+            .unwrap();
+        assert_eq!(
+            scheduler.telemetry.read().await.triggered_runs,
+            1,
+            "spawn_with_shutdown must await wait_for_idle() so in-flight run completes"
+        );
     }
 }

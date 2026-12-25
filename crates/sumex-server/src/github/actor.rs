@@ -797,6 +797,40 @@ impl GitHubPoller {
                 () = poll_fut => {}
             }
         }
+        {
+            let pr_guard = self
+                .active_pr_runs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for ((r, _), active) in pr_guard.iter() {
+                if r == &repo {
+                    let _ = active.cancel_tx.send(true);
+                }
+            }
+        }
+        {
+            let ref_guard = self
+                .active_ref_runs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for ((r, _), active) in ref_guard.iter() {
+                if r == &repo {
+                    let _ = active.cancel_tx.send(true);
+                }
+            }
+        }
+        if tokio::time::timeout(Duration::from_secs(12), async {
+            while in_flight_tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            warn!(
+                repo = %repo,
+                "timed out draining in-flight GitHub poller tasks on shutdown; aborting remaining tasks"
+            );
+            in_flight_tasks.abort_all();
+        }
     }
 
     /// Spawns shutdown-aware independent polling loops (one per configured repository).
@@ -1056,7 +1090,7 @@ impl GitHubPoller {
                 Some(rx)
             }
         };
-        if let Some(_rx) = branch_tx {
+        if let Some(rx) = branch_tx {
             let poller = Arc::clone(self);
             let repo_owned = repo.to_string();
             let token_owned = token.clone();
@@ -1066,7 +1100,7 @@ impl GitHubPoller {
                     key: branch_key,
                 };
                 if let Err(e) = poller
-                    .poll_default_branch(&repo_owned, token_owned.as_deref())
+                    .poll_default_branch_with_cancel(&repo_owned, token_owned.as_deref(), Some(rx))
                     .await
                 {
                     let redacted = poller.sanitize_error(&format!("{e:#}"), token_owned.as_deref());
@@ -1089,7 +1123,7 @@ impl GitHubPoller {
                 Some(rx)
             }
         };
-        if let Some(_rx) = tags_tx {
+        if let Some(rx) = tags_tx {
             let poller = Arc::clone(self);
             let repo_owned = repo.to_string();
             let token_owned = token.clone();
@@ -1100,7 +1134,11 @@ impl GitHubPoller {
                 };
                 if poller.rate_limit_remaining_ms().await == 0
                     && let Err(e) = poller
-                        .poll_release_tags(&repo_owned, token_owned.as_deref())
+                        .poll_release_tags_with_cancel(
+                            &repo_owned,
+                            token_owned.as_deref(),
+                            Some(rx),
+                        )
                         .await
                 {
                     let redacted = poller.sanitize_error(&format!("{e:#}"), token_owned.as_deref());
@@ -1869,6 +1907,15 @@ impl GitHubPoller {
     }
 
     pub(super) async fn poll_default_branch(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        self.poll_default_branch_with_cancel(repo, token, None).await
+    }
+
+    pub(super) async fn poll_default_branch_with_cancel(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
         validate_repo_slug(repo)?;
         self.ensure_rate_limit_ok().await?;
         let branch = self.resolve_default_branch(repo, token).await?;
@@ -2008,7 +2055,7 @@ impl GitHubPoller {
         }
 
         match self
-            .process_branch_push(repo, &branch, &sha, prev.as_deref())
+            .process_branch_push_with_cancel(repo, &branch, &sha, prev.as_deref(), cancel_rx)
             .await
         {
             Ok(()) => {
@@ -2068,6 +2115,15 @@ impl GitHubPoller {
     }
 
     pub(super) async fn poll_release_tags(&self, repo: &str, token: Option<&str>) -> Result<()> {
+        self.poll_release_tags_with_cancel(repo, token, None).await
+    }
+
+    pub(super) async fn poll_release_tags_with_cancel(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
         validate_repo_slug(repo)?;
         let url = format!(
             "{}/repos/{}/tags?per_page=100",
@@ -2158,7 +2214,7 @@ impl GitHubPoller {
             }
 
             match self
-                .process_release_tag(repo, &tag.name, &tag.commit.sha)
+                .process_release_tag_with_cancel(repo, &tag.name, &tag.commit.sha, cancel_rx.clone())
                 .await
             {
                 Ok(()) => {
@@ -2667,6 +2723,20 @@ impl GitHubPoller {
                 )?;
             }
             Err(e) if crate::engine::is_run_cancelled_error(&e) => {
+                let shutting_down = self.engine.shutdown_rx().is_some_and(|rx| *rx.borrow());
+                let (title, summary, status_desc) = if shutting_down {
+                    (
+                        format!("Sumex CI — Cancelled (PR #{})", pr.number),
+                        "Run was cancelled because the server is shutting down.",
+                        format!("Cancelled on server shutdown for PR #{}", pr.number),
+                    )
+                } else {
+                    (
+                        format!("Sumex CI — Superseded (PR #{})", pr.number),
+                        "Run was cancelled because a newer commit was pushed to this pull request.",
+                        format!("Superseded by newer commit on PR #{}", pr.number),
+                    )
+                };
                 let _ = self
                     .complete_check_run(
                         repo,
@@ -2675,8 +2745,8 @@ impl GitHubPoller {
                         check_run_id,
                         "cancelled",
                         serde_json::json!({
-                            "title": truncate(&format!("Sumex CI — Superseded (PR #{})", pr.number), 255),
-                            "summary": "Run was cancelled because a newer commit was pushed to this pull request.",
+                            "title": truncate(&title, 255),
+                            "summary": summary,
                         }),
                     )
                     .await;
@@ -2686,7 +2756,7 @@ impl GitHubPoller {
                         &pr.head.sha,
                         "Sumex CI",
                         "error",
-                        &format!("Superseded by newer commit on PR #{}", pr.number),
+                        &status_desc,
                         None,
                     )
                     .await;
@@ -2718,12 +2788,25 @@ impl GitHubPoller {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) async fn process_branch_push(
         &self,
         repo: &str,
         branch: &str,
         sha: &str,
         prev_sha: Option<&str>,
+    ) -> Result<()> {
+        self.process_branch_push_with_cancel(repo, branch, sha, prev_sha, None)
+            .await
+    }
+
+    pub(super) async fn process_branch_push_with_cancel(
+        &self,
+        repo: &str,
+        branch: &str,
+        sha: &str,
+        prev_sha: Option<&str>,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<()> {
         if !is_safe_git_rev(branch) {
             anyhow::bail!("unsafe branch name '{branch}' for {repo}");
@@ -2889,6 +2972,7 @@ impl GitHubPoller {
                     trusted_base_repo: Some(mirror_path.clone()),
                     authoritative_trunk_push: true,
                     extra_policy_violations,
+                    cancel_rx,
                     ..Default::default()
                 },
             )
@@ -2896,6 +2980,32 @@ impl GitHubPoller {
 
         let res = match run_res {
             Ok(r) => r,
+            Err(e) if crate::engine::is_run_cancelled_error(&e) => {
+                let _ = self
+                    .complete_check_run(
+                        repo,
+                        "Sumex CI/CD (Checks API)",
+                        sha,
+                        check_run_id,
+                        "cancelled",
+                        serde_json::json!({
+                            "title": truncate(&format!("Sumex CI/CD — Cancelled ({branch})"), 255),
+                            "summary": "Run was cancelled because the server is shutting down.",
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .post_commit_status(
+                        repo,
+                        sha,
+                        "Sumex CI",
+                        "error",
+                        "Cancelled on server shutdown",
+                        None,
+                    )
+                    .await;
+                return Err(e);
+            }
             Err(e) => {
                 let full_err = self.sanitize_error(&format!("{e:#}"), token.as_deref());
                 let _ = self
@@ -3004,7 +3114,13 @@ impl GitHubPoller {
         Ok(())
     }
 
-    pub(super) async fn process_release_tag(&self, repo: &str, tag: &str, sha: &str) -> Result<()> {
+    pub(super) async fn process_release_tag_with_cancel(
+        &self,
+        repo: &str,
+        tag: &str,
+        sha: &str,
+        cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<()> {
         if !is_safe_git_rev(tag) {
             anyhow::bail!("unsafe git tag '{tag}' for {repo}");
         }
@@ -3088,6 +3204,7 @@ impl GitHubPoller {
                 },
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
+                    cancel_rx,
                     ..Default::default()
                 },
             )
@@ -3095,6 +3212,32 @@ impl GitHubPoller {
 
         let res = match run_res {
             Ok(r) => r,
+            Err(e) if crate::engine::is_run_cancelled_error(&e) => {
+                let _ = self
+                    .complete_check_run(
+                        repo,
+                        "Sumex Release (Checks API)",
+                        sha,
+                        check_run_id,
+                        "cancelled",
+                        serde_json::json!({
+                            "title": truncate(&format!("Sumex Release — Cancelled ({tag})"), 255),
+                            "summary": "Run was cancelled because the server is shutting down.",
+                        }),
+                    )
+                    .await;
+                let _ = self
+                    .post_commit_status(
+                        repo,
+                        sha,
+                        "Sumex Release",
+                        "error",
+                        "Cancelled on server shutdown",
+                        None,
+                    )
+                    .await;
+                return Err(e);
+            }
             Err(e) => {
                 let full_err = self.sanitize_error(&format!("{e:#}"), token.as_deref());
                 let _ = self
