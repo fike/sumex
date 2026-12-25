@@ -933,15 +933,37 @@ impl GitHubPoller {
                 );
                 (format!("{head_sha}^1"), Some(reason))
             };
-        if let Ok(out) =
-            run_git_local(mirror_dir, &["diff", &base_rev, head_sha, "--"], "diff").await
-            && out.status.success()
-        {
-            let diff = String::from_utf8_lossy(&out.stdout).into_owned();
-            return match truncated_reason {
-                Some(reason) => BranchPushDiff::Truncated { diff, reason },
-                None => BranchPushDiff::Complete(diff),
-            };
+        match run_git_local(mirror_dir, &["diff", &base_rev, head_sha, "--"], "diff").await {
+            Ok(out) if out.status.success() => {
+                let diff = String::from_utf8_lossy(&out.stdout).into_owned();
+                return match truncated_reason {
+                    Some(reason) => BranchPushDiff::Truncated { diff, reason },
+                    None => BranchPushDiff::Complete(diff),
+                };
+            }
+            Ok(out) => {
+                let stderr = self.sanitize_git_err(&out.stderr, token);
+                warn!(
+                    repo = %repo,
+                    branch = %branch,
+                    base_rev = %base_rev,
+                    head_sha = %head_sha,
+                    status = ?out.status.code(),
+                    stderr = %stderr,
+                    "git diff failed while computing branch push diff"
+                );
+            }
+            Err(err) => {
+                let redacted = self.sanitize_error(&format!("{err:#}"), token);
+                warn!(
+                    repo = %repo,
+                    branch = %branch,
+                    base_rev = %base_rev,
+                    head_sha = %head_sha,
+                    error = %redacted,
+                    "git diff timed out, hit stdout cap, or failed to spawn while computing branch push diff"
+                );
+            }
         }
         BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE")
     }

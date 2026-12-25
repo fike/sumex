@@ -1027,46 +1027,35 @@ impl GitHubPoller {
         if let Some((cid, old_body)) = existing_comment {
             let patch_body = compose_sticky_pr_comment(Some(&old_body), body_md);
             let patch_url = format!("{api_base}/repos/{repo}/issues/comments/{cid}");
-            let mut preq = self
-                .http_client()?
-                .patch(&patch_url)
-                .header("Accept", "application/vnd.github+json")
-                .header("X-GitHub-Api-Version", "2022-11-28")
-                .json(&serde_json::json!({ "body": patch_body }));
-            if let Some(tok) = &token {
-                preq = preq.bearer_auth(tok);
-            }
-            let resp = preq.send().await?;
-            let st = resp.status();
-            let headers = resp.headers().clone();
-            if st.is_success() {
-                self.record_rate_limit(st, &headers).await;
-                let val: serde_json::Value = crate::http_util::read_capped_json(
-                    resp,
-                    crate::http_util::MAX_API_RESPONSE_BYTES,
+            match self
+                .send_sticky_comment_write(
+                    repo,
+                    reqwest::Method::PATCH,
+                    &patch_url,
+                    &serde_json::json!({ "body": patch_body }),
+                    token.clone(),
                 )
-                .await?;
-                return Ok(val
-                    .get("html_url")
-                    .and_then(|v| v.as_str())
-                    .map(String::from));
+                .await
+            {
+                StickyCommentWriteOutcome::Ok(val) => {
+                    return Ok(val
+                        .get("html_url")
+                        .and_then(|v| v.as_str())
+                        .map(String::from));
+                }
+                StickyCommentWriteOutcome::RateLimited => {
+                    warn!(repo = %repo, pr = pr_number, comment_id = cid, "PATCH PR evidence comment hit rate limit; skipping POST fallback");
+                    return Ok(None);
+                }
+                StickyCommentWriteOutcome::HttpError { status, sanitized } => {
+                    if status != StatusCode::FORBIDDEN && status != StatusCode::NOT_FOUND {
+                        warn!(repo = %repo, pr = pr_number, comment_id = cid, %status, body = %sanitized, "failed to PATCH PR evidence comment");
+                        return Ok(None);
+                    }
+                    warn!(repo = %repo, pr = pr_number, comment_id = cid, %status, "PATCH PR evidence comment denied/missing; falling back to POST");
+                }
+                StickyCommentWriteOutcome::Failed => return Ok(None),
             }
-            let raw_txt =
-                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default();
-            self.record_rate_limit_with_body(st, &headers, Some(&raw_txt))
-                .await;
-            let txt = self.sanitize_error(&raw_txt, token.as_deref());
-            if is_rate_limit_response(st, &headers, &raw_txt) {
-                warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment hit rate limit; skipping POST fallback");
-                return Ok(None);
-            }
-            if st != StatusCode::FORBIDDEN && st != StatusCode::NOT_FOUND {
-                warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, body = %txt, "failed to PATCH PR evidence comment");
-                return Ok(None);
-            }
-            warn!(repo = %repo, pr = pr_number, comment_id = cid, %st, "PATCH PR evidence comment denied/missing; falling back to POST");
         }
 
         if self.rate_limit_remaining_ms().await > 0 {
@@ -1074,35 +1063,136 @@ impl GitHubPoller {
         }
 
         let post_body = compose_sticky_pr_comment(None, body_md);
-        let mut wreq = self
-            .http_client()?
-            .post(&post_url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .json(&serde_json::json!({ "body": post_body }));
-        if let Some(tok) = &token {
-            wreq = wreq.bearer_auth(tok);
+        match self
+            .send_sticky_comment_write(
+                repo,
+                reqwest::Method::POST,
+                &post_url,
+                &serde_json::json!({ "body": post_body }),
+                token,
+            )
+            .await
+        {
+            StickyCommentWriteOutcome::Ok(val) => Ok(val
+                .get("html_url")
+                .and_then(|v| v.as_str())
+                .map(String::from)),
+            StickyCommentWriteOutcome::HttpError { status, sanitized } => {
+                warn!(repo = %repo, pr = pr_number, %status, body = %sanitized, "failed to upsert PR evidence comment");
+                Ok(None)
+            }
+            StickyCommentWriteOutcome::RateLimited | StickyCommentWriteOutcome::Failed => Ok(None),
         }
-
-        let resp = wreq.send().await?;
-        self.record_rate_limit(resp.status(), resp.headers()).await;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = self.sanitize_error(
-                &crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
-                    .await
-                    .unwrap_or_default(),
-                token.as_deref(),
-            );
-            warn!(repo = %repo, pr = pr_number, %st, body = %txt, "failed to upsert PR evidence comment");
-            return Ok(None);
-        }
-        let val: serde_json::Value =
-            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
-                .await?;
-        Ok(val
-            .get("html_url")
-            .and_then(|v| v.as_str())
-            .map(String::from))
     }
+
+    async fn send_sticky_comment_write(
+        &self,
+        repo: &str,
+        method: reqwest::Method,
+        url: &str,
+        payload: &serde_json::Value,
+        initial_token: Option<String>,
+    ) -> StickyCommentWriteOutcome {
+        const MAX_STICKY_COMMENT_WRITE_ATTEMPTS: u32 = 3;
+        let Ok(client) = self.http_client() else {
+            return StickyCommentWriteOutcome::Failed;
+        };
+        let mut active_token = initial_token;
+        let mut attempt: u32 = 0;
+        let mut refreshed_401 = false;
+        for _ in 0..=MAX_STICKY_COMMENT_WRITE_ATTEMPTS {
+            let mut req = client
+                .request(method.clone(), url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .json(payload);
+            if let Some(ref tok) = active_token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    attempt = attempt.saturating_add(1);
+                    let sanitized = self.sanitize_error(&e.to_string(), active_token.as_deref());
+                    warn!(repo = %repo, %method, attempt, error = %sanitized, "PR evidence comment write transport error");
+                    if attempt == MAX_STICKY_COMMENT_WRITE_ATTEMPTS {
+                        return StickyCommentWriteOutcome::Failed;
+                    }
+                    let delay =
+                        super::checks::check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    continue;
+                }
+            };
+            let status = resp.status();
+            let headers = resp.headers().clone();
+            if status.is_success() {
+                self.record_rate_limit(status, &headers).await;
+                return match crate::http_util::read_capped_json(
+                    resp,
+                    crate::http_util::MAX_API_RESPONSE_BYTES,
+                )
+                .await
+                {
+                    Ok(val) => StickyCommentWriteOutcome::Ok(val),
+                    Err(e) => {
+                        let sanitized =
+                            self.sanitize_error(&e.to_string(), active_token.as_deref());
+                        warn!(repo = %repo, %method, %status, error = %sanitized, "failed decoding PR evidence comment response");
+                        StickyCommentWriteOutcome::Failed
+                    }
+                };
+            }
+            let raw_txt =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_txt))
+                .await;
+            let sanitized = self.sanitize_error(&raw_txt, active_token.as_deref());
+            if status == StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && !refreshed_401
+            {
+                refreshed_401 = true;
+                self.invalidate_auth_token(repo).await;
+                active_token = match self.resolve_auth_token(repo).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let err_txt = self.sanitize_error(&format!("{e:#}"), None);
+                        warn!(repo = %repo, %method, error = %err_txt, "failed refreshing token after 401 on PR evidence comment write");
+                        return StickyCommentWriteOutcome::Failed;
+                    }
+                };
+                warn!(repo = %repo, %method, "PR evidence comment write got 401; refreshed token and retrying");
+                continue;
+            }
+            if is_rate_limit_response(status, &headers, &raw_txt) {
+                return StickyCommentWriteOutcome::RateLimited;
+            }
+            if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+                attempt = attempt.saturating_add(1);
+                warn!(repo = %repo, %method, %status, attempt, body = %sanitized, "transient HTTP error writing PR evidence comment");
+                if attempt == MAX_STICKY_COMMENT_WRITE_ATTEMPTS {
+                    return StickyCommentWriteOutcome::HttpError { status, sanitized };
+                }
+                let delay =
+                    super::checks::check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                continue;
+            }
+            return StickyCommentWriteOutcome::HttpError { status, sanitized };
+        }
+        StickyCommentWriteOutcome::Failed
+    }
+}
+
+enum StickyCommentWriteOutcome {
+    Ok(serde_json::Value),
+    RateLimited,
+    HttpError {
+        status: StatusCode,
+        sanitized: String,
+    },
+    Failed,
 }

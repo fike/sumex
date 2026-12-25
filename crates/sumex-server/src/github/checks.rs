@@ -16,6 +16,7 @@ use tracing::{info, warn};
 const MAX_CHECK_RUN_PAGES: usize = 5;
 pub(super) const DEFAULT_CHECK_RUN_RETRY_BASE_MS: u64 = 250;
 const MAX_CHECK_RUN_WRITE_ATTEMPTS: u32 = 3;
+const MAX_TERMINAL_CHECK_RUN_WRITE_ATTEMPTS: u32 = 5;
 pub(super) const MAX_CONCURRENT_CHECK_RUN_UPDATES: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1363,6 +1364,26 @@ impl GitHubPoller {
         body: &serde_json::Value,
         context_label: &str,
     ) -> std::result::Result<serde_json::Value, CheckRunWriteError> {
+        self.send_check_run_write_with_attempts(
+            repo,
+            method,
+            url,
+            body,
+            context_label,
+            MAX_CHECK_RUN_WRITE_ATTEMPTS,
+        )
+        .await
+    }
+
+    async fn send_check_run_write_with_attempts(
+        &self,
+        repo: &str,
+        method: reqwest::Method,
+        url: &str,
+        body: &serde_json::Value,
+        context_label: &str,
+        max_attempts: u32,
+    ) -> std::result::Result<serde_json::Value, CheckRunWriteError> {
         if self.config.dry_run_status {
             return Err(CheckRunWriteError::DryRun);
         }
@@ -1372,9 +1393,10 @@ impl GitHubPoller {
         if self.rate_limit_remaining_ms().await > 0 {
             return Err(CheckRunWriteError::RateLimited);
         }
+        let max_attempts = max_attempts.max(1);
         let mut attempt: u32 = 0;
         let mut refreshed_401 = false;
-        for _ in 0..=MAX_CHECK_RUN_WRITE_ATTEMPTS {
+        for _ in 0..=max_attempts {
             let client = self
                 .http_client()
                 .map_err(|e| CheckRunWriteError::ClientError(e.to_string()))?;
@@ -1398,8 +1420,8 @@ impl GitHubPoller {
                 Err(e) => {
                     attempt = attempt.saturating_add(1);
                     let sanitized = self.sanitize_error(&e.to_string(), token.as_deref());
-                    warn!(repo = %repo, %method, attempt, error = %sanitized, context = context_label, "GitHub Check Run write transport error");
-                    if attempt == MAX_CHECK_RUN_WRITE_ATTEMPTS {
+                    warn!(repo = %repo, %method, attempt, max_attempts, error = %sanitized, context = context_label, "GitHub Check Run write transport error");
+                    if attempt == max_attempts {
                         return Err(CheckRunWriteError::Transient(sanitized));
                     }
                     let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
@@ -1440,8 +1462,8 @@ impl GitHubPoller {
             }
             attempt = attempt.saturating_add(1);
             let err = classify_check_run_http_error(status, &headers, &raw_body, &sanitized);
-            warn!(repo = %repo, %method, %status, attempt, error = %sanitized, context = context_label, "GitHub Check Run write failed");
-            if !should_retry_check_run_write(&err) || attempt == MAX_CHECK_RUN_WRITE_ATTEMPTS {
+            warn!(repo = %repo, %method, %status, attempt, max_attempts, error = %sanitized, context = context_label, "GitHub Check Run write failed");
+            if !should_retry_check_run_write(&err) || attempt == max_attempts {
                 return Err(err);
             }
             let delay = check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
@@ -1455,6 +1477,15 @@ impl GitHubPoller {
     pub(super) async fn create_check_run_ext(
         &self,
         params: CreateCheckRunParams<'_>,
+    ) -> std::result::Result<(u64, Option<String>), CheckRunWriteError> {
+        self.create_check_run_with_attempts(params, MAX_CHECK_RUN_WRITE_ATTEMPTS)
+            .await
+    }
+
+    pub(super) async fn create_check_run_with_attempts(
+        &self,
+        params: CreateCheckRunParams<'_>,
+        max_attempts: u32,
     ) -> std::result::Result<(u64, Option<String>), CheckRunWriteError> {
         let url = format!(
             "{}/repos/{}/check-runs",
@@ -1470,12 +1501,13 @@ impl GitHubPoller {
             params.output,
         );
         let val = self
-            .send_check_run_write(
+            .send_check_run_write_with_attempts(
                 params.repo,
                 reqwest::Method::POST,
                 &url,
                 &body,
                 params.check_name,
+                max_attempts,
             )
             .await?;
         let id = val.get("id").and_then(|v| v.as_u64()).ok_or_else(|| {
@@ -1493,6 +1525,16 @@ impl GitHubPoller {
         repo: &str,
         patch: CheckRunPatch<'_>,
     ) -> std::result::Result<Option<String>, CheckRunWriteError> {
+        self.patch_check_run_with_attempts(repo, patch, MAX_CHECK_RUN_WRITE_ATTEMPTS)
+            .await
+    }
+
+    pub(super) async fn patch_check_run_with_attempts(
+        &self,
+        repo: &str,
+        patch: CheckRunPatch<'_>,
+        max_attempts: u32,
+    ) -> std::result::Result<Option<String>, CheckRunWriteError> {
         let url = format!(
             "{}/repos/{}/check-runs/{}",
             self.config.api_base_url.trim_end_matches('/'),
@@ -1508,7 +1550,14 @@ impl GitHubPoller {
             patch.output,
         );
         let val = self
-            .send_check_run_write(repo, reqwest::Method::PATCH, &url, &body, patch.check_name)
+            .send_check_run_write_with_attempts(
+                repo,
+                reqwest::Method::PATCH,
+                &url,
+                &body,
+                patch.check_name,
+                max_attempts,
+            )
             .await?;
         Ok(val
             .get("html_url")
@@ -2764,7 +2813,7 @@ impl GitHubPoller {
 
         if let Some(id) = params.check_run_id {
             match self
-                .patch_check_run_ext(
+                .patch_check_run_with_attempts(
                     params.repo,
                     CheckRunPatch {
                         check_id: id,
@@ -2774,6 +2823,7 @@ impl GitHubPoller {
                         details_url: params.details_url,
                         output: params.output.clone(),
                     },
+                    MAX_TERMINAL_CHECK_RUN_WRITE_ATTEMPTS,
                 )
                 .await
             {
@@ -2807,20 +2857,23 @@ impl GitHubPoller {
         }
 
         match self
-            .create_check_run_ext(CreateCheckRunParams {
-                repo: params.repo,
-                check_name: params.check_name,
-                sha: params.sha,
-                status: "completed",
-                conclusion: Some(params.conclusion),
-                details_url: params.details_url,
-                output: serde_json::json!({
-                    "title": params.output.get("title").cloned().unwrap_or_else(|| serde_json::json!(params.check_name)),
-                    "summary": params.output.get("summary").cloned().unwrap_or_else(|| serde_json::json!(params.conclusion)),
-                    "text": params.output.get("text").cloned().unwrap_or_else(|| serde_json::json!("")),
-                    "annotations": params.output.get("annotations").cloned().unwrap_or_else(|| serde_json::json!([])),
-                }),
-            })
+            .create_check_run_with_attempts(
+                CreateCheckRunParams {
+                    repo: params.repo,
+                    check_name: params.check_name,
+                    sha: params.sha,
+                    status: "completed",
+                    conclusion: Some(params.conclusion),
+                    details_url: params.details_url,
+                    output: serde_json::json!({
+                        "title": params.output.get("title").cloned().unwrap_or_else(|| serde_json::json!(params.check_name)),
+                        "summary": params.output.get("summary").cloned().unwrap_or_else(|| serde_json::json!(params.conclusion)),
+                        "text": params.output.get("text").cloned().unwrap_or_else(|| serde_json::json!("")),
+                        "annotations": params.output.get("annotations").cloned().unwrap_or_else(|| serde_json::json!([])),
+                    }),
+                },
+                MAX_TERMINAL_CHECK_RUN_WRITE_ATTEMPTS,
+            )
             .await
         {
             Ok((_, html_url)) => {

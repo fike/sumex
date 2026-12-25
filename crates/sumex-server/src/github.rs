@@ -8,7 +8,7 @@ mod git_mirror;
 mod review_synthesis;
 mod sticky_comment;
 
-pub use actor::{AdminRerunError, AdminRerunResult};
+pub use actor::{AdminRefRerunResult, AdminRefTarget, AdminRerunError, AdminRerunResult};
 pub use auth::{GitHubAppAuth, build_app_jwt};
 pub use checks::{build_check_run_annotations, strip_ansi_codes};
 
@@ -18,7 +18,7 @@ use api::SUMEX_GITHUB_USER_AGENT;
 use auth::{CachedInstallationToken, SumexBotIdentity};
 use git_mirror::DEFAULT_GIT_NETWORK_TIMEOUT;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -91,10 +91,18 @@ pub(in crate::github) struct PollerCursorState {
     pub(in crate::github) handled_check_suite_ms: HashMap<String, u64>,
     #[serde(default)]
     pub(in crate::github) handled_recheck_comment_id: HashMap<String, u64>,
+    #[serde(default)]
+    pub(in crate::github) exhausted_pr_failures: Vec<((String, u64, String), PrFailureBackoff)>,
+    #[serde(default)]
+    pub(in crate::github) exhausted_ref_failures: Vec<((String, String), PrFailureBackoff)>,
 }
 
 pub(in crate::github) struct ActivePrRun {
     pub(in crate::github) head_sha: String,
+    pub(in crate::github) cancel_tx: tokio::sync::watch::Sender<bool>,
+}
+
+pub(in crate::github) struct ActiveRefRun {
     pub(in crate::github) cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -105,6 +113,7 @@ pub struct GitHubPoller {
     pub(in crate::github) etags: RwLock<HashMap<String, String>>,
     pub(in crate::github) open_prs_cache: RwLock<HashMap<String, Vec<api::GhPullRequest>>>,
     pub(in crate::github) pending_admin_reruns: RwLock<HashMap<(String, u64), Option<String>>>,
+    pub(in crate::github) pending_admin_branch_reruns: RwLock<HashSet<String>>,
     pub(in crate::github) repo_wake_notifies:
         std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     pub(in crate::github) recheck_comments: bool,
@@ -115,6 +124,8 @@ pub struct GitHubPoller {
     pub(in crate::github) ref_failures: RwLock<HashMap<(String, String), PrFailureBackoff>>,
     pub(in crate::github) active_pr_runs:
         Arc<std::sync::Mutex<HashMap<(String, u64), ActivePrRun>>>,
+    pub(in crate::github) active_ref_runs:
+        Arc<std::sync::Mutex<HashMap<(String, String), ActiveRefRun>>>,
     pub(in crate::github) max_pr_failure_attempts: u32,
     pub(in crate::github) pr_failure_initial_backoff_ms: u64,
     pub(in crate::github) max_concurrent_pr_polls: usize,
@@ -193,6 +204,19 @@ impl GitHubPoller {
         for (repo, _, head_sha, _) in loaded_cursors.seen_pr_keys.iter() {
             insert_cursor_sha(&mut seen_pr_shas, (repo.clone(), head_sha.clone()));
         }
+        let restored_pr_failures: HashMap<(String, u64, String), PrFailureBackoff> =
+            loaded_cursors
+                .exhausted_pr_failures
+                .iter()
+                .take(actor::MAX_PR_FAILURE_ENTRIES)
+                .cloned()
+                .collect();
+        let restored_ref_failures: HashMap<(String, String), PrFailureBackoff> = loaded_cursors
+            .exhausted_ref_failures
+            .iter()
+            .take(actor::MAX_PR_FAILURE_ENTRIES)
+            .cloned()
+            .collect();
         let default_supersede_interval = (config.poll_interval_secs > 0)
             .then(|| Duration::from_secs(config.poll_interval_secs.max(15)));
         Self {
@@ -202,14 +226,16 @@ impl GitHubPoller {
             etags: RwLock::new(HashMap::new()),
             open_prs_cache: RwLock::new(HashMap::new()),
             pending_admin_reruns: RwLock::new(HashMap::new()),
+            pending_admin_branch_reruns: RwLock::new(HashSet::new()),
             repo_wake_notifies: std::sync::Mutex::new(HashMap::new()),
             recheck_comments: true,
             seen_shas: RwLock::new(seen_pr_shas),
             cursors: RwLock::new(loaded_cursors),
             cursor_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
-            pr_failures: RwLock::new(HashMap::new()),
-            ref_failures: RwLock::new(HashMap::new()),
+            pr_failures: RwLock::new(restored_pr_failures),
+            ref_failures: RwLock::new(restored_ref_failures),
             active_pr_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            active_ref_runs: Arc::new(std::sync::Mutex::new(HashMap::new())),
             max_pr_failure_attempts: actor::MAX_PR_FAILURE_ATTEMPTS,
             pr_failure_initial_backoff_ms: actor::PR_FAILURE_INITIAL_BACKOFF_MS,
             max_concurrent_pr_polls: actor::DEFAULT_MAX_CONCURRENT_PR_POLLS,
@@ -4587,9 +4613,10 @@ export default definePipeline({ name: "rl", steps: [step("ok", { command: ["true
             engine,
         );
 
-        // Poll 1: /repos returns 500 -> must NOT permanently cache "main"
+        // Poll 1: /repos returns 500 -> must NOT permanently cache "main" or guess /branches/main
         poller.poll_repo("acme/rl").await.unwrap();
         assert!(!poller.default_branches.read().await.contains_key("acme/rl"));
+        assert_eq!(st.branch_calls.load(Ordering::SeqCst), 0);
 
         // Poll 2: /repos returns 200 "develop", cached now; /branches/develop returns 429 Retry-After: 2
         st.mode.store(1, Ordering::SeqCst);
@@ -7874,6 +7901,10 @@ export default definePipeline({
                         ))
                         .unwrap()
                 }),
+            )
+            .route(
+                "/repos/acme/demo",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
             )
             .route(
                 "/repos/acme/demo/branches/main",
@@ -13637,6 +13668,10 @@ export default definePipeline({
                 }),
             )
             .route(
+                "/repos/acme/par",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
                 "/repos/acme/par/branches/main",
                 get(move || {
                     let pb = pb_br.clone();
@@ -13666,6 +13701,10 @@ export default definePipeline({
             .route(
                 "/repos/acme/rl/pulls",
                 get(|| async { Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/rl",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
             )
             .route(
                 "/repos/acme/rl/branches/main",
@@ -13727,8 +13766,16 @@ export default definePipeline({
                 }),
             )
             .route(
+                "/repos/acme/r1",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
                 "/repos/acme/r1/branches/main",
                 get(|| async { (StatusCode::NOT_FOUND, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/r2",
+                get(|| async { Json(serde_json::json!({ "default_branch": "main" })) }),
             )
             .route(
                 "/repos/acme/r2/branches/main",
@@ -14865,6 +14912,12 @@ export default definePipeline({
         let s_calls = status_calls.clone();
         let app = axum::Router::new()
             .route(
+                "/repos/acme/demo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "default_branch": "main" }))
+                }),
+            )
+            .route(
                 "/repos/acme/demo/branches/main",
                 axum::routing::get(move || {
                     let s = b_sha.lock().unwrap().clone();
@@ -15731,7 +15784,8 @@ export default definePipeline({
         assert_eq!(
             poller
                 .resolve_default_branch("acme/r", stale.as_deref())
-                .await,
+                .await
+                .unwrap(),
             "trunk"
         );
 
@@ -16564,6 +16618,12 @@ export default definePipeline({
         let b_sha = branch_sha.clone();
         let app = axum::Router::new()
             .route(
+                "/repos/acme/demo",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({ "default_branch": "main" }))
+                }),
+            )
+            .route(
                 "/repos/acme/demo/branches/main",
                 axum::routing::get(move || {
                     let s = b_sha.lock().unwrap().clone();
@@ -16784,6 +16844,960 @@ export default definePipeline({
         );
         assert_eq!(read_persisted_head().as_deref(), Some(sha3.as_str()));
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_resolve_default_branch_stale_fallback_and_uncached_err() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        let status_code = Arc::new(AtomicU16::new(500));
+        let sc = status_code.clone();
+        let app = Router::new().route(
+            "/repos/acme/br",
+            get(move || {
+                let code = sc.load(Ordering::SeqCst);
+                async move {
+                    let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    if st == StatusCode::OK {
+                        (
+                            st,
+                            axum::Json(serde_json::json!({ "default_branch": "trunk" })),
+                        )
+                    } else {
+                        (st, axum::Json(serde_json::json!({ "message": "boom" })))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/br".into()],
+                token: Some(format!("pat_{}", "b".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        );
+
+        // Uncached 500 -> Err (must never guess "main").
+        let err = poller
+            .resolve_default_branch("acme/br", None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("unable to resolve default branch"));
+
+        // Invalid slug -> Err.
+        assert!(poller.resolve_default_branch("../bad", None).await.is_err());
+
+        // Populate a stale cache entry (older than TTL), then simulate 500 -> returns stale "develop".
+        poller
+            .default_branches
+            .write()
+            .await
+            .insert("acme/br".into(), ("develop".into(), 0));
+        assert_eq!(
+            poller.resolve_default_branch("acme/br", None).await.unwrap(),
+            "develop"
+        );
+
+        // Rate limit active with stale cache -> returns stale; without cache -> Err.
+        *poller.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(60_000);
+        assert_eq!(
+            poller.resolve_default_branch("acme/br", None).await.unwrap(),
+            "develop"
+        );
+        poller.default_branches.write().await.clear();
+        assert!(
+            poller
+                .resolve_default_branch("acme/br", None)
+                .await
+                .is_err()
+        );
+        *poller.rate_limit_until_ms.write().await = 0;
+
+        // 200 OK refreshes cache.
+        status_code.store(200, Ordering::SeqCst);
+        assert_eq!(
+            poller.resolve_default_branch("acme/br", None).await.unwrap(),
+            "trunk"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_overload_exemption_and_exhausted_failure_persistence() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/ov");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ov",
+  steps: [
+    step("ci", { command: ["true"], cache_policy: "disabled" }),
+    step("rel", { stage: "release", command: ["true"], cache_policy: "disabled" })
+  ]
+});"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["tag", "v1.0.0"]);
+        let sha1 = git(&["rev-parse", "HEAD"]);
+
+        let pr_sha = sha1.clone();
+        let br_sha = sha1.clone();
+        let tg_sha = sha1.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/ov",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/ov/pulls",
+                get(move || {
+                    let s = pr_sha.clone();
+                    async move {
+                        let mut resp = axum::Json(serde_json::json!([{
+                            "number": 7,
+                            "title": "ov-pr",
+                            "head": { "sha": s, "ref": "feat/ov", "repo": { "full_name": "acme/ov" } },
+                            "base": { "sha": s, "ref": "main", "repo": { "full_name": "acme/ov" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
+                        }]))
+                        .into_response();
+                        resp.headers_mut()
+                            .insert("etag", "\"ov-pulls-1\"".parse().unwrap());
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ov/branches/main",
+                get(move || {
+                    let s = br_sha.clone();
+                    async move {
+                        (
+                            [(axum::http::header::ETAG, "\"ov-branch-1\"".to_string())],
+                            axum::Json(serde_json::json!({ "commit": { "sha": s } })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ov/tags",
+                get(move || {
+                    let s = tg_sha.clone();
+                    async move {
+                        (
+                            [(axum::http::header::ETAG, "\"ov-tags-1\"".to_string())],
+                            axum::Json(serde_json::json!([{ "name": "v1.0.0", "commit": { "sha": s } }])),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ov/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, axum::Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/ov/check-runs",
+                post(|| async { (StatusCode::CREATED, axum::Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/ov/check-runs/{id}",
+                axum::routing::patch(|| async {
+                    (StatusCode::OK, axum::Json(serde_json::json!({ "id": 1 })))
+                }),
+            )
+            .route(
+                "/repos/acme/ov/issues/{pr}/comments",
+                get(|| async { axum::Json(serde_json::json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 1, "html_url": "http://x/c/1" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let state_path = dir.path().join("state.json");
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_max_concurrent_runs(1),
+        );
+        let mk_poller = || {
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/ov".into()],
+                    token: Some(format!("pat_{}", "o".repeat(20))),
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: format!("http://{addr}"),
+                    git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                    mirrors_dir: dir.path().join("mirrors"),
+                    state_path: Some(state_path.clone()),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine.clone(),
+            )
+            .with_max_pr_failure_attempts(2)
+            .with_pr_failure_initial_backoff(Duration::from_millis(1))
+        };
+
+        let poller = mk_poller();
+        // Saturate engine semaphore so every PR/branch/tag run hits ServerOverloadedError.
+        let permit = engine.try_acquire_run_permit_for_test().unwrap();
+        poller.poll_repo("acme/ov").await.unwrap();
+        assert!(poller.pr_failures.read().await.is_empty());
+        assert!(poller.ref_failures.read().await.is_empty());
+        assert!(poller.cursors.read().await.branch_heads.is_empty());
+        assert!(
+            poller
+                .cursors
+                .read()
+                .await
+                .seen_tags
+                .get("acme/ov")
+                .is_none_or(|s| s.is_empty())
+        );
+        assert!(!poller.etags.read().await.contains_key("pulls:acme/ov"));
+        assert!(
+            !poller
+                .etags
+                .read()
+                .await
+                .contains_key("branch:acme/ov:main")
+        );
+        assert!(!poller.etags.read().await.contains_key("tags:acme/ov"));
+        drop(permit);
+
+        // Now verify exhausted pr_failures and ref_failures persist across restart.
+        let pr_key = ("acme/ov".to_string(), 7, sha1.clone());
+        let br_key = ("acme/ov".to_string(), format!("branch:{sha1}"));
+        let tg_key = ("acme/ov".to_string(), format!("tag:v1.0.0:{sha1}"));
+        let exhausted = actor::PrFailureBackoff {
+            attempts: 2,
+            next_retry_ms: unix_now_ms().saturating_add(60_000),
+        };
+        let non_exhausted = actor::PrFailureBackoff {
+            attempts: 1,
+            next_retry_ms: unix_now_ms().saturating_add(60_000),
+        };
+        poller.pr_failures.write().await.insert(pr_key.clone(), exhausted);
+        poller.pr_failures.write().await.insert(
+            ("acme/ov".to_string(), 8, "b".repeat(40)),
+            non_exhausted,
+        );
+        poller.ref_failures.write().await.insert(br_key.clone(), exhausted);
+        poller.ref_failures.write().await.insert(tg_key.clone(), exhausted);
+        poller.persist_cursors().await;
+
+        let restarted = mk_poller();
+        assert_eq!(restarted.pr_failures.read().await.get(&pr_key), Some(&exhausted));
+        assert!(
+            !restarted
+                .pr_failures
+                .read()
+                .await
+                .contains_key(&("acme/ov".to_string(), 8, "b".repeat(40))),
+            "non-exhausted failures must not be persisted"
+        );
+        assert_eq!(restarted.ref_failures.read().await.get(&br_key), Some(&exhausted));
+        assert_eq!(restarted.ref_failures.read().await.get(&tg_key), Some(&exhausted));
+
+        // Clearing exhausted failure persists removal across restart.
+        restarted.ref_failures.write().await.clear();
+        restarted.pr_failures.write().await.remove(&pr_key);
+        restarted.persist_cursors().await;
+        let restarted2 = mk_poller();
+        assert!(!restarted2.pr_failures.read().await.contains_key(&pr_key));
+        assert!(restarted2.ref_failures.read().await.is_empty());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_terminal_check_run_retries_5_and_sticky_comment_retries_and_401_refresh() {
+        use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+
+        let check_patch_calls = Arc::new(AtomicU32::new(0));
+        let check_post_calls = Arc::new(AtomicU32::new(0));
+        let comment_patch_calls = Arc::new(AtomicU32::new(0));
+        let comment_post_calls = Arc::new(AtomicU32::new(0));
+        let token_calls = Arc::new(AtomicU32::new(0));
+        let patch_status = Arc::new(AtomicU16::new(500));
+
+        let cpc = check_patch_calls.clone();
+        let cpo = check_post_calls.clone();
+        let cmpc = comment_patch_calls.clone();
+        let cmpo = comment_post_calls.clone();
+        let tc = token_calls.clone();
+        let ps = patch_status.clone();
+        let app = Router::new()
+            .route(
+                "/app/installations/{id}/access_tokens",
+                post(move || {
+                    let tc = tc.clone();
+                    async move {
+                        let n = tc.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            StatusCode::CREATED,
+                            axum::Json(serde_json::json!({
+                                "token": format!("tok_inst_{n}"),
+                                "expires_at": "2099-01-01T00:00:00Z"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ret/check-runs/{id}",
+                axum::routing::patch(move || {
+                    let cpc = cpc.clone();
+                    async move {
+                        cpc.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "message": "err" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ret/check-runs",
+                post(move || {
+                    let cpo = cpo.clone();
+                    async move {
+                        cpo.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "message": "err" })),
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ret/issues/{pr}/comments",
+                get(|| async {
+                    axum::Json(serde_json::json!([{
+                        "id": 55,
+                        "body": "<!-- sumex-ci-evidence -->\nold",
+                        "performed_via_github_app": { "id": 42, "slug": "sumex-bot" },
+                        "user": { "login": "sumex-bot[bot]", "type": "Bot" }
+                    }]))
+                })
+                .post(move || {
+                    let cmpo = cmpo.clone();
+                    async move {
+                        let n = cmpo.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n < 2 {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "message": "tmp" })),
+                            )
+                        } else {
+                            (
+                                StatusCode::CREATED,
+                                axum::Json(serde_json::json!({ "html_url": "http://x/c/new" })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ret/issues/comments/55",
+                axum::routing::patch(move || {
+                    let cmpc = cmpc.clone();
+                    let ps = ps.clone();
+                    async move {
+                        let n = cmpc.fetch_add(1, Ordering::SeqCst) + 1;
+                        let code = ps.load(Ordering::SeqCst);
+                        if code == 401 && n == 1 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({ "message": "expired" })),
+                            );
+                        }
+                        if code == 500 && n <= 2 {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "message": "flaky" })),
+                            );
+                        }
+                        if code == 403 {
+                            return (
+                                StatusCode::FORBIDDEN,
+                                axum::Json(serde_json::json!({ "message": "denied" })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({ "html_url": "http://x/c/55" })),
+                        )
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let key_out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success());
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/ret".into()],
+                token: None,
+                app_auth: Some(GitHubAppAuth {
+                    app_id: "42".into(),
+                    private_key_pem: key_out.stdout,
+                    installation_id: Some(7),
+                }),
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_check_run_retry_base_ms(1);
+
+        // Terminal PATCH retries 5 times; POST fallback retries 5 times.
+        let sha = "a".repeat(40);
+        assert!(
+            poller
+                .complete_check_run(
+                    "acme/ret",
+                    "Sumex CI (Checks API)",
+                    &sha,
+                    Some(99),
+                    "success",
+                    serde_json::json!({ "title": "t", "summary": "s" }),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(check_patch_calls.load(Ordering::SeqCst), 5);
+        assert!(
+            poller
+                .complete_check_run(
+                    "acme/ret",
+                    "Sumex CI (Checks API)",
+                    &sha,
+                    None,
+                    "success",
+                    serde_json::json!({ "title": "t", "summary": "s" }),
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(check_post_calls.load(Ordering::SeqCst), 5);
+
+        // Sticky comment PATCH retries 500 -> succeeds on 3rd attempt.
+        patch_status.store(500, Ordering::SeqCst);
+        comment_patch_calls.store(0, Ordering::SeqCst);
+        let url_500 = poller
+            .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+            .await
+            .unwrap();
+        assert_eq!(url_500.as_deref(), Some("http://x/c/55"));
+        assert_eq!(comment_patch_calls.load(Ordering::SeqCst), 3);
+
+        // Sticky comment PATCH refreshes 401 token once -> succeeds on 2nd attempt.
+        patch_status.store(401, Ordering::SeqCst);
+        comment_patch_calls.store(0, Ordering::SeqCst);
+        let tokens_before = token_calls.load(Ordering::SeqCst);
+        let url_401 = poller
+            .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+            .await
+            .unwrap();
+        assert_eq!(url_401.as_deref(), Some("http://x/c/55"));
+        assert_eq!(comment_patch_calls.load(Ordering::SeqCst), 2);
+        assert!(token_calls.load(Ordering::SeqCst) > tokens_before);
+
+        // Sticky comment PATCH 403 falls back to POST, which retries 500 -> succeeds on 2nd POST.
+        patch_status.store(403, Ordering::SeqCst);
+        comment_post_calls.store(0, Ordering::SeqCst);
+        let url_fb = poller
+            .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+            .await
+            .unwrap();
+        assert_eq!(url_fb.as_deref(), Some("http://x/c/new"));
+        assert_eq!(comment_post_calls.load(Ordering::SeqCst), 2);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_completed_branch_and_tag_advance_cursor_on_delivery_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/dec");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "dec",
+  steps: [
+    step("pm", { stage: "post_merge", command: ["true"], cache_policy: "disabled" }),
+    step("rel", { stage: "release", command: ["true"], cache_policy: "disabled" })
+  ]
+});"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["tag", "v2.0.0"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let s_br = sha.clone();
+        let s_tg = sha.clone();
+
+        let app = Router::new()
+            .route(
+                "/repos/acme/dec",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/dec/branches/main",
+                get(move || {
+                    let s = s_br.clone();
+                    async move { axum::Json(serde_json::json!({ "commit": { "sha": s } })) }
+                }),
+            )
+            .route(
+                "/repos/acme/dec/tags",
+                get(move || {
+                    let s = s_tg.clone();
+                    async move {
+                        axum::Json(serde_json::json!([{ "name": "v2.0.0", "commit": { "sha": s } }]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/dec/check-runs",
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 77 })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/dec/check-runs/{id}",
+                axum::routing::patch(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "message": "gh down" })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/dec/statuses/{sha}",
+                post(|| async {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({ "message": "gh down" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/dec".into()],
+                token: Some(format!("pat_{}", "d".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_check_run_retry_base_ms(1);
+
+        poller.poll_default_branch("acme/dec", None).await.unwrap();
+        assert_eq!(
+            poller
+                .cursors
+                .read()
+                .await
+                .branch_heads
+                .get("acme/dec")
+                .map(String::as_str),
+            Some(sha.as_str()),
+            "completed post_merge must advance branch_heads even if Check Run delivery fails"
+        );
+        poller.poll_release_tags("acme/dec", None).await.unwrap();
+        assert!(
+            poller
+                .cursors
+                .read()
+                .await
+                .seen_tags
+                .get("acme/dec")
+                .is_some_and(|s| s.contains(&"v2.0.0".to_string())),
+            "completed release must advance seen_tags even if Check Run delivery fails"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_intra_repo_nonblocking_avoids_hol_blocking_and_diff_unavailable() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use sumex_runner::{RunnerError, SandboxRunner, StepExecutionOutput};
+
+        struct PrGateRunner {
+            pr1_entered: Arc<tokio::sync::Notify>,
+            pr1_release: Arc<tokio::sync::Notify>,
+            pr2_done: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for PrGateRunner {
+            fn backend_name(&self) -> &'static str {
+                "pr_gate"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                step: &sumex_core::StepSpec,
+            ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+                if step.id == "s1" {
+                    let first = !self.pr2_done.load(Ordering::SeqCst);
+                    if first {
+                        self.pr1_entered.notify_waiters();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            self.pr1_release.notified(),
+                        )
+                        .await;
+                    }
+                }
+                Ok(StepExecutionOutput {
+                    exit_code: 0,
+                    stdout: b"ok".to_vec(),
+                    stderr: vec![],
+                    duration_ms: 1,
+                    vm_boot_ms: 0,
+                    runner_backend: "pr_gate".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/intra");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "intra",
+  steps: [step("s1", { command: ["true"], cache_policy: "disabled" })]
+});"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "c1"]);
+        let sha1 = git(&["rev-parse", "HEAD"]);
+        std::fs::write(repo_dir.join("second.txt"), "two\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "c2"]);
+        let sha2 = git(&["rev-parse", "HEAD"]);
+
+        let pr_list = Arc::new(tokio::sync::RwLock::new(vec![serde_json::json!({
+            "number": 1,
+            "title": "pr1",
+            "head": { "sha": sha1, "ref": "feat/1", "repo": { "full_name": "acme/intra" } },
+            "base": { "sha": sha1, "ref": "main", "repo": { "full_name": "acme/intra" } },
+            "user": { "login": "fike" },
+            "author_association": "OWNER"
+        })]));
+        let pl = pr_list.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/intra",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/intra/pulls",
+                get(move || {
+                    let pl = pl.clone();
+                    async move { axum::Json(pl.read().await.clone()) }
+                }),
+            )
+            .route(
+                "/repos/acme/intra/branches/main",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/repos/acme/intra/tags",
+                get(|| async { axum::Json(serde_json::json!([])) }),
+            )
+            .route(
+                "/repos/acme/intra/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, axum::Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/repos/acme/intra/check-runs",
+                post(|| async { (StatusCode::CREATED, axum::Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/intra/check-runs/{id}",
+                axum::routing::patch(|| async {
+                    (StatusCode::OK, axum::Json(serde_json::json!({ "id": 1 })))
+                }),
+            )
+            .route(
+                "/repos/acme/intra/issues/{pr}/comments",
+                get(|| async { axum::Json(serde_json::json!([])) }).post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 1, "html_url": "http://x/c" })),
+                    )
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pr1_entered = Arc::new(tokio::sync::Notify::new());
+        let pr1_release = Arc::new(tokio::sync::Notify::new());
+        let pr2_done = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(PrGateRunner {
+            pr1_entered: pr1_entered.clone(),
+            pr1_release: pr1_release.clone(),
+            pr2_done: pr2_done.clone(),
+        });
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            runner,
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/intra".into()],
+                token: Some(format!("pat_{}", "i".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        ));
+
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let loop_handle = poller.clone().spawn_with_shutdown(Some(shut_rx)).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), pr1_entered.notified())
+            .await
+            .expect("PR #1 must enter execution");
+        // Now expose PR #2 while PR #1 is still blocked, and wake the same repo loop!
+        pr2_done.store(true, Ordering::SeqCst);
+        pr_list.write().await.push(serde_json::json!({
+            "number": 2,
+            "title": "pr2",
+            "head": { "sha": sha2, "ref": "feat/2", "repo": { "full_name": "acme/intra" } },
+            "base": { "sha": sha1, "ref": "main", "repo": { "full_name": "acme/intra" } },
+            "user": { "login": "fike" },
+            "author_association": "OWNER"
+        }));
+        poller.repo_wake_notify("acme/intra").notify_one();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !poller
+                .telemetry
+                .read()
+                .await
+                .evaluated_prs
+                .iter()
+                .any(|p| p.pr_number == 2)
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("PR #2 must complete without being head-of-line blocked by PR #1");
+
+        pr1_release.notify_waiters();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !poller
+                .telemetry
+                .read()
+                .await
+                .evaluated_prs
+                .iter()
+                .any(|p| p.pr_number == 1)
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("PR #1 must complete once released");
+
+        // Verify compute_branch_push_diff logs/returns Unavailable on missing commit diff.
+        let unavail = poller
+            .compute_branch_push_diff(
+                "acme/intra",
+                "main",
+                &repo_dir,
+                &sha1,
+                &"f".repeat(40),
+                None,
+            )
+            .await;
+        assert_eq!(
+            unavail,
+            git_mirror::BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE")
+        );
+
+        shut_tx.send(true).unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), loop_handle).await;
         srv.abort();
     }
 }
