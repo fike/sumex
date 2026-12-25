@@ -275,15 +275,19 @@ impl Drop for GitAskPassGuard {
 }
 
 pub(super) fn sanitize_git_command_env(cmd: &mut tokio::process::Command) {
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
+    for var in sumex_core::patch::SCRUBBED_GIT_ENV_VARS {
         cmd.env_remove(var);
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
+    for (key, _) in std::env::vars_os() {
+        if let Some(s) = key.to_str()
+            && sumex_core::patch::is_scrubbed_git_config_env(s)
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C")
         .kill_on_drop(true);
@@ -581,28 +585,7 @@ pub(super) async fn is_valid_git_mirror(mirror_dir: &Path) -> bool {
 }
 
 pub(super) fn is_safe_repo_slug(repo: &str) -> bool {
-    if repo.is_empty() || repo.starts_with('-') || repo.contains("..") {
-        return false;
-    }
-    let mut parts = repo.split('/');
-    let Some(owner) = parts.next() else {
-        return false;
-    };
-    let Some(name) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    [owner, name].into_iter().all(|seg| {
-        !seg.is_empty()
-            && !seg.starts_with('-')
-            && seg != "."
-            && seg != ".."
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    })
+    sumex_core::patch::is_safe_repo_slug(repo)
 }
 
 pub(super) fn validate_repo_slug(repo: &str) -> Result<()> {

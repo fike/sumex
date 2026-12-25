@@ -656,14 +656,7 @@ fn discover_targets_blocking(
 fn git_command(repo_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir);
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
-        cmd.env_remove(var);
-    }
+    sumex_core::patch::scrub_git_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
     cmd
 }
 

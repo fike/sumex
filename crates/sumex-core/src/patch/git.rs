@@ -16,8 +16,62 @@ pub(super) fn validate_base_commit(commit: &str) -> Result<(), PatchError> {
         .map_err(|_| PatchError::UnsafePath(format!("unsafe base_commit: {commit}")))
 }
 
-pub(super) fn is_valid_git_oid(oid: &str) -> bool {
+/// Git environment variables scrubbed before spawning untrusted or internal Git commands.
+pub const SCRUBBED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_EXEC_PATH",
+    "GIT_TEMPLATE_DIR",
+    "GIT_ATTR_NOSYSTEM",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_SSH",
+    "GIT_SSH_COMMAND",
+    "GIT_PAGER",
+    "GIT_ASKPASS",
+    "GIT_EDITOR",
+];
+
+/// Returns `true` for indexed Git config override variables (`GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*`).
+pub fn is_scrubbed_git_config_env(name: &str) -> bool {
+    name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
+}
+
+/// Returns `true` if `oid` is a valid 40-char SHA-1 or 64-char SHA-256 hex object ID.
+pub fn is_valid_git_oid(oid: &str) -> bool {
     (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns `true` if `repo` is a strict `owner/name` repository slug safe for Git and URL paths.
+pub fn is_safe_repo_slug(repo: &str) -> bool {
+    if repo.is_empty() || repo.starts_with('-') || repo.contains("..") {
+        return false;
+    }
+    let mut parts = repo.split('/');
+    let Some(owner) = parts.next() else {
+        return false;
+    };
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    [owner, name].into_iter().all(|seg| {
+        !seg.is_empty()
+            && !seg.starts_with('-')
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    })
 }
 
 pub(super) fn parse_verified_tree_oid(output: &std::process::Output) -> Result<String, PatchError> {
@@ -37,32 +91,14 @@ pub(super) fn is_git_repo(p: &Path) -> bool {
     p.join(".git").exists() || (p.join("HEAD").is_file() && p.join("objects").is_dir())
 }
 
-pub(super) fn scrub_git_env(cmd: &mut Command, env_keys: impl IntoIterator<Item = OsString>) {
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_EXEC_PATH",
-        "GIT_TEMPLATE_DIR",
-        "GIT_ATTR_NOSYSTEM",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_PAGER",
-        "GIT_ASKPASS",
-        "GIT_EDITOR",
-    ] {
+/// Scrubs hostile Git override environment variables and disables global/system config and prompts.
+pub fn scrub_git_env(cmd: &mut Command, env_keys: impl IntoIterator<Item = OsString>) {
+    for var in SCRUBBED_GIT_ENV_VARS {
         cmd.env_remove(var);
     }
     for key in env_keys {
         if let Some(s) = key.to_str()
-            && (s.starts_with("GIT_CONFIG_KEY_") || s.starts_with("GIT_CONFIG_VALUE_"))
+            && is_scrubbed_git_config_env(s)
         {
             cmd.env_remove(key);
         }

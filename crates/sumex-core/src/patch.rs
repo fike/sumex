@@ -12,6 +12,10 @@ pub use cache::{
     MaterializedBaseTree, WorkspaceProvider, global_workspace_provider,
 };
 pub use diff_parse::{contains_git_binary_patch, extract_touched_paths_from_diff};
+pub use git::{
+    SCRUBBED_GIT_ENV_VARS, is_safe_repo_slug, is_scrubbed_git_config_env, is_valid_git_oid,
+    scrub_git_env,
+};
 pub use index::{
     ActionKeyInputs, WorkspaceFileIndex, default_action_platform, read_full_unix_mode,
 };
@@ -3830,6 +3834,70 @@ mod tests {
             };
             assert!(matches!(err, PatchError::UnsafePath(_)));
             assert_eq!(std::fs::read_to_string(&victim).unwrap(), "original\n");
+        }
+    }
+
+    #[test]
+    fn issue_300_shared_git_scrubber_and_repo_slug_validation() {
+        let mut cmd = std::process::Command::new("git");
+        scrub_git_env(
+            &mut cmd,
+            [
+                std::ffi::OsString::from("GIT_CONFIG_KEY_0"),
+                std::ffi::OsString::from("GIT_CONFIG_VALUE_0"),
+                std::ffi::OsString::from("SAFE_KEEP"),
+            ],
+        );
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for removed in [
+            "GIT_EXTERNAL_DIFF",
+            "GIT_SSH_COMMAND",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+        ] {
+            assert_eq!(
+                envs.get(removed),
+                Some(&None),
+                "expected {removed} to be removed"
+            );
+        }
+        assert!(!envs.contains_key("SAFE_KEEP"));
+        assert_eq!(
+            envs.get("GIT_CONFIG_GLOBAL").and_then(Option::as_deref),
+            Some("/dev/null")
+        );
+        assert_eq!(
+            envs.get("GIT_CONFIG_NOSYSTEM").and_then(Option::as_deref),
+            Some("1")
+        );
+        assert_eq!(
+            envs.get("GIT_TERMINAL_PROMPT").and_then(Option::as_deref),
+            Some("0")
+        );
+
+        assert!(is_safe_repo_slug("fike/sumex"));
+        assert!(is_safe_repo_slug("org-1/repo.rs_2"));
+        for bad in [
+            "",
+            "noslash",
+            "-owner/repo",
+            "owner/-repo",
+            "owner/..repo",
+            "owner/repo/extra",
+            "./repo",
+            "owner/.",
+            "owner/..",
+            "owner/re po",
+        ] {
+            assert!(!is_safe_repo_slug(bad), "expected slug '{bad}' rejected");
         }
     }
 }

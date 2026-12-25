@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use sumex_core::boundary::SafeGitRev;
+use sumex_core::patch::{is_safe_repo_slug, is_valid_git_oid, scrub_git_env};
 use sumex_core::{FileDelta, QueuedPatch, VirtualWorkspace};
 use sumex_policy::{PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyFileDelta, RiskLevel};
 use tokio::sync::{Notify, watch};
@@ -132,10 +133,6 @@ impl MergeExecutor for NoopMergeExecutor {
     }
 }
 
-fn is_valid_git_oid(raw: &str) -> bool {
-    (raw.len() == 40 || raw.len() == 64) && raw.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn is_valid_target_branch(branch: &str) -> bool {
     SafeGitRev::parse(branch).is_ok()
         && branch != "."
@@ -145,62 +142,10 @@ fn is_valid_target_branch(branch: &str) -> bool {
         && !branch.contains("//")
 }
 
-fn is_valid_owner_repo(repo: &str) -> bool {
-    let Some((owner, name)) = repo.split_once('/') else {
-        return false;
-    };
-    if name.contains('/') {
-        return false;
-    }
-    [owner, name].into_iter().all(|seg| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    })
-}
-
-fn is_scrubbed_git_config_env(name: &str) -> bool {
-    name.starts_with("GIT_CONFIG_KEY_") || name.starts_with("GIT_CONFIG_VALUE_")
-}
-
 fn hermetic_git_cmd(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_COUNT",
-        "GIT_EXEC_PATH",
-        "GIT_TEMPLATE_DIR",
-        "GIT_ATTR_NOSYSTEM",
-        "GIT_EXTERNAL_DIFF",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_PAGER",
-        "GIT_ASKPASS",
-        "GIT_EDITOR",
-    ] {
-        cmd.env_remove(var);
-    }
-    for (key, _) in std::env::vars_os() {
-        if let Some(s) = key.to_str()
-            && is_scrubbed_git_config_env(s)
-        {
-            cmd.env_remove(key);
-        }
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0");
+    scrub_git_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
     cmd
 }
 
@@ -466,7 +411,7 @@ impl GitHubApiMergeExecutor {
 #[async_trait]
 impl MergeExecutor for GitHubApiMergeExecutor {
     async fn execute_merge(&self, req: &MergeCommitRequest) -> MergeExecutionReceipt {
-        if !is_valid_owner_repo(&req.repo_id) {
+        if !is_safe_repo_slug(&req.repo_id) {
             return MergeExecutionReceipt {
                 status: MergeExecutionStatus::Failed,
                 commit_oid: None,
@@ -943,10 +888,16 @@ mod tests {
         append_unified_diff(&mut joined, "\t ");
         assert_eq!(joined, "line1\nline2\nline3");
 
-        assert!(is_scrubbed_git_config_env("GIT_CONFIG_KEY_0"));
-        assert!(is_scrubbed_git_config_env("GIT_CONFIG_VALUE_0"));
-        assert!(!is_scrubbed_git_config_env("PATH"));
-        assert!(!is_scrubbed_git_config_env("GIT_AUTHOR_NAME"));
+        assert!(sumex_core::patch::is_scrubbed_git_config_env(
+            "GIT_CONFIG_KEY_0"
+        ));
+        assert!(sumex_core::patch::is_scrubbed_git_config_env(
+            "GIT_CONFIG_VALUE_0"
+        ));
+        assert!(!sumex_core::patch::is_scrubbed_git_config_env("PATH"));
+        assert!(!sumex_core::patch::is_scrubbed_git_config_env(
+            "GIT_AUTHOR_NAME"
+        ));
 
         assert!(is_valid_target_branch("main"));
         assert!(is_valid_target_branch("release/v0.3"));
@@ -962,9 +913,19 @@ mod tests {
         ] {
             assert!(!is_valid_target_branch(bad), "expected reject for {bad:?}");
         }
-        assert!(is_valid_owner_repo("fike/sumex"));
-        for bad in ["", "onlyone", "a/b/c", "../x", "a/..", "a/b c"] {
-            assert!(!is_valid_owner_repo(bad), "expected reject for {bad:?}");
+        assert!(is_safe_repo_slug("fike/sumex"));
+        for bad in [
+            "",
+            "onlyone",
+            "a/b/c",
+            "../x",
+            "a/..",
+            "a/b c",
+            "-owner/repo",
+            "owner/..repo",
+            "owner/-repo",
+        ] {
+            assert!(!is_safe_repo_slug(bad), "expected reject for {bad:?}");
         }
 
         let policy = PolicyEngine::default();
@@ -1257,6 +1218,17 @@ mod tests {
             .await;
         assert_eq!(bad_repo.status, MergeExecutionStatus::Failed);
         assert!(bad_repo.message.contains("invalid GitHub repository slug"));
+
+        for bad_slug in ["-owner/repo", "owner/..repo"] {
+            let rejected = exec
+                .execute_merge(&MergeCommitRequest {
+                    repo_id: bad_slug.into(),
+                    ..req.clone()
+                })
+                .await;
+            assert_eq!(rejected.status, MergeExecutionStatus::Failed);
+            assert!(rejected.message.contains("invalid GitHub repository slug"));
+        }
 
         let no_pr = exec
             .execute_merge(&MergeCommitRequest {
