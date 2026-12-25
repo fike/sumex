@@ -8,13 +8,6 @@ use std::time::Duration;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn build_client() -> Result<Client> {
-    Client::builder()
-        .timeout(HTTP_TIMEOUT)
-        .build()
-        .context("failed to build HTTP client")
-}
-
 fn parse_base_url(http_url: &str) -> Result<Url> {
     let trimmed = http_url.trim().trim_end_matches('/');
     let url = Url::parse(trimmed)
@@ -54,8 +47,16 @@ fn format_http_error(action: &str, url: &Url, status: StatusCode, body: &str) ->
     }
 }
 
-async fn get_json(url: Url, token: Option<&str>, action: &str) -> Result<Value> {
-    let client = build_client()?;
+async fn get_json_with_timeout(
+    url: Url,
+    token: Option<&str>,
+    action: &str,
+    timeout: Duration,
+) -> Result<Value> {
+    let client = Client::builder()
+        .timeout(timeout)
+        .build()
+        .context("failed to build HTTP client")?;
     let resp = attach_bearer(client.get(url.clone()), token)
         .header("accept", "application/json")
         .send()
@@ -69,6 +70,10 @@ async fn get_json(url: Url, token: Option<&str>, action: &str) -> Result<Value> 
     resp.json::<Value>()
         .await
         .with_context(|| format!("{action} returned invalid JSON from {url}"))
+}
+
+async fn get_json(url: Url, token: Option<&str>, action: &str) -> Result<Value> {
+    get_json_with_timeout(url, token, action, HTTP_TIMEOUT).await
 }
 
 pub(crate) async fn fetch_step_logs(
@@ -427,5 +432,26 @@ mod tests {
         );
         assert!(req1.starts_with("GET /runs?repo_id=acme%2Fapp&state=passed&limit=10 "));
         assert!(req2.starts_with("GET /finops?repo_id=acme%2Fapp&since_ms=1000 "));
+
+        // Verify HTTP client enforces the configured timeout against a stalled server.
+        let stall = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stall_addr = stall.local_addr().unwrap();
+        let _stall_task = tokio::spawn(async move {
+            let (_sock, _) = stall.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        });
+        let stall_url = Url::parse(&format!("http://{stall_addr}/runs")).unwrap();
+        let timeout_err = tokio::time::timeout(
+            Duration::from_secs(1),
+            get_json_with_timeout(stall_url, None, "stall", Duration::from_millis(80)),
+        )
+        .await
+        .expect("reqwest timeout must fire before outer 1s cap")
+        .unwrap_err()
+        .to_string();
+        assert!(
+            timeout_err.contains("stall request failed"),
+            "{timeout_err}"
+        );
     }
 }

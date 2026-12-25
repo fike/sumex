@@ -2367,6 +2367,20 @@ mod tests {
         })
         .to_string();
         let empty_bundle = r#"{"step_id":"lint","diagnostics":[],"truncated_count":0}"#.to_string();
+        let trunc_only_bundle =
+            r#"{"step_id":"trunc-only","diagnostics":[],"truncated_count":2}"#.to_string();
+        let five_frame_bundle = serde_json::json!({
+            "step_id": "exact-five",
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "message": "exact five frames",
+                    "clean_stack_trace": ["a1", "a2", "a3", "a4", "a5"]
+                }
+            ],
+            "truncated_count": 0
+        })
+        .to_string();
         let no_diag_key = r#"{"ok":true}"#.to_string();
         let plain = "raw failure line 1\nraw failure line 2".to_string();
 
@@ -2391,7 +2405,14 @@ mod tests {
                     ..Default::default()
                 },
             ],
-            distilled_diagnostics_json: vec![bundle, empty_bundle, no_diag_key, plain],
+            distilled_diagnostics_json: vec![
+                bundle,
+                empty_bundle,
+                trunc_only_bundle,
+                five_frame_bundle,
+                no_diag_key,
+                plain,
+            ],
             ..Default::default()
         };
 
@@ -2425,13 +2446,27 @@ mod tests {
             joined.contains("... (+3 additional diagnostic(s) truncated)"),
             "{joined}"
         );
-        assert!(joined.contains("  (no diagnostic items)"), "{joined}");
+        assert!(
+            joined.contains("... (+2 additional diagnostic(s) truncated)"),
+            "{joined}"
+        );
+        // trunc_only_bundle has diagnostics=[] and truncated_count=2: must NOT emit "(no diagnostic items)" twice.
+        assert_eq!(
+            joined.matches("(no diagnostic items)").count(),
+            1,
+            "{joined}"
+        );
+        // five_frame_bundle has exact 5 frames: must NOT emit extra frame overflow marker beyond the 7-frame card.
+        assert_eq!(joined.matches("frame(s))").count(), 1, "{joined}");
+        assert!(joined.contains("  at a5"), "{joined}");
         assert!(joined.contains(r#"{"ok":true}"#), "{joined}");
         assert!(joined.contains("raw failure line 1"), "{joined}");
         assert!(joined.contains("raw failure line 2"), "{joined}");
-        assert!(joined.contains("---"), "{joined}");
+        // Exact separator count: 6 entries => 5 separators (idx 1..=5, never idx 0).
+        assert_eq!(joined.matches("\n---\n").count(), 5, "{joined}");
+        assert!(!joined.starts_with("---"), "{joined}");
 
-        // Verify color vs NO_COLOR rendering on table cells and diagnostic cards.
+        // Verify color vs NO_COLOR rendering on table cells (including exact Exit cell fg colors).
         let mut term_color = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut st_color = TuiState {
             theme: TuiTheme { no_color: false },
@@ -2445,6 +2480,24 @@ mod tests {
         let has_red = buf_color.content.iter().any(|c| c.fg == Color::Red);
         let has_cyan = buf_color.content.iter().any(|c| c.fg == Color::Cyan);
         assert!(has_green && has_red && has_cyan);
+
+        let area_w = usize::from(buf_color.area.width);
+        let find_cell_fg = |row_needle: &str, col_needle: &str| -> Color {
+            for y in 0..usize::from(buf_color.area.height) {
+                let row_cells = buf_color
+                    .content
+                    .get(y * area_w..(y + 1) * area_w)
+                    .unwrap_or_default();
+                let row_text: String = row_cells.iter().map(|c| c.symbol()).collect();
+                if row_text.contains(row_needle) {
+                    let col = row_text.rfind(col_needle).expect("column text present");
+                    return row_cells.get(col).expect("cell present").fg;
+                }
+            }
+            panic!("row containing {row_needle} not found");
+        };
+        assert_eq!(find_cell_fg("ok-step", "0"), Color::Reset);
+        assert_eq!(find_cell_fg("fail-step", "101"), Color::Red);
 
         let mut term_nc = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut st_nc = TuiState {

@@ -498,4 +498,27 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     assert!(checks.iter().any(|c| c["id"] == "server_grpc"
         && c["status"] == "fail"
         && c["hint"].as_str().is_some_and(|h| !h.is_empty())));
+
+    // 13. `sumex validate` exits 0 for a valid pipeline and 1 for missing/invalid pipeline.
+    let val_ok = Command::new(bin)
+        .args(["validate", "--file", ".sumex/pipeline.ts", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(
+        val_ok.status.success(),
+        "expected validate ok, stderr: {}",
+        String::from_utf8_lossy(&val_ok.stderr)
+    );
+    let val_ok_json: serde_json::Value = serde_json::from_slice(&val_ok.stdout).unwrap();
+    assert_eq!(val_ok_json["ok"], true);
+
+    let val_missing = Command::new(bin)
+        .args(["validate", "--file", ".sumex/does-not-exist.ts", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(val_missing.status.code(), Some(1));
+    let val_missing_json: serde_json::Value = serde_json::from_slice(&val_missing.stdout).unwrap();
+    assert_eq!(val_missing_json["ok"], false);
 }

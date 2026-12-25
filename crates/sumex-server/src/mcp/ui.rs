@@ -167,10 +167,7 @@ pub(super) fn slice_tail_logs(input: &str, max_bytes: usize) -> (&str, bool) {
     if input.len() <= max_bytes {
         return (input, false);
     }
-    let mut start = input.len() - max_bytes;
-    while start < input.len() && !input.is_char_boundary(start) {
-        start += 1;
-    }
+    let start = input.ceil_char_boundary(input.len() - max_bytes);
     let tail = input.get(start..).unwrap_or("");
     (tail, true)
 }
@@ -412,6 +409,49 @@ mod tests {
         .await
         .unwrap();
 
+        let exit0_fail_hash = cas.put_blob(b"state-only-fail").await.unwrap();
+        let exit2_unk_hash = cas.put_blob(b"exit-only-fail").await.unwrap();
+        for (rid, fail_state, fail_code, hash) in [
+            ("r-ui-state-fail", "FAILED", 0, exit0_fail_hash),
+            ("r-ui-exit-fail", "UNKNOWN", 2, exit2_unk_hash),
+        ] {
+            let steps = json!([
+                {
+                    "step_id": "prep",
+                    "state": "PASSED",
+                    "cache_hit": "NONE",
+                    "duration_ms": 1,
+                    "exit_code": 0,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": ok_log_hash
+                },
+                {
+                    "step_id": "target",
+                    "state": fail_state,
+                    "cache_hit": "NONE",
+                    "duration_ms": 2,
+                    "exit_code": fail_code,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": hash
+                }
+            ])
+            .to_string();
+            cas.upsert_run(&StoredRun {
+                run_id: rid.into(),
+                repo_id: "acme/logs-edge".into(),
+                base_commit: "abc".into(),
+                virtual_tree_hash: "sha256:v3".into(),
+                state: "FAILED".into(),
+                patch_to_feedback_ms: 3,
+                policy_json: r#"{"risk_level":"LOW","decision":"AUTO_MERGE","violations":[],"blast_radius_score":0.0}"#.into(),
+                steps_json: steps,
+                diagnostics_json: "[]".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+
         let app = build_http_router(engine, None, None);
 
         // Verify security headers on /ui, /ui/runs/{id}, /ui/app.css, /ui/app.js
@@ -598,6 +638,33 @@ mod tests {
         assert_eq!(lint_json["step_id"], "lint");
         assert_eq!(lint_json["truncated"], false);
         assert_eq!(lint_json["log"], "build ok");
+
+        // Default step selection triggers on either state == "FAILED" (with exit 0) OR exit_code != 0 (with non-FAILED state).
+        for (rid, expected_log) in [
+            ("r-ui-state-fail", "state-only-fail"),
+            ("r-ui-exit-fail", "exit-only-fail"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/runs/{rid}/logs"))
+                        .header("authorization", "Bearer tok-ui")
+                        .header("host", "127.0.0.1:8080")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{rid}");
+            let j: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(j["step_id"], "target", "{rid}");
+            assert_eq!(j["log"], expected_log, "{rid}");
+        }
 
         // Missing run, missing step, empty-steps run -> 404
         for p in [
