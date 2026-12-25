@@ -32,9 +32,9 @@ pub use l1_cas::{
     validate_workspace_symlink_graph,
 };
 pub use registry::{
-    ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot, WorkerRegistry,
-    WorkerRegistryGrpcService, WorkerSlotLease, WorkerStatusDto, WorkspaceGuard,
-    compute_effective_slots,
+    ClusterStatusSnapshot, PressureTier, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot,
+    WorkerRegistry, WorkerRegistryGrpcService, WorkerSlotLease, WorkerStatusDto, WorkspaceGuard,
+    compute_effective_slots, compute_effective_slots_with_hysteresis,
 };
 pub use remote_runner::RemoteWorkerPoolRunner;
 pub use worker_service::{MaterializeStrategy, WorkerNodeServiceImpl, materialize_blob_file};
@@ -7799,6 +7799,17 @@ mod issue_112_k8s_token_tests {
                     ..Default::default()
                 })
             ),
+            0
+        );
+        assert_eq!(
+            compute_effective_slots(
+                1,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 50.0,
+                    ..Default::default()
+                })
+            ),
             1
         );
 
@@ -7864,6 +7875,7 @@ mod issue_112_k8s_token_tests {
                 used_memory_mb: 0,
                 l1_cached_blobs: 0,
                 pressure: None,
+                pressure_tier: PressureTier::Normal,
                 last_seen_unix_ms: 0,
             }),
             512
@@ -7975,6 +7987,416 @@ mod issue_112_k8s_token_tests {
                 1,
                 "expected severe throttle on {severe:?}"
             );
+        }
+
+        // Critical shed-to-zero thresholds (exact) and hysteresis hold vs recover.
+        for critical in [
+            WorkerPressureSnapshot {
+                psi_cpu_some_avg10: 75.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_io_some_avg10: 60.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_memory_some_avg10: 50.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                load_avg_1m: 10.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                mem_available_bytes: 50,
+                mem_total_bytes: 1000,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                disk_available_bytes: 50,
+                disk_total_bytes: 1000,
+                disk_used_ratio: 0.95,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                compute_effective_slots_with_hysteresis(
+                    6,
+                    4,
+                    Some(&critical),
+                    PressureTier::Normal
+                ),
+                (0, PressureTier::Critical),
+                "expected critical shed-to-zero on {critical:?}"
+            );
+        }
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 65.0,
+                    ..base.clone()
+                }),
+                PressureTier::Critical
+            ),
+            (0, PressureTier::Critical)
+        );
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 63.0,
+                    ..base.clone()
+                }),
+                PressureTier::Critical
+            ),
+            (1, PressureTier::Severe)
+        );
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 1.0,
+                    ..base.clone()
+                }),
+                PressureTier::Critical
+            ),
+            (6, PressureTier::Normal)
+        );
+        // Hysteresis hold & recover across all 6 metrics and all 3 tiers.
+        let hold_recover_cases = [
+            // Critical (enter -> hold between hold/enter -> recover below hold)
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 65.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 63.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 52.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 50.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 43.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 42.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    load_avg_1m: 8.6,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    load_avg_1m: 8.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 80,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 81,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.93,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.929,
+                    ..base.clone()
+                },
+            ),
+            // Severe
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 35.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 33.9,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 26.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 25.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 22.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 21.2,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    load_avg_1m: 5.2,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    load_avg_1m: 5.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 130,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 131,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.88,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.879,
+                    ..base.clone()
+                },
+            ),
+            // Moderate
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 18.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 16.9,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 13.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 12.7,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 9.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 8.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    load_avg_1m: 3.5,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    load_avg_1m: 3.3,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 230,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 231,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.82,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.819,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (prev, expected_hold, expected_recover, hold_snap, recover_snap) in hold_recover_cases {
+            assert_eq!(
+                compute_effective_slots_with_hysteresis(6, 4, Some(&hold_snap), prev),
+                expected_hold,
+                "expected hold on prev={prev:?} snap={hold_snap:?}"
+            );
+            assert_eq!(
+                compute_effective_slots_with_hysteresis(6, 4, Some(&recover_snap), prev),
+                expected_recover,
+                "expected recover on prev={prev:?} snap={recover_snap:?}"
+            );
+        }
+        // disk_total_bytes == 0 must ignore disk_used_ratio even at 1.0.
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    disk_total_bytes: 0,
+                    disk_used_ratio: 1.0,
+                    ..base.clone()
+                }),
+                PressureTier::Normal
+            ),
+            (6, PressureTier::Normal)
+        );
+        // None pressure returns full capacity and Normal tier.
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(6, 4, None, PressureTier::Critical),
+            (6, PressureTier::Normal)
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_304_registry_skips_critically_pressured_zero_slot_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        for (id, port) in [("w-crit", 55301), ("w-ok", 55302)] {
+            registry.register_worker(&pb::RegisterWorkerRequest {
+                worker_id: id.into(),
+                endpoint: format!("http://127.0.0.1:{port}"),
+                pool: "warm".into(),
+                backend: "local".into(),
+                max_slots: 4,
+                capacity_vcpus: 4,
+                capacity_memory_mb: 8192,
+                boot_nonce: "n1".into(),
+            });
+        }
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-crit".into(),
+            active_slots: 0,
+            l1_cached_blobs: 0,
+            pressure: Some(pb::WorkerPressureTelemetry {
+                psi_cpu_some_avg10: 85.0,
+                psi_io_some_avg10: 0.0,
+                psi_memory_some_avg10: 0.0,
+                load_avg_1m: 1.0,
+                mem_available_bytes: 4096,
+                mem_total_bytes: 8192,
+                disk_available_bytes: 500,
+                disk_total_bytes: 1000,
+                cargo_target_bytes: 0,
+            }),
+        }));
+        let snap = registry.snapshot();
+        let crit = snap
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-crit")
+            .unwrap();
+        assert_eq!(crit.effective_slots, 0);
+        for repo in ["org/a", "org/b", "org/c", "org/d"] {
+            let lease = registry
+                .acquire_worker_slot("warm", repo, Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert_eq!(lease.worker_id, "w-ok");
         }
     }
 

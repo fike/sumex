@@ -47,19 +47,42 @@ impl StepResourceDemand {
     }
 }
 
+pub const PSI_CPU_CRITICAL: f64 = 75.0;
 pub const PSI_CPU_SEVERE: f64 = 40.0;
 pub const PSI_CPU_MODERATE: f64 = 20.0;
+pub const PSI_IO_CRITICAL: f64 = 60.0;
 pub const PSI_IO_SEVERE: f64 = 30.0;
 pub const PSI_IO_MODERATE: f64 = 15.0;
+pub const PSI_MEM_CRITICAL: f64 = 50.0;
 pub const PSI_MEM_SEVERE: f64 = 25.0;
 pub const PSI_MEM_MODERATE: f64 = 10.0;
+pub const LOAD_RATIO_CRITICAL: f64 = 2.5;
 pub const LOAD_RATIO_SEVERE: f64 = 1.5;
 pub const LOAD_RATIO_MODERATE: f64 = 1.0;
+pub const MEM_AVAIL_RATIO_CRITICAL: f64 = 0.05;
 pub const MEM_AVAIL_RATIO_SEVERE: f64 = 0.10;
 pub const MEM_AVAIL_RATIO_MODERATE: f64 = 0.20;
+pub const DISK_USED_RATIO_CRITICAL: f64 = 0.95;
 pub const DISK_USED_RATIO_SEVERE: f64 = 0.90;
 pub const DISK_USED_RATIO_MODERATE: f64 = 0.85;
+pub const HYSTERESIS_FACTOR: f64 = 0.85;
+pub const MEM_AVAIL_RATIO_CRITICAL_RECOVER: f64 = 0.08;
+pub const MEM_AVAIL_RATIO_SEVERE_RECOVER: f64 = 0.13;
+pub const MEM_AVAIL_RATIO_MODERATE_RECOVER: f64 = 0.23;
+pub const DISK_USED_RATIO_CRITICAL_RECOVER: f64 = 0.93;
+pub const DISK_USED_RATIO_SEVERE_RECOVER: f64 = 0.88;
+pub const DISK_USED_RATIO_MODERATE_RECOVER: f64 = 0.82;
 pub const WORKER_TRANSPORT_FAILURE_THRESHOLD: u32 = 3;
+
+/// Admission pressure tier with hysteresis support for worker slot shedding.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PressureTier {
+    #[default]
+    Normal,
+    Moderate,
+    Severe,
+    Critical,
+}
 
 fn sanitize_non_negative(v: f64) -> f64 {
     if v.is_finite() && v >= 0.0 { v } else { 0.0 }
@@ -105,19 +128,82 @@ impl WorkerPressureSnapshot {
     }
 }
 
-/// Computes dynamic admission slots for a worker in `1..=max_slots.max(1)` based on pressure telemetry.
-pub fn compute_effective_slots(
+#[derive(Clone, Copy)]
+struct PressureThresholds {
+    psi_cpu: f64,
+    psi_io: f64,
+    psi_mem: f64,
+    load_ratio: f64,
+    mem_avail_ratio: f64,
+    disk_used_ratio: f64,
+}
+
+impl PressureThresholds {
+    const fn hold(self, mem_recover: f64, disk_recover: f64) -> Self {
+        Self {
+            psi_cpu: self.psi_cpu * HYSTERESIS_FACTOR,
+            psi_io: self.psi_io * HYSTERESIS_FACTOR,
+            psi_mem: self.psi_mem * HYSTERESIS_FACTOR,
+            load_ratio: self.load_ratio * HYSTERESIS_FACTOR,
+            mem_avail_ratio: mem_recover,
+            disk_used_ratio: disk_recover,
+        }
+    }
+}
+
+const CRITICAL_THRESHOLDS: PressureThresholds = PressureThresholds {
+    psi_cpu: PSI_CPU_CRITICAL,
+    psi_io: PSI_IO_CRITICAL,
+    psi_mem: PSI_MEM_CRITICAL,
+    load_ratio: LOAD_RATIO_CRITICAL,
+    mem_avail_ratio: MEM_AVAIL_RATIO_CRITICAL,
+    disk_used_ratio: DISK_USED_RATIO_CRITICAL,
+};
+
+const SEVERE_THRESHOLDS: PressureThresholds = PressureThresholds {
+    psi_cpu: PSI_CPU_SEVERE,
+    psi_io: PSI_IO_SEVERE,
+    psi_mem: PSI_MEM_SEVERE,
+    load_ratio: LOAD_RATIO_SEVERE,
+    mem_avail_ratio: MEM_AVAIL_RATIO_SEVERE,
+    disk_used_ratio: DISK_USED_RATIO_SEVERE,
+};
+
+const MODERATE_THRESHOLDS: PressureThresholds = PressureThresholds {
+    psi_cpu: PSI_CPU_MODERATE,
+    psi_io: PSI_IO_MODERATE,
+    psi_mem: PSI_MEM_MODERATE,
+    load_ratio: LOAD_RATIO_MODERATE,
+    mem_avail_ratio: MEM_AVAIL_RATIO_MODERATE,
+    disk_used_ratio: DISK_USED_RATIO_MODERATE,
+};
+
+fn exceeds_thresholds(
+    p: &WorkerPressureSnapshot,
+    load_ratio: f64,
+    mem_avail_ratio: Option<f64>,
+    t: PressureThresholds,
+) -> bool {
+    p.psi_cpu_some_avg10 >= t.psi_cpu
+        || p.psi_io_some_avg10 >= t.psi_io
+        || p.psi_memory_some_avg10 >= t.psi_mem
+        || load_ratio >= t.load_ratio
+        || mem_avail_ratio.is_some_and(|r| r <= t.mem_avail_ratio)
+        || (p.disk_total_bytes != 0 && p.disk_used_ratio >= t.disk_used_ratio)
+}
+
+/// Computes dynamic admission slots (`0..=max_slots.max(1)`) and updated `PressureTier`
+/// with hysteresis to prevent oscillation around pressure boundaries.
+pub fn compute_effective_slots_with_hysteresis(
     max_slots: u32,
     capacity_vcpus: u32,
     pressure: Option<&WorkerPressureSnapshot>,
-) -> u32 {
+    prev_tier: PressureTier,
+) -> (u32, PressureTier) {
     let cap = max_slots.max(1);
     let Some(p) = pressure else {
-        return cap;
+        return (cap, PressureTier::Normal);
     };
-    if cap <= 1 {
-        return 1;
-    }
 
     let load_ratio = if capacity_vcpus != 0 {
         p.load_avg_1m / f64::from(capacity_vcpus)
@@ -130,27 +216,66 @@ pub fn compute_effective_slots(
         None
     };
 
-    let severe = p.psi_cpu_some_avg10 >= PSI_CPU_SEVERE
-        || p.psi_io_some_avg10 >= PSI_IO_SEVERE
-        || p.psi_memory_some_avg10 >= PSI_MEM_SEVERE
-        || load_ratio >= LOAD_RATIO_SEVERE
-        || mem_avail_ratio.is_some_and(|r| r <= MEM_AVAIL_RATIO_SEVERE)
-        || (p.disk_total_bytes != 0 && p.disk_used_ratio >= DISK_USED_RATIO_SEVERE);
-    if severe {
-        return 1;
+    let critical_enter = exceeds_thresholds(p, load_ratio, mem_avail_ratio, CRITICAL_THRESHOLDS);
+    let critical_hold = prev_tier >= PressureTier::Critical
+        && exceeds_thresholds(
+            p,
+            load_ratio,
+            mem_avail_ratio,
+            CRITICAL_THRESHOLDS.hold(
+                MEM_AVAIL_RATIO_CRITICAL_RECOVER,
+                DISK_USED_RATIO_CRITICAL_RECOVER,
+            ),
+        );
+    if critical_enter || critical_hold {
+        return (0, PressureTier::Critical);
     }
 
-    let moderate = p.psi_cpu_some_avg10 >= PSI_CPU_MODERATE
-        || p.psi_io_some_avg10 >= PSI_IO_MODERATE
-        || p.psi_memory_some_avg10 >= PSI_MEM_MODERATE
-        || load_ratio >= LOAD_RATIO_MODERATE
-        || mem_avail_ratio.is_some_and(|r| r <= MEM_AVAIL_RATIO_MODERATE)
-        || (p.disk_total_bytes != 0 && p.disk_used_ratio >= DISK_USED_RATIO_MODERATE);
-    if moderate {
-        return (cap / 2).max(1);
+    if cap <= 1 {
+        return (1, PressureTier::Normal);
     }
 
-    cap
+    let severe_enter = exceeds_thresholds(p, load_ratio, mem_avail_ratio, SEVERE_THRESHOLDS);
+    let severe_hold = prev_tier >= PressureTier::Severe
+        && exceeds_thresholds(
+            p,
+            load_ratio,
+            mem_avail_ratio,
+            SEVERE_THRESHOLDS.hold(
+                MEM_AVAIL_RATIO_SEVERE_RECOVER,
+                DISK_USED_RATIO_SEVERE_RECOVER,
+            ),
+        );
+    if severe_enter || severe_hold {
+        return (1, PressureTier::Severe);
+    }
+
+    let moderate_enter = exceeds_thresholds(p, load_ratio, mem_avail_ratio, MODERATE_THRESHOLDS);
+    let moderate_hold = prev_tier >= PressureTier::Moderate
+        && exceeds_thresholds(
+            p,
+            load_ratio,
+            mem_avail_ratio,
+            MODERATE_THRESHOLDS.hold(
+                MEM_AVAIL_RATIO_MODERATE_RECOVER,
+                DISK_USED_RATIO_MODERATE_RECOVER,
+            ),
+        );
+    if moderate_enter || moderate_hold {
+        return ((cap / 2).max(1), PressureTier::Moderate);
+    }
+
+    (cap, PressureTier::Normal)
+}
+
+/// Computes dynamic admission slots for a worker in `0..=max_slots.max(1)` based on pressure telemetry.
+pub fn compute_effective_slots(
+    max_slots: u32,
+    capacity_vcpus: u32,
+    pressure: Option<&WorkerPressureSnapshot>,
+) -> u32 {
+    compute_effective_slots_with_hysteresis(max_slots, capacity_vcpus, pressure, PressureTier::Normal)
+        .0
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +294,7 @@ pub struct WorkerInfo {
     pub used_memory_mb: u32,
     pub l1_cached_blobs: u64,
     pub pressure: Option<WorkerPressureSnapshot>,
+    pub pressure_tier: PressureTier,
     pub last_seen_unix_ms: u64,
 }
 
@@ -222,6 +348,7 @@ pub(super) struct WorkerGenerationState {
     pub(super) boot_nonce: String,
     pub(super) l1_cached_blobs: u64,
     pub(super) pressure: Option<WorkerPressureSnapshot>,
+    pub(super) pressure_tier: PressureTier,
     pub(super) reported_active_slots: u32,
     pub(super) consecutive_transport_failures: u32,
 }
@@ -357,52 +484,63 @@ impl WorkerRegistry {
                         .saturating_sub(w.in_flight.max(w.reported_active_slots))
                 })
                 .unwrap_or(0);
-            let (generation, preserved_l1, preserved_pressure, preserved_reported_active) =
-                match state.worker_generations.get(&req.worker_id) {
-                    Some(prev)
-                        if !req.boot_nonce.is_empty()
-                            && prev.endpoint == req.endpoint
-                            && prev.boot_nonce == req.boot_nonce =>
-                    {
-                        let (l1, pressure, reported_active) =
-                            match state.workers.get(&req.worker_id) {
-                                Some(w) => (
-                                    w.l1_cached_blobs,
-                                    w.pressure.clone().or_else(|| prev.pressure.clone()),
-                                    w.reported_active_slots,
-                                ),
-                                None => (
-                                    prev.l1_cached_blobs,
-                                    prev.pressure.clone(),
-                                    prev.reported_active_slots,
-                                ),
-                            };
-                        (prev.generation, l1, pressure, reported_active)
-                    }
-                    Some(prev) => {
-                        let prev_gen = prev.generation;
+            let (
+                generation,
+                preserved_l1,
+                preserved_pressure,
+                preserved_tier,
+                preserved_reported_active,
+            ) = match state.worker_generations.get(&req.worker_id) {
+                Some(prev)
+                    if !req.boot_nonce.is_empty()
+                        && prev.endpoint == req.endpoint
+                        && prev.boot_nonce == req.boot_nonce =>
+                {
+                    let (l1, pressure, tier, reported_active) =
+                        match state.workers.get(&req.worker_id) {
+                            Some(w) => (
+                                w.l1_cached_blobs,
+                                w.pressure.clone().or_else(|| prev.pressure.clone()),
+                                w.pressure_tier,
+                                w.reported_active_slots,
+                            ),
+                            None => (
+                                prev.l1_cached_blobs,
+                                prev.pressure.clone(),
+                                prev.pressure_tier,
+                                prev.reported_active_slots,
+                            ),
+                        };
+                    (prev.generation, l1, pressure, tier, reported_active)
+                }
+                Some(prev) => {
+                    let prev_gen = prev.generation;
+                    topology_changed = true;
+                    state.active_leases.retain(|_, l| {
+                        !(l.worker_id == req.worker_id && l.generation == prev_gen)
+                    });
+                    let next_gen = state.next_generation;
+                    state.next_generation = state.next_generation.saturating_add(1);
+                    (next_gen, 0, None, PressureTier::Normal, 0)
+                }
+                None => {
+                    if state.workers.contains_key(&req.worker_id) {
                         topology_changed = true;
-                        state.active_leases.retain(|_, l| {
-                            !(l.worker_id == req.worker_id && l.generation == prev_gen)
-                        });
-                        let next_gen = state.next_generation;
-                        state.next_generation = state.next_generation.saturating_add(1);
-                        (next_gen, 0, None, 0)
                     }
-                    None => {
-                        if state.workers.contains_key(&req.worker_id) {
-                            topology_changed = true;
-                        }
-                        let next_gen = state.next_generation;
-                        state.next_generation = state.next_generation.saturating_add(1);
-                        (next_gen, 0, None, 0)
-                    }
-                };
+                    let next_gen = state.next_generation;
+                    state.next_generation = state.next_generation.saturating_add(1);
+                    (next_gen, 0, None, PressureTier::Normal, 0)
+                }
+            };
             let preserved_failures = 0;
             let (in_flight, used_vcpus, used_memory_mb) =
                 state.reserved_for(&req.worker_id, generation);
-            let effective_slots =
-                compute_effective_slots(max_slots, capacity_vcpus, preserved_pressure.as_ref());
+            let (effective_slots, pressure_tier) = compute_effective_slots_with_hysteresis(
+                max_slots,
+                capacity_vcpus,
+                preserved_pressure.as_ref(),
+                preserved_tier,
+            );
             let new_available =
                 effective_slots.saturating_sub(in_flight.max(preserved_reported_active));
             let info = WorkerInfo {
@@ -420,6 +558,7 @@ impl WorkerRegistry {
                 used_memory_mb,
                 l1_cached_blobs: preserved_l1,
                 pressure: preserved_pressure.clone(),
+                pressure_tier,
                 last_seen_unix_ms: now,
             };
             state.workers.insert(req.worker_id.clone(), info);
@@ -431,6 +570,7 @@ impl WorkerRegistry {
                     boot_nonce: req.boot_nonce.clone(),
                     l1_cached_blobs: preserved_l1,
                     pressure: preserved_pressure,
+                    pressure_tier,
                     reported_active_slots: preserved_reported_active,
                     consecutive_transport_failures: preserved_failures,
                 },
@@ -466,8 +606,14 @@ impl WorkerRegistry {
                 if let Some(ref raw_pressure) = req.pressure {
                     w.pressure = Some(WorkerPressureSnapshot::from_proto(raw_pressure));
                 }
-                w.effective_slots =
-                    compute_effective_slots(w.max_slots, w.capacity_vcpus, w.pressure.as_ref());
+                let (eff_slots, next_tier) = compute_effective_slots_with_hysteresis(
+                    w.max_slots,
+                    w.capacity_vcpus,
+                    w.pressure.as_ref(),
+                    w.pressure_tier,
+                );
+                w.effective_slots = eff_slots;
+                w.pressure_tier = next_tier;
                 let new_available = w
                     .effective_slots
                     .saturating_sub(w.in_flight.max(w.reported_active_slots));
@@ -475,6 +621,7 @@ impl WorkerRegistry {
                 if let Some(gen_state) = state.worker_generations.get_mut(&req.worker_id) {
                     gen_state.l1_cached_blobs = req.l1_cached_blobs;
                     gen_state.pressure = pressure_copy;
+                    gen_state.pressure_tier = next_tier;
                     gen_state.reported_active_slots = req.active_slots;
                     gen_state.consecutive_transport_failures = 0;
                 }
@@ -813,7 +960,7 @@ impl WorkerRegistry {
             .filter_map(|(rank, wid)| {
                 let w = state.workers.get(&wid)?;
                 let occupied_slots = w.in_flight.max(w.reported_active_slots);
-                if occupied_slots >= w.effective_slots.max(1) {
+                if occupied_slots >= w.effective_slots {
                     return None;
                 }
                 let fits_vcpu = w.used_vcpus.saturating_add(req_vcpus) <= w.capacity_vcpus;
