@@ -18652,4 +18652,159 @@ export default definePipeline({
         assert_eq!(tags_calls.load(Ordering::SeqCst), 1);
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
+        let secret = format!("ghp_{}", "a".repeat(36));
+        let vault = SecretVault::new();
+        let spec = sumex_core::StepSpec {
+            id: format!("step|id`1\n{secret}"),
+            name: Some(format!("Build | `fast`\n{secret}")),
+            depends_on: vec![],
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["sh".into(), "-ec".into(), format!("echo hi | cat `{secret}`\nexit 0")],
+            commands: vec![],
+            workdir: String::new(),
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env: std::collections::BTreeMap::new(),
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::ReadWrite,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            isolation: sumex_core::IsolationTier::Auto,
+            flakiness: sumex_core::FlakinessConfig::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+        let summary = crate::engine::pb::StepSummary {
+            step_id: spec.id.clone(),
+            state: crate::engine::pb::RunState::Passed as i32,
+            cache_hit: crate::engine::pb::CacheHitKind::CacheHitNone as i32,
+            duration_ms: 12,
+            exit_code: 0,
+            flaky_detected: false,
+            raw_log_cas_hash: "sha256:abc|`\n".to_string(),
+            runner_backend: format!("local|`\n{secret}"),
+            vm_boot_ms: 0,
+            worker_id: format!("worker|`\n{secret}"),
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+        };
+        let out = checks::build_step_check_output_with_redactor(
+            &summary,
+            Some(&spec),
+            None,
+            "ok\n",
+            &|s| vault.redact_str(s),
+        );
+        let md = out["summary"].as_str().unwrap();
+        assert!(!md.contains(&secret), "secret leaked in check summary:\n{md}");
+        assert!(md.contains("[REDACTED_BY_SUMEX]"), "{md}");
+        for line in md.lines() {
+            if line.starts_with("| **") {
+                let unescaped_pipes = line.matches('|').count() - line.matches("\\|").count();
+                assert_eq!(
+                    unescaped_pipes,
+                    3,
+                    "unescaped pipe broke table row: {line}"
+                );
+            }
+        }
+        assert!(md.contains("Build \\| \\`fast\\`"), "{md}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:1".into(),
+                git_clone_base_url: dir.path().to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: true,
+            },
+            engine,
+        );
+        let res = crate::engine::RunResult {
+            run_id: "run_esc".into(),
+            repo_id: "acme/demo".into(),
+            base_commit: "abc123456789".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "FAILED".into(),
+            patch_to_feedback_ms: 10,
+            policy: sumex_policy::PolicyEvaluation {
+                risk_level: sumex_policy::RiskLevel::High,
+                decision: sumex_policy::PolicyDecision::Block,
+                violations: vec![format!("BAD|RULE`1\n{secret}")],
+                blast_radius_score: 0.9,
+                blast_radius_contributors: vec![],
+            },
+            steps: vec![crate::engine::RunStepResult {
+                step_id: format!("fail|step`1\n{secret}"),
+                state: "FAILED|`\r\n".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 10,
+                exit_code: 1,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:log".into(),
+                runner_backend: "local_isolated".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+            }],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:p".into(),
+            provenance_bundle_cas_hash: None,
+        };
+        let sticky = poller.build_ref_evidence_markdown(&res, "PR #9").await;
+        assert!(!sticky.contains(&secret), "secret leaked in sticky:\n{sticky}");
+        let head = sticky_comment::parse_sticky_head_entry(&sticky)
+            .expect("sticky head entry should parse");
+        assert!(
+            !head.summary.contains(&secret),
+            "secret leaked in sticky head tag: {}",
+            head.summary
+        );
+        assert!(
+            head.summary.contains("[REDACTED_BY_SUMEX]"),
+            "sticky head summary not redacted: {}",
+            head.summary
+        );
+        let (before_log_ev, log_ev) = sticky
+            .split_once("#### Log Evidence")
+            .expect("sticky should contain Log Evidence");
+        assert!(!sticky.contains("BAD|RULE`1"), "{sticky}");
+        assert!(!before_log_ev.contains("fail|step`1"), "{before_log_ev}");
+        assert!(sticky.contains("BAD RULE 1 [REDACTED_BY_SUMEX]"), "{sticky}");
+        assert!(
+            before_log_ev.contains("fail step 1 [REDACTED_BY_SUMEX]"),
+            "{before_log_ev}"
+        );
+        assert!(
+            log_ev.contains(
+                "<summary><strong>fail|step`1 [REDACTED_BY_SUMEX]</strong> — FAILED|`   (10 ms, cache: NONE)</summary>"
+            ),
+            "{log_ev}"
+        );
+    }
 }
