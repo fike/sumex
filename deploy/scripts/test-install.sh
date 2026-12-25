@@ -36,6 +36,11 @@ sha256_check() {
 
 BASH_BIN="${BASH:-bash}"
 
+# Pin a single SOURCE_DATE_EPOCH across all package-release.sh invocations so
+# Cargo/cc-rs does not invalidate and rebuild the entire --release graph
+# multiple times inside ephemeral sandboxes.
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1700000000}"
+
 echo "[1/10] Checking release scripts for Bash 3.2 compatibility (no Bash 4+ builtins/syntax)..."
 "$BASH_BIN" -n "${ROOT_DIR}/deploy/scripts/install.sh"
 "$BASH_BIN" -n "${ROOT_DIR}/deploy/scripts/package-release.sh"
@@ -174,11 +179,11 @@ fi
 echo "[9/10] Testing reproducible tarballs, CycloneDX 1.5 SBOM, and SLSA v1.0 provenance..."
 mkdir -p "${TMP_DIR}/repro-1" "${TMP_DIR}/repro-2"
 rm -f "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"*
-SOURCE_DATE_EPOCH=1700000000 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-repro >/dev/null
+SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-repro >/dev/null
 cp "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"* "${TMP_DIR}/repro-1/"
 rm -f "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"*
 sleep 1
-SOURCE_DATE_EPOCH=1700000000 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-repro >/dev/null
+SOURCE_DATE_EPOCH="$SOURCE_DATE_EPOCH" "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-repro >/dev/null
 cp "${ROOT_DIR}/dist/sumex-v0.1.0-repro-"* "${TMP_DIR}/repro-2/"
 
 for ext in tar.gz cdx.json slsa.json; do
