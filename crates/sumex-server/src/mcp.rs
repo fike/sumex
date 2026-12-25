@@ -3410,4 +3410,101 @@ export default definePipeline({
         assert!(val.get("eval_verdicts").is_none(), "{val}");
         assert!(val.get("inline_diagnostics").is_none(), "{val}");
     }
+
+    #[tokio::test]
+    async fn issue_299_kills_mcp_rate_limiter_sse_concurrency_and_finops_since_zero() {
+        // 1. HttpRateLimiter::allow refill arithmetic (+ -> -, * -> /).
+        let limiter = HttpRateLimiter::new(10, 2);
+        assert!(limiter.allow());
+        assert!(limiter.allow());
+        assert!(!limiter.allow());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(limiter.allow());
+
+        // 2. require_bearer_middleware SSE concurrency bypass (all 4 mutants on line 134).
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm-tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let mw_state = HttpState {
+            engine: engine.clone(),
+            github_poller: None,
+            scheduler: None,
+            rate_limiter: HttpRateLimiter::new(100, 100),
+            http_concurrency: Arc::new(tokio::sync::Semaphore::new(0)),
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
+            sse_idle_timeout: Duration::from_secs(5),
+        };
+        let mw_app = Router::new()
+            .route("/runs/run_1/events", get(|| async { StatusCode::OK }))
+            .route(
+                "/mcp",
+                get(|| async { StatusCode::OK }).post(|| async { StatusCode::OK }),
+            )
+            .route("/api/v1/finops", get(|| async { StatusCode::OK }))
+            .layer(axum::middleware::from_fn_with_state(
+                mw_state,
+                require_bearer_middleware,
+            ));
+
+        let send = |app: &Router, method: axum::http::Method, uri: &str| {
+            let app = app.clone();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("host", "127.0.0.1:8080")
+                .header("authorization", "Bearer adm-tok")
+                .body(Body::empty())
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+
+        assert_eq!(
+            send(&mw_app, axum::http::Method::GET, "/runs/run_1/events")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&mw_app, axum::http::Method::GET, "/mcp")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&mw_app, axum::http::Method::POST, "/mcp")
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            send(&mw_app, axum::http::Method::GET, "/api/v1/finops")
+                .await
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // 3. get_finops_summary rejects negative since_ms while allowing since_ms=0.
+        let app = build_http_router(engine, None, None);
+        assert_eq!(
+            send(&app, axum::http::Method::GET, "/finops?since_ms=0")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, axum::http::Method::GET, "/finops?since_ms=-1")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 }
