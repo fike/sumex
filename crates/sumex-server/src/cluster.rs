@@ -11424,6 +11424,7 @@ mod issue_112_k8s_token_tests {
                 client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch),
                 dispatch_slots: Some(dispatch_slots_for_worker(max_slots)),
                 in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
+                draining_for_yield: AtomicBool::new(false),
                 _in_flight_guard: ClaimsInFlightGuard::enter(counter),
                 guard,
             })
@@ -12680,10 +12681,12 @@ mod issue_112_k8s_token_tests {
                     client: pb::worker_node_service_client::WorkerNodeServiceClient::new(dummy_ch),
                     dispatch_slots: Some(dispatch_slots_for_worker(1)),
                     in_flight_steps: Arc::new(AtomicUsize::new(0)),
+                    draining_for_yield: AtomicBool::new(false),
                     _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
                     guard: active_guard,
                 })],
                 pending_claims: 0,
+                ..Default::default()
             }),
             notify: tokio::sync::Notify::new(),
         });
@@ -13052,6 +13055,7 @@ mod issue_112_k8s_token_tests {
                 released: false,
                 active: Vec::new(),
                 pending_claims: 1,
+                ..Default::default()
             }),
             notify: tokio::sync::Notify::new(),
         });
@@ -13085,5 +13089,348 @@ mod issue_112_k8s_token_tests {
                 .is_err(),
             "disarmed PendingClaimGuard::drop must not notify waiters"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
+        let lease = Arc::new(RunSandboxLease::default());
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 0);
+
+        // PendingClaimGuard::drop must NOT bump progress_epoch.
+        lease.state.lock().unwrap().pending_claims = 1;
+        drop(PendingClaimGuard::enter(Arc::clone(&lease)));
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 0);
+
+        // LeaseSlotGuard::drop MUST bump progress_epoch when notify_on_drop is true.
+        let step_counter = Arc::new(AtomicUsize::new(0));
+        let slot = LeaseSlotGuard::new(
+            None,
+            InFlightStepGuard::enter(Arc::clone(&step_counter)),
+            Arc::clone(&lease),
+        );
+        drop(slot);
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 1);
+
+        // Suppressed LeaseSlotGuard::drop does NOT bump progress_epoch.
+        let mut slot_suppressed = LeaseSlotGuard::new(
+            None,
+            InFlightStepGuard::enter(step_counter),
+            Arc::clone(&lease),
+        );
+        slot_suppressed.suppress_notify();
+        drop(slot_suppressed);
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 1);
+
+        // should_drain_surplus_claim requires other_non_draining > 0, in_flight > 1, waiters > 0.
+        assert!(should_drain_surplus_claim(1, 2, 1));
+        assert!(!should_drain_surplus_claim(0, 2, 1));
+        assert!(!should_drain_surplus_claim(1, 1, 1));
+        assert!(!should_drain_surplus_claim(1, 2, 0));
+
+        // select_claim_with_free_slot skips claims marked draining_for_yield.
+        let ep = tonic::transport::Endpoint::from_static("http://127.0.0.1:1");
+        let ch = ep.connect_lazy();
+        let mk_claim = |name: &str, draining: bool| {
+            let mut guard = SandboxClaimGuard::new(
+                reqwest::Client::new(),
+                format!("http://127.0.0.1:1/{name}"),
+                Arc::new(
+                    K8sTokenProvider::new("t".into(), None, Duration::from_secs(60)).unwrap(),
+                ),
+                name.into(),
+            );
+            guard.disarm();
+            Arc::new(ActiveRunClaim {
+                sandbox_name: name.into(),
+                client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch.clone()),
+                dispatch_slots: Some(dispatch_slots_for_worker(2)),
+                in_flight_steps: Arc::new(AtomicUsize::new(0)),
+                draining_for_yield: AtomicBool::new(draining),
+                _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
+                guard,
+            })
+        };
+        let draining = mk_claim("sb-drain", true);
+        let healthy = mk_claim("sb-ok", false);
+        assert!(select_claim_with_free_slot(&[Arc::clone(&draining)]).is_none());
+        let (picked, _) = select_claim_with_free_slot(&[draining, healthy]).unwrap();
+        assert_eq!(picked.sandbox_name, "sb-ok");
+    }
+
+    #[tokio::test]
+    async fn issue_304_reaper_spares_live_claims_and_reaps_stale_owner_on_startup() {
+        use axum::Router;
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{delete, get};
+
+        let deleted = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let del_c = Arc::clone(&deleted);
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-live",
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "sumex-server",
+                                        "sumex.dev/control-plane": "cp-old",
+                                        "sumex.dev/warm-pool": "warm-pool"
+                                    },
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "100",
+                                        "sumex.dev/ttl-secs": "10"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-foreign",
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "sumex-server",
+                                        "sumex.dev/control-plane": "cp-old",
+                                        "sumex.dev/warm-pool": "warm-pool"
+                                    },
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "1990",
+                                        "sumex.dev/ttl-secs": "3600"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-own-fresh",
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "sumex-server",
+                                        "sumex.dev/control-plane": "cp-cur",
+                                        "sumex.dev/warm-pool": "warm-pool"
+                                    },
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "1990",
+                                        "sumex.dev/ttl-secs": "3600"
+                                    }
+                                }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims/{name}",
+                delete(move |AxumPath(name): AxumPath<String>| {
+                    let d = Arc::clone(&del_c);
+                    async move {
+                        d.lock().await.push(name);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_owner_id("cp-cur")
+        .unwrap();
+
+        let mut live_guard = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("sumex-claim-live"),
+            runner.tokens.clone(),
+            "sumex-claim-live".into(),
+        )
+        .with_live_claims(Arc::clone(&runner.live_claim_names));
+
+        // Regular reap spares live_claim_names and non-expired foreign claims.
+        assert_eq!(runner.reap_orphaned_claims(2000).await.unwrap(), 0);
+        // Startup reap deletes non-expired foreign-owner claim while sparing live and own-fresh.
+        assert_eq!(runner.reap_orphaned_claims_on_startup(2000).await.unwrap(), 1);
+        assert_eq!(*deleted.lock().await, vec!["sumex-claim-foreign"]);
+
+        live_guard.disarm();
+        assert!(!runner.live_claim_names.lock().unwrap().contains("sumex-claim-live"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_unready_ping_trips_circuit_breaker_and_existing_ping_retries_when_busy() {
+        use axum::Router;
+        use axum::routing::{get, post};
+        use std::sync::atomic::AtomicU32;
+        use tonic::transport::Server;
+
+        struct FlakyPingWorker {
+            ping_calls: Arc<AtomicU32>,
+            ready_from_call: u32,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for FlakyPingWorker {
+            async fn ping(
+                &self,
+                _req: tonic::Request<pb::WorkerPingRequest>,
+            ) -> std::result::Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status> {
+                let n = self.ping_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(tonic::Response::new(pb::WorkerPingResponse {
+                    worker_id: "w-flaky".into(),
+                    backend: "kata".into(),
+                    ready: n >= self.ready_from_call,
+                    kernel_release: "6.8".into(),
+                    max_slots: 2,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _req: tonic::Request<pb::ExecuteRemoteStepRequest>,
+            ) -> std::result::Result<
+                tonic::Response<pb::ExecuteRemoteStepResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let ping_calls = Arc::new(AtomicU32::new(0));
+        let w_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+        let w_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(
+                    FlakyPingWorker {
+                        ping_calls: Arc::clone(&ping_calls),
+                        ready_from_call: 2,
+                    },
+                ))
+                .serve_with_incoming(w_incoming)
+                .await;
+        });
+
+        let w_ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", w_addr.port()))
+            .unwrap();
+        let w_ch = w_ep.connect().await.unwrap();
+
+        // K8s mock that returns pod ready with worker port pointing to an unready gRPC server.
+        let unready_calls = Arc::new(AtomicU32::new(0));
+        let u_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let u_port = u_listener.local_addr().unwrap().port();
+        let u_incoming = tokio_stream::wrappers::TcpListenerStream::new(u_listener);
+        let u_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(
+                    FlakyPingWorker {
+                        ping_calls: Arc::clone(&unready_calls),
+                        ready_from_call: u32::MAX,
+                    },
+                ))
+                .serve_with_incoming(u_incoming)
+                .await;
+        });
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims/{name}",
+                get(|axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    Json(serde_json::json!({
+                        "metadata": { "name": name },
+                        "status": {
+                            "sandbox": { "name": "sb-unready", "podIPs": ["127.0.0.1"] },
+                            "conditions": [{ "type": "Ready", "status": "True" }]
+                        }
+                    }))
+                })
+                .delete(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/api/v1/namespaces/sumex-system/pods/sb-unready",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": { "podIP": "127.0.0.1" }
+                    }))
+                }),
+            );
+        let k_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k_addr = k_listener.local_addr().unwrap();
+        let k_srv = tokio::spawn(async move {
+            let _ = axum::serve(k_listener, k8s_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k_addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: u_port,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_probe_retry_delay(Duration::from_millis(10));
+
+        // Failed readiness ping increments circuit breaker failure count instead of resetting it.
+        let err = match runner.acquire_new_active_claim(true).await {
+            Ok(_) => panic!("expected readiness ping failure"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("failed readiness ping"), "got: {err}");
+        let (_, failures) = runner.circuit_breaker.snapshot(Instant::now());
+        assert_eq!(failures, 1);
+
+        // probe_existing_claim_ping retries once when in_flight_steps > 1 (surviving transient unready ping).
+        let mut g = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("sumex-claim-busy"),
+            runner.tokens.clone(),
+            "sumex-claim-busy".into(),
+        );
+        g.disarm();
+        let busy_claim = ActiveRunClaim {
+            sandbox_name: "sb-busy".into(),
+            client: pb::worker_node_service_client::WorkerNodeServiceClient::new(w_ch),
+            dispatch_slots: Some(dispatch_slots_for_worker(2)),
+            in_flight_steps: Arc::new(AtomicUsize::new(2)),
+            draining_for_yield: AtomicBool::new(false),
+            _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
+            guard: g,
+        };
+        assert!(runner.probe_existing_claim_ping(&busy_claim).await);
+
+        runner.drain_claim_cleanups(Duration::from_secs(1)).await;
+        w_srv.abort();
+        u_srv.abort();
+        k_srv.abort();
     }
 }

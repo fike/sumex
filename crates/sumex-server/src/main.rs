@@ -1444,7 +1444,7 @@ async fn run_server_with_shutdown(
     let mut k8s_reaper_handle = None;
     if let Some(ref k8s) = k8s_runner_handle {
         let now_secs = sumex_core::cas::unix_now_ms() / 1000;
-        match k8s.reap_orphaned_claims(now_secs).await {
+        match k8s.reap_orphaned_claims_on_startup(now_secs).await {
             Ok(0) => {}
             Ok(reaped) => {
                 tracing::info!(

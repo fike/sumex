@@ -13,9 +13,9 @@ use crate::engine::pb;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use sumex_core::cas::unix_now_ms;
@@ -396,6 +396,7 @@ pub(super) struct SandboxClaimGuard {
     pub(super) claim_name: String,
     pub(super) armed: bool,
     pub(super) cleanup_tasks: Option<ClaimCleanupTaskList>,
+    pub(super) live_claims: Option<Arc<std::sync::Mutex<HashSet<String>>>>,
     pub(super) permit: Option<OwnedSemaphorePermit>,
     pub(super) permit_notify: Option<Arc<Notify>>,
 }
@@ -414,6 +415,7 @@ impl SandboxClaimGuard {
             claim_name,
             armed: true,
             cleanup_tasks: None,
+            live_claims: None,
             permit: None,
             permit_notify: None,
         }
@@ -421,6 +423,18 @@ impl SandboxClaimGuard {
 
     pub(super) fn with_cleanup_tasks(mut self, tasks: ClaimCleanupTaskList) -> Self {
         self.cleanup_tasks = Some(tasks);
+        self
+    }
+
+    pub(super) fn with_live_claims(
+        mut self,
+        live_claims: Arc<std::sync::Mutex<HashSet<String>>>,
+    ) -> Self {
+        live_claims
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(self.claim_name.clone());
+        self.live_claims = Some(live_claims);
         self
     }
 
@@ -436,10 +450,20 @@ impl SandboxClaimGuard {
 
     pub(super) fn disarm(&mut self) {
         self.armed = false;
+        if let Some(live) = self.live_claims.take() {
+            live.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.claim_name);
+        }
     }
 
     pub(super) async fn cleanup(mut self) {
         if !self.armed {
+            if let Some(live) = self.live_claims.take() {
+                live.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&self.claim_name);
+            }
             drop(self.permit.take());
             if let Some(notify) = self.permit_notify.take() {
                 notify.notify_waiters();
@@ -451,6 +475,11 @@ impl SandboxClaimGuard {
         // self.permit also remains held until DELETE completes (or moves into the Drop task).
         let _ = delete_claim_request(&self.client, &self.url, &self.tokens, &self.claim_name).await;
         self.armed = false;
+        if let Some(live) = self.live_claims.take() {
+            live.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&self.claim_name);
+        }
         drop(self.permit.take());
         if let Some(notify) = self.permit_notify.take() {
             notify.notify_waiters();
@@ -461,6 +490,11 @@ impl SandboxClaimGuard {
 impl Drop for SandboxClaimGuard {
     fn drop(&mut self) {
         if !self.armed {
+            if let Some(live) = self.live_claims.take() {
+                live.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&self.claim_name);
+            }
             drop(self.permit.take());
             if let Some(notify) = self.permit_notify.take() {
                 notify.notify_waiters();
@@ -472,12 +506,18 @@ impl Drop for SandboxClaimGuard {
         let url = self.url.clone();
         let tokens = self.tokens.clone();
         let claim_name = self.claim_name.clone();
+        let live_claims = self.live_claims.take();
         let permit = self.permit.take();
         let permit_notify = self.permit_notify.take();
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let join = handle.spawn(async move {
                     let _ = delete_claim_request(&client, &url, &tokens, &claim_name).await;
+                    if let Some(live) = live_claims {
+                        live.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remove(&claim_name);
+                    }
                     drop(permit);
                     if let Some(notify) = permit_notify {
                         notify.notify_waiters();
@@ -497,6 +537,11 @@ impl Drop for SandboxClaimGuard {
                 }
             }
             Err(_) => {
+                if let Some(live) = live_claims {
+                    live.lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&claim_name);
+                }
                 drop(permit);
                 if let Some(notify) = permit_notify {
                     notify.notify_waiters();
@@ -762,6 +807,10 @@ impl Drop for LeaseSlotGuard {
         drop(self._permit.take());
         drop(self._in_flight.take());
         if self.notify_on_drop {
+            {
+                let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                inner.progress_epoch = inner.progress_epoch.saturating_add(1);
+            }
             self.lease.notify.notify_waiters();
         }
     }
@@ -788,12 +837,21 @@ pub(super) fn should_yield_surplus_claim(
     active_len > 1 && claim_in_flight_steps == 1 && claim_waiters > 0
 }
 
+pub(super) fn should_drain_surplus_claim(
+    other_non_draining_claims: usize,
+    claim_in_flight_steps: usize,
+    claim_waiters: usize,
+) -> bool {
+    other_non_draining_claims > 0 && claim_in_flight_steps > 1 && claim_waiters > 0
+}
+
 pub(super) fn select_claim_with_free_slot(
     active: &[Arc<ActiveRunClaim>],
 ) -> Option<(Arc<ActiveRunClaim>, Option<OwnedSemaphorePermit>)> {
     let mut ranked: Vec<(usize, usize, &Arc<ActiveRunClaim>)> = active
         .iter()
         .enumerate()
+        .filter(|(_, claim)| !claim.draining_for_yield.load(Ordering::Acquire))
         .map(|(idx, claim)| (claim.in_flight_steps.load(Ordering::Acquire), idx, claim))
         .collect();
     ranked.sort_by_key(|(in_flight, idx, _)| (*in_flight, *idx));
@@ -814,6 +872,7 @@ pub(super) struct ActiveRunClaim {
     pub(super) client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
     pub(super) dispatch_slots: Option<Arc<Semaphore>>,
     pub(super) in_flight_steps: Arc<AtomicUsize>,
+    pub(super) draining_for_yield: AtomicBool,
     pub(super) _in_flight_guard: ClaimsInFlightGuard,
     pub(super) guard: SandboxClaimGuard,
 }
@@ -838,6 +897,9 @@ pub(super) struct RunLeaseInner {
     pub(super) released: bool,
     pub(super) active: Vec<Arc<ActiveRunClaim>>,
     pub(super) pending_claims: usize,
+    pub(super) progress_epoch: u64,
+    pub(super) next_waiter_ticket: u64,
+    pub(super) waiter_queue: VecDeque<u64>,
 }
 
 #[derive(Default)]
@@ -882,6 +944,8 @@ pub struct K8sSandboxPoolRunner {
     pub(super) owner_id: String,
     pub(super) claim_ttl_secs: u64,
     pub(super) cleanup_tasks: ClaimCleanupTaskList,
+    pub(super) live_claim_names: Arc<std::sync::Mutex<HashSet<String>>>,
+    pub(super) probe_retry_delay: Duration,
     pub(super) max_concurrent_claims: usize,
     pub(super) max_claims_per_run: usize,
     pub(super) claim_semaphore: Arc<Semaphore>,
@@ -928,6 +992,8 @@ impl K8sSandboxPoolRunner {
             owner_id,
             claim_ttl_secs: DEFAULT_K8S_CLAIM_TTL_SECS,
             cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            live_claim_names: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            probe_retry_delay: Duration::from_millis(250),
             max_concurrent_claims: DEFAULT_K8S_MAX_CONCURRENT_CLAIMS,
             max_claims_per_run: DEFAULT_K8S_MAX_CLAIMS_PER_RUN,
             claim_semaphore: Arc::new(Semaphore::new(DEFAULT_K8S_MAX_CONCURRENT_CLAIMS)),
@@ -1202,6 +1268,12 @@ impl K8sSandboxPoolRunner {
         self
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_probe_retry_delay(mut self, delay: Duration) -> Self {
+        self.probe_retry_delay = delay;
+        self
+    }
+
     /// Releases all active run-scoped leases and awaits pending `Drop`-spawned `SandboxClaim` DELETE tasks up to `timeout`.
     pub async fn drain_claim_cleanups(&self, timeout: Duration) -> usize {
         let leased: Vec<Arc<RunSandboxLease>> = {
@@ -1243,9 +1315,33 @@ impl K8sSandboxPoolRunner {
     /// Lists managed `SandboxClaim`s for this warm pool across all K8s continuation pages and
     /// deletes any whose TTL has expired.
     pub async fn reap_orphaned_claims(&self, now_unix_secs: u64) -> Result<usize, RunnerError> {
+        self.reap_orphaned_claims_inner(now_unix_secs, false).await
+    }
+
+    /// Reaps expired orphaned claims as well as any claim owned by a previous control-plane
+    /// `owner_id` (even before TTL expiry), sparing claims tracked in `run_leases` or
+    /// `live_claim_names`.
+    pub async fn reap_orphaned_claims_on_startup(
+        &self,
+        now_unix_secs: u64,
+    ) -> Result<usize, RunnerError> {
+        self.reap_orphaned_claims_inner(now_unix_secs, true).await
+    }
+
+    async fn reap_orphaned_claims_inner(
+        &self,
+        now_unix_secs: u64,
+        reap_stale_owners: bool,
+    ) -> Result<usize, RunnerError> {
         let collection_url = self.claim_collection_url();
         let active_claim_names: std::collections::HashSet<String> = {
-            let mut names = std::collections::HashSet::new();
+            let mut names: std::collections::HashSet<String> = self
+                .live_claim_names
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned()
+                .collect();
             let leases: Vec<Arc<RunSandboxLease>> =
                 self.run_leases.lock().await.values().cloned().collect();
             for lease in leases {
@@ -1328,10 +1424,18 @@ impl K8sSandboxPoolRunner {
                         .and_then(Value::as_str)
                         .and_then(|s| s.trim().parse::<u64>().ok())
                         .unwrap_or(self.claim_ttl_secs);
-                    let Some(created) = created_secs else {
-                        continue;
-                    };
-                    if created.saturating_add(ttl_secs) <= now_unix_secs
+                    let stale_owner = reap_stale_owners
+                        && item
+                            .pointer(&format!(
+                                "/metadata/labels/{}",
+                                K8S_OWNER_LABEL_KEY.replace('/', "~1")
+                            ))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(|owner| !owner.is_empty() && owner != self.owner_id);
+                    let expired = created_secs
+                        .is_some_and(|created| created.saturating_add(ttl_secs) <= now_unix_secs);
+                    if (expired || stale_owner)
                         && !active_claim_names.contains(name)
                         && delete_claim_request(
                             &self.client,
@@ -1822,6 +1926,17 @@ impl K8sSandboxPoolRunner {
         inner.ready.then_some(inner.max_slots)
     }
 
+    pub(super) async fn probe_existing_claim_ping(&self, candidate: &ActiveRunClaim) -> bool {
+        if self.probe_worker_ping(&candidate.client).await.is_some() {
+            return true;
+        }
+        if candidate.in_flight_steps.load(Ordering::Acquire) > 1 {
+            tokio::time::sleep(self.probe_retry_delay).await;
+            return self.probe_worker_ping(&candidate.client).await.is_some();
+        }
+        false
+    }
+
     pub(super) async fn acquire_new_active_claim(
         &self,
         probe_slots: bool,
@@ -1867,6 +1982,7 @@ impl K8sSandboxPoolRunner {
             claim_name.clone(),
         )
         .with_cleanup_tasks(self.cleanup_tasks.clone())
+        .with_live_claims(Arc::clone(&self.live_claim_names))
         .with_permit(claim_permit)
         .with_permit_notify(Arc::clone(&self.global_permit_notify));
         let record_cb_failure = |this: &Self| {
@@ -1903,11 +2019,7 @@ impl K8sSandboxPoolRunner {
             }
         };
         let client = match self.connect_ephemeral_worker(&pod_ip).await {
-            Ok(c) => {
-                // Only reset the circuit breaker once gRPC transport to the Kata pod succeeds.
-                self.circuit_breaker.record_success();
-                c
-            }
+            Ok(c) => c,
             Err(err) => {
                 record_cb_failure(self);
                 self.record_claim_error("api_error");
@@ -1917,7 +2029,10 @@ impl K8sSandboxPoolRunner {
         };
         let dispatch_slots = if probe_slots {
             match self.probe_worker_ping(&client).await {
-                Some(max_slots) => Some(dispatch_slots_for_worker(max_slots)),
+                Some(max_slots) => {
+                    self.circuit_breaker.record_success();
+                    Some(dispatch_slots_for_worker(max_slots))
+                }
                 None => {
                     record_cb_failure(self);
                     self.record_claim_error("unready");
@@ -1928,6 +2043,7 @@ impl K8sSandboxPoolRunner {
                 }
             }
         } else {
+            self.circuit_breaker.record_success();
             Some(dispatch_slots_for_worker(1))
         };
         let vm_boot_ms = t_boot.elapsed().as_millis() as u64;
@@ -1938,6 +2054,7 @@ impl K8sSandboxPoolRunner {
                 client,
                 dispatch_slots,
                 in_flight_steps: Arc::new(AtomicUsize::new(0)),
+                draining_for_yield: AtomicBool::new(false),
                 _in_flight_guard: in_flight_guard,
                 guard: claim_guard,
             },
@@ -2081,7 +2198,37 @@ impl K8sSandboxPoolRunner {
         } else {
             self.claim_queue_timeout
         };
-        let mut wait_deadline = Instant::now() + wait_timeout;
+        let wait_start = Instant::now();
+        let mut wait_deadline = wait_start + wait_timeout;
+        let hard_deadline = wait_start + wait_timeout.saturating_mul(2);
+        let mut observed_progress_epoch = lease
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .progress_epoch;
+        struct LeaseWaiterTicketGuard {
+            lease: Arc<RunSandboxLease>,
+            ticket: Option<u64>,
+        }
+        impl LeaseWaiterTicketGuard {
+            fn clear(&mut self, inner: &mut RunLeaseInner) {
+                if let Some(t) = self.ticket.take() {
+                    inner.waiter_queue.retain(|&q| q != t);
+                }
+            }
+        }
+        impl Drop for LeaseWaiterTicketGuard {
+            fn drop(&mut self) {
+                if let Some(t) = self.ticket.take() {
+                    let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                    inner.waiter_queue.retain(|&q| q != t);
+                }
+            }
+        }
+        let mut waiter_ticket = LeaseWaiterTicketGuard {
+            lease: Arc::clone(&lease),
+            ticket: None,
+        };
 
         let (active, vm_boot_ms, mut slot_guard) = loop {
             let lease_notified = lease.notify.notified();
@@ -2098,7 +2245,15 @@ impl K8sSandboxPoolRunner {
                         "Pool B run-scoped lease for run '{run_id}' was already released"
                     )));
                 }
-                if let Some((candidate, permit)) = select_claim_with_free_slot(&inner.active) {
+                let turn_ok = inner
+                    .waiter_queue
+                    .front()
+                    .copied()
+                    .is_none_or(|front| waiter_ticket.ticket == Some(front));
+                if turn_ok
+                    && let Some((candidate, permit)) = select_claim_with_free_slot(&inner.active)
+                {
+                    waiter_ticket.clear(&mut inner);
                     let step_guard =
                         InFlightStepGuard::enter(Arc::clone(&candidate.in_flight_steps));
                     AcquireAction::ProbeExisting {
@@ -2111,13 +2266,16 @@ impl K8sSandboxPoolRunner {
                     let pending = inner.pending_claims;
                     let total = active_len.saturating_add(pending);
                     let waiters = self.claim_waiters.load(Ordering::Acquire);
-                    if total == 0 {
+                    if turn_ok && total == 0 {
+                        waiter_ticket.clear(&mut inner);
                         inner.pending_claims = inner.pending_claims.saturating_add(1);
                         AcquireAction::BootNew {
                             pre_acquired_permit: None,
                             pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
                         }
-                    } else if can_scale_out_run_lease(active_len, pending, max_for_run, waiters) {
+                    } else if turn_ok
+                        && can_scale_out_run_lease(active_len, pending, max_for_run, waiters)
+                    {
                         if self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                             return Err(RunnerError::Remote(format!(
                                 "server shutting down while waiting for Pool B slot for run '{run_id}'"
@@ -2125,17 +2283,33 @@ impl K8sSandboxPoolRunner {
                         }
                         match Arc::clone(&self.claim_semaphore).try_acquire_owned() {
                             Ok(pre_permit) => {
+                                waiter_ticket.clear(&mut inner);
                                 inner.pending_claims = inner.pending_claims.saturating_add(1);
                                 AcquireAction::BootNew {
                                     pre_acquired_permit: Some(pre_permit),
                                     pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
                                 }
                             }
-                            Err(_) => AcquireAction::Wait {
-                                listen_global: true,
-                            },
+                            Err(_) => {
+                                if waiter_ticket.ticket.is_none() {
+                                    let t = inner.next_waiter_ticket;
+                                    inner.next_waiter_ticket =
+                                        inner.next_waiter_ticket.saturating_add(1);
+                                    inner.waiter_queue.push_back(t);
+                                    waiter_ticket.ticket = Some(t);
+                                }
+                                AcquireAction::Wait {
+                                    listen_global: true,
+                                }
+                            }
                         }
                     } else {
+                        if waiter_ticket.ticket.is_none() {
+                            let t = inner.next_waiter_ticket;
+                            inner.next_waiter_ticket = inner.next_waiter_ticket.saturating_add(1);
+                            inner.waiter_queue.push_back(t);
+                            waiter_ticket.ticket = Some(t);
+                        }
                         AcquireAction::Wait {
                             listen_global: should_listen_global_permit(total, max_for_run),
                         }
@@ -2148,7 +2322,7 @@ impl K8sSandboxPoolRunner {
                     candidate,
                     mut slot_guard,
                 } => {
-                    if self.probe_worker_ping(&candidate.client).await.is_some() {
+                    if self.probe_existing_claim_ping(&candidate).await {
                         self.record_lease_reuse();
                         break (candidate, 0u64, slot_guard);
                     }
@@ -2203,6 +2377,7 @@ impl K8sSandboxPoolRunner {
                             true
                         } else {
                             inner.active.push(Arc::clone(&arc));
+                            inner.progress_epoch = inner.progress_epoch.saturating_add(1);
                             false
                         }
                     };
@@ -2225,7 +2400,8 @@ impl K8sSandboxPoolRunner {
                             "server shutting down while waiting for Pool B slot for run '{run_id}'"
                         )));
                     }
-                    let Some(rem) = wait_deadline.checked_duration_since(Instant::now()) else {
+                    let effective_deadline = wait_deadline.min(hard_deadline);
+                    let Some(rem) = effective_deadline.checked_duration_since(Instant::now()) else {
                         return Err(RunnerError::Remote(format!(
                             "timed out waiting {}ms for Pool B slot for run '{run_id}'",
                             wait_timeout.as_millis()
@@ -2245,13 +2421,22 @@ impl K8sSandboxPoolRunner {
                             )));
                         }
                         () = &mut lease_notified => {
-                            wait_deadline = Instant::now() + wait_timeout;
+                            let cur_epoch = lease
+                                .state
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .progress_epoch;
+                            if cur_epoch > observed_progress_epoch {
+                                observed_progress_epoch = cur_epoch;
+                                wait_deadline = (Instant::now() + wait_timeout).min(hard_deadline);
+                            }
                         }
                         () = &mut global_notified, if listen_global => {}
                     }
                 }
             }
         };
+        drop(waiter_ticket);
 
         // Guard against mid-RPC future cancellation so a cancelled step never leaves a dirty
         // claim pinned inside `lease.state.active`.
@@ -2284,7 +2469,9 @@ impl K8sSandboxPoolRunner {
                     let tasks = Arc::clone(&self.cleanup_tasks);
                     handle.spawn(async move {
                         let task = tokio::spawn(cleanup_active_claim_arc(evicted));
-                        tasks.lock().await.push(task);
+                        let mut list = tasks.lock().await;
+                        list.retain(|h| !h.is_finished());
+                        list.push(task);
                     });
                 }
             }
@@ -2347,6 +2534,18 @@ impl K8sSandboxPoolRunner {
                         .position(|cur| Arc::ptr_eq(cur, &active))
                         .map(|pos| inner.active.swap_remove(pos))
                 } else {
+                    let other_non_draining = inner
+                        .active
+                        .iter()
+                        .filter(|c| {
+                            !Arc::ptr_eq(c, &active) && !c.draining_for_yield.load(Ordering::Acquire)
+                        })
+                        .count();
+                    if should_drain_surplus_claim(other_non_draining, in_flight, waiters) {
+                        active.draining_for_yield.store(true, Ordering::Release);
+                    } else if waiters == 0 {
+                        active.draining_for_yield.store(false, Ordering::Release);
+                    }
                     None
                 }
             };
