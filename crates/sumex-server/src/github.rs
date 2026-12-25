@@ -14379,7 +14379,7 @@ export default definePipeline({
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct BlockingSlowRunner {
-            slow_entered: Arc<tokio::sync::Notify>,
+            slow_entered: Arc<tokio::sync::Semaphore>,
             slow_gate: Arc<tokio::sync::Notify>,
             slow_done: Arc<AtomicUsize>,
             fast_runs: Arc<AtomicUsize>,
@@ -14397,8 +14397,11 @@ export default definePipeline({
             ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
             {
                 if step.id == "slow-step" {
-                    self.slow_entered.notify_waiters();
-                    self.slow_gate.notified().await;
+                    let gate_fut = self.slow_gate.notified();
+                    tokio::pin!(gate_fut);
+                    gate_fut.as_mut().enable();
+                    self.slow_entered.add_permits(1);
+                    gate_fut.await;
                     self.slow_done.fetch_add(1, Ordering::SeqCst);
                 } else {
                     self.fast_runs.fetch_add(1, Ordering::SeqCst);
@@ -14555,7 +14558,7 @@ export default definePipeline({{
             let _ = axum::serve(listener, app).await;
         });
 
-        let slow_entered = Arc::new(tokio::sync::Notify::new());
+        let slow_entered = Arc::new(tokio::sync::Semaphore::new(0));
         let slow_gate = Arc::new(tokio::sync::Notify::new());
         let slow_done = Arc::new(AtomicUsize::new(0));
         let fast_runs = Arc::new(AtomicUsize::new(0));
@@ -14619,9 +14622,11 @@ export default definePipeline({{
         );
         let (tx_b, rx_b) = tokio::sync::watch::channel(false);
         let h_b = poller_b.clone().spawn_with_shutdown(Some(rx_b)).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), slow_entered.notified())
+        tokio::time::timeout(Duration::from_secs(5), slow_entered.acquire())
             .await
-            .expect("acme/slow must start executing");
+            .expect("acme/slow must start executing")
+            .unwrap()
+            .forget();
         tokio::time::timeout(Duration::from_secs(5), async {
             while fast_runs.load(Ordering::SeqCst) < 1
                 || poller_b.telemetry.read().await.evaluated_prs.is_empty()
@@ -14669,11 +14674,18 @@ export default definePipeline({{
             1,
             "mirrors-c",
         );
+        poller_c
+            .seen_shas
+            .write()
+            .await
+            .insert(("acme/fast".into(), fast_sha.clone()));
         let (tx_c, rx_c) = tokio::sync::watch::channel(false);
         let h_c = poller_c.spawn_with_shutdown(Some(rx_c)).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), slow_entered.notified())
+        tokio::time::timeout(Duration::from_secs(5), slow_entered.acquire())
             .await
-            .expect("acme/slow must block in case (c)");
+            .expect("acme/slow must block in case (c)")
+            .unwrap()
+            .forget();
         tokio::time::timeout(Duration::from_secs(10), async {
             while fast_pull_hits.load(Ordering::SeqCst) < 2
                 || fail_pull_hits.load(Ordering::SeqCst) < 1
@@ -14704,16 +14716,16 @@ export default definePipeline({{
         // (d) Active rate-limit backoff delays polling until window expires.
         fast_pull_hits.store(0, Ordering::SeqCst);
         let poller_d = mk_poller(vec!["acme/fast".into()], 60, "mirrors-d");
-        *poller_d.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(300);
+        *poller_d.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(500);
         let (tx_d, rx_d) = tokio::sync::watch::channel(false);
         let h_d = poller_d.spawn_with_shutdown(Some(rx_d)).unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(
             fast_pull_hits.load(Ordering::SeqCst),
             0,
             "poller must wait out active rate-limit backoff before polling"
         );
-        tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::time::timeout(Duration::from_secs(3), async {
             while fast_pull_hits.load(Ordering::SeqCst) < 1 {
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }

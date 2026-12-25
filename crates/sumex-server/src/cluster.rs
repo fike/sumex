@@ -2482,6 +2482,7 @@ mod tests {
     async fn fifo_queue_dropping_cancelled_head_immediately_promotes_next_waiter() {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
+        tokio::time::pause();
         let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
         register_test_worker(&registry, "worker-1", "warm", 4, 4);
 
@@ -2713,6 +2714,7 @@ mod tests {
     async fn queued_acquire_wakes_immediately_on_worker_scale_up() {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
+        tokio::time::pause();
         let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
 
         let reg_w = registry.clone();
@@ -2743,6 +2745,7 @@ mod tests {
     async fn queued_acquire_bounded_fails_when_workers_stay_busy_past_queue_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
+        tokio::time::pause();
         let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
         register_test_worker(&registry, "worker-busy", "warm", 1, 1);
 
@@ -2811,6 +2814,7 @@ mod tests {
     async fn queued_acquire_bounded_succeeds_past_no_worker_timeout_within_queue_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
+        tokio::time::pause();
         let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
         register_test_worker(&registry, "worker-busy", "warm", 1, 1);
 
@@ -2857,9 +2861,10 @@ mod tests {
     async fn queued_acquire_bounded_enforces_no_worker_timeout_before_long_queue_timeout() {
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path()).await.unwrap();
+        tokio::time::pause();
         let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
 
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let err = registry
             .acquire_worker_resources_queued_bounded(
                 "warm",
@@ -3215,6 +3220,9 @@ mod tests {
         .unwrap();
 
         let step = mk_test_step("cancel-me", vec!["echo", "hi"]);
+        let del_wait = delete_notify.notified();
+        tokio::pin!(del_wait);
+        del_wait.as_mut().enable();
         {
             let fut = k8s.execute_step(ws_dir.path(), &step);
             tokio::select! {
@@ -3223,7 +3231,7 @@ mod tests {
             }
         }
 
-        tokio::time::timeout(Duration::from_secs(2), delete_notify.notified())
+        tokio::time::timeout(Duration::from_secs(2), del_wait)
             .await
             .expect("Drop cleanup guard must delete SandboxClaim upon cancellation");
         let created = created_claims.lock().unwrap().clone();
@@ -5633,6 +5641,8 @@ mod tests {
         let step = mk_test_step("fifo", vec!["echo", "ok"]);
 
         let c1 = state.created_1.notified();
+        tokio::pin!(c1);
+        c1.as_mut().enable();
         let h1 = tokio::spawn({
             let r = Arc::clone(&fifo_runner);
             let w = ws.clone();
@@ -5665,6 +5675,8 @@ mod tests {
         );
 
         let c2 = state.created_2.notified();
+        tokio::pin!(c2);
+        c2.as_mut().enable();
         state.release_1.notify_one();
         let err1 = tokio::time::timeout(Duration::from_secs(2), h1)
             .await
@@ -11556,11 +11568,16 @@ mod issue_112_k8s_token_tests {
         let ws2 = ws.path().to_path_buf();
         let c1 = ctx_e1.clone();
         let c2 = ctx_e1.clone();
+        let entered_rel = entered_e.notified();
+        tokio::pin!(entered_rel);
+        entered_rel.as_mut().enable();
         let h_rel_1 = tokio::spawn(async move {
             r1.execute_step_with_context(&ws1, &mk_paced_step("e-rel-1", 5000), &c1)
                 .await
         });
-        entered_e.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), entered_rel)
+            .await
+            .expect("worker-a must enter step");
         let h_rel_2 = tokio::spawn(async move {
             r2.execute_step_with_context(&ws2, &mk_paced_step("e-rel-2", 5000), &c2)
                 .await
@@ -11595,11 +11612,16 @@ mod issue_112_k8s_token_tests {
         let ws2 = ws.path().to_path_buf();
         let c1 = ctx_e2.clone();
         let c2 = ctx_e2.clone();
+        let entered_ev = entered_e.notified();
+        tokio::pin!(entered_ev);
+        entered_ev.as_mut().enable();
         let h_ev_1 = tokio::spawn(async move {
             r1.execute_step_with_context(&ws1, &mk_paced_step("e-evict-1", 5000), &c1)
                 .await
         });
-        entered_e.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), entered_ev)
+            .await
+            .expect("worker-a must enter step");
         let h_ev_2 = tokio::spawn(async move {
             r2.execute_step_with_context(&ws2, &mk_paced_step("e-evict-2", 5000), &c2)
                 .await
@@ -11659,11 +11681,16 @@ mod issue_112_k8s_token_tests {
         let ws2 = ws.path().to_path_buf();
         let c1 = ctx_e3.clone();
         let c2 = ctx_e3.clone();
+        let entered_sh = entered_e.notified();
+        tokio::pin!(entered_sh);
+        entered_sh.as_mut().enable();
         let h_sh_1 = tokio::spawn(async move {
             r1.execute_step_with_context(&ws1, &mk_paced_step("e-shut-1", 5000), &c1)
                 .await
         });
-        entered_e.notified().await;
+        tokio::time::timeout(Duration::from_secs(5), entered_sh)
+            .await
+            .expect("worker-a must enter step");
         let h_sh_2 = tokio::spawn(async move {
             r2.execute_step_with_context(&ws2, &mk_paced_step("e-shut-2", 5000), &c2)
                 .await
