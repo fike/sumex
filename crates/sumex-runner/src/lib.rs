@@ -68,9 +68,21 @@ pub const STEP_MUTANT_CACHE_SEED_ENV_VAR: &str = "SUMEX_MUTANT_CACHE_SEED";
 /// Environment variable pointing to the writable TSV file where a step appends new caught/unviable mutant outcomes.
 pub const STEP_MUTANT_CACHE_OUT_ENV_VAR: &str = "SUMEX_MUTANT_CACHE_OUT";
 /// Maximum bytes materialized for the per-mutant CAS seed file (4 MiB).
-pub const MAX_MUTANT_CACHE_SEED_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_MUTANT_CACHE_SEED_BYTES: usize = 4_194_304;
 /// Maximum bytes read back from `SUMEX_MUTANT_CACHE_OUT` after step completion (2 MiB).
-pub const MAX_MUTANT_CACHE_UPDATES_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_MUTANT_CACHE_UPDATES_BYTES: usize = 2_097_152;
+
+/// Truncates `raw` in place to at most `max_bytes`, preserving complete trailing newline records.
+pub fn truncate_mutant_cache_updates_to_limit(raw: &mut Vec<u8>, max_bytes: usize) {
+    if raw.len() > max_bytes {
+        raw.truncate(max_bytes);
+        if let Some(last_nl) = raw.iter().rposition(|b| *b == b'\n') {
+            raw.truncate(last_nl + 1);
+        } else {
+            raw.clear();
+        }
+    }
+}
 /// Maximum partial stdout/stderr tail bytes attached to `RunnerError::TimedOut` so
 /// percent-encoded gRPC `Status` messages stay well below HTTP/2's 16 KiB header limit.
 pub const MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES: usize = 2048;
@@ -2324,6 +2336,18 @@ mod tests {
     async fn issue_299_mutant_cache_env_bridge_and_bounds() {
         assert!(is_protected_runner_env_var(STEP_MUTANT_CACHE_SEED_ENV_VAR));
         assert!(is_protected_runner_env_var(STEP_MUTANT_CACHE_OUT_ENV_VAR));
+        assert_eq!(MAX_MUTANT_CACHE_SEED_BYTES, 4_194_304);
+        assert_eq!(MAX_MUTANT_CACHE_UPDATES_BYTES, 2_097_152);
+
+        let mut exact = b"1234567890".to_vec();
+        truncate_mutant_cache_updates_to_limit(&mut exact, 10);
+        assert_eq!(exact, b"1234567890");
+        let mut with_nl = b"1234\n678901".to_vec();
+        truncate_mutant_cache_updates_to_limit(&mut with_nl, 10);
+        assert_eq!(with_nl, b"1234\n");
+        let mut no_nl = b"12345678901".to_vec();
+        truncate_mutant_cache_updates_to_limit(&mut no_nl, 10);
+        assert!(no_nl.is_empty());
 
         let ws = tempfile::tempdir().unwrap();
         let seed_bytes = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tcaught\tpkg\tsrc/lib.rs\tmut\n".to_vec();
@@ -2396,7 +2420,7 @@ mod tests {
             );
         }
 
-        // Oversized seed rejected cleanly before spawning.
+        // Oversized seed rejected cleanly before spawning; exact limit succeeds.
         let huge_ctx = StepDispatchContext {
             mutant_cache_seed: Some(Arc::new(vec![b'a'; MAX_MUTANT_CACHE_SEED_BYTES + 1])),
             allow_compiler_cache_write: true,
@@ -2407,6 +2431,35 @@ mod tests {
             .await
             .unwrap_err();
         assert!(huge_err.to_string().contains("exceeds"));
+
+        let mut exact_seed_step = mk_step(vec!["true"], 5_000);
+        exact_seed_step.env_allowlist = vec![STEP_MUTANT_CACHE_SEED_ENV_VAR.into()];
+        let exact_ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(vec![b'a'; MAX_MUTANT_CACHE_SEED_BYTES])),
+            allow_compiler_cache_write: false,
+            ..Default::default()
+        };
+        let exact_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &exact_seed_step, &exact_ctx)
+            .await
+            .unwrap();
+        assert_eq!(exact_out.exit_code, 0);
+
+        // Non-empty env_allowlist without SUMEX_MUTANT_CACHE_SEED must not inject it.
+        let mut other_allow_step = mk_step(
+            vec![
+                "sh",
+                "-c",
+                "printf '%s' \"${SUMEX_MUTANT_CACHE_SEED:-UNSET}\"",
+            ],
+            5_000,
+        );
+        other_allow_step.env_allowlist = vec!["CARGO_TARGET_DIR".into()];
+        let other_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &other_allow_step, &rw_ctx)
+            .await
+            .unwrap();
+        assert_eq!(other_out.stdout, b"UNSET");
 
         // Oversized updates file truncated cleanly at newline boundary.
         let mut big_step = mk_step(

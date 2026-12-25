@@ -492,14 +492,10 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             (!resp.seed_hydration_outcome.is_empty()).then_some(resp.seed_hydration_outcome);
         let mutant_cache_updates = if ctx.allow_compiler_cache_write {
             let mut raw = resp.mutant_cache_updates;
-            if raw.len() > sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES {
-                raw.truncate(sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES);
-                if let Some(last_nl) = raw.iter().rposition(|b| *b == b'\n') {
-                    raw.truncate(last_nl + 1);
-                } else {
-                    raw.clear();
-                }
-            }
+            sumex_runner::truncate_mutant_cache_updates_to_limit(
+                &mut raw,
+                sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES,
+            );
             raw
         } else {
             Vec::new()

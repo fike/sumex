@@ -703,14 +703,10 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
 
         let mutant_cache_updates = if req.allow_compiler_cache_write {
             let mut raw = out.mutant_cache_updates;
-            if raw.len() > sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES {
-                raw.truncate(sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES);
-                if let Some(last_nl) = raw.iter().rposition(|b| *b == b'\n') {
-                    raw.truncate(last_nl + 1);
-                } else {
-                    raw.clear();
-                }
-            }
+            sumex_runner::truncate_mutant_cache_updates_to_limit(
+                &mut raw,
+                sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES,
+            );
             raw
         } else {
             Vec::new()

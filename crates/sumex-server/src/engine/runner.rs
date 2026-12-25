@@ -383,7 +383,7 @@ pub(crate) fn decode_mutant_cache_updates(
     repo_id: &str,
     max_entries: usize,
 ) -> Vec<sumex_core::StoredMutantOutcome> {
-    if repo_id.trim().is_empty() || max_entries == 0 || raw.is_empty() {
+    if repo_id.trim().is_empty() || max_entries == 0 {
         return Vec::new();
     }
     let text = String::from_utf8_lossy(raw);
@@ -2507,7 +2507,7 @@ impl SumexEngine {
                                     res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(ctx.secrets, ctx.runtime_secrets, &e.to_string())))?
                                 }
                             };
-                            let collected = if out.exit_code == 0 && !ctx.step.outputs.is_empty() {
+                            let collected = if out.exit_code == 0 {
                                 sumex_core::patch::collect_declared_output_files(
                                     exec_root,
                                     &ctx.step.outputs,
@@ -2855,11 +2855,7 @@ impl SumexEngine {
                         },
                     );
 
-                    let mutant_updates = if passed
-                        && allow_cache_write
-                        && allow_compiler_cache_write
-                        && !flaky_detected
-                    {
+                    let mutant_updates = if allow_compiler_cache_write && !flaky_detected {
                         exec.mutant_cache_updates
                     } else {
                         Vec::new()
@@ -2959,12 +2955,10 @@ impl SumexEngine {
             }
             // Commit per-mutant cache updates ONLY when every sibling in the wave passed
             // so `--baseline skip` cannot poison L2 mutant_cache when `test-unit` fails.
-            if !force_high_risk_isolation && !wave_mutant_updates.is_empty() {
-                for raw in wave_mutant_updates {
-                    let entries = decode_mutant_cache_updates(&raw, &sub.repo_id, 10_000);
-                    if !entries.is_empty() {
-                        let _ = self.cas.put_mutant_outcomes(&entries).await;
-                    }
+            for raw in wave_mutant_updates {
+                let entries = decode_mutant_cache_updates(&raw, &sub.repo_id, 10_000);
+                if !entries.is_empty() {
+                    let _ = self.cas.put_mutant_outcomes(&entries).await;
                 }
             }
         }
@@ -4248,7 +4242,8 @@ mod merge_queue_runner_tests {
         let text = std::str::from_utf8(&encoded).unwrap();
         assert_eq!(text.lines().count(), 1);
         assert!(text.contains("pkg one\tsrc/a b.rs\treplace x  with y"));
-        // max_bytes smaller than single line yields empty output.
+        // Exact boundary fits; smaller than single line yields empty output.
+        assert_eq!(encode_mutant_cache_seed(&entries, encoded.len()), encoded);
         assert!(encode_mutant_cache_seed(&entries, 10).is_empty());
 
         let mixed = format!(
@@ -4259,6 +4254,13 @@ mod merge_queue_runner_tests {
         assert_eq!(decoded[0].mutant_key, k1);
         assert_eq!(decoded[0].outcome, "unviable");
         assert_eq!(decoded[0].repo_id, "org/repo");
+        let dedup_cap = format!(
+            "{k1}\tcaught\tpkg\tsrc/a.rs\tmut1\n{k1}\tunviable\tpkg\tsrc/a.rs\tmut1\n{k2}\tcaught\tpkg\tsrc/b.rs\tmut2\n"
+        );
+        let capped = decode_mutant_cache_updates(dedup_cap.as_bytes(), "org/repo", 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].mutant_key, k1);
+        assert_eq!(capped[0].outcome, "unviable");
         assert!(decode_mutant_cache_updates(mixed.as_bytes(), "  ", 10).is_empty());
         assert!(decode_mutant_cache_updates(mixed.as_bytes(), "org/repo", 0).is_empty());
 
@@ -4393,6 +4395,10 @@ mod merge_queue_runner_tests {
                         })
                     }
                     "clippy" => {
+                        assert!(
+                            ctx.mutant_cache_seed.is_none(),
+                            "non-seed step must not receive mutant_cache_seed"
+                        );
                         tokio::time::sleep(std::time::Duration::from_millis(80)).await;
                         Ok(sumex_runner::StepExecutionOutput {
                             exit_code: 0,
@@ -4450,7 +4456,7 @@ mod merge_queue_runner_tests {
                 name: "wave-cancel-test",
                 steps: [
                     step("unit", { command: ["true"], cache_policy: "disabled" }),
-                    step("clippy", { command: ["true"], cache_policy: "disabled" }),
+                    step("clippy", { command: ["true"], cache_policy: "disabled", env_allowlist: ["CARGO_TARGET_DIR"] }),
                     step("mut", {
                         command: ["true"],
                         cache_policy: "disabled",
@@ -4520,6 +4526,15 @@ mod merge_queue_runner_tests {
                 .unwrap()
                 .state,
             "CANCELLED"
+        );
+        assert_eq!(
+            res_fail
+                .steps
+                .iter()
+                .find(|s| s.step_id == "mut")
+                .unwrap()
+                .exit_code,
+            -1
         );
         assert_eq!(
             res_fail
@@ -4620,9 +4635,23 @@ mod merge_queue_runner_tests {
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0].mutant_key, k_new);
 
-        // Run D: high-risk Pool B isolation receives read-only seed and writes 0 new rows.
+        // Run D: high-risk Pool B isolation receives read-only seed (even when it is the sole allowlist entry) and writes 0 new rows.
         let k_untrusted = "d".repeat(64);
         let untrusted_tsv = format!("{k_untrusted}\tcaught\tpkg\tsrc/lib.rs\tmut_d\n");
+        let ro_pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-ro-test",
+                steps: [
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED"],
+                    }),
+                ],
+            });
+        "#;
+        std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), ro_pipeline_ts).unwrap();
         let seen_ro = Arc::new(std::sync::Mutex::new(Vec::new()));
         let engine_ro = SumexEngine::new(
             cas.clone(),
@@ -4646,7 +4675,7 @@ mod merge_queue_runner_tests {
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(repo_dir.path().to_path_buf()),
                     force_high_risk_isolation: true,
-                    trusted_pipeline_ts: Some(pipeline_ts.to_string()),
+                    trusted_pipeline_ts: Some(ro_pipeline_ts.to_string()),
                     ..Default::default()
                 },
                 None,
@@ -4664,5 +4693,102 @@ mod merge_queue_runner_tests {
             .unwrap();
         assert_eq!(after_ro.len(), 1);
         assert!(!after_ro.iter().any(|e| e.mutant_key == k_untrusted));
+
+        // Run E: flaky step that passes on retry must NOT commit mutant_cache updates.
+        let k_flaky = "e".repeat(64);
+        let flaky_tsv = format!("{k_flaky}\tcaught\tpkg\tsrc/lib.rs\tmut_e\n");
+        let flaky_pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-flaky-test",
+                steps: [
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        flakiness: { retry_on_fail: true, max_retries: 1 },
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
+                    }),
+                ],
+            });
+        "#;
+        std::fs::write(
+            repo_dir.path().join(".sumex/pipeline.ts"),
+            flaky_pipeline_ts,
+        )
+        .unwrap();
+        struct FlakyMutRunner {
+            calls: AtomicUsize,
+            tsv: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for FlakyMutRunner {
+            fn backend_name(&self) -> &'static str {
+                "flaky"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                unreachable!()
+            }
+            async fn execute_step_with_context(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+                _ctx: &StepDispatchContext,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(sumex_runner::StepExecutionOutput {
+                    exit_code: if n == 0 { 1 } else { 0 },
+                    stdout: vec![],
+                    stderr: vec![],
+                    duration_ms: 5,
+                    vm_boot_ms: 0,
+                    runner_backend: "flaky".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
+                    mutant_cache_updates: if n == 0 { vec![] } else { self.tsv.clone() },
+                })
+            }
+        }
+        let engine_flaky = SumexEngine::new(
+            cas.clone(),
+            Arc::new(FlakyMutRunner {
+                calls: AtomicUsize::new(0),
+                tsv: flaky_tsv.into_bytes(),
+            }),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit-e.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let res_flaky = engine_flaky
+            .execute_patch_with_options(
+                make_sub(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_flaky.state, "PASSED");
+        assert!(res_flaky.steps[0].flaky_detected);
+        let after_flaky = cas
+            .list_mutant_outcomes_for_repo("acme/mut", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_flaky.len(), 1);
+        assert!(!after_flaky.iter().any(|e| e.mutant_key == k_flaky));
     }
 }

@@ -930,9 +930,6 @@ impl CasStore {
         repo_id: &str,
         limit: usize,
     ) -> Result<Vec<StoredMutantOutcome>> {
-        if limit == 0 || repo_id.trim().is_empty() {
-            return Ok(Vec::new());
-        }
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = sqlx::query(
             r#"
@@ -968,9 +965,6 @@ impl CasStore {
         repo_id: &str,
         limit_runs: usize,
     ) -> Result<HashMap<String, u64>> {
-        if limit_runs == 0 || repo_id.trim().is_empty() {
-            return Ok(HashMap::new());
-        }
         let limit_i64 = i64::try_from(limit_runs).unwrap_or(i64::MAX);
         let rows = sqlx::query(
             r#"
@@ -1008,7 +1002,7 @@ impl CasStore {
         for row in rows {
             let step_id: String = row.get("step_id");
             let duration_ms = row.get::<i64, _>("duration_ms").max(0) as u64;
-            if !step_id.is_empty() && duration_ms > 0 {
+            if !step_id.is_empty() {
                 samples_by_step
                     .entry(step_id)
                     .or_default()
@@ -4938,6 +4932,7 @@ mod tests {
             r#"[
                 {"step_id":"mut","cache_hit":"NONE","duration_ms":1000,"state":"FAILED"},
                 {"step_id":"unit","cache_hit":"NONE","duration_ms":2000,"state":"PASSED"},
+                {"step_id":"","cache_hit":"NONE","duration_ms":100,"state":"PASSED"},
                 {"step_id":"zero","cache_hit":"NONE","duration_ms":0,"state":"PASSED"},
                 {"step_id":"canc","cache_hit":"NONE","duration_ms":4000,"state":"CANCELLED"}
             ]"#,
@@ -4985,6 +4980,7 @@ mod tests {
         assert!(!medians.contains_key("ast"));
         assert!(!medians.contains_key("zero"));
         assert!(!medians.contains_key("canc"));
+        assert!(!medians.contains_key(""));
 
         // Limit = 1 returns only the most recent run.
         sqlx::query("UPDATE runs SET created_at = 100 WHERE run_id = 'r1'")

@@ -14017,7 +14017,8 @@ mod issue_112_k8s_token_tests {
             ..Default::default()
         };
 
-        // Not allowlisted -> empty/false.
+        // Not allowlisted (including non-empty allowlist without SUMEX_MUTANT_CACHE_SEED) -> empty/false.
+        step.env_allowlist = vec!["CARGO_TARGET_DIR".into()];
         let (raw, has) = manifest::encode_mutant_cache_seed_for_rpc(&step, &ctx).unwrap();
         assert!(raw.is_empty());
         assert!(!has);
@@ -14043,6 +14044,19 @@ mod issue_112_k8s_token_tests {
         };
         let err = manifest::encode_mutant_cache_seed_for_rpc(&step, &huge_ctx).unwrap_err();
         assert!(err.to_string().contains("exceeds"));
+
+        // Exact boundary seed -> ok/true.
+        let exact_ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(vec![
+                b'x';
+                sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES
+            ])),
+            ..Default::default()
+        };
+        let (exact_raw, exact_has) =
+            manifest::encode_mutant_cache_seed_for_rpc(&step, &exact_ctx).unwrap();
+        assert!(exact_has);
+        assert_eq!(exact_raw.len(), sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES);
 
         // Valid -> bytes/true.
         let (raw, has) = manifest::encode_mutant_cache_seed_for_rpc(&step, &ctx).unwrap();
@@ -14081,13 +14095,36 @@ mod issue_112_k8s_token_tests {
             .unwrap_err();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
 
+        let mut ok_exact_step = mk_step("mut", vec!["true"]);
+        ok_exact_step.env_allowlist = vec![sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR.into()];
+        let ok_exact_resp = worker_svc
+            .execute_remote_step(Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r1-exact".into(),
+                workspace_token: "ws".into(),
+                control_plane_endpoint: "http://127.0.0.1:9".into(),
+                files: vec![],
+                step_spec_json: serde_json::to_string(&ok_exact_step).unwrap(),
+                unified_diff: vec![],
+                has_unified_diff: false,
+                repo_id: "acme/repo".into(),
+                risk_level: "LOW".into(),
+                allow_compiler_cache_write: false,
+                hydrate_cargo_target_seed: false,
+                mutant_cache_seed: vec![b'z'; sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES],
+                has_mutant_cache: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ok_exact_resp.exit_code, 0);
+
         let write_line = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tcaught\tpkg\tsrc/lib.rs\tmut2\n";
         let mut emit_step = mk_step(
             "mut",
             vec![
                 "sh",
                 "-c",
-                "if [ -n \"${SUMEX_MUTANT_CACHE_OUT:-}\" ]; then printf '%s' \"$1\" > \"$SUMEX_MUTANT_CACHE_OUT\"; fi",
+                "cat \"$SUMEX_MUTANT_CACHE_SEED\"; if [ -n \"${SUMEX_MUTANT_CACHE_OUT:-}\" ]; then printf '%s' \"$1\" > \"$SUMEX_MUTANT_CACHE_OUT\"; fi",
                 "sh",
                 write_line,
             ],
@@ -14140,6 +14177,7 @@ mod issue_112_k8s_token_tests {
             .unwrap()
             .into_inner();
         assert_eq!(rw_resp.exit_code, 0);
+        assert!(String::from_utf8_lossy(&rw_resp.stdout).contains("aaaaaaaaaaaaaaaa"));
         assert_eq!(rw_resp.mutant_cache_updates, write_line.as_bytes());
     }
 }

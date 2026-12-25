@@ -290,14 +290,7 @@ pub(crate) fn read_mutant_cache_updates(guard: &Option<MutantCacheGuard>) -> Vec
     if std::io::Read::read_to_end(&mut reader, &mut buf).is_err() {
         return Vec::new();
     }
-    if buf.len() > limit {
-        buf.truncate(limit);
-        if let Some(last_nl) = buf.iter().rposition(|b| *b == b'\n') {
-            buf.truncate(last_nl + 1);
-        } else {
-            buf.clear();
-        }
-    }
+    super::truncate_mutant_cache_updates_to_limit(&mut buf, limit);
     buf
 }
 
