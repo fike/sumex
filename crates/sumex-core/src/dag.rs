@@ -397,6 +397,8 @@ pub struct StepSpec {
     #[serde(default)]
     pub concurrency_group: Option<String>,
     #[serde(default)]
+    pub cancel_on_wave_failure: bool,
+    #[serde(default)]
     pub services: Vec<ServiceSpec>,
 }
 
@@ -1163,6 +1165,7 @@ mod tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         }
     }

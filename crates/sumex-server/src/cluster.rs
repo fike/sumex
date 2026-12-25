@@ -130,6 +130,7 @@ mod tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         }
     }
@@ -5767,6 +5768,7 @@ mod issue_112_k8s_token_tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         }
     }
@@ -6782,6 +6784,7 @@ mod issue_112_k8s_token_tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let out = hybrid.execute_step(&hybrid_ws, &step).await.unwrap();
@@ -9285,6 +9288,7 @@ mod issue_112_k8s_token_tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         runner
@@ -9522,6 +9526,7 @@ mod issue_112_k8s_token_tests {
                 distiller: sumex_core::DistillerKind::Auto,
                 isolation: iso,
                 concurrency_group: None,
+                cancel_on_wave_failure: false,
                 services: vec![],
             };
         let ctx_r1 = StepDispatchContext {
@@ -10004,6 +10009,7 @@ mod issue_112_k8s_token_tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let req = pb::ExecuteRemoteStepRequest {
@@ -12616,6 +12622,7 @@ mod issue_112_k8s_token_tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let trusted_ctx = StepDispatchContext {

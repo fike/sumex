@@ -50,6 +50,7 @@ fn basic_step(id: &str, cmd: Vec<String>, timeout_ms: u64) -> StepSpec {
         distiller: DistillerKind::Auto,
         isolation: IsolationTier::Auto,
         concurrency_group: None,
+        cancel_on_wave_failure: false,
         services: vec![],
     }
 }

@@ -296,6 +296,9 @@ function validateStepConfig(stepId, config) {
   if (config.concurrency_group !== undefined) {
     validateConcurrencyGroupName("step '" + stepId + "' concurrency_group", config.concurrency_group);
   }
+  if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
+    throw new Error("step '" + stepId + "' cancel_on_wave_failure must be a boolean");
+  }
   validateServices(stepId, config.services);
 }
 `;

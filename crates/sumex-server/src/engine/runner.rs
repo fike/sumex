@@ -3410,6 +3410,7 @@ mod merge_queue_runner_tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
 
@@ -3688,6 +3689,7 @@ mod merge_queue_runner_tests {
             isolation: sumex_core::IsolationTier::Warm,
             env_allowlist: vec![],
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         assert!(!compute_allow_compiler_cache_write(
@@ -3810,6 +3812,7 @@ mod merge_queue_runner_tests {
             isolation: sumex_core::IsolationTier::Auto,
             env_allowlist: vec![],
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let stages = [sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge];

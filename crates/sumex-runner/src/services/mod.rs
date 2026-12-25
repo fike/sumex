@@ -906,6 +906,7 @@ mod tests {
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services,
         }
     }
