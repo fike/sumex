@@ -407,7 +407,7 @@ export default definePipeline({
     step("test-coverage", {
       concurrency_group: "coverage",
       depends_on: ["check"],
-      command: ["cargo", "llvm-cov", "--workspace", "--summary-only", "--fail-under-lines", "80"],
+      command: ["./deploy/scripts/run-coverage.sh"],
       inputs: [
         "Cargo.toml",
         "Cargo.lock",
@@ -418,9 +418,10 @@ export default definePipeline({
         "sdks/typescript/src/**/*.ts",
         "fuzz/corpus/**/*",
         "deploy/scripts/hydrate-cargo-target-seed.sh",
+        "deploy/scripts/run-coverage.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1200000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("sast-uirapia", {
       command: [
