@@ -4,6 +4,7 @@ mod actor;
 mod api;
 pub(crate) mod auth;
 mod checks;
+mod error_classify;
 mod git_mirror;
 mod review_synthesis;
 mod sticky_comment;
@@ -369,6 +370,7 @@ mod tests {
     use super::api::*;
     use super::auth::*;
     use super::checks::*;
+    use super::error_classify::*;
     use super::git_mirror::*;
     use super::sticky_comment::*;
     use super::*;

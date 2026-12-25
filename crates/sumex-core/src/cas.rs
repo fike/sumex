@@ -27,6 +27,22 @@ const DEFAULT_STALE_TMP_AGE_SECS: u64 = 3_600;
 /// Keyset page size used while snapshotting live blob references during GC.
 const GC_PAGE_SIZE: i64 = 1_024;
 
+#[derive(Debug, thiserror::Error)]
+pub enum CasError {
+    #[error("CAS blob {label} exceeds maximum allowed size ({max_bytes} bytes)")]
+    BlobTooLarge { label: String, max_bytes: usize },
+    #[error("missing CAS blob {hash}")]
+    MissingBlob { hash: String },
+    #[error("corrupted CAS blob {hash}: digest mismatch (actual sha256:{actual})")]
+    CorruptedBlob { hash: String, actual: String },
+    #[error("invalid CAS digest: {0}")]
+    InvalidDigest(#[from] crate::boundary::BoundaryError),
+    #[error("CAS database error: {0}")]
+    Database(#[from] sqlx::Error),
+    #[error("CAS I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CachedOutputFile {
     pub path: String,
@@ -511,13 +527,13 @@ impl CasStore {
     /// Stores arbitrary bytes in content-addressable storage atomically and returns `sha256:<hex>`.
     pub async fn put_blob(&self, bytes: &[u8]) -> Result<String> {
         if bytes.len() > self.max_blob_bytes {
-            anyhow::bail!(
-                "CAS blob exceeds maximum allowed size ({} bytes > {} bytes)",
-                bytes.len(),
-                self.max_blob_bytes
-            );
+            return Err(CasError::BlobTooLarge {
+                label: format!("payload ({} bytes)", bytes.len()),
+                max_bytes: self.max_blob_bytes,
+            }
+            .into());
         }
-        let digest = Sha256Digest::parse(&sha256_hex(bytes))?;
+        let digest = Sha256Digest::parse(&sha256_hex(bytes)).map_err(CasError::InvalidDigest)?;
         {
             let mut guard = self
                 .active_runs
@@ -573,27 +589,33 @@ impl CasStore {
     }
 
     pub async fn get_blob(&self, hash: &str) -> Result<Vec<u8>> {
-        let digest = Sha256Digest::parse(hash)?;
+        let digest = Sha256Digest::parse(hash).map_err(CasError::InvalidDigest)?;
         let rel_path = digest.relative_object_path();
         let cap_dir = Arc::clone(&self.objects_cap_dir);
         let hash_owned = hash.to_string();
         let max_blob_bytes = self.max_blob_bytes;
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let file = cap_dir
-                .open(&rel_path)
-                .with_context(|| format!("missing CAS blob {hash_owned}"))?;
-            let meta = file.metadata()?;
+            let file = cap_dir.open(&rel_path).map_err(|_| CasError::MissingBlob {
+                hash: hash_owned.clone(),
+            })?;
+            let meta = file.metadata().map_err(CasError::Io)?;
             if meta.len() > max_blob_bytes as u64 {
-                anyhow::bail!(
-                    "CAS blob {hash_owned} exceeds maximum allowed size ({max_blob_bytes} bytes)"
-                );
+                return Err(CasError::BlobTooLarge {
+                    label: hash_owned,
+                    max_bytes: max_blob_bytes,
+                }
+                .into());
             }
             read_bounded_blob(file, max_blob_bytes, &hash_owned)
         })
         .await??;
         let actual = sha256_hex(&bytes);
         if actual != digest.hex() {
-            anyhow::bail!("corrupted CAS blob {hash}: digest mismatch (actual sha256:{actual})");
+            return Err(CasError::CorruptedBlob {
+                hash: hash.to_string(),
+                actual,
+            }
+            .into());
         }
         Ok(bytes)
     }
@@ -1530,9 +1552,10 @@ impl CasStore {
             Ok(b) => b,
             Err(err) => {
                 let is_not_found = err.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                    matches!(
+                        cause.downcast_ref::<CasError>(),
+                        Some(CasError::MissingBlob { .. })
+                    )
                 });
                 if is_not_found {
                     sqlx::query("DELETE FROM compiler_cache WHERE cache_key = ?")
@@ -1776,7 +1799,11 @@ fn read_bounded_blob(
         .take((max_bytes as u64).saturating_add(1))
         .read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
-        anyhow::bail!("CAS blob {label} exceeds maximum allowed size ({max_bytes} bytes)");
+        return Err(CasError::BlobTooLarge {
+            label: label.to_string(),
+            max_bytes,
+        }
+        .into());
     }
     Ok(bytes)
 }
@@ -5002,5 +5029,53 @@ mod tests {
         let latest = cas.recent_step_durations_ms("fike/sumex", 1).await.unwrap();
         assert_eq!(latest.get("mut"), Some(&5000));
         assert!(!latest.contains_key("unit"));
+    }
+
+    #[tokio::test]
+    async fn issue_307_cas_error_typed_downcast_for_blob_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path())
+            .await
+            .unwrap()
+            .with_max_blob_bytes(8);
+
+        let too_big = cas.put_blob(b"0123456789").await.unwrap_err();
+        assert!(matches!(
+            too_big.downcast_ref::<CasError>(),
+            Some(CasError::BlobTooLarge { max_bytes: 8, .. })
+        ));
+
+        let bad_digest = cas.get_blob("not-a-digest").await.unwrap_err();
+        assert!(matches!(
+            bad_digest.downcast_ref::<CasError>(),
+            Some(CasError::InvalidDigest(_))
+        ));
+
+        let missing_hash = format!("sha256:{}", "a".repeat(64));
+        let missing = cas.get_blob(&missing_hash).await.unwrap_err();
+        assert!(matches!(
+            missing.downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { .. })
+        ));
+
+        let ok_hash = cas.put_blob(b"hello").await.unwrap();
+        let digest = Sha256Digest::parse(&ok_hash).unwrap();
+        let obj_path = dir
+            .path()
+            .join("cas")
+            .join("objects")
+            .join(digest.relative_object_path());
+        std::fs::write(&obj_path, b"corrupt").unwrap();
+        let corrupted = cas.get_blob(&ok_hash).await.unwrap_err();
+        assert!(matches!(
+            corrupted.downcast_ref::<CasError>(),
+            Some(CasError::CorruptedBlob { .. })
+        ));
+
+        let read_big = read_bounded_blob(std::io::Cursor::new(b"12345"), 4, "unit").unwrap_err();
+        assert!(matches!(
+            read_big.downcast_ref::<CasError>(),
+            Some(CasError::BlobTooLarge { max_bytes: 4, .. })
+        ));
     }
 }

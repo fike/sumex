@@ -18,7 +18,7 @@ mod tsc;
 
 pub use ansi::strip_ansi;
 pub use budget::{apply_token_budget, apply_token_budget_to_reports, estimate_tokens};
-pub use evals::{EvalClient, EvalConfig, EvalVerdict, validate_eval_config};
+pub use evals::{DistillError, EvalClient, EvalConfig, EvalVerdict, validate_eval_config};
 pub use registry::{DiagnosticParser, DiagnosticParserRegistry, ParseOutcome, ParserInput};
 pub use sarif::{is_sarif_payload, parse_sarif_json};
 

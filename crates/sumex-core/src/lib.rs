@@ -25,11 +25,12 @@ pub use ast::{
 };
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 pub use cas::{
-    ActionCacheEntry, AgentFinOpsSummary, CasStore, CompilerCacheFinOpsSummary, CompilerCacheMeta,
-    DEFAULT_GC_MIN_BLOB_AGE_SECS, DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats,
-    GitHubPrRepoSummary, GitHubPrRunStateSummary, MAX_COMPILER_CACHE_KEY_BYTES, RepoFinOpsSummary,
-    RunSummaryRow, StoredMutantOutcome, StoredRun, StoredStepQueueEntry, TriggerRunStateSummary,
-    is_cacheable_mutant_outcome, is_valid_compiler_cache_key, is_valid_mutant_key,
+    ActionCacheEntry, AgentFinOpsSummary, CasError, CasStore, CompilerCacheFinOpsSummary,
+    CompilerCacheMeta, DEFAULT_GC_MIN_BLOB_AGE_SECS, DEFAULT_MAX_BLOB_BYTES, FinOpsSummary,
+    GcOptions, GcStats, GitHubPrRepoSummary, GitHubPrRunStateSummary, MAX_COMPILER_CACHE_KEY_BYTES,
+    RepoFinOpsSummary, RunSummaryRow, StoredMutantOutcome, StoredRun, StoredStepQueueEntry,
+    TriggerRunStateSummary, is_cacheable_mutant_outcome, is_valid_compiler_cache_key,
+    is_valid_mutant_key,
 };
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,

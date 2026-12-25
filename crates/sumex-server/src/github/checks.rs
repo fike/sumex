@@ -628,140 +628,11 @@ pub(super) fn fenced_code_block(lang: &str, content: &str) -> String {
     format!("{fence}{lang}\n{content}\n{fence}")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RunnerErrorCategory {
-    PoolBUnavailable,
-    QueueTimeout,
-    WorkerTimeoutOrTransport,
-    PipelineOrGit,
-}
-
-pub(super) fn error_header_line(err_text: &str) -> &str {
-    err_text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .map(str::trim)
-        .unwrap_or(err_text)
-}
-
-pub(super) fn extract_timed_out_step_id(err_text: &str) -> Option<&str> {
-    let header = error_header_line(err_text);
-    let (_, rest) = header.split_once("step '")?;
-    let (step_id, after) = rest.split_once("' timed out after ")?;
-    if step_id.is_empty() || !after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    Some(step_id)
-}
-
-pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
-    let lower = error_header_line(err_text).to_ascii_lowercase();
-    if [
-        "concurrency group",
-        "step queued in pool",
-        "step queue full",
-        "queue wait",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
-        return RunnerErrorCategory::QueueTimeout;
-    }
-    if is_non_retryable_step_timeout(&lower)
-        || ((lower.contains("exceeded grpc rpc timeout") || lower.contains("timeout expired"))
-            && !lower.contains("sandboxclaim")
-            && !lower.contains("did not become ready"))
-    {
-        return RunnerErrorCategory::WorkerTimeoutOrTransport;
-    }
-    if [
-        "sandboxclaim",
-        "agent-sandbox",
-        "warmpool",
-        "podip",
-        "pool b",
-        "kata",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
-        return RunnerErrorCategory::PoolBUnavailable;
-    }
-    if [
-        "timed out after",
-        "timeout expired",
-        "exceeded grpc rpc timeout",
-        "connect worker",
-        "remote runner error",
-        "0 healthy workers",
-        "draining",
-        "grpc",
-        "broken pipe",
-        "connection refused",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
-        return RunnerErrorCategory::WorkerTimeoutOrTransport;
-    }
-    RunnerErrorCategory::PipelineOrGit
-}
-
-pub(super) fn runner_error_metric_pool(
-    category: RunnerErrorCategory,
-    err_text: &str,
-) -> &'static str {
-    let header_lower = error_header_line(err_text).to_ascii_lowercase();
-    match category {
-        RunnerErrorCategory::PoolBUnavailable => "pool_b",
-        RunnerErrorCategory::QueueTimeout => "queue",
-        RunnerErrorCategory::WorkerTimeoutOrTransport => {
-            if header_lower.contains("pool_b") {
-                "pool_b"
-            } else {
-                "pool_a"
-            }
-        }
-        RunnerErrorCategory::PipelineOrGit => "control_plane",
-    }
-}
-
-pub(super) fn is_non_retryable_step_timeout(err_text: &str) -> bool {
-    let lower = error_header_line(err_text).to_ascii_lowercase();
-    lower.contains("timed out after")
-        && !lower.contains("step queued in")
-        && !lower.contains("concurrency group")
-        && !lower.contains("did not become ready")
-}
-
-pub(super) fn runner_error_remediation_hint_for_error(
-    category: RunnerErrorCategory,
-    err_text: &str,
-) -> &'static str {
-    if category == RunnerErrorCategory::WorkerTimeoutOrTransport
-        && is_non_retryable_step_timeout(err_text)
-    {
-        return "> Step execution exceeded its configured timeout (not a `SandboxClaim` provisioning failure). Inspect the partial stdout/stderr above for hangs (such as offline Pool B network fetches like `cargo deny` updating `advisory-db`), check worker CPU/I/O saturation, or adjust `resources.timeout_ms` — this failure is **not** a `.sumex/pipeline.ts` syntax error.";
-    }
-    runner_error_remediation_hint(category)
-}
-
-pub(super) fn runner_error_remediation_hint(category: RunnerErrorCategory) -> &'static str {
-    match category {
-        RunnerErrorCategory::PoolBUnavailable => {
-            "> Pool B ephemeral sandbox infrastructure was unavailable or failed to become Ready (`SandboxClaim` / `agent-sandbox-controller`). Check cluster control-plane health, `SandboxWarmPool` capacity, and disk pressure — this failure is **not** a `.sumex/pipeline.ts` syntax error."
-        }
-        RunnerErrorCategory::QueueTimeout => {
-            "> This step waited beyond the configured concurrency or pool queue deadline due to runner capacity contention. Inspect active workers and `--concurrency-group-limit` / queue settings — this failure is **not** a `.sumex/pipeline.ts` syntax error."
-        }
-        RunnerErrorCategory::WorkerTimeoutOrTransport => {
-            "> Remote worker execution timed out or encountered a transport/availability error. Check worker health, CPU/I/O saturation, and network connectivity between `sumex-server` and `sumex-worker` — this failure is **not** a `.sumex/pipeline.ts` syntax error."
-        }
-        RunnerErrorCategory::PipelineOrGit => {
-            "> Verify that the repository contains a valid `.sumex/pipeline.ts`, that the PR commit is reachable from the Git mirror, and that there are no TypeScript or DAG syntax errors."
-        }
-    }
-}
+pub(super) use super::error_classify::{
+    RunnerErrorCategory, classify_runner_anyhow_error, classify_runner_error, error_header_line,
+    extract_timed_out_step_id, is_non_retryable_step_timeout, runner_error_metric_pool,
+    runner_error_remediation_hint_for_error,
+};
 
 pub(super) fn should_ignore_step_queued(
     started_steps: &HashSet<String>,
@@ -1166,7 +1037,7 @@ pub(super) struct RunnerErrorReport<'a> {
 impl GitHubPoller {
     pub(super) async fn report_runner_error(&self, report: RunnerErrorReport<'_>) {
         let full_err = self.sanitize_error(&format!("{:#}", report.err), report.active_token);
-        let category = classify_runner_error(&full_err);
+        let category = classify_runner_anyhow_error(report.err);
         let err_pool = runner_error_metric_pool(category, &full_err);
         let err_reason = match category {
             RunnerErrorCategory::PoolBUnavailable => "pool_b_unavailable",

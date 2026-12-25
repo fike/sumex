@@ -3529,6 +3529,7 @@ dependencies = [
  "serde_json",
  "sumex-core",
  "sumex-diff",
+ "thiserror 2.0.21",
  "ulid",
 ]
 

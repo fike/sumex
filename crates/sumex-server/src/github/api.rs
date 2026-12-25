@@ -15,6 +15,27 @@ pub(super) const MAX_RATE_LIMIT_BACKOFF_MS: u64 = 3_600_000;
 
 pub(super) const SUMEX_GITHUB_USER_AGENT: &str = concat!("sumex-ci/", env!("CARGO_PKG_VERSION"));
 
+#[derive(Debug)]
+pub(super) enum GitHubApiError {
+    HttpStatus {
+        url: String,
+        status: StatusCode,
+        body: String,
+    },
+}
+
+impl std::fmt::Display for GitHubApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpStatus { url, status, body } => {
+                write!(f, "GitHub API {url} returned {status}: {body}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GitHubApiError {}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct GhCommitSha {
     pub(super) sha: String,
@@ -530,7 +551,7 @@ impl GitHubPoller {
                 self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
                     .await;
                 let body = self.sanitize_error(&raw_body, token);
-                anyhow::bail!("GitHub API {url} returned {status}: {body}");
+                return Err(GitHubApiError::HttpStatus { url, status, body }.into());
             }
             self.record_rate_limit(status, &headers).await;
 
@@ -576,7 +597,16 @@ impl GitHubPoller {
             )
             .await;
         match first {
-            Err(e) if self.config.app_auth.is_some() && e.to_string().contains("returned 401 ") => {
+            Err(e)
+                if self.config.app_auth.is_some()
+                    && e.downcast_ref::<GitHubApiError>().is_some_and(|ge| {
+                        matches!(
+                            ge,
+                            GitHubApiError::HttpStatus { status, .. }
+                                if *status == StatusCode::UNAUTHORIZED
+                        )
+                    }) =>
+            {
                 self.invalidate_auth_token(repo).await;
                 let refreshed = self.resolve_auth_token(repo).await?;
                 self.fetch_paginated_json(

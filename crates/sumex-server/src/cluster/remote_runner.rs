@@ -34,10 +34,12 @@ pub(super) fn format_queue_timeout_error(
     active_workers: usize,
     queued_steps: u64,
 ) -> RunnerError {
-    RunnerError::Remote(format!(
-        "step queued in pool '{pool}' timed out after {}ms ({active_workers} active workers, {queued_steps} queued steps)",
-        timeout.as_millis()
-    ))
+    RunnerError::PoolQueueTimedOut {
+        pool: pool.to_string(),
+        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        active_workers,
+        queued_steps,
+    }
 }
 
 /// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
@@ -398,7 +400,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 Err(err) => {
                     if attempt > 1
                         && queue_elapsed > Duration::ZERO
-                        && err.to_string().contains("step queued in pool")
+                        && matches!(err, RunnerError::PoolQueueTimedOut { .. })
                     {
                         return Err(self.total_queue_timeout_error());
                     }
