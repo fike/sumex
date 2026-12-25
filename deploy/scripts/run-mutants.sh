@@ -5,7 +5,7 @@
 # disjoint shard resolution before `--iterate`, and two-phase nextest pre-filtering.
 set -euo pipefail
 
-SUMEX_MUTANTS_HELPER_VERSION="0.3.0"
+SUMEX_MUTANTS_HELPER_VERSION="0.2.0"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 USE_LLD="${SUMEX_MUTANTS_USE_LLD:-auto}"
 SHARDING="${SUMEX_MUTANTS_SHARDING:-round-robin}"

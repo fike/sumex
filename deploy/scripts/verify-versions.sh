@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 # Verifies version alignment across Cargo.toml, @sumex/sdk, Helm Chart.yaml,
-# CHANGELOG.md, and an optional Git tag argument.
+# CHANGELOG.md, static site pages, mutation helper scripts, and an optional Git tag argument.
 # Usage: ./deploy/scripts/verify-versions.sh [--root <dir>] [--tag <vX.Y.Z>]
 set -euo pipefail
 
@@ -17,6 +17,10 @@ Checks that workspace version matches across:
   - sdks/typescript/package.json (version)
   - deploy/helm/sumex/Chart.yaml (version & appVersion)
   - CHANGELOG.md (latest released `## [X.Y.Z]` heading)
+  - site/index.html (logo-version, plate-status, plate-title, Changelog link)
+  - site/404.html (logo-version)
+  - deploy/scripts/run-mutants.sh (SUMEX_MUTANTS_HELPER_VERSION)
+  - deploy/scripts/run-mutants-diff.sh (SUMEX_MUTANTS_HELPER_VERSION)
 EOF
 }
 
@@ -54,8 +58,14 @@ CARGO_TOML="${ROOT_DIR}/Cargo.toml"
 SDK_PKG="${ROOT_DIR}/sdks/typescript/package.json"
 CHART_YAML="${ROOT_DIR}/deploy/helm/sumex/Chart.yaml"
 CHANGELOG_MD="${ROOT_DIR}/CHANGELOG.md"
+SITE_INDEX="${ROOT_DIR}/site/index.html"
+SITE_404="${ROOT_DIR}/site/404.html"
+RUN_MUTANTS="${ROOT_DIR}/deploy/scripts/run-mutants.sh"
+RUN_MUTANTS_DIFF="${ROOT_DIR}/deploy/scripts/run-mutants-diff.sh"
 
-for f in "$CARGO_TOML" "$SDK_PKG" "$CHART_YAML" "$CHANGELOG_MD"; do
+for f in \
+  "$CARGO_TOML" "$SDK_PKG" "$CHART_YAML" "$CHANGELOG_MD" \
+  "$SITE_INDEX" "$SITE_404" "$RUN_MUTANTS" "$RUN_MUTANTS_DIFF"; do
   if [ ! -f "$f" ]; then
     echo "error: required version manifest not found: $f" >&2
     exit 1
@@ -116,6 +126,20 @@ CHANGELOG_VER="$(awk '
   }
 ' "$CHANGELOG_MD")"
 
+extract_match() {
+  local file="$1"
+  local pattern="$2"
+  sed -nE "s/${pattern}/\\1/p" "$file" | head -n 1
+}
+
+SITE_INDEX_LOGO="$(extract_match "$SITE_INDEX" '.*<span class="logo-version">v([^<]+)<\/span>.*')"
+SITE_INDEX_STATUS="$(extract_match "$SITE_INDEX" '.*<span class="plate-status">v([^[:space:]<]+)[[:space:]]+SHIPPED<\/span>.*')"
+SITE_INDEX_TITLE="$(extract_match "$SITE_INDEX" '.*<span class="plate-title">DISTRIBUTION[^v]+v([^<]+)<\/span>.*')"
+SITE_INDEX_CHANGELOG="$(extract_match "$SITE_INDEX" '.*CHANGELOG\.md">v([^[:space:]<]+)[[:space:]]+Changelog<\/a>.*')"
+SITE_404_LOGO="$(extract_match "$SITE_404" '.*<span class="logo-version">v([^<]+)<\/span>.*')"
+RUN_MUTANTS_VER="$(extract_match "$RUN_MUTANTS" '^SUMEX_MUTANTS_HELPER_VERSION="([^"]+)"$')"
+RUN_MUTANTS_DIFF_VER="$(extract_match "$RUN_MUTANTS_DIFF" '^SUMEX_MUTANTS_HELPER_VERSION="([^"]+)"$')"
+
 ERRORS=0
 check_field() {
   label="$1"
@@ -145,6 +169,13 @@ check_field "sdks/typescript/package.json (version)" "$SDK_VER"
 check_field "deploy/helm/sumex/Chart.yaml (version)" "$CHART_VER"
 check_field "deploy/helm/sumex/Chart.yaml (appVersion)" "$CHART_APP_VER"
 check_field "CHANGELOG.md (latest released heading)" "$CHANGELOG_VER"
+check_field "site/index.html (logo-version)" "$SITE_INDEX_LOGO"
+check_field "site/index.html (plate-status)" "$SITE_INDEX_STATUS"
+check_field "site/index.html (plate-title)" "$SITE_INDEX_TITLE"
+check_field "site/index.html (Changelog link)" "$SITE_INDEX_CHANGELOG"
+check_field "site/404.html (logo-version)" "$SITE_404_LOGO"
+check_field "deploy/scripts/run-mutants.sh (SUMEX_MUTANTS_HELPER_VERSION)" "$RUN_MUTANTS_VER"
+check_field "deploy/scripts/run-mutants-diff.sh (SUMEX_MUTANTS_HELPER_VERSION)" "$RUN_MUTANTS_DIFF_VER"
 
 if [ -n "$EXPECTED_TAG" ]; then
   NORM_TAG="${EXPECTED_TAG#v}"
@@ -155,4 +186,4 @@ if [ "$ERRORS" -ne 0 ]; then
   exit 1
 fi
 
-echo "Verified versions in sync: ${CARGO_VER} (Cargo.toml, @sumex/sdk, Chart.yaml version/appVersion, CHANGELOG.md${EXPECTED_TAG:+, tag=${EXPECTED_TAG}})"
+echo "Verified versions in sync: ${CARGO_VER} (Cargo.toml, @sumex/sdk, Chart.yaml, CHANGELOG.md, site/, run-mutants*.sh${EXPECTED_TAG:+, tag=${EXPECTED_TAG}})"

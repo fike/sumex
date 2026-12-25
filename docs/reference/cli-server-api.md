@@ -38,7 +38,7 @@ Global flags: `--version` (`-V`), `--server <URL>` (`SUMEX_SERVER`, default `htt
 
 ### 1.1 Release Installer & Packaging (`deploy/scripts/install.sh` & `package-release.sh`)
 
-Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`). Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers produce reproducible release tarballs (`SOURCE_DATE_EPOCH`, GNU/BSD deterministic sorting + `gzip -n -9`), CycloneDX 1.5 JSON SBOMs (`dist/sumex-<tag>-<target>.cdx.json`), SLSA v1.0 release provenance (`dist/sumex-<tag>-<target>.slsa.json`), optional Sigstore Cosign bundles (`--sign` / `SUMEX_SIGN_RELEASE=1`, `--no-sbom`, `--cosign-bin`, `--cosign-key`, `--tsa-url`, `--rekor-url`, with Rekor v2 -> RFC 3161 TSA failover), and consolidated `SHA256SUMS` manifests via `./deploy/scripts/package-release.sh vX.Y.Z [--sign] && gh release create vX.Y.Z dist/sumex-vX.Y.Z-* dist/SHA256SUMS --generate-notes`.
+Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`) with optional Cosign `.sigstore.json` bundle verification (`--verify-signature`). Tag pushes matching `v*` build, sign, and publish Linux/macOS archives, CycloneDX 1.5 SBOMs, SLSA v1.0 provenance, Cosign bundles, `SHA256SUMS`, and `@sumex/sdk` (npm OIDC provenance) via `.github/workflows/release-binaries.yml`. Note that `cargo binstall sumex-server` also installs both the `sumex-server` and `sumex-worker` binaries. Maintainers can also run reproducible packaging locally (`./deploy/scripts/package-release.sh vX.Y.Z [--sign]`).
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -48,6 +48,11 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--target <triple>` | `SUMEX_TARGET` | Host target triple | Rust target triple override |
 | `--repo <owner/repo>` | `SUMEX_REPO` | `fike/sumex` | Source GitHub repository |
 | `--base-url <url>` | `SUMEX_RELEASE_BASE_URL` | `None` | Custom `https://` or `file://` asset base URL (requires explicit `--version`) |
+| `--verify-signature` | `SUMEX_VERIFY_SIGNATURE` | `0` | Fetch and verify the archive's Cosign `.sigstore.json` bundle (plus its `SHA256SUMS` digest if listed) before extraction |
+| `--cosign-bin <path>` | `SUMEX_COSIGN_BIN` | `cosign` | Cosign executable path used when `--verify-signature` is enabled |
+| `--cosign-key <path>` | `SUMEX_COSIGN_KEY` | `None` | Optional Cosign public key path (uses keyless GitHub Actions OIDC verification when omitted) |
+| `--certificate-identity-regexp <regex>` | `SUMEX_COSIGN_IDENTITY_REGEXP` | `^https://github\.com/<repo>/\.github/workflows/release-binaries\.yml@refs/tags/` | Keyless OIDC certificate identity regexp |
+| `--certificate-oidc-issuer <url>` | `SUMEX_COSIGN_OIDC_ISSUER` | `https://token.actions.githubusercontent.com` | Keyless OIDC issuer URL |
 
 ## 2. `sumex-server` CLI Flags & Environment Variables
 

@@ -415,12 +415,26 @@ grep -q "Collapsing 5 mutant(s) into 2 active shard(s)" <<< "$col2_2"
 grep -q "shard 2/3 skipped" <<< "$col2_2"
 
 echo "[8/8] Verifying --version, standalone sumex-mutants packaging, default threshold (8), and --sharding round-robin..."
-[[ "$("$WRAPPER" --version)" == "sumex-mutants 0.3.0" ]] || {
-  echo "error: unexpected run-mutants.sh --version output" >&2
+EXPECTED_HELPER_VER="$(awk '
+  /^\[workspace\.package\][[:space:]]*$/ { in_ws = 1; next }
+  /^\[/ { in_ws = 0 }
+  in_ws && /^version[[:space:]]*=/ {
+    sub(/^version[[:space:]]*=[[:space:]]*"/, "", $0)
+    sub(/".*$/, "", $0)
+    print
+    exit
+  }
+' "${ROOT_DIR}/Cargo.toml")"
+[[ -n "$EXPECTED_HELPER_VER" ]] || {
+  echo "error: failed to read [workspace.package].version from ${ROOT_DIR}/Cargo.toml" >&2
   exit 1
 }
-[[ "$("$RUNNER" --version)" == "sumex-mutants-diff 0.3.0" ]] || {
-  echo "error: unexpected run-mutants-diff.sh --version output" >&2
+[[ "$("$WRAPPER" --version)" == "sumex-mutants ${EXPECTED_HELPER_VER}" ]] || {
+  echo "error: unexpected run-mutants.sh --version output (expected sumex-mutants ${EXPECTED_HELPER_VER})" >&2
+  exit 1
+}
+[[ "$("$RUNNER" --version)" == "sumex-mutants-diff ${EXPECTED_HELPER_VER}" ]] || {
+  echo "error: unexpected run-mutants-diff.sh --version output (expected sumex-mutants-diff ${EXPECTED_HELPER_VER})" >&2
   exit 1
 }
 

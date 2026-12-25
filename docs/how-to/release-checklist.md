@@ -13,7 +13,7 @@ See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sume
 
 ## 1. Pre-Release Verification Gate (`vX.Y.Z`)
 
-Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`), verify all workspace, security, packaging, version-consistency, and documentation gates from a clean `main` checkout:
+Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`), verify all workspace, security, packaging, version-consistency, and documentation gates from a clean `main` checkout (or run `just pre-pr` via the root `justfile`):
 
 > [!IMPORTANT]
 > **Upcoming `v0.3.0` Breaking Changes & Upgrade Callout:**
@@ -86,8 +86,9 @@ Update all manifests atomically only during the release cut commit (`#259`), the
 
    - Produces reproducible `.tar.gz` archives (`gzip -n -9`, normalized mtimes, deterministic file ordering), CycloneDX 1.5 JSON SBOM (`.cdx.json`), SLSA v1.0 release provenance (`.slsa.json`), optional Cosign `.sigstore.json` bundles (with automatic Rekor v2 -> RFC 3161 TSA failover via `--tsa-url`), and consolidated `SHA256SUMS` (pass `--no-sbom` only for local smoke builds).
    - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (Developer Certificate of Origin `git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
-   - Create a signed annotated tag (`git tag -s vX.Y.Z -m "Release vX.Y.Z"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
-   - Attach the Linux and macOS archives, `.cdx.json` SBOMs, `.slsa.json` provenance statements, `.sigstore.json` bundles, and consolidated `SHA256SUMS` to the GitHub Release.
+   - Create a signed annotated tag (`git tag -s vX.Y.Z -m "Release vX.Y.Z"`) and push it to trigger the Sumex `release` stage (`package-release-verify`), signed multi-platform binary releases & `@sumex/sdk` npm OIDC publishing (`.github/workflows/release-binaries.yml`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
+   - Verify end-user installation against the signed release bundle with `./deploy/scripts/install.sh --version vX.Y.Z --components all --verify-signature`.
+   - Confirm Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) archives, `.cdx.json` SBOMs, `.slsa.json` provenance statements, `.sigstore.json` bundles, and consolidated `SHA256SUMS` are attached to the GitHub Release.
 
 ---
 
