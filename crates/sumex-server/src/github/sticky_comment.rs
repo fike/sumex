@@ -648,6 +648,7 @@ fn escape_html_text(raw: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            '\r' | '\n' => out.push(' '),
             _ => out.push(ch),
         }
     }
@@ -738,7 +739,8 @@ impl GitHubPoller {
         } else {
             "❌"
         };
-        let head_entry = sticky_entry_for_run_result(res);
+        let mut head_entry = sticky_entry_for_run_result(res);
+        head_entry.summary = self.engine.redact_str(&head_entry.summary);
         let head_prefix = format!(
             "{STICKY_EVIDENCE_MARKER}\n{}\n",
             encode_sticky_head_tag(&head_entry)
@@ -785,7 +787,10 @@ impl GitHubPoller {
         if !res.policy.violations.is_empty() {
             md.push_str("#### 🛡️ Policy Violations\n\n");
             for v in &res.policy.violations {
-                md.push_str(&format!("- `{v}`\n"));
+                md.push_str(&format!(
+                    "- `{}`\n",
+                    sanitize_code_cell(&self.engine.redact_str(v))
+                ));
             }
             md.push('\n');
         }
@@ -824,7 +829,10 @@ impl GitHubPoller {
             for fs in &failed_steps {
                 md.push_str(&format!(
                     "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
-                    fs.step_id, fs.state, fs.exit_code, fs.duration_ms
+                    sanitize_code_cell(&self.engine.redact_str(&fs.step_id)),
+                    sanitize_code_cell(&fs.state),
+                    fs.exit_code,
+                    fs.duration_ms
                 ));
                 let mut showed_structured = false;
                 for report in res.diagnostics.iter().filter(|r| r.step_id == fs.step_id) {
@@ -868,7 +876,7 @@ impl GitHubPoller {
             for ps in &advisory_steps {
                 md.push_str(&format!(
                     "- **`{}`** (`{}`, exit `{}`, `{}` ms)\n",
-                    sanitize_code_cell(&ps.step_id),
+                    sanitize_code_cell(&self.engine.redact_str(&ps.step_id)),
                     sanitize_code_cell(&ps.state),
                     ps.exit_code,
                     ps.duration_ms
@@ -893,7 +901,7 @@ impl GitHubPoller {
             md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
             for s in &res.steps {
                 let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
-                let safe_id = sanitize_code_cell(&s.step_id);
+                let safe_id = sanitize_code_cell(&self.engine.redact_str(&s.step_id));
                 let step_cell = match step_urls.get(&s.step_id) {
                     Some(url) if is_safe_http_url(url) => format!("[`{safe_id}`]({url})"),
                     _ => format!("`{safe_id}`"),
@@ -928,7 +936,7 @@ impl GitHubPoller {
                 let block = fenced_code_block("text", &log_text);
                 md.push_str(&format!(
                     "\n<details>\n<summary><strong>{}</strong> — {} ({} ms, cache: {})</summary>\n\n{}\n\n</details>\n",
-                    escape_html_text(&s.step_id),
+                    escape_html_text(&self.engine.redact_str(&s.step_id)),
                     escape_html_text(&s.state),
                     s.duration_ms,
                     escape_html_text(&s.cache_hit),

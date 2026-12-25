@@ -27,7 +27,7 @@ sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
    - Main branch deployment / Pages publish -> `"post_merge"` (set `cache_policy: "disabled"`)
    - Tag (`v*`) packaging & release artifacts -> `"release"`
    - Periodic audits / OpenSSF Scorecard -> `"scheduled"` paired with top-level `schedule: { cron: "..." }`
-3. **Narrow `inputs` & Enable `ast_early_cutoff`:** Scope `inputs` per step so unrelated file edits hit `EXACT_CAS` in `0 ms`, and enable `ast_early_cutoff` on downstream Rust/TypeScript consumer steps (`depends_on` / `interface_inputs`) so upstream private-body edits prune downstream waves safely.
+3. **Narrow `inputs` & Enable `ast_early_cutoff`:** Scope `inputs` per step so unrelated file edits hit `EXACT_CAS` in `0 ms`, and enable `ast_early_cutoff` on downstream consumer steps (`depends_on` / `interface_inputs`; supports `"rust"`, `"typescript"`, `"tsx"`, `"python"`, `"go"`, and `"java"`) so upstream private-body edits prune downstream waves safely.
 4. **Right-Size `resources`:** Assign realistic `{ vcpus, memory_mb, timeout_ms }` budgets (for example `4` vCPUs / `4096` MB for workspace builds, `2` vCPUs / `1024` MB for linters and static site builds).
 
 ## 3. Verify Parity Before Retiring `.github/workflows`

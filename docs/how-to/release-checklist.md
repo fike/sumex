@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-This guide defines the operational release gate for Sumex releases (starting with `v0.2.0`), explains how Sumex cross-checks GitHub Actions OpenSSF Scorecard telemetry against local snapshots (`run-scorecard.sh --compare-api`), summarizes the tag/dispatch macOS Darwin smoke workflow (`.github/workflows/macos-smoke.yml`), and tracks readiness for the **OpenSSF Best Practices Badge** (`bestpractices.dev`).
+This guide defines the operational release gate for Sumex releases (`vX.Y.Z`), explains how Sumex cross-checks GitHub Actions OpenSSF Scorecard telemetry against local snapshots (`run-scorecard.sh --compare-api`), summarizes the tag/dispatch macOS Darwin smoke workflow (`.github/workflows/macos-smoke.yml`), and tracks readiness for the **OpenSSF Best Practices Badge** (`bestpractices.dev`).
 
 > [!NOTE]
 > **Audience: Sumex Core Maintainers** — This checklist covers release signing, supply-chain gates, and artifact publication for Sumex itself. If you are deploying Sumex for your own repositories, start with the [Quickstart](../tutorials/quickstart.md) and [Self-Hosted GitHub App CI/CD & AI Agent MCP Setup](./github-dogfood-agents.md).
@@ -11,9 +11,25 @@ See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sume
 
 ---
 
-## 1. Pre-Release Verification Gate (`v0.2.0`)
+## 1. Pre-Release Verification Gate (`vX.Y.Z`)
 
-Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`), verify all workspace, security, packaging, and documentation gates from a clean `main` checkout:
+Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`), verify all workspace, security, packaging, version-consistency, and documentation gates from a clean `main` checkout:
+
+> [!IMPORTANT]
+> **Upcoming `v0.3.0` Breaking Changes & Upgrade Callout:**
+> - **`#200` Secure-by-Default Listeners:** `sumex-server` and `sumex-worker` now bind `127.0.0.1` by default (`127.0.0.1:50051`, `127.0.0.1:8080`, `127.0.0.1:50052`) and **fail closed** on non-loopback binds without auth/mTLS (workers also require `--allowed-control-plane-url` or `--control-plane-url`) unless `--allow-unauthenticated` is explicitly set.
+> - **`#300` Pool B Fail-Closed, Unconditional `.sumex/` Escalation & Helm Secrets:** `isolation: "ephemeral_vm"` and untrusted fork PRs fail closed without Pool B; all `.sumex/` edits escalate unconditionally regardless of `actor.kind`; Helm production configs should use `controlPlane.hybrid.localBackend: overlay` and separate `controlPlane.auth.workerExistingSecret` / `kataPool.auth.existingSecret` Secrets.
+
+### Version-Bump Manifest Matrix
+
+Update all manifests atomically only during the release cut commit (`#259`), then run `./deploy/scripts/verify-versions.sh`:
+
+| Manifest | Fields |
+| :--- | :--- |
+| `Cargo.toml` / `Cargo.lock` | `[workspace.package].version` + locked crate versions |
+| `sdks/typescript/package.json` | `"version"` |
+| `deploy/helm/sumex/Chart.yaml` | `version`, `appVersion` |
+| `deploy/scripts/install.sh` / docs | Release tag references (`vX.Y.Z`) |
 
 1. **Formatting, Strict Lints & Workspace Tests:**
 
@@ -28,7 +44,9 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    ```bash
    cargo llvm-cov --workspace --summary-only --fail-under-lines 80
    cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30
-   cargo mutants -p sumex-core --no-shuffle -j 4 --timeout 30
+   for s in 0 1 2 3 4 5; do
+     ./deploy/scripts/run-mutants.sh -p sumex-core --no-shuffle --shard "$s/6" -j 4 --timeout 30 --cargo-test-arg=--lib
+   done
    ./deploy/scripts/run-mutants-diff.sh   # packaged as `sumex-mutants-diff` in worker images (`sumex-mutants` for full-crate sweeps)
    ```
 
@@ -46,6 +64,8 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
    ```bash
    ./deploy/scripts/lint-scripts.sh
    ./deploy/scripts/lint-scripts.sh --actions
+   ./deploy/scripts/verify-versions.sh
+   ./deploy/scripts/check-image-digests.sh
    ./deploy/scripts/test-site-build.sh
    ./deploy/scripts/test-sync-agents.sh
    ./deploy/scripts/test-helm-sdk.sh
@@ -60,13 +80,13 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
 5. **Release Archive Packaging, SBOM, SLSA Provenance & Tag Verification:**
 
    ```bash
-   SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)" ./deploy/scripts/package-release.sh v0.2.0 --sign
+   SOURCE_DATE_EPOCH="$(git log -1 --format=%ct HEAD)" ./deploy/scripts/package-release.sh vX.Y.Z --sign
    (cd dist && sha256sum -c SHA256SUMS)
    ```
 
    - Produces reproducible `.tar.gz` archives (`gzip -n -9`, normalized mtimes, deterministic file ordering), CycloneDX 1.5 JSON SBOM (`.cdx.json`), SLSA v1.0 release provenance (`.slsa.json`), optional Cosign `.sigstore.json` bundles (with automatic Rekor v2 -> RFC 3161 TSA failover via `--tsa-url`), and consolidated `SHA256SUMS` (pass `--no-sbom` only for local smoke builds).
    - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (Developer Certificate of Origin `git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
-   - Create a signed annotated tag (`git tag -s v0.2.0 -m "Release v0.2.0"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
+   - Create a signed annotated tag (`git tag -s vX.Y.Z -m "Release vX.Y.Z"`) and push it to trigger both the Sumex `release` stage (`package-release-verify`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
    - Attach the Linux and macOS archives, `.cdx.json` SBOMs, `.slsa.json` provenance statements, `.sigstore.json` bundles, and consolidated `SHA256SUMS` to the GitHub Release.
 
 ---
@@ -105,7 +125,7 @@ With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches 
 # 1. Run local check + API comparison (default scheduled gate)
 ./deploy/scripts/run-scorecard.sh --compare-api
 
-# 2. Enforce strict API-only governance targets prior to tagging v0.2.0
+# 2. Enforce strict API-only governance targets prior to tagging vX.Y.Z
 ./deploy/scripts/run-scorecard.sh --compare-api --strict-api
 
 # 3. Run full GitHub API mode locally using GITHUB_AUTH_TOKEN
@@ -144,7 +164,7 @@ Sumex executes Linux CI/CD inside self-hosted Linux containers and Kata microVMs
 
 ## 4. OpenSSF Best Practices Badge Checklist (`bestpractices.dev`)
 
-Use this checklist before registering or updating `fike/sumex` at [bestpractices.dev](https://www.bestpractices.dev/) (`CII-Best-Practices`) and before cutting `v0.2.0`:
+Use this checklist before registering or updating `fike/sumex` at [bestpractices.dev](https://www.bestpractices.dev/) (`CII-Best-Practices`) and before cutting `vX.Y.Z`:
 
 ### Basics, Licensing & Governance
 

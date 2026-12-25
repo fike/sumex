@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="526" viewBox="0 0 960 526" role="img" aria-labelledby="title desc">
   <title id="title">Trust Boundaries (B1–B4), Two-Stage PolicyEngine &amp; Post-Run Provenance</title>
-  <desc id="desc">Security architecture diagram showing Boundary B1 pre-execution PolicyEngine Stage 1 and Stage 2 rules, BLOCK abort path, Boundaries B3/B4 runner dispatch, Boundary B2 decoupled Sumex CI and Sumex Policy GitHub checks, and post-execution SecretVault redaction, unsigned SLSA v1.0 JSON provenance, and audit.jsonl.</desc>
+  <desc id="desc">Security architecture diagram showing Boundary B1 pre-execution PolicyEngine Stage 1 and Stage 2 rules, BLOCK abort path, Boundaries B3/B4 runner dispatch, Boundary B2 decoupled Sumex CI and Sumex Policy GitHub checks, and post-execution SecretVault redaction, SLSA v1.0 / DSSE / Cosign provenance, and audit.jsonl.</desc>
   <defs>
     <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
@@ -45,14 +45,14 @@
   <rect x="294" y="118" width="326" height="134" rx="5" fill="#ffffff" stroke="#d97706" stroke-width="1.4"/>
   <text x="306" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Stage 1 — Hard Blocks &amp; Integrity</text>
   <text x="306" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b91c1c">Secrets (AKIA/gh*_ /PEM/sk-) &amp; binary -&gt; BLOCK</text>
-  <text x="306" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">Agent edits to .sumex/ -&gt; HIGH + HUMAN_REVIEW</text>
+  <text x="306" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">Any .sumex/ edit -&gt; HIGH + HUMAN_REVIEW</text>
   <text x="306" y="188" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Test Integrity Delta: removed assertions or</text>
   <text x="306" y="204" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">added lint/test suppressions -&gt; HUMAN_REVIEW</text>
   <text x="306" y="220" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">Opt-in TDD gate (--require-tests-on-src-change)</text>
   <path d="M 620 185 L 642 185" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
   <rect x="642" y="118" width="270" height="134" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
   <text x="654" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Stage 2 — Blast Radius &amp; Verdicts</text>
-  <text x="654" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">min(n/20, 0.6) + min(sens*0.25, 0.4)</text>
+  <text x="654" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">n/20 + 0.50+(sens-1)*0.15 (max 1.0)</text>
   <text x="654" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">&lt; 0.5 -&gt; LOW / AUTO_MERGE (eligibility)</text>
   <text x="654" y="188" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">&gt;= 0.5 -&gt; MEDIUM / HUMAN_REVIEW_REQ</text>
   <text x="654" y="204" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">HIGH risk -&gt; routes to Pool B Kata</text>
@@ -76,17 +76,17 @@
   <text x="660" y="352" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">Sumex Policy: success / action_required</text>
   <path d="M 776 266 L 776 286" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
   <rect x="32" y="382" width="896" height="94" rx="6" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.2"/>
-  <text x="46" y="402" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">POST-EXECUTION SCRUBBING, UNSIGNED SLSA PROVENANCE &amp; HASH-CHAINED AUDIT</text>
+  <text x="46" y="402" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">POST-EXECUTION SCRUBBING, SLSA v1.0 / COSIGN PROVENANCE &amp; HASH-CHAINED AUDIT</text>
   <rect x="48" y="410" width="272" height="54" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
   <text x="60" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b91c1c">SecretVault (Redaction-Only)</text>
   <text x="60" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b91c1c">[REDACTED_BY_SUMEX] (never injects)</text>
   <rect x="336" y="410" width="288" height="54" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
-  <text x="348" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Unsigned SLSA v1.0 JSON</text>
-  <text x="348" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">In L2 CAS (provenance_cas_hash)</text>
+  <text x="348" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">SLSA v1.0 / DSSE + Cosign</text>
+  <text x="348" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">L2 CAS (prov + opt. bundle hash)</text>
   <rect x="640" y="410" width="272" height="54" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
   <text x="652" y="430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">Hash-Chained audit.jsonl</text>
   <text x="652" y="448" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f766e">prev_hash -&gt; entry_hash (/audit/verify)</text>
   <line x1="32" y1="488" x2="928" y2="488" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="32" y="511" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">SecretVault scrubs outputs only (never injects); AUTO_MERGE is a policy verdict (no auto git merge in v0.2.0)</text>
+  <text x="32" y="511" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">SecretVault scrubs outputs only (never injects); auto-merge is opt-in (--auto-merge-mode, default disabled)</text>
   <text x="928" y="511" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Boundaries B1–B4 enforced end-to-end</text>
 </svg>

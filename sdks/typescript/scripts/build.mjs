@@ -359,12 +359,23 @@ module.exports = {
 `;
 
 const dtsSource = `// SPDX-License-Identifier: Apache-2.0
+
+/** Execution lifecycle stage of a pipeline step. */
 export type Stage = "pre_pr" | "post_merge" | "post_pr" | "release" | "scheduled" | "eval";
+
+/** Content-addressed build cache policy for a step. */
 export type CachePolicy = "read_write" | "read_only" | "disabled";
+
+/** Built-in output distiller preset for compact LLM/human diagnostics. */
 export type DistillerKind = "auto" | "cargo" | "tsc" | "jest" | "vitest" | "pytest" | "go" | "junit" | "maven" | "gradle" | "javac" | "sarif" | "generic";
+
+/** Execution isolation tier when running on hybrid or distributed workers. */
 export type IsolationTier = "auto" | "warm" | "ephemeral_vm";
+
+/** Ephemeral step service backend kind. */
 export type ServiceKind = "molock" | "postgres" | "redis";
 
+/** External Neon database branching hook for ephemeral step services. */
 export interface NeonBranchHook {
   provider: "neon";
   project_id: string;
@@ -372,6 +383,7 @@ export interface NeonBranchHook {
   api_base_url?: string;
 }
 
+/** Kubernetes CSI VolumeSnapshot branching hook for ephemeral step services. */
 export interface K8sVolumeSnapshotHook {
   provider: "k8s_volume_snapshot";
   snapshot_class: string;
@@ -380,8 +392,10 @@ export interface K8sVolumeSnapshotHook {
   storage_size?: string;
 }
 
+/** Optional external database/volume branching hook for a step service. */
 export type ServiceBranchHook = NeonBranchHook | K8sVolumeSnapshotHook;
 
+/** Declarative ephemeral sidecar service attached to a step lifecycle. */
 export interface ServiceSpec {
   name: string;
   kind: ServiceKind;
@@ -396,38 +410,44 @@ export interface ServiceSpec {
   branch_hook?: ServiceBranchHook;
 }
 
+/** Optional periodic or cron trigger schedule for a pipeline. */
 export interface ScheduleSpec {
   cron?: string;
   interval_secs?: number;
 }
 
+/** Sound upstream-interface AST early cutoff configuration (\`depends_on\` / \`interface_inputs\`). */
 export interface AstEarlyCutoffConfig {
   enabled: boolean;
   languages?: Array<"rust" | "typescript" | "tsx" | "python" | "go" | "java">;
 }
 
+/** Deterministic flake detection and retry policy. */
 export interface FlakinessConfig {
   retry_on_fail: boolean;
   max_retries?: number;
 }
 
+/** Compute budget and execution timeout for a step. */
 export interface ResourceLimits {
   vcpus?: number;
   memory_mb?: number;
   timeout_ms?: number;
 }
 
-export interface StepInput {
+/** Shared configuration accepted by {@link step}, excluding mutually exclusive command fields. */
+export interface StepBaseInput {
   name?: string;
   stage?: Stage;
-  command?: string[];
-  commands?: string[][];
   workdir?: string;
   depends_on?: string[];
+  /** Self-step input globs (always hashed by exact file bytes). */
   inputs?: string[];
+  /** Optional upstream dependency interface globs eligible for \`AST_EARLY_CUTOFF\` (requires \`depends_on\`). */
   interface_inputs?: string[];
   outputs?: string[];
   env_allowlist?: string[];
+  /** Static declarative environment variables merged into the isolated step environment. */
   env?: Record<string, string>;
   cache_policy?: CachePolicy;
   ast_early_cutoff?: AstEarlyCutoffConfig;
@@ -435,14 +455,34 @@ export interface StepInput {
   resources?: ResourceLimits;
   distiller?: DistillerKind;
   isolation?: IsolationTier;
+  /** Optional scheduling concurrency group limiting parallel execution of heavy steps. */
   concurrency_group?: string;
+  /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
   services?: ServiceSpec[];
 }
 
-export interface StepSpec extends StepInput {
-  id: string;
-}
+/** Mutually exclusive command specification for a step (either \`command\` or \`commands\`). */
+export type StepCommandInput =
+  | {
+      /** Single executable and argument array (mutually exclusive with \`commands\`). */
+      command: string[];
+      commands?: never;
+    }
+  | {
+      command?: never;
+      /** Ordered multi-command argv arrays executed sequentially without shell interpolation. */
+      commands: string[][];
+    };
 
+/** Configuration accepted by {@link step}. */
+export type StepInput = StepBaseInput & StepCommandInput;
+
+/** Fully identified pipeline step specification. */
+export type StepSpec = StepInput & {
+  id: string;
+};
+
+/** Configuration accepted by {@link evalStep}. */
 export interface EvalInput {
   depends_on?: string[];
   model_profile?: string;
@@ -450,24 +490,35 @@ export interface EvalInput {
   blocking?: boolean;
 }
 
+/** Fully identified LLM-as-a-Judge evaluation specification. */
 export interface EvalSpec extends EvalInput {
   id: string;
 }
 
+/** Full pipeline specification produced by {@link definePipeline}. */
 export interface PipelineSpec {
   schema_version: "1.0";
   name: string;
   steps: StepSpec[];
   evals?: EvalSpec[];
   schedule?: ScheduleSpec;
+  /** Optional per-group concurrency limits (integers \`1..=64\`; server policy takes the minimum). */
   concurrency_limits?: Record<string, number>;
 }
 
+/** Configuration accepted by {@link definePipeline}. */
 export type PipelineInput = Omit<PipelineSpec, "schema_version">;
 
+/** Defines an individual DAG execution step. */
 export declare function step(id: string, config: StepInput): StepSpec;
+
+/** Groups steps explicitly for parallel DAG execution. */
 export declare function parallel(steps: StepSpec[]): StepSpec[];
+
+/** Defines an LLM-as-a-Judge evaluation gate in the pipeline DAG. */
 export declare function evalStep(id: string, config: EvalInput): EvalSpec;
+
+/** Defines a versioned Sumex pipeline configuration. */
 export declare function definePipeline(config: PipelineInput): PipelineSpec;
 `;
 

@@ -43,9 +43,10 @@ Run the gates relevant to your touched paths (or the full matrix before opening 
 8. **Infra Policies, Cross-Build & OpenSSF Scorecard:**
    `./deploy/scripts/verify-infra-policies.sh && ./deploy/scripts/test-docker-compose.sh --static-only`
    `./deploy/scripts/test-cross-build.sh && ./deploy/scripts/test-scorecard-compare.sh`
+   `./deploy/scripts/verify-versions.sh && ./deploy/scripts/check-image-digests.sh`
    `./deploy/scripts/run-scorecard.sh --local-only --offline` *(scheduled / release audit: `--compare-api`)*
 
 ## 3. Release Packaging Verification (When Touching `deploy/` or Release Artifacts)
 
-1. Run `./deploy/scripts/package-release.sh v0.2.0-verify` and `./deploy/scripts/test-install.sh`.
+1. Run `./deploy/scripts/package-release.sh vX.Y.Z-verify` and `./deploy/scripts/test-install.sh`.
 2. When `deploy/docker` or `deploy/helm` or `sdks/typescript` are modified, also run `./deploy/scripts/test-helm-sdk.sh`.

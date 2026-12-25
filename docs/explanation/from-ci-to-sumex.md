@@ -25,13 +25,13 @@ In GitHub Actions, `actions/cache` restores directories (`~/.cargo`, `node_modul
 Sumex instead builds on **Content-Addressed Storage (CAS)**—storing immutable files by SHA-256 digest and pairing them with an Action Cache, the same core pattern behind Git objects and Bazel/REAPI ([What Is CAS?](./why-these-technologies.md#4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it))—across three complementary layers:
 
 - **`EXACT_CAS` (`0 ms` step skip):** A Bazel/Nx-style Control Plane **L2 Action Cache**—think of it like a memoization cache for CI steps. Sumex hashes `(step_id, workdir, command, matching input file SHA-256s)`. If inputs and command match a prior run, Sumex replays the outcome without spawning a process at all.
-- **`AST_EARLY_CUTOFF` (`0 ms` semantic skip):** For `rust` (`.rs`) and `typescript` (`.ts` / `.tsx`), `tree-sitter` hashes sorted upstream public API signatures (`pub` / `export` items) across `depends_on` / `interface_inputs` boundaries while always hashing a step's own `inputs` by exact bytes. For example, if `app-service` depends on `core-lib` and you fix an internal bug or edit comments inside `core-lib` without changing any `pub`/`export` function or type signature, `core-lib` re-runs to verify your edit while `app-service` skips in `0 ms`.
+- **`AST_EARLY_CUTOFF` (`0 ms` semantic skip):** Across `rust` (`.rs`), `typescript` / `tsx` (`.ts` / `.tsx`), `python` (`.py` / `.pyi`), `go` (`.go`), and `java` (`.java`), `tree-sitter` hashes sorted upstream public API signatures (`pub` / `export` / exported symbols) across `depends_on` / `interface_inputs` boundaries while always hashing a step's own `inputs` by exact bytes. For example, if `app-service` depends on `core-lib` and you fix an internal bug or edit comments inside `core-lib` without changing any public function or type signature, `core-lib` re-runs to verify your edit while `app-service` skips in `0 ms`.
 - **`L1 CAS Delta Sync` (`~4.4 ms` remote materialization):** Just like a CPU has fast **L1 cache** inside each core backed by shared **L2 cache**, Sumex keeps a global **L2 Control Plane CAS** on `sumex-server` and an isolated local **L1 blob cache (`L1CasStore`)** inside each remote worker Pod (`emptyDir`/NVMe). On a cache miss, `sumex-worker` fetches only missing SHA-256 blobs over gRPC—no `git clone` and no shared `ReadWriteMany` NFS/EFS volumes.
 
 ### Shift 3 — Pipeline Config & Output: Hermetic TypeScript + Distilled JSON vs. YAML + Raw Logs
 
 - **Pipeline as Code without Node.js:** `.sumex/pipeline.ts` gives editors full TypeScript autocomplete via optional `@sumex/sdk`, while `sumex import-gha` translates existing `.github/workflows/*.yml` `run:` jobs. At runtime, `sumex-server` transpiles TypeScript via `oxc` and evaluates it in an embedded `rquickjs` sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout, zero host filesystem/network APIs)—delivering hermetic, reproducible **Starlark-class determinism** (like Bazel's config language) without installing Node.js, Bun, or Deno.
-- **Keep full logs, return compact diagnostics:** Full secret-scrubbed stdout/stderr is always persisted in CAS and posted to GitHub Check Runs. In parallel, `sumex-distill` extracts structured error JSON + source snippets (`cargo`, `tsc`, `pytest`, `go`, `sarif`, generic), reducing tokens sent to TUI humans and MCP agents by **>80%–98%**.
+- **Keep full logs, return compact diagnostics:** Full secret-scrubbed stdout/stderr is always persisted in CAS and posted to GitHub Check Runs. In parallel, `sumex-distill` extracts structured error JSON + source snippets (`cargo`, `tsc`, `jest`/`vitest`, `pytest`, `go`, `junit`/`maven`/`gradle`/`javac`, `sarif`, generic), reducing tokens sent to TUI humans and MCP agents by **>80%–98%**.
 
 ---
 
@@ -49,7 +49,7 @@ Sumex combines concepts from Bazel/Nx build caching, Linux microVMs, and AI agen
 | **`Pool B`** | Single-use ephemeral Kubernetes Kata microVM Pods claimed from a warm pool (`SandboxWarmPool`) for `HIGH`-risk diffs and `release` builds | Ephemeral per-job VM (`ubuntu-latest`), booted ahead of time |
 | **`Model C`** | Scaling Pool A workers automatically based on live `queued_steps` count (`GET /cluster/status` + KEDA) | Queue-depth autoscaling (faster than reactive CPU HPA) |
 | **`SecretVault`** | **Redaction-only** log/output scrubber (`[REDACTED_BY_SUMEX]`); **never** injects secrets into build steps | Output secret masking (`::add-mask::`), *not* HashiCorp Vault |
-| **`SpeculativeMergeQueue`** | Optimistic Concurrency Control (OCC) queue state tracker for concurrent PRs (`GET /queue`; `v0.2.0` runs patches individually while stacked `[P1+P2]` batching is planned in `#67`) | GitHub Merge Queue / Bors |
+| **`SpeculativeMergeQueue`** | Optimistic Concurrency Control (OCC) stacked merge-queue engine (`#67` implemented on `main` for gRPC/MCP `speculative_queue: true` with opt-in `--auto-merge-mode`; GitHub Poller stacking in `#303`) | GitHub Merge Queue / Bors |
 
 ---
 
@@ -95,8 +95,8 @@ You do not need an all-or-nothing migration on day one:
 
 Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculative execution* exclusively for parallelizing stacked PR merges. Sumex uses the word in two distinct, complementary ways *(see [Why Speculative CI/CD & How It Is Implemented](./why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it))*:
 
-1. **Pre-Commit Patch Speculation (default in `v0.2.0` for `sumex run`, `sumex watch`, MCP `submit_patch`):** Validating *what would happen if a diff were applied* (`VirtualWorkspace` + DAG + `PolicyEngine`) without creating a Git commit, branch, or push.
-2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via `speculative_queue: true`):** When concurrent PRs queue up (visible via `GET /queue`), the OCC merge-queue design tests stacked combinations (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently so non-conflicting merges finish together instead of serializing one PR at a time. *(In `v0.2.0`, `sumex-core` implements the lane-scoped queue state machine—including `passed_ready` out-of-order cascades—and records queue state on `GET /queue` while `SumexEngine` runs each submitted patch individually against its own `base_commit`; stacked `[P1+P2]` virtual tree execution and automatic Git/GitHub merge execution are tracked in [`#67`](https://github.com/fike/sumex/issues/67) on the [Roadmap](./roadmap.md).)*
+1. **Pre-Commit Patch Speculation (default for `sumex run`, `sumex watch`, MCP `submit_patch`):** Validating *what would happen if a diff were applied* (`VirtualWorkspace` + DAG + `PolicyEngine`) without creating a Git commit, branch, or push.
+2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true`):** When concurrent patches queue up (visible via `GET /queue`), the OCC merge-queue executes stacked combinations (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently via `VirtualWorkspace::materialize_stack` with opt-in `--auto-merge-mode` (`#67` implemented on `main` for gRPC/MCP; outbound GitHub Poller PR stacking is tracked in [`#303`](https://github.com/fike/sumex/issues/303)).
 
 ---
 
@@ -108,7 +108,7 @@ Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculati
 2. **Materialize & Parse:** `VirtualWorkspace` constructs a clean sandboxed tree over `base_commit` without changing your checkout, while `sumex-dsl` evaluates `.sumex/pipeline.ts` in the `oxc` + `rquickjs` sandbox.
 3. **Policy Gate:** `PolicyEngine` checks Stage 1 rules (secret hard-blocks, agent `.sumex/` trust separation, *Test Integrity Delta*) and Stage 2 Blast Radius *before* running any build step.
 4. **Cache Skip or Execute:** Unchanged or AST-equivalent steps replay in `0 ms` (`EXACT_CAS` / `AST_EARLY_CUTOFF`); misses run in topological DAG waves on tiered isolation runners (`local`, `overlay`, `firecracker`, Pool A, or Kata Pool B).
-5. **Scrub, Distill & Record:** `SecretVault` scrubs logs (`[REDACTED_BY_SUMEX]`), `sumex-distill` compresses failures into JSON, and `sumex-server` records unsigned `SLSA v1.0` provenance and a hash-chained `audit.jsonl` entry.
+5. **Scrub, Distill & Record:** `SecretVault` scrubs logs (`[REDACTED_BY_SUMEX]`), `sumex-distill` compresses failures into JSON, and `sumex-server` records `SLSA v1.0` provenance (optionally Cosign-signed on `post_merge`/`release`) and a hash-chained `audit.jsonl` entry.
 
 > [!TIP]
 > Ready to try Sumex locally? Follow the [Quickstart Tutorial](../tutorials/quickstart.md) or browse the [Glossary of Sumex Terms](../reference/glossary.md).

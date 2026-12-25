@@ -49,7 +49,7 @@ Both `LocalIsolatedRunner` (`--runner local`) and `OverlayIsolatedRunner` (`--ru
 - **Linux kernel isolation (`overlay` default `best-effort`, opt-in on `local` via `--kernel-isolation`):**
   - On Linux, `OverlayIsolatedRunner` applies four defense-in-depth kernel layers in `best-effort` mode by default (`off` disables all; `strict` fails closed with `RunnerError::Sandbox` if any enabled layer cannot be enforced):
     1. **Cgroups v2 resource limits:** Creates a per-step cgroup under the nearest writable delegated parent (or `--sandbox-cgroup-parent`), writes `cpu.max`, `memory.max`, `memory.oom.group=1`, and `pids.max=2048` from `step.resources`, and kills/removes the cgroup on step exit.
-    2. **Landlock filesystem confinement:** Grants RW access only to the canonical workspace root, a private per-step `TMPDIR`, configured toolchain caches (`CARGO_TARGET_DIR`, `GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local`, `npm`/`bun`/`uv`/`pip`/`playwright`, `CARGO_HOME`), and safe `/dev/{null,zero,full,urandom,random}` nodes; grants RO access to system runtime dirs, curated `/etc/*` entries (excluding `/etc/shadow`, `/etc/ssh`, `/etc/sudoers`, `/etc/kubernetes`), `PATH` entries, `RUSTUP_HOME`, and `SUMEX_DIFF_FILE`.
+    2. **Landlock filesystem confinement:** Grants RW access only to the canonical workspace root, a private per-step `TMPDIR`, configured toolchain caches (`CARGO_TARGET_DIR`, `GOCACHE`, `GOMODCACHE`, `MAVEN_OPTS` `-Dmaven.repo.local`, `npm`/`bun`/`uv`/`pip`/`playwright`), narrow `$CARGO_HOME` subdirectories (online: `registry`, `git`, `.package-cache`, `.package-cache-mutate`; offline `CARGO_NET_OFFLINE=true|1`: non-symlink `registry/src`, `.package-cache`, `.package-cache-mutate`), and safe `/dev/{null,zero,full,urandom,random}` nodes; grants RO access to `$CARGO_HOME` itself (staging `advisory-dbs` into an ephemeral per-step RW directory when present so the original `$CARGO_HOME` stays RO), system runtime dirs, curated `/etc/*` entries (excluding `/etc/shadow`, `/etc/ssh`, `/etc/sudoers`, `/etc/kubernetes`), `PATH` entries, `RUSTUP_HOME`, and `SUMEX_DIFF_FILE`.
     3. **Baseline `seccomp-bpf` denylist:** Enforces `PR_SET_NO_NEW_PRIVS`, verifies syscall architecture (`x86_64` / `aarch64`), and rejects high-risk syscalls (`ptrace`, `bpf`, module loading, `kexec_*`, `mount`/`pivot_root`/`chroot`/`setns`/`unshare`, keyring, `io_uring`, clock/hostname mutation) with `EPERM`.
     4. **Linux namespaces (optional network isolation via `--sandbox-isolate-network`):** Probes unprivileged userns + `uid_map` once before `fork()`; when permitted (or running as root), unshares mount (`MS_REC | MS_PRIVATE`), UTS, IPC, and optional loopback-only network namespaces.
   - **Graceful degradation matrix (`best-effort` mode):**
@@ -70,10 +70,10 @@ Both `LocalIsolatedRunner` (`--runner local`) and `OverlayIsolatedRunner` (`--ru
 **Firecracker** is the open-source lightweight Virtual Machine Monitor (VMM) behind AWS Lambda/Fargate. Instead of booting a full Linux kernel on every step (`>140 ms` cold), `FirecrackerRunner` pre-creates memory snapshots (`PUT /snapshot/create`) and restores a fresh KVM microVM per step (`~4.4 ms` VM restore, **`~52.6 ms`** total E2E) communicating over **`AF_VSOCK`** (a Linux host-to-guest socket requiring no guest network card or TCP/IP stack).
 
 - **Prerequisites on Linux:** `/dev/kvm`, `firecracker` binary (`--fc-bin`), uncompressed Linux kernel (`--fc-kernel`, `/var/lib/sumex/fc/vmlinux`), ext4 guest root filesystem (`--fc-rootfs`, `/var/lib/sumex/fc/rootfs.ext4`, buildable via `./deploy/scripts/build-rootfs.sh`), and snapshot directory (`--fc-snapshot-dir`). Tune concurrent snapshot slots with `--fc-slots` (default `4`).
-- **How `v0.2.0` executes steps inside Firecracker:**
+- **How Firecracker executes steps:**
   - Firecracker mounts `--fc-rootfs` **read-only** (`"is_read_only": true`); the guest `/init` built by `build-rootfs.sh` mounts `/tmp` as `tmpfs` and listens on `VSOCK` port `5000` using `socat ... EXEC:'/bin/sh'`.
   - The host runner packs the workspace as a base64 `tar` stream (`base64`, `tar`, `find`, `tr` required inside the rootfs), extracts it inside `/tmp/ws`, exports static `step.env`, and invokes single-quote-escaped commands in guest `/bin/sh` (`outputs` exceeding the `32 MiB` vsock cap fail safely).
-  - **Current `v0.2.0` limits:** Guest VMs use fixed **`1 vCPU` / `128 MiB` RAM** snapshot defaults (ignoring `step.resources.vcpus` / `memory_mb`), `step.env_allowlist` and `ToolchainCacheLayout` are not forwarded into Firecracker guests, and the `enable_uffd_lazy_paging` config field always uses `"backend_type": "File"` snapshot loading.
+  - **Current limits:** Guest VMs use fixed **`1 vCPU` / `128 MiB` RAM** snapshot defaults (ignoring `step.resources.vcpus` / `memory_mb`), `step.env_allowlist` and `ToolchainCacheLayout` are not forwarded into Firecracker guests, and the `enable_uffd_lazy_paging` config field always uses `"backend_type": "File"` snapshot loading.
 
 ---
 
@@ -111,14 +111,18 @@ Pool B provides **per-step hardware-virtualized Kubernetes Pods** without changi
 
 | Step / Policy Signal | Selected Tier | Rationale |
 | :--- | :--- | :--- |
-| `isolation: "warm"` | **Pool A** (warm `sumex-worker`) | Explicit preference for warm L1 CAS and incremental compiler caches |
-| `isolation: "ephemeral_vm"` | **Pool B** (single-use Kata VM) | Explicit per-step zero-trust microVM isolation |
-| `isolation: "auto"` + `RiskLevel::High` | **Pool B** | Untrusted / high-risk diff (e.g., deleted tests, agent `.sumex/` edits, fork PRs) |
+| `isolation: "warm"` | **Pool A** (warm `sumex-worker`) | Explicit preference for warm L1 CAS and incremental compiler caches (denied for untrusted fork PRs) |
+| `isolation: "ephemeral_vm"` | **Pool B** (single-use Kata VM) | Explicit per-step zero-trust microVM isolation (**fails closed** if Pool B is unconfigured) |
+| Untrusted PR (`require_ephemeral_vm`) | **Pool B** (single-use Kata VM) | Cross-repo/fork PR or `author_association` not in `OWNER\|MEMBER\|COLLABORATOR` (**fails closed** if Pool B is unconfigured) |
+| `isolation: "auto"` + `RiskLevel::High` | **Pool B** | Untrusted / high-risk diff (e.g., deleted tests, `.sumex/` edits, trunk pushes without warm-routing eligibility) |
 | `isolation: "auto"` + `stage: "release"` | **Pool B** | Hermetic release packaging & provenance generation |
 | `isolation: "auto"` + `Low`/`Medium` non-release | **Pool A** (or Tier 0 in `hybrid`) | Sub-10 ms feedback for routine pre-PR iteration |
 
+> [!NOTE]
+> **Warm Trunk Routing (`#295` / `#300`):** Authoritative default-branch pushes (`authoritative_trunk_push && preapplied_diff && extra_files.is_empty() && !force_high_risk_isolation && decision != Block`) with no `PIPELINE_MODIFIED*`, `TEST_ASSERTIONS_REMOVED*`, `BRANCH_DIFF_TRUNCATED*`, or `BRANCH_DIFF_UNAVAILABLE*` violations permit explicit `isolation: "warm"` steps to stay on Pool A while keeping `RiskLevel::High` un-downgraded (`isolation: "auto"` still routes to Pool B when configured).
+
 > [!WARNING]
-> **Silent Fallback When Pool B Is Unconfigured:** Only `--runner k8s-sandbox` fails closed at startup if `--k8s-api-url` and `--k8s-warm-pool` are omitted. Under `--runner cluster` or `--runner hybrid` without Pool B configured, `HIGH`-risk diffs, `stage: "release"` steps, and `isolation: "ephemeral_vm"` steps **silently fall back** to **Pool A** (or **Tier 0 local slots** on the Control Plane host in `hybrid` mode when `0` Pool A workers exist and `--hybrid-queue-for-autoscaler` is `false`). Always verify Pool B startup logs in production multi-tenant clusters.
+> **Pool B Fail-Closed vs. Trusted Fallback:** `isolation: "ephemeral_vm"` and untrusted PRs (`require_ephemeral_vm == true`: cross-repo/fork PRs or `author_association` outside `OWNER|MEMBER|COLLABORATOR`) **fail closed** (`RunnerError::Remote`) when Pool B is unconfigured, even under `--runner cluster` or `--runner hybrid` (and `--runner k8s-sandbox` fails closed at startup without `--k8s-api-url` and `--k8s-warm-pool`). Only trusted `HIGH`-risk diffs and `isolation: "auto"` + `stage: "release"` steps fall back to **Pool A** (or **Tier 0 local slots** on the Control Plane host in `hybrid` mode when `0` Pool A workers exist and `--hybrid-queue-for-autoscaler` is `false`). Always verify Pool B startup logs in production multi-tenant clusters.
 
 ---
 
@@ -131,7 +135,7 @@ Standard Kubernetes CPU-based Horizontal Pod Autoscaling (`HPA`) reacts *after* 
 - `cluster.queued_steps`: Number of steps currently waiting in the FIFO queue for a Pool A slot
 - `cluster.total_workers`, `cluster.total_slots`, `cluster.in_flight_slots`: Live fleet utilization
 
-The bundled Helm chart wires a KEDA `ScaledObject` (`workerPool.autoscaling.keda.enabled=true`) directly to `http://<control-plane>:8080/cluster/status` using `valueLocation: "cluster.queued_steps"` (plus automatic Bearer auth via `TriggerAuthentication`), scaling Pool A from `minReplicaCount` (including `0`) up to `maxReplicaCount` on queue pressure. Note that `GET /metrics` exports run/cache/FinOps Prometheus telemetry rather than `queued_steps`, and the chart's fallback `workerPool.autoscaling.hpa` scales solely on Pod CPU utilization.
+The bundled Helm chart wires a KEDA `ScaledObject` (`workerPool.autoscaling.keda.enabled=true`) directly to `http://<control-plane>:8080/cluster/status` using `valueLocation: "cluster.queued_steps"` (plus automatic Bearer auth via `TriggerAuthentication`), scaling Pool A from `minReplicaCount` (including `0`) up to `maxReplicaCount` on queue pressure. `GET /metrics` also exports `sumex_cluster_queued_steps` (combining Pool A and step concurrency queues), `sumex_cluster_{workers_total,slots_total,in_flight_slots}`, and `sumex_queue_wait_ms` alongside run/cache/FinOps telemetry, while the chart's fallback `workerPool.autoscaling.hpa` scales solely on Pod CPU utilization.
 
 ---
 

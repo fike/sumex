@@ -85,15 +85,15 @@ Require **both** decoupled Check Runs in your GitHub branch ruleset / branch pro
 | **`Sumex Policy`** | Deterministic `PolicyEngine` governance verdict on the PR diff | `success` (`"AUTO_MERGE"`), `action_required` (`"HUMAN_REVIEW_REQUIRED"`), or `failure` (`"BLOCK"`) |
 
 **Unblocking `Sumex Policy` when `action_required` appears:**
-`Sumex Policy` reports `action_required` whenever an AI agent/bot edits `.sumex/`, a diff removes net test assertions or adds suppression/ignore attributes (*Test Integrity Delta*), production code changes under `src/` omit test updates (`--require-tests-on-src-change`), or `blast_radius_score >= 0.5`. To unblock safely:
+`Sumex Policy` reports `action_required` whenever any actor edits `.sumex/` (unconditional trust separation: `PIPELINE_MODIFIED_BY_AGENT` for bots/agents or `PIPELINE_MODIFIED` for humans -> `HIGH`), a diff removes net test assertions or adds suppression/ignore attributes (*Test Integrity Delta*), production code changes under `src/` omit test updates (`--require-tests-on-src-change`), or `blast_radius_score >= 0.5` (any single sensitive prefix match scores `>= 0.50`). To unblock safely:
 
 1. Inspect the PR diff (`Files changed`) and the **Asynchronous Human Review Synthesis** published inside `Sumex CI (Checks API)`, `Sumex Policy`, and the sticky PR evidence comment:
    - **Semantic AST Diff:** public API surface added (`+`), modified (`~`), or removed/breaking (`-`) vs. internal-only files (computed across Rust, TypeScript/TSX, Python, Go, and Java from base vs. head commits in the bare mirror).
    - **Blast Radius Score:** numeric `blast_radius_score` surfaced on Check Run summaries and the sticky comment metadata line.
    - **LLM-as-a-Judge Evals:** structured `eval_verdicts` table (`PASS`/`FAIL`, score, model, and redacted reasoning) when eval steps execute.
    - **AppSec & SARIF Summary:** aggregated Uirapia / SARIF 2.1.0 security counts with `SSVC` priority badges (`ACT`, `ATTEND`, `TRACK*`, `TRACK`), `KEV` count, and secret-scrubbed findings sorted by urgency.
-2. If an AI agent modified `.sumex/pipeline.ts` or dropped tests unintentionally, ask the agent to restore test coverage or have a human maintainer push the reviewed commit (human-authored commits bypass bot trust-separation escalation).
-3. If the change is intentional (for example, legitimate pipeline maintenance or a broad human refactor with verified tests), approve per your repository ruleset policy after human inspection.
+2. If an AI agent modified `.sumex/pipeline.ts` or dropped tests unintentionally, ask the agent to restore test coverage or revert the pipeline change.
+3. If the change is intentional (for example, legitimate pipeline maintenance—which escalates unconditionally for both humans and bots—or a broad human refactor with verified tests), approve per your repository ruleset policy after human inspection.
 
 ## 3. Connect AI Coding Agents via MCP & Sumex Agent Pack
 
@@ -152,7 +152,7 @@ sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
 
 | Symptom | Likely Cause | Fix |
 | :--- | :--- | :--- |
-| **`Sumex Policy` stops with `action_required`** | Diff touched `.sumex/` from a bot/MCP actor, dropped test assertions, hit `blast_radius_score >= 0.5`, or skipped tests under `--require-tests-on-src-change` | Review the PR diff and `Sumex Policy` check output; restore assertions or review and push as a human maintainer |
+| **`Sumex Policy` stops with `action_required`** | Diff touched `.sumex/` (unconditional escalation), dropped test assertions, hit `blast_radius_score >= 0.5`, or skipped tests under `--require-tests-on-src-change` | Review the PR diff and `Sumex Policy` check output; restore assertions or approve per your branch ruleset |
 | **`Sumex Policy` fails with `BLOCK` immediately** | Staged diff or `extra_files` matched a credential pattern (API token, cloud key, PEM header) or contained a `GIT binary patch` | Remove the secret or binary hunk before resubmitting; use `SUMEX_SECRET_*` only for runtime output scrubbing, never inside patches |
 | **No GitHub Check Runs appear after opening a PR** | Poller interval hasn't fired, `--github-app-private-key` lacks permissions, or App lacks `Checks` / `Pull requests` write scope | Inspect `GET /github/status`, confirm GitHub App permissions and key file readability (`0600`), or adjust `--github-poll-secs` |
 | **Circuit breaker opened (`3/3` retries exhausted) on a PR commit** | Repeated `RUNNER_ERROR` failures or a step timeout opened the per-SHA circuit breaker | Fix the underlying runner/timeout issue, then click **Re-run** in GitHub Checks (GitHub App mode), comment `/recheck` as `OWNER`/`MEMBER`/`COLLABORATOR`, call `POST /admin/github/rerun`, or push a new commit |

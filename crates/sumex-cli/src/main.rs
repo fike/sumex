@@ -140,7 +140,7 @@ enum Commands {
     Status {
         /// Run identifier returned by `sumex run` or MCP `submit_patch`
         run_id: String,
-        /// Emit structured JSON output matching the MCP `get_run_status` schema
+        /// Emit structured JSON output matching the MCP `get_run_status` schema plus `inline_diagnostics`
         #[arg(long)]
         json: bool,
     },
@@ -188,7 +188,7 @@ async fn main() -> Result<()> {
                 println!("Created {}", path.display());
                 if stacks.is_empty() {
                     println!(
-                        "Detected project stack: generic (no Cargo.toml, package.json, go.mod, or Python manifest found)"
+                        "Detected project stack: generic (no Cargo.toml, package.json, go.mod, pom.xml, build.gradle, or Python manifest found)"
                     );
                 } else {
                     let labels: Vec<&str> = stacks.iter().map(|s| s.label()).collect();
@@ -205,7 +205,7 @@ async fn main() -> Result<()> {
                 );
                 if report.written > 0 {
                     println!(
-                        "Heads-up: .sumex/pipeline.ts plus the newly written untracked Agent Pack files trigger PolicyEngine MEDIUM / HUMAN_REVIEW_REQUIRED (Blast Radius >= 0.5) on your first speculative run until committed to Git."
+                        "Heads-up: .sumex/pipeline.ts triggers unconditional PolicyEngine HIGH / HUMAN_REVIEW_REQUIRED (PIPELINE_MODIFIED, Blast Radius >= 0.50) until committed to Git."
                     );
                 }
             }

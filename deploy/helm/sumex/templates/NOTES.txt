@@ -8,7 +8,17 @@ Sumex has been deployed to namespace {{ .Release.Namespace }}.
 
 3. Verify health & cluster worker status:
    curl -fsS http://127.0.0.1:{{ .Values.controlPlane.service.httpPort }}/healthz
+{{- if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
+   curl -fsS -H "Authorization: Bearer <SUMEX_AUTH_TOKEN>" http://127.0.0.1:{{ .Values.controlPlane.service.httpPort }}/cluster/status
+{{- else }}
    curl -fsS http://127.0.0.1:{{ .Values.controlPlane.service.httpPort }}/cluster/status
+{{- end }}
+{{- if and (not .Values.controlPlane.auth.existingSecret) (not .Values.controlPlane.auth.token) (not .Values.controlPlane.auth.allowUnauthenticated) }}
+
+WARNING: Neither controlPlane.auth.existingSecret/token nor controlPlane.auth.allowUnauthenticated is set.
+Non-loopback listeners fail closed at startup since #200 unless auth is configured (prefer separate
+controlPlane.auth.existingSecret, controlPlane.auth.workerExistingSecret, and kataPool.auth.existingSecret).
+{{- end }}
 {{- if .Values.kataPool.enabled }}
 
 4. Verify Pool B Kata SandboxWarmPool:

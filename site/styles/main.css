@@ -199,22 +199,6 @@ html {
   text-size-adjust: 100%;
 }
 
-@media (width < 48rem), (pointer: coarse) {
-  .copy-button,
-  .chart-zoom-btn {
-    min-inline-size: 2.75rem;
-    min-block-size: 2.75rem;
-    padding: 0.45rem 0.8rem;
-  }
-
-  .footer-links a {
-    display: inline-flex;
-    align-items: center;
-    min-block-size: 2.75rem;
-    padding-inline: 0.25rem;
-  }
-}
-
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -1108,6 +1092,10 @@ pre[tabindex]:focus-visible {
   font-family: var(--font-mono);
   font-size: 0.76rem;
   color: var(--ink-muted);
+}
+
+.panel-code-head-next {
+  border-block-start: 1px solid var(--rule);
 }
 
 .panel-code pre {

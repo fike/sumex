@@ -3287,4 +3287,70 @@ export default definePipeline({
 
         srv.abort();
     }
+
+    #[tokio::test]
+    async fn issue_308_get_run_status_omits_empty_bundle_and_eval_verdicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let run = crate::engine::RunResult {
+            run_id: "run-mcp-empty".into(),
+            repo_id: "acme/empty".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 4,
+            policy: sumex_policy::PolicyEvaluation {
+                risk_level: sumex_policy::RiskLevel::Low,
+                decision: sumex_policy::PolicyDecision::AutoMerge,
+                violations: vec![],
+                blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
+            },
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: None,
+        };
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: run.run_id.clone(),
+            repo_id: run.repo_id.clone(),
+            base_commit: run.base_commit.clone(),
+            virtual_tree_hash: run.virtual_tree_hash.clone(),
+            state: run.state.clone(),
+            patch_to_feedback_ms: run.patch_to_feedback_ms,
+            policy_json: serde_json::to_string(&run.policy).unwrap(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: run.provenance_cas_hash.clone(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        let val = match tools::dispatch_tool(
+            &engine,
+            "get_run_status",
+            serde_json::json!({ "run_id": "run-mcp-empty" }),
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(_) => panic!("get_run_status dispatch failed"),
+        };
+        assert!(val.get("provenance_bundle_cas_hash").is_none(), "{val}");
+        assert!(val.get("eval_verdicts").is_none(), "{val}");
+        assert!(val.get("inline_diagnostics").is_none(), "{val}");
+    }
 }

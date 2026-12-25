@@ -27,7 +27,7 @@ Inspect `policy.decision`, `policy.violations`, `policy.blast_radius_contributor
    - Remove the secret immediately and load credentials from environment variables or `--secrets-file` (`SUMEX_SECRET_<NAME>`). For unit tests, construct synthetic dummy strings dynamically at runtime (e.g. `format!("{}_{}", "ghp", "a".repeat(36))`).
 2. **`HUMAN_REVIEW_REQUIRED` (`TEST_ASSERTIONS_REMOVED` / `LINT_OR_TEST_SUPPRESSION_ADDED`):**
    - Triggered by polyglot AST *Test Integrity Delta* anti-reward-hacking rules (Rust, TypeScript/JS, TSX/JSX, Python, Go, Java, with masked regex fallback for non-AST/unparseable hunks; reported independently on GitHub via the decoupled `Sumex Policy` Check Run so governance never deadlocks `Sumex CI`). Note that Rust `.expect()` on `.rs` files is ignored; never silence a failing check by deleting assertions, swapping in tautologies, or adding `#[allow(...)]`, `#[expect(...)]`, `#[ignore]`, `eslint-disable`, `@ts-ignore`, `# noqa`, `# pylint: disable`, `pytest.skip()`, `t.Skip()`, `// nolint`, `@Disabled`, `@Ignore`, or `@SuppressWarnings`—fix the underlying bug instead.
-3. **`HUMAN_REVIEW_REQUIRED` (`PIPELINE_MODIFIED_BY_AGENT`):**
-   - Expected whenever `.sumex/pipeline.ts` changes (trust separation). Keep the pipeline diff minimal and document the rationale clearly in the PR description.
+3. **`HUMAN_REVIEW_REQUIRED` (`PIPELINE_MODIFIED_BY_AGENT` / `PIPELINE_MODIFIED`):**
+   - Expected unconditionally whenever `.sumex/pipeline.ts` changes regardless of `actor.kind` (trust separation). Keep the pipeline diff minimal and document the rationale clearly in the PR description.
 4. **`MISSING_TESTS_FOR_CODE_CHANGE` (when opt-in TDD gate is enabled):**
    - Pair every production change under `src/` with unit or integration tests in the same patch before re-running `submit_patch`.

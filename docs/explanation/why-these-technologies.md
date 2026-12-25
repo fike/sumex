@@ -20,23 +20,23 @@ Inspired by CPU speculative execution and database **Optimistic Concurrency Cont
 
 ![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](../assets/diagram-speculative-cicd.svg)
 
-### Loop 1: Pre-Commit & MCP Patch Speculation (Shipped in `v0.2.0`)
+### Loop 1: Pre-Commit & MCP Patch Speculation
 
 1. **In-memory diff capture (zero Git mutation):** `sumex run` and `sumex watch` collect `git diff HEAD` plus `.gitignore`-aware untracked `extra_files` (enforcing `1 MiB` per file and `2 MiB` total payload caps, with SHA-256 change tracking in `watch`). AI agents send uncommitted `unified_diff` + `extra_files` directly via MCP `POST /mcp` (`submit_patch`). Nothing is committed, branched, or pushed.
 2. **Hermetic `VirtualWorkspace` materialization (`sumex-core`):** On `sumex-server`, `VirtualWorkspace` builds a clean, isolated copy of your repository at `<base_commit>` without modifying your working tree: `CachedWorkspaceProvider` (LRU capacity `4`) extracts `<base_commit>^{tree}` via `git archive --format=tar` + `tar -xf -` (with filtered directory copy fallback outside Git), applies `unified_diff` using `git apply --whitespace=nowarn`, and writes `extra_files` through confined `cap-std` directory handles (rejecting `GIT binary patch`, `..` traversal, and symlink escapes).
-3. **Policy gating, DAG execution & distilled verdict:** `sumex-dsl` evaluates `.sumex/pipeline.ts` inside `oxc` + `rquickjs`; `PolicyEngine` enforces secret blocking and workspace guardrails; `SumexEngine` skips cache-valid work in `0 ms` (`EXACT_CAS` / `AST_EARLY_CUTOFF`) or runs live steps in isolation tiers; `SecretVault` scrubs logs (`[REDACTED_BY_SUMEX]`); and `sumex-distill` emits token-compressed JSON plus unsigned `SLSA v1.0` JSON (`provenance_cas_hash`) and `audit.jsonl`.
+3. **Policy gating, DAG execution & distilled verdict:** `sumex-dsl` evaluates `.sumex/pipeline.ts` inside `oxc` + `rquickjs`; `PolicyEngine` enforces secret blocking and workspace guardrails; `SumexEngine` skips cache-valid work in `0 ms` (`EXACT_CAS` / `AST_EARLY_CUTOFF`) or runs live steps in isolation tiers; `SecretVault` scrubs logs (`[REDACTED_BY_SUMEX]`); and `sumex-distill` emits token-compressed JSON plus `SLSA v1.0` JSON (`provenance_cas_hash`, optionally Cosign-signed at `provenance_bundle_cas_hash`) and `audit.jsonl`.
 
-### Loop 2: Optimistic Concurrency Merge Queue (`SpeculativeMergeQueue`, Phased)
+### Loop 2: Optimistic Concurrency Merge Queue (`SpeculativeMergeQueue`)
 
-When `speculative_queue: true` is enabled in `.sumex/pipeline.ts`, multiple PRs targeting the same `(repo_id, base_commit)` lane enter a speculative FIFO queue instead of waiting serially:
+When `speculative_queue: true` is passed on gRPC `SubmitPatchRequest` or MCP `submit_patch` (not a `.sumex/pipeline.ts` field), multiple patches targeting the same `(repo_id, base_commit)` lane enter a speculative FIFO queue instead of waiting serially:
 
-- **Why OCC scales (`O(T + log N)`):** Using touched-path conflict detection (`has_path_conflict`), an OCC queue schedules cumulative batches (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently. If `P2` fails, clean neighbor batches (`P1`, or rebuilt `P1+P3`) do not throw away clean work, while out-of-order passes wait cleanly in `passed_ready` cascade order.
+- **Why OCC scales (`O(T + log N)`):** Using touched-path conflict detection (`has_path_conflict`), an OCC queue schedules cumulative batches (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently. If `P2` fails, clean neighbor batches (`P1`, or rebuilt `P1+P3`) do not throw away clean work, while out-of-order passes wait cleanly in `PassedWaitingHead` cascade order.
 
 | Capability | Status | Implemented vs. Remaining Boundary |
 | :--- | :--- | :--- |
 | **Loop 1: Pre-Commit / MCP Speculation** | **Shipped (`v0.2.0`)** | Full CLI (`run`/`watch`) & MCP `submit_patch`, `VirtualWorkspace`, DAG planning, `PolicyEngine`, `AST_EARLY_CUTOFF`, and distilled verdict |
-| **Loop 2a: OCC Queue State Machine** | **Shipped (`v0.2.0`)** | `crates/sumex-core/src/merge_queue.rs` implements `(repo_id, base_commit)` FIFO lanes, deduplication, `plan_speculative_batches`, `report_outcome` (`passed_ready` cascade & rejection resets), and `GET /queue` (`active`, `merged`, `rejected`) |
-| **Loop 2b: Stacked Batch Execution & Auto-Merge** | **Tracked in [`#67`](https://github.com/fike/sumex/issues/67) (`v0.3.0`)** | `SumexEngine` (`engine.rs`) currently evaluates each submitted patch individually against its own `base_commit`; composing stacked `[P1+P2]` virtual trees (`VirtualWorkspace::materialize_stack`), automatic downstream re-speculation on failure, and Git/GitHub merge execution for `AUTO_MERGE` land in `#67` |
+| **Loop 2a: Engine Stacked Batch Execution & Auto-Merge** | **Implemented on `main` ([`#67`](https://github.com/fike/sumex/issues/67))** | `merge_queue.rs` + `SumexEngine` execute concurrent stacked `[P1+P2]` virtual trees via `VirtualWorkspace::materialize_stack`, cascade `PassedWaitingHead` promotions, re-speculate after mid-queue ejection, and support opt-in `--auto-merge-mode` (`git-ff` / `github`) |
+| **Loop 2b: GitHub Poller PR Stacking** | **Tracked in [`#303`](https://github.com/fike/sumex/issues/303)** | Outbound `GitHubPoller` currently evaluates open PRs individually rather than enqueueing them into stacked `SpeculativeMergeQueue` lanes |
 
 *(See [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ) for state-machine details.)*
 
@@ -113,7 +113,7 @@ CAS is not a Sumex invention—it is a proven systems pattern powering tools mos
 
 Just like Bazel's Remote Execution API, Sumex splits storage into two distinct layers inside `--data-dir`:
 
-1. **The Blob Store (`cas/objects/<2-hex>/<64-hex>`):** Holds **immutable raw bytes**—workspace source files, secret-scrubbed logs, declared `step.outputs`, and unsigned SLSA v1.0 JSON statements—keyed strictly by their SHA-256 digest.
+1. **The Blob Store (`cas/objects/<2-hex>/<64-hex>`):** Holds **immutable raw bytes**—workspace source files, secret-scrubbed logs, declared `step.outputs`, and SLSA v1.0 JSON statements / optional Cosign bundles—keyed strictly by their SHA-256 digest.
 2. **The Action Cache (`sumex.db` SQLite WAL `action_cache` table):** Holds **step execution outcomes**—mapping an action fingerprint (`sha256:...` for `EXACT_CAS`, or `ast_sha256:...` for `AST_EARLY_CUTOFF`) to exit status, distilled JSON diagnostics, log blob digest, and output blob digests.
 
 ### Four Concrete Gains Over Traditional CI Directory Caches
@@ -134,7 +134,7 @@ An **AST (Abstract Syntax Tree)** is the structured tree representation a parser
 - **External API structure:** `pub fn`, `export interface`, parameter types, return types, struct fields, and traits;
 - **Internal implementation details:** code comments, formatting, whitespace, and private function bodies `{ ... }`.
 
-**What is `tree-sitter`?** `tree-sitter` is an ultra-fast, multi-language incremental parser written in C/Rust (the same engine powering syntax highlighting and code navigation in GitHub, Zed, and Neovim). It builds an accurate syntax tree for Rust (`.rs`) and TypeScript/TSX (`.ts`, `.tsx`) files in sub-milliseconds *without invoking `rustc` or `tsc`*.
+**What is `tree-sitter`?** `tree-sitter` is an ultra-fast, multi-language incremental parser written in C/Rust (the same engine powering syntax highlighting and code navigation in GitHub, Zed, and Neovim). It builds an accurate syntax tree across **Rust** (`.rs`), **TypeScript/TSX** (`.ts`, `.tsx`), **Python** (`.py`, `.pyi`), **Go** (`.go`), and **Java** (`.java`) in sub-milliseconds *without invoking `rustc`, `tsc`, `javac`, or language compilers*.
 
 ### Why Byte Hashing Isn't Enough (`EXACT_CAS` vs. `AST_EARLY_CUTOFF`)
 
@@ -194,7 +194,7 @@ If you encounter an unfamiliar Rust crate, Linux primitive, or Kubernetes CRD an
 | **HTTP `ETag` / `304 Not Modified`** | Conditional HTTP polling header (`If-None-Match`) returning empty `304` when nothing changed | Lets `sumex-server` watch GitHub PRs and branches behind firewalls with zero inbound webhooks and zero idle rate-limit burn |
 | **`MCP` (Model Context Protocol)** | Open JSON-RPC protocol connecting AI coding tools (Claude Code, Cursor, Antigravity, Copilot) to structured external tools | Exposes `submit_patch`, `get_run_status`, `get_distilled_diagnostics`, and `get_finops` over `/mcp` without shell access |
 | **`SARIF 2.1.0`** | OASIS standard JSON format emitted by static security scanners (CodeQL, Semgrep, Trivy, Uirapia) | Parsed natively by `sumex-distill` (preserving CWE, reachability, EPSS, KEV, CVSS, and `codeFlows` stack traces) |
-| **`in-toto` / `SLSA v1.0`** | Supply-chain metadata format linking built artifacts to source commits, builders, and inputs | Recorded locally as unsigned JSON in L2 CAS (`provenance_cas_hash`) for auditability (`#70` tracks cryptographic signing) |
+| **`in-toto` / `SLSA v1.0`** | Supply-chain metadata format linking built artifacts to source commits, builders, and inputs | Recorded locally in L2 CAS (`provenance_cas_hash`) with optional DSSE/Cosign signing & TSA failover (`provenance_bundle_cas_hash`, `#70`) |
 | **`cargo-mutants` & `Uirapia`** | `cargo-mutants` injects deliberate bugs into Rust code to test if unit tests catch them; `Uirapia` is an external Rust AppSec scanner | Used in Sumex's own CI gates (`0` surviving mutants on `sumex-policy` / `sumex-core`) and the CharlesCD SAST benchmark (`Uirapia` is optional and external) |
 
 **Continue exploring:**

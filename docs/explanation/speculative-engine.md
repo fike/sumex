@@ -26,7 +26,7 @@ Instead of rebuilding clean environments from scratch on every patch iteration, 
    - *Fallback outside Git:* If `base_commit` is empty, the repository is not a Git repository, or `git rev-parse <commit>^{commit}` fails, Sumex falls back to `copy_tree` of the working directory while pruning depth-1 `.git`, `target`, `node_modules`, and `.sumex-data`.
 2. **Diff & `extra_files` application under `cap-std`:** Sumex rejects `GIT binary patch` payloads, applies `unified_diff` with `git apply --whitespace=nowarn`, applies `extra_files` (`upsert` with POSIX mode masked to `0o777`, or `delete`) through `cap-std` confined handles while capturing preimages for `PolicyEngine`'s *Test Integrity Delta*, carries over uncommitted `.sumex/pipeline.ts` if absent from the archive/diff, and rejects absolute symlinks, `..` traversal, `.sumex/pipeline.ts` symlinks, or symlink chains exceeding 40 hops.
 
-### How `WorkspaceFileIndex` Hashing Actually Works (`v0.2.0`)
+### How `WorkspaceFileIndex` Hashing Works
 
 - **Initial scan + incremental delta refresh:** `WorkspaceFileIndex` computes regular-file SHA-256 digests and executable mode bits in memory, pruning depth-1 `.git`, `target`, and `node_modules` directories (note: nested `packages/*/node_modules` or `services/*/target` are not pruned at deeper levels). After applying `unified_diff` and `extra_files`, `refresh_paths` updates only changed paths unless diff header parsing was incomplete (in which case it performs a full rescan).
 - **Post-wave re-scan when outputs/steps run:** Whenever a DAG wave executes at least one step live or restores declared `step.outputs` artifacts from CAS, `SumexEngine` runs a fresh `WorkspaceFileIndex::scan` before evaluating downstream waves so downstream cache keys see newly materialized artifacts cleanly. *(When all waves hit cache without restoring outputs, no re-scan occurs.)*
@@ -62,16 +62,14 @@ Sumex uses "speculative" in two complementary loops:
 
 ![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](../assets/diagram-speculative-cicd.svg)
 
-1. **Pre-Commit Patch Speculation (active by default in `v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` evaluate *what would happen if a diff were merged* inside an isolated `VirtualWorkspace` without creating any Git commit, branch, or push.
-2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via `speculative_queue: true`):**
-   - *Design goal:* Traditional merge queues validate queued PRs serially (`O(N * T)`). An OCC merge queue inspects touched paths across concurrent PRs on the same `(repo_id, base_commit)` lane (`[P1]`, `[P1+P2]`, `[P1..Pk]`) and validates stacked virtual trees concurrently so compatible PRs finish in `O(T + log N)`.
-   - **`v0.2.0` Runtime Boundary:** In `crates/sumex-core/src/merge_queue.rs`, `SpeculativeMergeQueue` already implements the lane-scoped queue state machine—including deduplication, `plan_speculative_batches`, `passed_ready` out-of-order cascade tracking, and rejection resets—exposed via `GET /queue`. In `crates/sumex-server/src/engine.rs`, however, `SumexEngine` executes each submitted patch **individually against its own `base_commit`** (discarding the returned `SpeculativeBatch` plan without composing stacked `[P1+P2]` virtual trees, re-running downstream invalidated items, or executing Git/GitHub merges). Full stacked batch composition, automatic re-speculation on mid-queue failure, and an opt-in merge executor are tracked in [`#67`](https://github.com/fike/sumex/issues/67) on the [Roadmap](./roadmap.md).
+1. **Pre-Commit Patch Speculation (active by default):** `sumex run`, `sumex watch`, and MCP `submit_patch` evaluate *what would happen if a diff were merged* inside an isolated `VirtualWorkspace` without creating any Git commit, branch, or push.
+2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true`):**
+   - *Design & runtime:* Traditional merge queues validate queued PRs serially (`O(N * T)`). `SpeculativeMergeQueue` (`crates/sumex-core/src/merge_queue.rs`, wired into `SumexEngine` on `main` via [`#67`](https://github.com/fike/sumex/issues/67)) composes stacked virtual trees (`[P1]`, `[P1+P2]`, `[P1..Pk]`) via `VirtualWorkspace::materialize_stack` on `(repo_id, base_commit)` lanes, cascades out-of-order `PassedWaitingHead` promotions, re-speculates downstream items on mid-queue ejection, and supports opt-in `--auto-merge-mode` (`disabled` | `git-ff` | `github`) after combined `PolicyEngine` re-evaluation. Outbound `GitHubPoller` PR stacking into `SpeculativeMergeQueue` is tracked in [`#303`](https://github.com/fike/sumex/issues/303).
 
-| Loop / Component | `v0.2.0` Implementation | Tracked Future Work (`#67` / `v0.3.0`) |
+| Loop / Component | Implemented on `main` | Remaining Work |
 | :--- | :--- | :--- |
-| **Loop 1: Pre-Commit & MCP** | **Shipped:** `sumex run` / `watch` + MCP `submit_patch` -> `VirtualWorkspace` -> DAG + `PolicyEngine` + `AST_EARLY_CUTOFF` + SLSA JSON | — |
-| **Loop 2: `SpeculativeMergeQueue` Core** | **Shipped:** `(repo_id, base_commit)` FIFO lanes, deduplication, `plan_speculative_batches`, `passed_ready` cascade, `GET /queue` | — |
-| **Loop 2: `SumexEngine` & Git Merge** | Runs each PR individually on its own `base_commit` and updates queue state | Stacked `[P1+P2]` tree composition, auto re-speculation on failure, opt-in Git/GitHub merge executor |
+| **Loop 1: Pre-Commit & MCP** | `sumex run` / `watch` + MCP `submit_patch` -> `VirtualWorkspace` -> DAG + `PolicyEngine` + `AST_EARLY_CUTOFF` + SLSA JSON | — |
+| **Loop 2: `SpeculativeMergeQueue` & Engine (`#67`)** | FIFO lanes, deduplication, `VirtualWorkspace::materialize_stack`, `PassedWaitingHead` cascade, re-speculation, opt-in `--auto-merge-mode`, `GET /queue` | Outbound `GitHubPoller` PR stacking ([`#303`](https://github.com/fike/sumex/issues/303)) |
 
 ---
 
@@ -94,7 +92,7 @@ Sumex uses "speculative" in two complementary loops:
            │ sumex-core    │  DAG planner, L2 CAS (SQLite WAL + SHA-256), `tree-sitter`
            │               │  AST Early Cutoff, VirtualWorkspace, OCC Merge Queue state
            │ sumex-runner  │  `local` | `overlay` | `firecracker` | `cluster` | `hybrid` | `k8s-sandbox`
-           │ sumex-distill │  `cargo` / `tsc` / `pytest` / `go` / `sarif` / generic + LLM Evals
+           │ sumex-distill │  `cargo` / `tsc` / `jest` / `pytest` / `go` / `junit` / `sarif` + Evals
            └───────────────┘
 ```
 
@@ -105,7 +103,7 @@ Read the remaining chapters of the **Core Concepts & Architecture** spine to und
 | **[Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md)** | `EXACT_CAS`, `tree-sitter` `AST_EARLY_CUTOFF` soundness & fallbacks, `L1CasStore` + `fetch_lock`, and `ToolchainCacheLayout` |
 | **[Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md)** | Decoding `Tier 0`, `Pool A`, `Pool B`, `Model C`; `local`/`overlay`/`firecracker`/`cluster`/`hybrid`/`k8s-sandbox` & fallback boundaries |
 | **[AI Coding Agents, MCP, Distillation & FinOps](./agent-workflows-distillation-finops.md)** | `/mcp` tools, `sumex-distill` parsers & heuristics, `evalStep`, and persistent `/finops` / `/metrics` accounting |
-| **[Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md)** | Two-stage `PolicyEngine`, Blast Radius, redaction-only `SecretVault`, unsigned SLSA v1.0 JSON, and `audit.jsonl` |
+| **[Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md)** | Two-stage `PolicyEngine`, Blast Radius, redaction-only `SecretVault`, SLSA v1.0 / DSSE / Cosign provenance, and `audit.jsonl` |
 
 *(Contributor crate map and development rules live in [`crates/AGENTS.md`](https://github.com/fike/sumex/blob/main/crates/AGENTS.md).)*
 

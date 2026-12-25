@@ -512,13 +512,25 @@ pub(super) fn build_step_check_output_with_redactor(
         )
     };
 
+    let step_id_safe = super::sticky_comment::sanitize_code_cell(&redact(&summary.step_id));
     let step_label = spec
         .and_then(|s| s.name.as_deref())
-        .map(|n| format!("`{}` ({})", summary.step_id, redact(n)))
-        .unwrap_or_else(|| format!("`{}`", summary.step_id));
+        .map(|n| {
+            format!(
+                "`{step_id_safe}` ({})",
+                super::sticky_comment::escape_table_cell(&redact(n))
+            )
+        })
+        .unwrap_or_else(|| format!("`{step_id_safe}`"));
     let cmd_line = spec
-        .map(|s| redact(&format_step_command_preview(s, 300)))
+        .map(|s| {
+            super::sticky_comment::sanitize_code_cell(&redact(&format_step_command_preview(s, 300)))
+        })
         .unwrap_or_else(|| "-".to_string());
+    let runner_backend_safe =
+        super::sticky_comment::sanitize_code_cell(&redact(&summary.runner_backend));
+    let worker_label_safe = super::sticky_comment::sanitize_code_cell(&redact(worker_label));
+    let cas_hash_safe = super::sticky_comment::sanitize_code_cell(&summary.raw_log_cas_hash);
     let status_badge = if passed {
         format!("✅ `PASSED` (exit `{}`)", summary.exit_code)
     } else {
@@ -549,9 +561,8 @@ pub(super) fn build_step_check_output_with_redactor(
          | **Status** | {status_badge} |\n\
          | **Duration** | {duration_col} |\n\
          | **Cache** | {cache_col} |\n\
-         | **Runner / Worker** | `{}` / `{worker_label}` |\n\
-         | **CAS Log SHA-256** | `{}` |\n",
-        summary.runner_backend, summary.raw_log_cas_hash
+         | **Runner / Worker** | `{runner_backend_safe}` / `{worker_label_safe}` |\n\
+         | **CAS Log SHA-256** | `{cas_hash_safe}` |\n",
     );
 
     let mut text_md = String::new();
@@ -1696,9 +1707,11 @@ impl GitHubPoller {
         existing_entries: Option<Vec<ExistingCheckRun>>,
     ) -> Result<(String, u64, Option<String>), CheckRunWriteError> {
         let check_name = format!("{check_prefix} / {}", spec.id);
-        let cmd_preview = self
-            .engine
-            .redact_str(&format_step_command_preview(spec, 240));
+        let cmd_preview = super::sticky_comment::sanitize_code_cell(
+            &self
+                .engine
+                .redact_str(&format_step_command_preview(spec, 240)),
+        );
         let output = serde_json::json!({
             "title": truncate(&format!("Queued — {}", spec.id), 255),
             "summary": format!("Waiting for upstream DAG waves...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
@@ -1961,9 +1974,19 @@ impl GitHubPoller {
                                 let cmd_line = spec_opt
                                     .as_ref()
                                     .map(|s| {
-                                        self.engine.redact_str(&format_step_command_preview(s, 240))
+                                        super::sticky_comment::sanitize_code_cell(
+                                            &self
+                                                .engine
+                                                .redact_str(&format_step_command_preview(s, 240)),
+                                        )
                                     })
                                     .unwrap_or_else(|| "-".to_string());
+                                let group_safe = super::sticky_comment::sanitize_code_cell(
+                                    &self.engine.redact_str(&concurrency_group),
+                                );
+                                let reason_safe = super::sticky_comment::escape_table_cell(
+                                    &self.engine.redact_str(&reason),
+                                );
                                 let output = serde_json::json!({
                                     "title": truncate(
                                         &format!(
@@ -1972,7 +1995,7 @@ impl GitHubPoller {
                                         255
                                     ),
                                     "summary": format!(
-                                        "{reason}\n\n- **Concurrency Group:** `{concurrency_group}`\n- **Queue Position:** `#{queue_position}`\n- **Command:** `{cmd_line}`"
+                                        "{reason_safe}\n\n- **Concurrency Group:** `{group_safe}`\n- **Queue Position:** `#{queue_position}`\n- **Command:** `{cmd_line}`"
                                     ),
                                 });
                                 let durl =
@@ -2007,12 +2030,22 @@ impl GitHubPoller {
                                 let cmd_line = spec_opt
                                     .as_ref()
                                     .map(|s| {
-                                        self.engine.redact_str(&format_step_command_preview(s, 240))
+                                        super::sticky_comment::sanitize_code_cell(
+                                            &self
+                                                .engine
+                                                .redact_str(&format_step_command_preview(s, 240)),
+                                        )
                                     })
                                     .unwrap_or_else(|| "-".to_string());
+                                let step_id_safe = super::sticky_comment::sanitize_code_cell(
+                                    &self.engine.redact_str(&step_id),
+                                );
+                                let backend_safe = super::sticky_comment::sanitize_code_cell(
+                                    &self.engine.redact_str(&runner_backend),
+                                );
                                 let output = serde_json::json!({
                                     "title": truncate(&format!("Running on {runner_backend}..."), 255),
-                                    "summary": format!("Executing `{step_id}` on `{runner_backend}`...\n\n- **Command:** `{cmd_line}`"),
+                                    "summary": format!("Executing `{step_id_safe}` on `{backend_safe}`...\n\n- **Command:** `{cmd_line}`"),
                                 });
                                 let durl =
                                     self.details_url_for(ev_run_id.as_deref(), Some(&step_id));

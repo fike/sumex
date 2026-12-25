@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="486" viewBox="0 0 960 486" role="img" aria-labelledby="title desc">
   <title id="title">Sumex End-to-End Patch Lifecycle (3 Triggers -&gt; 1 Pipeline DAG)</title>
-  <desc id="desc">Architecture flow showing three ingress triggers entering VirtualWorkspace and sumex-dsl, passing pre-run PolicyEngine checks, hitting 0 ms CAS/AST caches or executing on tiered runners, and writing scrubbed outputs, distilled diagnostics, SLSA v1.0 JSON, and audit.jsonl.</desc>
+  <desc id="desc">Architecture flow showing three ingress triggers entering VirtualWorkspace and sumex-dsl, passing pre-run PolicyEngine checks, hitting 0 ms CAS/AST caches or executing on tiered runners, and writing scrubbed outputs, distilled diagnostics, SLSA v1.0 / Cosign provenance, and audit.jsonl.</desc>
   <defs>
     <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
@@ -109,7 +109,7 @@
   <text x="504" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Sumex CI vs. Sumex Policy</text>
   <rect x="716" y="360" width="198" height="60" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
   <text x="728" y="380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Provenance &amp; Audit</text>
-  <text x="728" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Unsigned SLSA v1.0 JSON</text>
+  <text x="728" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">SLSA v1.0 / DSSE + Cosign</text>
   <text x="728" y="410" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">audit.jsonl + /finops</text>
   <path d="M 584 312 L 584 334" fill="none" stroke="#dc2626" stroke-width="1.6" marker-end="url(#arrow-red)"/>
   <path d="M 796 312 L 796 334" fill="none" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
