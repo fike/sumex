@@ -25,10 +25,10 @@ pub use ast::{
 };
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 pub use cas::{
-    ActionCacheEntry, AgentFinOpsSummary, CasStore, DEFAULT_GC_MIN_BLOB_AGE_SECS,
-    DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats, GitHubPrRepoSummary,
-    GitHubPrRunStateSummary, RepoFinOpsSummary, StoredRun, StoredStepQueueEntry,
-    TriggerRunStateSummary,
+    ActionCacheEntry, AgentFinOpsSummary, CasStore, CompilerCacheFinOpsSummary, CompilerCacheMeta,
+    DEFAULT_GC_MIN_BLOB_AGE_SECS, DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats,
+    GitHubPrRepoSummary, GitHubPrRunStateSummary, MAX_COMPILER_CACHE_KEY_BYTES, RepoFinOpsSummary,
+    StoredRun, StoredStepQueueEntry, TriggerRunStateSummary, is_valid_compiler_cache_key,
 };
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,

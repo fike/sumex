@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod compiler_cache;
 mod jsonrpc;
 mod sse;
 mod tools;
@@ -11,7 +12,7 @@ use axum::extract::rejection::QueryRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use jsonrpc::handle_mcp_post;
 use serde::Deserialize;
@@ -71,6 +72,7 @@ pub struct HttpState {
     pub scheduler: Option<Arc<PipelineScheduler>>,
     pub(super) rate_limiter: HttpRateLimiter,
     pub(super) http_concurrency: Arc<tokio::sync::Semaphore>,
+    pub(super) compiler_cache_concurrency: Arc<tokio::sync::Semaphore>,
     pub(super) sse_semaphore: Arc<tokio::sync::Semaphore>,
     pub(super) sse_idle_timeout: Duration,
 }
@@ -81,15 +83,37 @@ pub fn build_http_router(
     scheduler: Option<Arc<PipelineScheduler>>,
 ) -> Router {
     let sec = engine.http_security().clone();
+    let max_blob = engine.cas.max_blob_bytes();
     let state = HttpState {
         engine,
         github_poller,
         scheduler,
         rate_limiter: HttpRateLimiter::new(sec.rate_limit_per_sec, sec.rate_limit_burst),
         http_concurrency: Arc::new(tokio::sync::Semaphore::new(sec.max_http_concurrency.max(1))),
+        compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(
+            sec.max_http_concurrency.max(64),
+        )),
         sse_semaphore: Arc::new(tokio::sync::Semaphore::new(sec.max_sse_connections.max(1))),
         sse_idle_timeout: sec.sse_idle_timeout,
     };
+    let compiler_cache = Router::new()
+        .route(
+            "/cache/sccache",
+            any(compiler_cache::handle_compiler_cache_root),
+        )
+        .route(
+            "/cache/sccache/",
+            any(compiler_cache::handle_compiler_cache_root),
+        )
+        .route(
+            "/cache/sccache/{*key}",
+            any(compiler_cache::handle_compiler_cache_key),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(max_blob))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            compiler_cache::require_compiler_cache_auth_middleware,
+        ));
     let protected = Router::new()
         .route("/audit/verify", get(audit_verify))
         .route("/queue", get(queue_snapshot))
@@ -109,6 +133,7 @@ pub fn build_http_router(
         ));
     Router::new()
         .route("/healthz", get(healthz))
+        .merge(compiler_cache)
         .merge(protected)
         .with_state(state)
 }

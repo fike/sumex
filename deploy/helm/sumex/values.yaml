@@ -232,6 +232,11 @@ workerPool:
     readOnly: false
     existingClaim: ""
     subPath: ""
+    persistentDaemon: false
+    remote:
+      enabled: false
+      endpoint: ""
+      keyPrefix: ""
   # Opt-in automatic post-merge CARGO_TARGET_DIR seed hydration (requires shareCargoTarget=true and existingClaim).
   cargoTargetSeedPublish:
     enabled: false
@@ -395,6 +400,11 @@ kataPool:
     imageVolume:
       image: ""
       pullPolicy: IfNotPresent
+    persistentDaemon: false
+    remote:
+      enabled: false
+      endpoint: ""
+      keyPrefix: ""
   extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []

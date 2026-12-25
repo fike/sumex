@@ -162,6 +162,58 @@ pub struct FinOpsSummary {
     pub github_pr_runs: Vec<GitHubPrRunStateSummary>,
     #[serde(default)]
     pub by_trigger: Vec<TriggerRunStateSummary>,
+    #[serde(default)]
+    pub compiler_cache: CompilerCacheFinOpsSummary,
+}
+
+/// Metadata stored in SQLite for a remote content-addressed `sccache` entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CompilerCacheMeta {
+    pub cache_key: String,
+    pub cas_hash: String,
+    pub size_bytes: u64,
+    pub created_at: i64,
+    pub last_accessed_at: i64,
+}
+
+/// Compiler cache hit/miss and L2 remote CAS storage summary exposed via FinOps APIs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CompilerCacheFinOpsSummary {
+    pub entries: u64,
+    pub stored_bytes: u64,
+    pub step_hits: u64,
+    pub step_misses: u64,
+    pub step_hit_ratio: f64,
+    pub remote_hits: u64,
+    pub remote_misses: u64,
+    pub remote_hit_ratio: f64,
+    pub remote_puts: u64,
+    pub remote_bytes_served: u64,
+    pub remote_bytes_stored: u64,
+    pub pool_a_hits: u64,
+    pub pool_a_misses: u64,
+    pub pool_b_hits: u64,
+    pub pool_b_misses: u64,
+}
+
+/// Maximum byte length allowed for a remote `sccache` cache key.
+pub const MAX_COMPILER_CACHE_KEY_BYTES: usize = 512;
+
+/// Minimum interval (ms) between `last_accessed_at` DB touches on hot remote compiler cache reads.
+const COMPILER_CACHE_TOUCH_INTERVAL_MS: i64 = 60_000;
+
+/// Validates a relative remote compiler cache key (safe URL path segments, no traversal).
+pub fn is_valid_compiler_cache_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_COMPILER_CACHE_KEY_BYTES
+        && key.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -1085,6 +1137,8 @@ impl CasStore {
             })
             .collect();
 
+        let (cc_entries, cc_stored_bytes) = self.compiler_cache_stats().await?;
+
         Ok(FinOpsSummary {
             total_runs,
             passed_runs,
@@ -1107,7 +1161,124 @@ impl CasStore {
             github_prs_by_repo,
             github_pr_runs,
             by_trigger,
+            compiler_cache: CompilerCacheFinOpsSummary {
+                entries: cc_entries,
+                stored_bytes: cc_stored_bytes,
+                ..Default::default()
+            },
         })
+    }
+
+    /// Stores a remote `sccache` artifact in CAS blobs and indexes it in `compiler_cache`.
+    pub async fn put_compiler_cache_entry(
+        &self,
+        cache_key: &str,
+        bytes: &[u8],
+    ) -> Result<CompilerCacheMeta> {
+        if !is_valid_compiler_cache_key(cache_key) {
+            anyhow::bail!("invalid compiler cache key");
+        }
+        let cas_hash = self.put_blob(bytes).await?;
+        let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
+        let size_bytes = bytes.len() as u64;
+        sqlx::query(
+            r#"
+            INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                cas_hash = excluded.cas_hash,
+                size_bytes = excluded.size_bytes,
+                last_accessed_at = excluded.last_accessed_at
+            "#,
+        )
+        .bind(cache_key)
+        .bind(&cas_hash)
+        .bind(size_bytes as i64)
+        .bind(now_ms)
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(CompilerCacheMeta {
+            cache_key: cache_key.to_string(),
+            cas_hash,
+            size_bytes,
+            created_at: now_ms,
+            last_accessed_at: now_ms,
+        })
+    }
+
+    /// Looks up metadata for a remote `sccache` entry without reading blob bytes.
+    pub async fn head_compiler_cache_entry(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<CompilerCacheMeta>> {
+        if !is_valid_compiler_cache_key(cache_key) {
+            anyhow::bail!("invalid compiler cache key");
+        }
+        let row = sqlx::query(
+            "SELECT cache_key, cas_hash, size_bytes, created_at, last_accessed_at FROM compiler_cache WHERE cache_key = ?",
+        )
+        .bind(cache_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|r| CompilerCacheMeta {
+            cache_key: r.get("cache_key"),
+            cas_hash: r.get("cas_hash"),
+            size_bytes: r.get::<i64, _>("size_bytes").max(0) as u64,
+            created_at: r.get("created_at"),
+            last_accessed_at: r.get("last_accessed_at"),
+        }))
+    }
+
+    /// Reads a remote `sccache` entry's metadata and bytes, self-healing orphaned index rows
+    /// when the backing CAS blob is missing on disk.
+    pub async fn get_compiler_cache_entry(
+        &self,
+        cache_key: &str,
+    ) -> Result<Option<(CompilerCacheMeta, Vec<u8>)>> {
+        let Some(mut meta) = self.head_compiler_cache_entry(cache_key).await? else {
+            return Ok(None);
+        };
+        let bytes = match self.get_blob(&meta.cas_hash).await {
+            Ok(b) => b,
+            Err(err) => {
+                let is_not_found = err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::NotFound)
+                });
+                if is_not_found {
+                    sqlx::query("DELETE FROM compiler_cache WHERE cache_key = ?")
+                        .bind(cache_key)
+                        .execute(&self.pool)
+                        .await?;
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
+        let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
+        if now_ms.saturating_sub(meta.last_accessed_at) >= COMPILER_CACHE_TOUCH_INTERVAL_MS {
+            sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+                .bind(now_ms)
+                .bind(cache_key)
+                .execute(&self.pool)
+                .await?;
+            meta.last_accessed_at = now_ms;
+        }
+        Ok(Some((meta, bytes)))
+    }
+
+    /// Returns `(entry_count, total_stored_bytes)` across all indexed `compiler_cache` entries.
+    pub async fn compiler_cache_stats(&self) -> Result<(u64, u64)> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(size_bytes), 0) AS total_bytes FROM compiler_cache",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        let count = row.get::<i64, _>("cnt").max(0) as u64;
+        let stored_bytes = row.get::<i64, _>("total_bytes").max(0) as u64;
+        Ok((count, stored_bytes))
     }
 
     /// Prunes action_cache entries older than `max_age_secs` and removes unreferenced CAS blobs
@@ -1161,7 +1332,14 @@ impl CasStore {
             .bind(cutoff_ms)
             .execute(&mut *tx)
             .await?;
-        let removed_cache_entries = res.rows_affected();
+        let mut removed_cache_entries = res.rows_affected();
+        let removed_compiler_cache =
+            sqlx::query("DELETE FROM compiler_cache WHERE last_accessed_at < ?")
+                .bind(cutoff_ms)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        removed_cache_entries = removed_cache_entries.saturating_add(removed_compiler_cache);
 
         let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
             let runs_cutoff_ms =
@@ -1468,6 +1646,27 @@ async fn gc_collect_live_hashes_paged(
             }
         }
     }
+
+    let mut last_cc_rowid = 0i64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT rowid, cas_hash FROM compiler_cache WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+        )
+        .bind(last_cc_rowid)
+        .bind(page_size)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for r in &rows {
+            last_cc_rowid = r.get("rowid");
+            let cc_hash: String = r.get("cas_hash");
+            if let Ok(hex) = validate_sha256_hex(&cc_hash) {
+                live_hashes.insert(hex);
+            }
+        }
+    }
     Ok(live_hashes)
 }
 
@@ -1635,6 +1834,27 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *conn)
             .await?;
             record_migration(&mut conn, 6, "v6_perf_indexes", now).await?;
+        }
+
+        if !applied.contains(&7) {
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS compiler_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    cas_hash TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    last_accessed_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_compiler_cache_last_accessed
+                    ON compiler_cache(last_accessed_at);
+                CREATE INDEX IF NOT EXISTS idx_compiler_cache_cas_hash
+                    ON compiler_cache(cas_hash);
+                "#,
+            )
+            .execute(&mut *conn)
+            .await?;
+            record_migration(&mut conn, 7, "v7_compiler_cache", now).await?;
         }
 
         Ok::<(), anyhow::Error>(())
@@ -3056,7 +3276,7 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6]
+            vec![1, 2, 3, 4, 5, 6, 7]
         );
         let idx_names: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_runs_state_created') ORDER BY name",
@@ -3856,5 +4076,195 @@ mod tests {
         assert!(secs > 1_700_000_000);
         assert!(secs <= (ms / 1000) + 2);
         assert!(secs >= (ms / 1000).saturating_sub(1));
+    }
+
+    #[test]
+    fn issue_309_validates_compiler_cache_key_boundaries() {
+        for ok in [
+            "deadbeef",
+            "a/b/c/deadbeef",
+            "pool-a/rustc_1.98/01/ab-cd.zst",
+            "x",
+        ] {
+            assert!(is_valid_compiler_cache_key(ok), "expected valid: {ok:?}");
+        }
+        let max_ok = "a".repeat(MAX_COMPILER_CACHE_KEY_BYTES);
+        assert!(is_valid_compiler_cache_key(&max_ok));
+        let too_long = "a".repeat(MAX_COMPILER_CACHE_KEY_BYTES + 1);
+        assert!(!is_valid_compiler_cache_key(&too_long));
+
+        for bad in [
+            "", "/", "/a", "a/", "a//b", ".", "..", "a/./b", "a/../b", "a\\b", "a\0b", "a\nb",
+            "a b", "a?b", "a%2fb", "a:b", "a*b",
+        ] {
+            assert!(
+                !is_valid_compiler_cache_key(bad),
+                "expected invalid: {bad:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_309_compiler_cache_roundtrip_self_heal_gc_pinning_and_finops() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        // Reject invalid keys across all entrypoints.
+        assert!(
+            cas.put_compiler_cache_entry("../escape", b"x")
+                .await
+                .is_err()
+        );
+        assert!(cas.head_compiler_cache_entry("../escape").await.is_err());
+        assert!(cas.get_compiler_cache_entry("../escape").await.is_err());
+
+        // Missing entry returns None.
+        assert!(
+            cas.head_compiler_cache_entry("a/b/missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cas.get_compiler_cache_entry("a/b/missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Put, head, get roundtrip + content-addressed dedup across keys.
+        let payload = b"compiled-rlib-bytes";
+        let meta1 = cas
+            .put_compiler_cache_entry("a/b/k1", payload)
+            .await
+            .unwrap();
+        let meta2 = cas
+            .put_compiler_cache_entry("a/b/k2", payload)
+            .await
+            .unwrap();
+        assert_eq!(meta1.cas_hash, meta2.cas_hash);
+        assert_eq!(meta1.size_bytes, payload.len() as u64);
+
+        let head = cas
+            .head_compiler_cache_entry("a/b/k1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(head, meta1);
+
+        let (got_meta, got_bytes) = cas
+            .get_compiler_cache_entry("a/b/k1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got_bytes, payload);
+        assert_eq!(got_meta.last_accessed_at, meta1.last_accessed_at);
+
+        // Stale last_accessed_at (> 60s) is refreshed on read; 59s is not.
+        let now_ms = i64::try_from(unix_now_ms()).unwrap();
+        let fresh_ts = now_ms - (COMPILER_CACHE_TOUCH_INTERVAL_MS - 5_000);
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(fresh_ts)
+            .bind("a/b/k1")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        let (not_touched, _) = cas
+            .get_compiler_cache_entry("a/b/k1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(not_touched.last_accessed_at, fresh_ts);
+
+        let exact_boundary_ts = now_ms - COMPILER_CACHE_TOUCH_INTERVAL_MS;
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(exact_boundary_ts)
+            .bind("a/b/k1")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        let (touched, _) = cas
+            .get_compiler_cache_entry("a/b/k1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(touched.last_accessed_at > exact_boundary_ts);
+
+        // FinOps reports entries & stored_bytes.
+        let finops = cas.finops_summary(None, None).await.unwrap();
+        assert_eq!(finops.compiler_cache.entries, 2);
+        assert_eq!(
+            finops.compiler_cache.stored_bytes,
+            (payload.len() * 2) as u64
+        );
+
+        // GC pins live compiler_cache blobs while deleting unreferenced orphan blobs.
+        let orphan_hash = cas.put_blob(b"orphan-blob").await.unwrap();
+        let stats_pin = cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 0,
+                runs_max_age_secs: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(stats_pin.removed_cache_entries, 0);
+        assert_eq!(stats_pin.removed_blobs, 1);
+        assert!(cas.get_blob(&orphan_hash).await.is_err());
+        assert_eq!(cas.get_blob(&meta1.cas_hash).await.unwrap(), payload);
+
+        // Missing backing blob self-heals by removing the orphaned index row.
+        let gone_meta = cas
+            .put_compiler_cache_entry("a/b/gone", b"to-delete-blob")
+            .await
+            .unwrap();
+        let gone_digest = Sha256Digest::parse(&gone_meta.cas_hash).unwrap();
+        let gone_path = cas.objects_dir.join(gone_digest.relative_object_path());
+        std::fs::remove_file(&gone_path).unwrap();
+        assert!(
+            cas.get_compiler_cache_entry("a/b/gone")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cas.head_compiler_cache_entry("a/b/gone")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Corrupted blob must surface an error rather than silently disappearing.
+        let bad_meta = cas
+            .put_compiler_cache_entry("a/b/corrupt", b"original-bytes")
+            .await
+            .unwrap();
+        let bad_digest = Sha256Digest::parse(&bad_meta.cas_hash).unwrap();
+        let bad_path = cas.objects_dir.join(bad_digest.relative_object_path());
+        std::fs::write(&bad_path, b"corrupted-data").unwrap();
+        assert!(cas.get_compiler_cache_entry("a/b/corrupt").await.is_err());
+        assert!(
+            cas.head_compiler_cache_entry("a/b/corrupt")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // GC expires stale compiler_cache entries and reports them in removed_cache_entries.
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ?")
+            .bind(now_ms - 1_000)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        let stats_expire = cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 0,
+                min_blob_age_secs: 0,
+                runs_max_age_secs: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(stats_expire.removed_cache_entries, 3);
+        assert_eq!(cas.compiler_cache_stats().await.unwrap(), (0, 0));
     }
 }

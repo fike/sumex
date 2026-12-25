@@ -1483,6 +1483,10 @@ async fn run_server_with_shutdown(
         secrets,
     )
     .with_runtime_secrets(runtime_secrets)
+    .with_worker_auth_tokens(
+        effective_worker_token.clone(),
+        args.kata_worker_auth_token.clone(),
+    )
     .with_shutdown(shutdown_rx.clone())
     .with_policy(policy)
     .with_merge_queue_config(merge_queue_config)

@@ -71,6 +71,13 @@ Control Plane internal gRPC URL inside the cluster.
 {{- end }}
 
 {{/*
+Control Plane internal HTTP URL inside the cluster (used for remote L2 CAS sccache).
+*/}}
+{{- define "sumex.controlPlaneHttpUrl" -}}
+{{- printf "http://%s-control-plane.%s.svc.cluster.local:%d" (include "sumex.fullname" .) .Release.Namespace (int64 .Values.controlPlane.service.httpPort) -}}
+{{- end }}
+
+{{/*
 Control Plane gRPC TLS Secret name (explicit or cert-manager generated).
 */}}
 {{- define "sumex.controlPlaneGrpcTlsSecret" -}}

@@ -492,3 +492,52 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "kataPool.auth.existingSecret is required when kataPool.enabled and controlPlane auth is configured so Pool B never shares Pool A or admin secrets"
+
+  - it: enables zero-PVC remote sccache on kataPool with unconditional --sccache-read-only and httpPort egress
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.persistentDaemon: true
+      kataPool.compilerCache.remote.enabled: true
+      kataPool.compilerCache.remote.keyPrefix: pool-b/v1
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--sccache-remote-url=http://sumex-control-plane.sumex-system.svc.cluster.local:8080/cache/sccache/"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--sccache-remote-key-prefix=pool-b/v1"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--sccache-persistent-daemon"
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].args
+          content: "--sccache-read-only"
+      - documentIndex: 0
+        contains:
+          path: spec.networkPolicy.egress[0].ports
+          content:
+            protocol: TCP
+            port: 8080
+      - documentIndex: 0
+        notContains:
+          path: spec.podTemplate.spec.volumes
+          content:
+            name: compiler-cache
+
+  - it: rejects combining kataPool remote compilerCache with existingClaim
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.remote.enabled: true
+      kataPool.compilerCache.existingClaim: sccache-pvc
+    asserts:
+      - failedTemplate: {}

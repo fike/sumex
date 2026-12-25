@@ -267,7 +267,16 @@
             "maxSize": { "type": "string", "minLength": 1 },
             "readOnly": { "type": "boolean" },
             "existingClaim": { "type": "string" },
-            "subPath": { "type": "string" }
+            "subPath": { "type": "string" },
+            "persistentDaemon": { "type": "boolean" },
+            "remote": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "endpoint": { "type": "string" },
+                "keyPrefix": { "type": "string" }
+              }
+            }
           }
         },
         "cargoTargetSeedPublish": {
@@ -497,6 +506,15 @@
               "properties": {
                 "image": { "type": "string" },
                 "pullPolicy": { "type": "string", "enum": ["Always", "IfNotPresent", "Never"] }
+              }
+            },
+            "persistentDaemon": { "type": "boolean" },
+            "remote": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean" },
+                "endpoint": { "type": "string" },
+                "keyPrefix": { "type": "string" }
               }
             }
           }
@@ -811,33 +829,58 @@
             "properties": {
               "compilerCache": {
                 "type": "object",
-                "oneOf": [
-                  {
-                    "properties": {
-                      "existingClaim": { "type": "string", "minLength": 1 },
-                      "imageVolume": {
-                        "type": "object",
-                        "properties": {
-                          "image": { "type": "string", "maxLength": 0 }
-                        }
-                      }
-                    },
-                    "required": ["existingClaim"]
+                "if": {
+                  "properties": {
+                    "remote": {
+                      "type": "object",
+                      "properties": {
+                        "enabled": { "const": true }
+                      },
+                      "required": ["enabled"]
+                    }
                   },
-                  {
-                    "properties": {
-                      "existingClaim": { "type": "string", "maxLength": 0 },
-                      "imageVolume": {
-                        "type": "object",
-                        "properties": {
-                          "image": { "type": "string", "minLength": 1 }
-                        },
-                        "required": ["image"]
+                  "required": ["remote"]
+                },
+                "then": {
+                  "properties": {
+                    "existingClaim": { "type": "string", "maxLength": 0 },
+                    "imageVolume": {
+                      "type": "object",
+                      "properties": {
+                        "image": { "type": "string", "maxLength": 0 }
                       }
-                    },
-                    "required": ["imageVolume"]
+                    }
                   }
-                ]
+                },
+                "else": {
+                  "oneOf": [
+                    {
+                      "properties": {
+                        "existingClaim": { "type": "string", "minLength": 1 },
+                        "imageVolume": {
+                          "type": "object",
+                          "properties": {
+                            "image": { "type": "string", "maxLength": 0 }
+                          }
+                        }
+                      },
+                      "required": ["existingClaim"]
+                    },
+                    {
+                      "properties": {
+                        "existingClaim": { "type": "string", "maxLength": 0 },
+                        "imageVolume": {
+                          "type": "object",
+                          "properties": {
+                            "image": { "type": "string", "minLength": 1 }
+                          },
+                          "required": ["image"]
+                        }
+                      },
+                      "required": ["imageVolume"]
+                    }
+                  ]
+                }
               }
             }
           }

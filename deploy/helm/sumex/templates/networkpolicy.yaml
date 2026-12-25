@@ -37,12 +37,36 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.grpcPort }}
+        {{- if and .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.remote.enabled }}
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.httpPort }}
+        {{- end }}
     {{- if .Values.networkPolicy.controlPlane.httpFrom }}
     - from:
         {{- toYaml .Values.networkPolicy.controlPlane.httpFrom | nindent 8 }}
       ports:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.httpPort }}
+    {{- if or (and .Values.workerPool.enabled .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.remote.enabled) (and .Values.kataPool.enabled .Values.kataPool.compilerCache.enabled .Values.kataPool.compilerCache.remote.enabled) }}
+    - from:
+        {{- if and .Values.workerPool.enabled .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.remote.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: worker-pool
+        {{- end }}
+        {{- if and .Values.kataPool.enabled .Values.kataPool.compilerCache.enabled .Values.kataPool.compilerCache.remote.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: kata-pool
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.httpPort }}
+    {{- end }}
     {{- else }}
     - from:
         - podSelector: {}
@@ -137,6 +161,10 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.grpcPort }}
+        {{- if and .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.remote.enabled }}
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.httpPort }}
+        {{- end }}
     {{- if .Values.networkPolicy.workerEgress.allowPublicEgress }}
     - to:
         - ipBlock:

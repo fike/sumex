@@ -57,6 +57,20 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::{info, warn};
 use types::{DEFAULT_GC_RUNS_MAX_AGE_SECS, MAX_CONCURRENT_DSL_EVALS};
 
+/// Access privilege granted on the remote L2 CAS compiler cache HTTP plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompilerCacheAccess {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// Authenticated worker pool context for remote L2 CAS compiler cache requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompilerCacheAuthContext {
+    pub access: CompilerCacheAccess,
+    pub pool: &'static str,
+}
+
 pub struct SumexEngine {
     pub cas: CasStore,
     pub runner: Arc<dyn SandboxRunner>,
@@ -66,6 +80,8 @@ pub struct SumexEngine {
     pub(in crate::engine) shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     pub repo_root: Option<PathBuf>,
     pub auth_token: Option<String>,
+    pub worker_auth_token: Option<String>,
+    pub kata_worker_auth_token: Option<String>,
     pub eval_client: Option<EvalClient>,
     pub audit_log: Arc<Mutex<AuditLog>>,
     pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
@@ -135,6 +151,8 @@ impl SumexEngine {
             shutdown_rx: None,
             repo_root,
             auth_token,
+            worker_auth_token: None,
+            kata_worker_auth_token: None,
             eval_client,
             audit_log: Arc::new(Mutex::new(audit_log)),
             merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
@@ -369,8 +387,58 @@ impl SumexEngine {
         }))
     }
 
+    pub fn with_worker_auth_tokens(
+        mut self,
+        worker_auth_token: Option<String>,
+        kata_worker_auth_token: Option<String>,
+    ) -> Self {
+        self.worker_auth_token = worker_auth_token;
+        self.kata_worker_auth_token = kata_worker_auth_token;
+        self
+    }
+
     pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
         verify_bearer_token(self.auth_token.as_deref(), header_val)
+    }
+
+    /// Authenticates requests to `/cache/sccache` using strictly worker-plane tokens.
+    /// Pool B (`kata_worker_auth_token`) is checked first so equal tokens fail closed to read-only.
+    pub fn verify_compiler_cache_bearer(
+        &self,
+        header_val: Option<&str>,
+    ) -> Option<CompilerCacheAuthContext> {
+        if self.auth_token.is_none()
+            && self.worker_auth_token.is_none()
+            && self.kata_worker_auth_token.is_none()
+        {
+            return Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            });
+        }
+        let token = header_val.and_then(|v| v.strip_prefix("Bearer "))?;
+        if token.trim().is_empty() {
+            return None;
+        }
+        if let Some(ref kata_tok) = self.kata_worker_auth_token
+            && !kata_tok.trim().is_empty()
+            && constant_time_eq(token.as_bytes(), kata_tok.as_bytes())
+        {
+            return Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadOnly,
+                pool: "pool_b",
+            });
+        }
+        if let Some(ref pool_a_tok) = self.worker_auth_token
+            && !pool_a_tok.trim().is_empty()
+            && constant_time_eq(token.as_bytes(), pool_a_tok.as_bytes())
+        {
+            return Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            });
+        }
+        None
     }
 
     pub fn register_events(&self, run_id: &str) -> broadcast::Sender<pb::RunEvent> {
@@ -483,7 +551,10 @@ impl SumexEngine {
         repo_id: Option<&str>,
         since_unix_ms: Option<i64>,
     ) -> Result<sumex_core::FinOpsSummary> {
-        self.cas.finops_summary(repo_id, since_unix_ms).await
+        let mut summary = self.cas.finops_summary(repo_id, since_unix_ms).await?;
+        self.metrics
+            .enrich_compiler_cache_finops(&mut summary.compiler_cache);
+        Ok(summary)
     }
 
     pub async fn render_prometheus_metrics(&self) -> Result<String> {
@@ -5128,6 +5199,127 @@ export default definePipeline({
         assert!(
             prom.contains("sumex_runs_total{state=\"PASSED\"} 1"),
             "{prom}"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_309_verify_compiler_cache_bearer_requires_auth_when_any_token_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let all_none = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        assert_eq!(
+            all_none.verify_compiler_cache_bearer(None),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            })
+        );
+
+        let admin_only = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm".into()),
+            AuditLog::open(dir.path().join("a1.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        );
+        assert_eq!(admin_only.verify_compiler_cache_bearer(None), None);
+        assert_eq!(
+            admin_only.verify_compiler_cache_bearer(Some("Bearer adm")),
+            None
+        );
+
+        let pool_a_only = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            AuditLog::open(dir.path().join("a2.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(Some("pa".into()), None);
+        assert_eq!(pool_a_only.verify_compiler_cache_bearer(None), None);
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Bearer pa")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            })
+        );
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Bearer wrong")),
+            None
+        );
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Bearer   ")),
+            None
+        );
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Basic pa")),
+            None
+        );
+
+        let pool_b_only = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            AuditLog::open(dir.path().join("a3.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(None, Some("pb".into()));
+        assert_eq!(pool_b_only.verify_compiler_cache_bearer(None), None);
+        assert_eq!(
+            pool_b_only.verify_compiler_cache_bearer(Some("Bearer pb")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadOnly,
+                pool: "pool_b",
+            })
+        );
+        assert_eq!(
+            pool_b_only.verify_compiler_cache_bearer(Some("Bearer wrong")),
+            None
+        );
+
+        let combined = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm".into()),
+            AuditLog::open(dir.path().join("a4.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(Some("pa".into()), Some("pb".into()));
+        assert_eq!(
+            combined.verify_compiler_cache_bearer(Some("Bearer pa")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            })
+        );
+        assert_eq!(
+            combined.verify_compiler_cache_bearer(Some("Bearer pb")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadOnly,
+                pool: "pool_b",
+            })
+        );
+        assert_eq!(
+            combined.verify_compiler_cache_bearer(Some("Bearer adm")),
+            None
         );
     }
 }

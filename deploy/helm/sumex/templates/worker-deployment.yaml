@@ -11,7 +11,7 @@
 {{- if ne (not (not .Values.controlPlane.grpcTls.enabled)) (not (not .Values.workerPool.grpcTls.enabled)) -}}
 {{- fail "controlPlane.grpcTls.enabled and workerPool.grpcTls.enabled must match when workerPool.enabled is true" -}}
 {{- end -}}
-{{- if and .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.readOnly (empty .Values.workerPool.compilerCache.existingClaim) -}}
+{{- if and .Values.workerPool.compilerCache.enabled (not .Values.workerPool.compilerCache.remote.enabled) .Values.workerPool.compilerCache.readOnly (empty .Values.workerPool.compilerCache.existingClaim) -}}
 {{- fail "workerPool.compilerCache.existingClaim is required when workerPool.compilerCache.readOnly is true" -}}
 {{- end -}}
 {{- if .Values.workerPool.cargoTargetSeedPublish.enabled -}}
@@ -22,7 +22,7 @@
 {{- fail "workerPool.cargoTargetSeedPublish.enabled requires workerPool.cargoTargetSeedPublish.existingClaim" -}}
 {{- end -}}
 {{- end -}}
-{{- $hasWritableWorkerPvc := or .Values.workerPool.cargoTargetSeedPublish.enabled (and .Values.workerPool.compilerCache.enabled (not (empty .Values.workerPool.compilerCache.existingClaim)) (not .Values.workerPool.compilerCache.readOnly)) -}}
+{{- $hasWritableWorkerPvc := or .Values.workerPool.cargoTargetSeedPublish.enabled (and .Values.workerPool.compilerCache.enabled (not .Values.workerPool.compilerCache.remote.enabled) (not (empty .Values.workerPool.compilerCache.existingClaim)) (not .Values.workerPool.compilerCache.readOnly)) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -95,8 +95,18 @@ spec:
             - "--max-cargo-target-gb={{ .Values.workerPool.maxCargoTargetGb | int64 }}"
             {{- end }}
             {{- if .Values.workerPool.compilerCache.enabled }}
+            {{- if .Values.workerPool.compilerCache.remote.enabled }}
+            - "--sccache-remote-url={{ default (printf "%s/cache/sccache/" (include "sumex.controlPlaneHttpUrl" .)) .Values.workerPool.compilerCache.remote.endpoint }}"
+            {{- if .Values.workerPool.compilerCache.remote.keyPrefix }}
+            - "--sccache-remote-key-prefix={{ .Values.workerPool.compilerCache.remote.keyPrefix }}"
+            {{- end }}
+            {{- else }}
             - "--sccache-dir={{ .Values.workerPool.compilerCache.mountPath }}"
             - "--sccache-max-size={{ .Values.workerPool.compilerCache.maxSize }}"
+            {{- end }}
+            {{- if .Values.workerPool.compilerCache.persistentDaemon }}
+            - "--sccache-persistent-daemon"
+            {{- end }}
             {{- if .Values.workerPool.compilerCache.readOnly }}
             - "--sccache-read-only"
             {{- end }}
@@ -170,7 +180,7 @@ spec:
               mountPath: /var/lib/sumex-worker
             - name: tmp
               mountPath: /tmp
-            {{- if .Values.workerPool.compilerCache.enabled }}
+            {{- if and .Values.workerPool.compilerCache.enabled (not .Values.workerPool.compilerCache.remote.enabled) }}
             - name: compiler-cache
               mountPath: {{ .Values.workerPool.compilerCache.mountPath | quote }}
               readOnly: {{ .Values.workerPool.compilerCache.readOnly }}
@@ -200,7 +210,7 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.workerPool.tmpSizeLimit | quote }}
-        {{- if .Values.workerPool.compilerCache.enabled }}
+        {{- if and .Values.workerPool.compilerCache.enabled (not .Values.workerPool.compilerCache.remote.enabled) }}
         - name: compiler-cache
           {{- if .Values.workerPool.compilerCache.existingClaim }}
           persistentVolumeClaim:

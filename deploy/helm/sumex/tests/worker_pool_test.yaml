@@ -245,6 +245,68 @@ tests:
       - failedTemplate:
           errorMessage: "workerPool.compilerCache.existingClaim is required when workerPool.compilerCache.readOnly is true"
 
+  - it: enables zero-PVC remote sccache with persistent daemon and NetworkPolicy httpPort
+    templates:
+      - templates/worker-deployment.yaml
+      - templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      networkPolicy.controlPlane.httpFrom:
+        - podSelector:
+            matchLabels:
+              app: scraper
+      workerPool.compilerCache.enabled: true
+      workerPool.compilerCache.readOnly: true
+      workerPool.compilerCache.persistentDaemon: true
+      workerPool.compilerCache.remote.enabled: true
+      workerPool.compilerCache.remote.keyPrefix: pool-a/v1
+    asserts:
+      - template: templates/worker-deployment.yaml
+        notExists:
+          path: spec.strategy
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-remote-url=http://sumex-control-plane.sumex-system.svc.cluster.local:8080/cache/sccache/"
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-remote-key-prefix=pool-a/v1"
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-persistent-daemon"
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--sccache-read-only"
+      - template: templates/worker-deployment.yaml
+        notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: compiler-cache
+      - template: templates/networkpolicy.yaml
+        documentIndex: 0
+        contains:
+          path: spec.ingress
+          content:
+            from:
+              - podSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: sumex
+                    app.kubernetes.io/instance: sumex
+                    app.kubernetes.io/component: worker-pool
+            ports:
+              - protocol: TCP
+                port: 8080
+      - template: templates/networkpolicy.yaml
+        documentIndex: 1
+        contains:
+          path: spec.egress[1].ports
+          content:
+            protocol: TCP
+            port: 8080
+
   - it: defaults workerPool kernelIsolation to best-effort and separates worker auth secret
     templates:
       - templates/worker-deployment.yaml
