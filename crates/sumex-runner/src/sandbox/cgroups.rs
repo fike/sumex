@@ -357,6 +357,20 @@ impl CgroupV2Guard {
         &self.summary
     }
 
+    pub(crate) async fn cleanup_async(mut self) {
+        if !self.remove_on_drop {
+            return;
+        }
+        self.remove_on_drop = false;
+        for _ in 0..20 {
+            kill_cgroup_processes(&self.step_dir);
+            if std::fs::remove_dir(&self.step_dir).is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
     /// Moves the calling forked child process into this step's cgroup v2 directory.
     ///
     /// # Safety
@@ -716,5 +730,55 @@ mod tests {
         let mut killed = Vec::new();
         kill_cgroup_processes_with(&fallback_dir, 99, |pid| killed.push(pid));
         assert_eq!(killed, vec![1234, 5678]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cgroup_guard_cleanup_async_yields_and_honors_remove_flag() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = root_tmp.path();
+        let procs_file = root.join("cgroup.procs");
+        std::fs::write(&procs_file, "").unwrap();
+
+        let keep_dir = root.join("keep-async-cg");
+        std::fs::create_dir_all(&keep_dir).unwrap();
+        let keep_guard =
+            CgroupV2Guard::from_test_file_with_cleanup(keep_dir.clone(), &procs_file, false);
+        keep_guard.cleanup_async().await;
+        assert!(keep_dir.exists(), "remove_on_drop=false must preserve dir");
+
+        let empty_dir = root.join("empty-async-cg");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_guard =
+            CgroupV2Guard::from_test_file_with_cleanup(empty_dir.clone(), &procs_file, true);
+        empty_guard.cleanup_async().await;
+        assert!(
+            !empty_dir.exists(),
+            "remove_on_drop=true must remove empty dir"
+        );
+
+        let retry_dir = root.join("retry-async-cg");
+        std::fs::create_dir_all(&retry_dir).unwrap();
+        let kill_file = retry_dir.join("cgroup.kill");
+        let blocker_file = retry_dir.join("blocker");
+        std::fs::write(&kill_file, "").unwrap();
+        std::fs::write(&blocker_file, "hold").unwrap();
+        let retry_guard =
+            CgroupV2Guard::from_test_file_with_cleanup(retry_dir.clone(), &procs_file, true);
+        let kill_path_bg = kill_file.clone();
+        let blocker_path_bg = blocker_file.clone();
+        let unblocker = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            let written = std::fs::read_to_string(&kill_path_bg).unwrap();
+            std::fs::remove_file(&blocker_path_bg).unwrap();
+            std::fs::remove_file(&kill_path_bg).unwrap();
+            written
+        });
+        retry_guard.cleanup_async().await;
+        assert_eq!(unblocker.await.unwrap(), "1");
+        assert!(
+            !retry_dir.exists(),
+            "cleanup_async must yield on current_thread runtime until blocker clears"
+        );
     }
 }

@@ -433,6 +433,25 @@ impl PreparedStepSandbox {
         }
     }
 
+    pub(crate) async fn cleanup(self: std::sync::Arc<Self>) -> bool {
+        match std::sync::Arc::try_unwrap(self) {
+            Ok(mut owned) => {
+                #[cfg(target_os = "linux")]
+                if let Some(cg) = owned.cgroup.take() {
+                    cg.cleanup_async().await;
+                }
+                if let Some(tmp) = owned._step_tmp.take() {
+                    let _ = tokio::task::spawn_blocking(move || drop(tmp)).await;
+                }
+                true
+            }
+            Err(shared) => {
+                let _ = tokio::task::spawn_blocking(move || drop(shared)).await;
+                false
+            }
+        }
+    }
+
     /// Applies prepared isolation layers inside the child process after `fork()`.
     ///
     /// # Safety
@@ -696,5 +715,62 @@ mod tests {
         }
         assert!(libc::WIFEXITED(status));
         assert_eq!(libc::WEXITSTATUS(status), 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn prepared_step_sandbox_cleanup_handles_shared_and_unique_arcs() {
+        let shared_tmp = tempfile::tempdir().unwrap();
+        let shared_path = shared_tmp.path().to_path_buf();
+        let shared = std::sync::Arc::new(PreparedStepSandbox {
+            _step_tmp: Some(shared_tmp),
+            ..PreparedStepSandbox::disabled()
+        });
+        let clone = std::sync::Arc::clone(&shared);
+        assert!(
+            !shared.cleanup().await,
+            "cleanup on shared Arc must return false"
+        );
+        assert!(
+            shared_path.exists(),
+            "shared Arc tempdir must stay alive while clone exists"
+        );
+        assert!(clone.cleanup().await);
+        assert!(!shared_path.exists());
+
+        let step_tmp = tempfile::tempdir().unwrap();
+        let step_tmp_path = step_tmp.path().to_path_buf();
+        #[cfg(target_os = "linux")]
+        let (cg_root, cg_dir, unblocker) = {
+            let root = tempfile::tempdir().unwrap();
+            let procs_file = root.path().join("cgroup.procs");
+            std::fs::write(&procs_file, "").unwrap();
+            let dir = root.path().join("sb-cg");
+            std::fs::create_dir_all(&dir).unwrap();
+            let blocker = dir.join("blocker");
+            std::fs::write(&blocker, "x").unwrap();
+            let cg = cgroups::CgroupV2Guard::from_test_file_with_cleanup(
+                dir.clone(),
+                &procs_file,
+                true,
+            );
+            let bg = tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                std::fs::remove_file(blocker).unwrap();
+            });
+            ((root, cg), dir, bg)
+        };
+        let unique = std::sync::Arc::new(PreparedStepSandbox {
+            _step_tmp: Some(step_tmp),
+            #[cfg(target_os = "linux")]
+            cgroup: Some(cg_root.1),
+            ..PreparedStepSandbox::disabled()
+        });
+        assert!(unique.cleanup().await);
+        assert!(!step_tmp_path.exists());
+        #[cfg(target_os = "linux")]
+        {
+            unblocker.await.unwrap();
+            assert!(!cg_dir.exists());
+        }
     }
 }

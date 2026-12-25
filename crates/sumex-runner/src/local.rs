@@ -463,24 +463,40 @@ impl SandboxRunner for OverlayIsolatedRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let _ = resolve_contained_workdir(workspace_root, &step.workdir)?;
-        let overlay = OverlayMount::mount_or_copy(workspace_root)?;
-        let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        let mut extra_env = BTreeMap::new();
-        let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
-        let (out, _report) = execute_in_dir_with_env_and_sandbox(
-            self.backend_name(),
-            &overlay.merged_dir,
-            &workdir,
-            step,
-            &extra_env,
-            StepExecRuntime {
-                sandbox_config: &KernelSandboxConfig::best_effort(),
-                allowed_branch_hook_origins: &[],
-                sccache_session: None,
-            },
-        )
-        .await?;
-        sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
+        let ws_root_for_ovl = workspace_root.to_path_buf();
+        let overlay =
+            tokio::task::spawn_blocking(move || OverlayMount::mount_or_copy(&ws_root_for_ovl))
+                .await
+                .map_err(|e| std::io::Error::other(e.to_string()))??;
+        let step_res = async {
+            let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
+            let mut extra_env = BTreeMap::new();
+            let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
+            let (out, _report) = execute_in_dir_with_env_and_sandbox(
+                self.backend_name(),
+                &overlay.merged_dir,
+                &workdir,
+                step,
+                &extra_env,
+                StepExecRuntime {
+                    sandbox_config: &KernelSandboxConfig::best_effort(),
+                    allowed_branch_hook_origins: &[],
+                    sccache_session: None,
+                },
+            )
+            .await?;
+            Ok::<StepExecutionOutput, RunnerError>(out)
+        }
+        .await;
+        let out = match step_res {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || drop(overlay)).await;
+                return Err(err);
+            }
+        };
+        sync_overlay_declared_outputs_async(overlay, workspace_root, &step.outputs, out.exit_code)
+            .await?;
         Ok(out)
     }
 }
@@ -512,68 +528,80 @@ impl SandboxRunner for EnvOverlayRunner {
             tokio::task::spawn_blocking(move || OverlayMount::mount_or_copy(&ws_root_for_ovl))
                 .await
                 .map_err(|e| std::io::Error::other(e.to_string()))??;
-        let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
-        let (mut scoped_env, slot_guard) = scope_extra_env_for_repo(
-            &self.extra_env,
-            &self.cargo_slots,
-            workspace_root,
-            &workdir,
-            ctx,
-        )?;
-        let seed_report = maybe_stage_cargo_seed_async(
-            self.cargo_seed.as_ref(),
-            slot_guard.as_ref(),
-            workspace_root,
-            &workdir,
-            ctx,
-            &self.seed_overlays,
-            &mut scoped_env,
-        )
-        .await;
-        let sccache_session = prepare_sccache_session(
-            self.sccache.as_ref(),
-            &self.sccache_pool,
-            step,
-            ctx,
-            &mut scoped_env,
-        )
-        .await;
-        let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
-        let (mut out, report) = execute_in_dir_with_env_and_sandbox(
-            self.backend_name(),
-            &overlay.merged_dir,
-            &workdir,
-            step,
-            &scoped_env,
-            StepExecRuntime {
-                sandbox_config: &self.sandbox,
-                allowed_branch_hook_origins: &self.allowed_branch_hook_origins,
-                sccache_session,
-            },
-        )
-        .await?;
-        let hydration_report = maybe_hydrate_after_step(
-            self.cargo_seed_publish.as_ref(),
-            slot_guard.as_ref(),
-            &scoped_env,
-            step,
-            ctx,
-            out.exit_code,
-            &self.last_seed_publish,
-        )
-        .await;
-        if let Some(sr) = seed_report {
-            out.compile_cache_seed_outcome = Some(sr.outcome.as_str().to_string());
-            out.compile_cache_seed_ms = sr.duration_ms;
+        let step_res = async {
+            let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
+            let (mut scoped_env, slot_guard) = scope_extra_env_for_repo(
+                &self.extra_env,
+                &self.cargo_slots,
+                workspace_root,
+                &workdir,
+                ctx,
+            )?;
+            let seed_report = maybe_stage_cargo_seed_async(
+                self.cargo_seed.as_ref(),
+                slot_guard.as_ref(),
+                workspace_root,
+                &workdir,
+                ctx,
+                &self.seed_overlays,
+                &mut scoped_env,
+            )
+            .await;
+            let sccache_session = prepare_sccache_session(
+                self.sccache.as_ref(),
+                &self.sccache_pool,
+                step,
+                ctx,
+                &mut scoped_env,
+            )
+            .await;
+            let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
+            let (mut out, report) = execute_in_dir_with_env_and_sandbox(
+                self.backend_name(),
+                &overlay.merged_dir,
+                &workdir,
+                step,
+                &scoped_env,
+                StepExecRuntime {
+                    sandbox_config: &self.sandbox,
+                    allowed_branch_hook_origins: &self.allowed_branch_hook_origins,
+                    sccache_session,
+                },
+            )
+            .await?;
+            let hydration_report = maybe_hydrate_after_step(
+                self.cargo_seed_publish.as_ref(),
+                slot_guard.as_ref(),
+                &scoped_env,
+                step,
+                ctx,
+                out.exit_code,
+                &self.last_seed_publish,
+            )
+            .await;
+            if let Some(sr) = seed_report {
+                out.compile_cache_seed_outcome = Some(sr.outcome.as_str().to_string());
+                out.compile_cache_seed_ms = sr.duration_ms;
+            }
+            if let Some(hr) = hydration_report {
+                out.seed_hydration_outcome = Some(hr.outcome.as_str().to_string());
+                out.seed_hydration_ms = hr.duration_ms;
+            }
+            if let Ok(mut guard) = self.last_report.lock() {
+                *guard = Some(report);
+            }
+            Ok::<StepExecutionOutput, RunnerError>(out)
         }
-        if let Some(hr) = hydration_report {
-            out.seed_hydration_outcome = Some(hr.outcome.as_str().to_string());
-            out.seed_hydration_ms = hr.duration_ms;
-        }
-        if let Ok(mut guard) = self.last_report.lock() {
-            *guard = Some(report);
-        }
-        sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
+        .await;
+        let out = match step_res {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = tokio::task::spawn_blocking(move || drop(overlay)).await;
+                return Err(err);
+            }
+        };
+        sync_overlay_declared_outputs_async(overlay, workspace_root, &step.outputs, out.exit_code)
+            .await?;
         Ok(out)
     }
 
@@ -630,9 +658,9 @@ pub(super) fn sync_overlay_declared_outputs(
     overlay: OverlayMount,
     workspace_root: &Path,
     outputs: &[String],
-    exec_out: &StepExecutionOutput,
+    exit_code: i32,
 ) -> Result<(), RunnerError> {
-    let collected = if exec_out.exit_code == 0 && !outputs.is_empty() {
+    let collected = if exit_code == 0 && !outputs.is_empty() {
         sumex_core::patch::collect_declared_output_files(&overlay.merged_dir, outputs)?
     } else {
         Vec::new()
@@ -642,6 +670,21 @@ pub(super) fn sync_overlay_declared_outputs(
         sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
     }
     Ok(())
+}
+
+pub(super) async fn sync_overlay_declared_outputs_async(
+    overlay: OverlayMount,
+    workspace_root: &Path,
+    outputs: &[String],
+    exit_code: i32,
+) -> Result<(), RunnerError> {
+    let ws_root = workspace_root.to_path_buf();
+    let outputs = outputs.to_vec();
+    tokio::task::spawn_blocking(move || {
+        sync_overlay_declared_outputs(overlay, &ws_root, &outputs, exit_code)
+    })
+    .await
+    .map_err(|e| std::io::Error::other(e.to_string()))?
 }
 
 #[cfg(test)]

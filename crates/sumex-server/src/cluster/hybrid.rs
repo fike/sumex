@@ -348,23 +348,41 @@ impl HybridSpilloverRunner {
         let res = if self.local_runner.backend_name() == "local_isolated"
             && self.has_remote_capacity_path()
         {
-            let overlay = sumex_runner::OverlayMount::mount_or_copy(workspace_root)?;
-            let out = self
+            let ws_buf = workspace_root.to_path_buf();
+            let overlay = tokio::task::spawn_blocking(move || {
+                sumex_runner::OverlayMount::mount_or_copy(&ws_buf)
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
+            let out = match self
                 .local_runner
                 .execute_step_with_context(&overlay.merged_dir, step, ctx)
-                .await?;
-            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
-                sumex_core::patch::collect_declared_output_files(
-                    &overlay.merged_dir,
-                    &step.outputs,
-                )?
-            } else {
-                Vec::new()
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    let _ = tokio::task::spawn_blocking(move || drop(overlay)).await;
+                    drop(permit);
+                    return Err(err);
+                }
             };
-            drop(overlay);
-            if !collected.is_empty() {
-                sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
-            }
+            let ws_root = workspace_root.to_path_buf();
+            let outputs = step.outputs.clone();
+            let exit_code = out.exit_code;
+            tokio::task::spawn_blocking(move || -> Result<(), RunnerError> {
+                let collected = if exit_code == 0 && !outputs.is_empty() {
+                    sumex_core::patch::collect_declared_output_files(&overlay.merged_dir, &outputs)?
+                } else {
+                    Vec::new()
+                };
+                drop(overlay);
+                if !collected.is_empty() {
+                    sumex_core::patch::write_declared_outputs(&ws_root, &collected)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))??;
             Ok(out)
         } else {
             self.local_runner
