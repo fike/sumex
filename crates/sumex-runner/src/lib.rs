@@ -157,6 +157,7 @@ pub struct StepDispatchContext {
     pub step_diff: Option<std::sync::Arc<String>>,
     pub allow_compiler_cache_write: bool,
     pub hydrate_cargo_target_seed: bool,
+    pub allow_warm_trunk_routing: bool,
 }
 
 #[derive(Debug, Clone)]

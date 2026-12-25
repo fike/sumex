@@ -17,10 +17,15 @@ pub(super) fn step_prefers_ephemeral_vm(
     step: &StepSpec,
     risk_level: &str,
     require_ephemeral_vm: bool,
+    allow_warm_trunk_routing: bool,
 ) -> bool {
-    if step_requires_ephemeral_vm(step, require_ephemeral_vm)
-        || risk_level.eq_ignore_ascii_case("HIGH")
-    {
+    if step_requires_ephemeral_vm(step, require_ephemeral_vm) {
+        return true;
+    }
+    if risk_level.eq_ignore_ascii_case("HIGH") {
+        if allow_warm_trunk_routing && step.isolation == IsolationTier::Warm {
+            return false;
+        }
         return true;
     }
     match step.isolation {
@@ -48,7 +53,7 @@ impl TieredClusterRunner {
     }
 
     pub fn select_tier(&self, step: &StepSpec, risk_level: &str) -> &Arc<dyn SandboxRunner> {
-        if step_prefers_ephemeral_vm(step, risk_level, false)
+        if step_prefers_ephemeral_vm(step, risk_level, false, false)
             && let Some(ref eph) = self.ephemeral_pool
         {
             return eph;
@@ -62,6 +67,16 @@ impl TieredClusterRunner {
         risk_level: &str,
         require_ephemeral_vm: bool,
     ) -> Result<&Arc<dyn SandboxRunner>, RunnerError> {
+        self.select_tier_checked_with_trunk(step, risk_level, require_ephemeral_vm, false)
+    }
+
+    pub fn select_tier_checked_with_trunk(
+        &self,
+        step: &StepSpec,
+        risk_level: &str,
+        require_ephemeral_vm: bool,
+        allow_warm_trunk_routing: bool,
+    ) -> Result<&Arc<dyn SandboxRunner>, RunnerError> {
         if step_requires_ephemeral_vm(step, require_ephemeral_vm) {
             return self.ephemeral_pool.as_ref().ok_or_else(|| {
                 RunnerError::Remote(format!(
@@ -70,7 +85,7 @@ impl TieredClusterRunner {
                 ))
             });
         }
-        if step_prefers_ephemeral_vm(step, risk_level, false)
+        if step_prefers_ephemeral_vm(step, risk_level, false, allow_warm_trunk_routing)
             && let Some(ref eph) = self.ephemeral_pool
         {
             return Ok(eph);
@@ -112,7 +127,12 @@ impl SandboxRunner for TieredClusterRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
-        let target = self.select_tier_checked(step, &ctx.risk_level, ctx.require_ephemeral_vm)?;
+        let target = self.select_tier_checked_with_trunk(
+            step,
+            &ctx.risk_level,
+            ctx.require_ephemeral_vm,
+            ctx.allow_warm_trunk_routing,
+        )?;
         target
             .execute_step_with_context(workspace_root, step, ctx)
             .await
@@ -397,7 +417,7 @@ impl SandboxRunner for HybridSpilloverRunner {
                 .execute_step_with_context(workspace_root, step, ctx)
                 .await;
         }
-        if step_prefers_ephemeral_vm(step, &ctx.risk_level, false) {
+        if step_prefers_ephemeral_vm(step, &ctx.risk_level, false, ctx.allow_warm_trunk_routing) {
             if let Some(ref eph) = self.ephemeral_pool_b {
                 return eph
                     .execute_step_with_context(workspace_root, step, ctx)

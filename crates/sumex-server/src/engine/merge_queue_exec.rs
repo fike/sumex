@@ -403,12 +403,43 @@ struct GitHubMergeResponse {
     merged: bool,
 }
 
+fn validate_github_api_base_url(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|e| anyhow::anyhow!("invalid GitHub API base URL: {e}"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("GitHub API base URL missing host"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("GitHub API base URL must not contain userinfo");
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        anyhow::bail!("GitHub API base URL must not contain query or fragment");
+    }
+    let is_loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => {
+            anyhow::bail!(
+                "GitHub API base URL scheme '{other}' must be https (or http for loopback)"
+            );
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
 impl GitHubApiMergeExecutor {
     pub fn new(
         api_base_url: String,
         token: String,
         merge_method: GitHubMergeMethod,
     ) -> anyhow::Result<Self> {
+        let validated_base_url = validate_github_api_base_url(&api_base_url)?;
         let client = reqwest::Client::builder()
             .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
             .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
@@ -416,11 +447,19 @@ impl GitHubApiMergeExecutor {
             .user_agent(concat!("sumex-ci/", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
-            api_base_url: api_base_url.trim_end_matches('/').to_string(),
+            api_base_url: validated_base_url,
             token,
             merge_method,
             client,
         })
+    }
+
+    fn scrub_token(&self, text: &str) -> String {
+        if self.token.is_empty() {
+            text.to_string()
+        } else {
+            text.replace(&self.token, "[REDACTED]")
+        }
     }
 }
 
@@ -477,7 +516,7 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 return MergeExecutionReceipt {
                     status: MergeExecutionStatus::Failed,
                     commit_oid: None,
-                    message: format!("GitHub merge request failed: {e}"),
+                    message: format!("GitHub merge request failed: {}", self.scrub_token(&e.to_string())),
                 };
             }
         };
@@ -507,7 +546,10 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 Err(e) => MergeExecutionReceipt {
                     status: MergeExecutionStatus::Failed,
                     commit_oid: None,
-                    message: format!("failed to parse GitHub merge response: {e}"),
+                    message: format!(
+                        "failed to parse GitHub merge response: {}",
+                        self.scrub_token(&e.to_string())
+                    ),
                 },
             };
         }
@@ -522,7 +564,7 @@ impl MergeExecutor for GitHubApiMergeExecutor {
             message: format!(
                 "GitHub merge returned HTTP {}: {}",
                 status.as_u16(),
-                err_text.trim()
+                self.scrub_token(err_text.trim())
             ),
         }
     }
@@ -1242,6 +1284,94 @@ mod tests {
             .await;
         assert_eq!(bad_sha.status, MergeExecutionStatus::Failed);
         assert!(bad_sha.message.contains("missing or invalid PR head SHA"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_300_github_api_merge_executor_validates_url_and_scrubs_token() {
+        let tok = format!("ghp_{}", "d".repeat(36));
+        for bad_url in [
+            "http://api.github.com",
+            "https://user:pass@api.github.com",
+            "https://api.github.com?foo=bar",
+            "https://api.github.com#frag",
+            "file:///etc/passwd",
+            "http://127.0.0.1.evil.example",
+        ] {
+            assert!(
+                GitHubApiMergeExecutor::new(
+                    bad_url.to_string(),
+                    tok.clone(),
+                    GitHubMergeMethod::Squash
+                )
+                .is_err(),
+                "expected invalid URL to be rejected: {bad_url}"
+            );
+        }
+        assert!(
+            GitHubApiMergeExecutor::new(
+                "https://api.github.com/".to_string(),
+                tok.clone(),
+                GitHubMergeMethod::Squash
+            )
+            .is_ok()
+        );
+        assert!(
+            GitHubApiMergeExecutor::new(
+                "http://localhost:8080".to_string(),
+                tok.clone(),
+                GitHubMergeMethod::Squash
+            )
+            .is_ok()
+        );
+        assert!(
+            GitHubApiMergeExecutor::new(
+                "http://[::1]:8080".to_string(),
+                tok.clone(),
+                GitHubMergeMethod::Squash
+            )
+            .is_ok()
+        );
+
+        let echo_tok = tok.clone();
+        let app = Router::new().route(
+            "/repos/fike/sumex/pulls/7/merge",
+            put(move || {
+                let t = echo_tok.clone();
+                async move { (StatusCode::BAD_GATEWAY, format!("upstream leak: {t}")) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let exec = GitHubApiMergeExecutor::new(
+            format!("http://{addr}"),
+            tok.clone(),
+            GitHubMergeMethod::Squash,
+        )
+        .unwrap();
+        let res = exec
+            .execute_merge(&MergeCommitRequest {
+                patch_id: "P7".into(),
+                repo_id: "fike/sumex".into(),
+                base_commit: "2".repeat(40),
+                base_repo: None,
+                unified_diff: String::new(),
+                extra_files: vec![],
+                apply_unified_diff: false,
+                target_branch: "main".into(),
+                pr_number: Some(7),
+                head_sha: Some("1".repeat(40)),
+                virtual_tree_hash: "sha256:7".into(),
+            })
+            .await;
+        assert_eq!(res.status, MergeExecutionStatus::Failed);
+        assert!(!res.message.contains(&tok), "token leaked: {}", res.message);
+        assert!(res.message.contains("[REDACTED]"));
 
         server.abort();
     }

@@ -6,7 +6,7 @@ use super::api::{
 };
 use super::checks::{truncate, utf8_prefix};
 use super::git_mirror::{
-    is_safe_git_rev, read_pipeline_ts_from_commit, repo_commit_has_release_stage,
+    BranchPushDiff, is_safe_git_rev, read_pipeline_ts_from_commit, repo_commit_has_release_stage,
     validate_repo_slug,
 };
 use super::{EvaluatedEventRecord, EvaluatedPrRecord, GitHubPoller};
@@ -342,18 +342,13 @@ pub(super) fn is_untrusted_pr(repo: &str, pr: &GhPullRequest) -> bool {
         (None, None) => true,
     };
 
-    let untrusted_assoc = pr
+    let trusted_assoc = pr
         .author_association
         .as_deref()
         .map(|s| s.trim().to_ascii_uppercase())
-        .is_some_and(|s| {
-            matches!(
-                s.as_str(),
-                "NONE" | "FIRST_TIME_CONTRIBUTOR" | "FIRST_TIMER" | "MANNEQUIN"
-            )
-        });
+        .is_some_and(|s| matches!(s.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR"));
 
-    cross_repo || untrusted_assoc
+    cross_repo || !trusted_assoc
 }
 
 pub(super) fn classify_pr_actor(
@@ -2026,6 +2021,7 @@ impl GitHubPoller {
                     pr_number: Some(pr.number),
                     head_sha: Some(pr.head.sha.clone()),
                     authoritative_trunk_push: false,
+                    extra_policy_violations: vec![],
                 },
             ));
             let mut watch_fut = std::pin::pin!(async {
@@ -2329,20 +2325,30 @@ impl GitHubPoller {
             }
         };
 
-        let unified_diff =
-            match prev_sha.filter(|p| !p.is_empty() && *p != sha && is_safe_git_rev(p)) {
+        let (unified_diff, extra_policy_violations) =
+            match prev_sha.filter(|p| !p.is_empty() && *p != sha) {
                 Some(prev) => {
-                    self.compute_branch_push_diff(
-                        repo,
-                        branch,
-                        &mirror_path,
-                        prev,
-                        sha,
-                        token.as_deref(),
-                    )
-                    .await
+                    match self
+                        .compute_branch_push_diff(
+                            repo,
+                            branch,
+                            &mirror_path,
+                            prev,
+                            sha,
+                            token.as_deref(),
+                        )
+                        .await
+                    {
+                        BranchPushDiff::Complete(diff) => (diff, vec![]),
+                        BranchPushDiff::Truncated { diff, reason } => {
+                            (diff, vec![reason.to_string()])
+                        }
+                        BranchPushDiff::Unavailable(reason) => {
+                            (String::new(), vec![reason.to_string()])
+                        }
+                    }
                 }
-                None => String::new(),
+                None => (String::new(), vec![]),
             };
 
         let actor = AuditActor {
@@ -2374,6 +2380,7 @@ impl GitHubPoller {
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
                     authoritative_trunk_push: true,
+                    extra_policy_violations,
                     ..Default::default()
                 },
             )
