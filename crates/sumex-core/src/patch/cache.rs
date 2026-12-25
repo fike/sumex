@@ -36,7 +36,7 @@ pub fn sweep_stale_tempdirs(tmp_root: &Path, max_age: std::time::Duration) -> us
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        if !meta.file_type().is_dir() {
             continue;
         }
         let Ok(modified) = meta.modified() else {

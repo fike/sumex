@@ -16958,7 +16958,12 @@ export default definePipeline({
         assert_eq!(repo_calls.load(Ordering::SeqCst), calls_before_rl);
         *poller.rate_limit_until_ms.write().await = 0;
 
-        // 200 OK refreshes cache; subsequent fresh hit makes 0 HTTP calls.
+        // 200 OK refreshes stale cache (must not short-circuit stale entry).
+        poller
+            .default_branches
+            .write()
+            .await
+            .insert("acme/br".into(), ("stale-branch".into(), 0));
         status_code.store(200, Ordering::SeqCst);
         assert_eq!(
             poller
