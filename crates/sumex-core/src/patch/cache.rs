@@ -14,6 +14,43 @@ use tempfile::TempDir;
 /// Default capacity for the bounded process-global `base_commit` tree cache.
 pub const DEFAULT_BASE_TREE_CACHE_CAPACITY: usize = 4;
 
+/// Directory name prefix used for `CachedWorkspaceProvider` temporary base-tree extractions.
+pub const BASE_TREE_TEMPDIR_PREFIX: &str = "sumex-base-tree-";
+
+/// Removes stale [`BASE_TREE_TEMPDIR_PREFIX`] directories directly inside `tmp_root`
+/// whose modification time is at least `max_age` old (ignoring symlinks and unrelated entries).
+pub fn sweep_stale_tempdirs(tmp_root: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(tmp_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(BASE_TREE_TEMPDIR_PREFIX) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if modified.elapsed().is_ok_and(|age| age >= max_age)
+            && std::fs::remove_dir_all(&path).is_ok()
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
 /// Result returned by [`WorkspaceProvider::materialize_base`].
 #[derive(Debug, Clone)]
 pub struct MaterializedBaseTree {
@@ -135,6 +172,15 @@ impl CachedWorkspaceProvider {
         Some(entry)
     }
 
+    #[cfg(test)]
+    pub(super) fn cached_roots(&self) -> Vec<PathBuf> {
+        let guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.entries.values().map(|e| e.root.clone()).collect()
+    }
+
     pub(super) fn insert_or_get(
         &self,
         key: BaseTreeCacheKey,
@@ -207,7 +253,9 @@ impl WorkspaceProvider for CachedWorkspaceProvider {
                 });
             }
 
-            let cache_dir = TempDir::new()?;
+            let cache_dir = tempfile::Builder::new()
+                .prefix(BASE_TREE_TEMPDIR_PREFIX)
+                .tempdir()?;
             extract_git_commit(base_repo, &commit_oid, cache_dir.path())?;
             let index = WorkspaceFileIndex::scan(cache_dir.path())?;
             let entry = Arc::new(CachedBaseTree {

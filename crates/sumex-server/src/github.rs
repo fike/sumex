@@ -138,7 +138,7 @@ pub struct GitHubPoller {
     pub(in crate::github) repo_locks:
         std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub(in crate::github) mirror_locks:
-        std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+        Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     pub(in crate::github) rate_limit_until_ms: RwLock<u64>,
     pub(in crate::github) per_step_checks: bool,
     pub(in crate::github) check_run_retry_base_ms: u64,
@@ -245,7 +245,7 @@ impl GitHubPoller {
             token_refresh_locks: std::sync::Mutex::new(HashMap::new()),
             auth_identity: RwLock::new(None),
             repo_locks: std::sync::Mutex::new(HashMap::new()),
-            mirror_locks: std::sync::Mutex::new(HashMap::new()),
+            mirror_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
             rate_limit_until_ms: RwLock::new(0),
             per_step_checks: false,
             check_run_retry_base_ms: checks::DEFAULT_CHECK_RUN_RETRY_BASE_MS,
@@ -270,6 +270,13 @@ impl GitHubPoller {
     pub fn with_recheck_comments(mut self, enabled: bool) -> Self {
         self.recheck_comments = enabled;
         self
+    }
+
+    /// Returns a shared handle to per-repository mirror locks for coordinating reads with `PipelineScheduler`.
+    pub fn mirror_locks_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> {
+        Arc::clone(&self.mirror_locks)
     }
 
     /// Returns the list of repositories monitored by this poller.

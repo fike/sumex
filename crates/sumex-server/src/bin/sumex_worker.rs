@@ -819,6 +819,58 @@ fn dir_size_and_mtime(root: &Path) -> (u64, SystemTime) {
     (total, newest)
 }
 
+fn slot_dir_sizes_and_mtimes(slot_path: &Path) -> (u64, SystemTime, Option<(u64, SystemTime)>) {
+    let cov_path = slot_path.join("llvm-cov-target");
+    let has_cov_dir = is_real_dir(&cov_path);
+    let mut slot_total = 0u64;
+    let mut slot_newest = std::fs::symlink_metadata(slot_path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut cov_total = 0u64;
+    let mut cov_newest = has_cov_dir
+        .then(|| {
+            std::fs::symlink_metadata(&cov_path)
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH)
+        })
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+
+    for entry in walkdir::WalkDir::new(slot_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            !sumex_runner::is_cargo_seed_overlay_merged_dir(e.path(), e.file_type().is_dir())
+        })
+        .filter_map(Result::ok)
+    {
+        let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            let len = meta.len();
+            slot_total = slot_total.saturating_add(len);
+            let modified = meta.modified().ok();
+            if let Some(m) = modified {
+                slot_newest = slot_newest.max(m);
+            }
+            if has_cov_dir && entry.path().starts_with(&cov_path) {
+                cov_total = cov_total.saturating_add(len);
+                if let Some(m) = modified {
+                    cov_newest = cov_newest.max(m);
+                }
+            }
+        }
+    }
+    (
+        slot_total,
+        slot_newest,
+        has_cov_dir.then_some((cov_total, cov_newest)),
+    )
+}
+
 struct GcCandidate {
     path: PathBuf,
     lock_path: Option<PathBuf>,
@@ -934,8 +986,8 @@ fn sweep_cargo_target_dir(
                     }
                 }
                 let cov_path = child_path.join("llvm-cov-target");
-                if is_real_dir(&cov_path) {
-                    let (cov_size, mtime) = dir_size_and_mtime(&cov_path);
+                let (slot_size, slot_mtime, cov_stats) = slot_dir_sizes_and_mtimes(&child_path);
+                if let Some((cov_size, mtime)) = cov_stats {
                     candidates.push(GcCandidate {
                         path: cov_path,
                         lock_path: Some(lock_path.clone()),
@@ -945,7 +997,6 @@ fn sweep_cargo_target_dir(
                         priority: 0,
                     });
                 }
-                let (slot_size, slot_mtime) = dir_size_and_mtime(&child_path);
                 bytes_before = bytes_before.saturating_add(slot_size);
                 candidates.push(GcCandidate {
                     path: child_path.clone(),
@@ -3188,5 +3239,36 @@ mod tests {
         assert_eq!(age_rep.bytes_reclaimed, 1100);
         assert_eq!(age_rep.bytes_after, 0);
         assert_eq!(age_rep.entries_removed, 2);
+    }
+
+    #[test]
+    fn issue_304_slot_dir_sizes_and_mtimes_single_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot-0");
+        let cov = slot.join("llvm-cov-target");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&cov).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(cov.join("c.bin"), vec![b'c'; 400]).unwrap();
+        std::fs::write(slot.join("s.bin"), vec![b's'; 250]).unwrap();
+        std::fs::write(outside.join("o.bin"), vec![b'o'; 999]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outside.join("o.bin"), slot.join("sym.bin")).unwrap();
+
+        let (total, total_mtime, cov_stats) = slot_dir_sizes_and_mtimes(&slot);
+        let (cov_bytes, cov_mtime) = cov_stats.expect("real llvm-cov-target must be reported");
+        assert_eq!(total, 650);
+        assert_eq!(cov_bytes, 400);
+        assert!(total_mtime >= cov_mtime);
+
+        // Symlinked llvm-cov-target must NOT be reported as a removable cov dir.
+        let sym_slot = dir.path().join("slot-1");
+        std::fs::create_dir_all(&sym_slot).unwrap();
+        std::fs::write(sym_slot.join("a.bin"), vec![b'a'; 123]).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, sym_slot.join("llvm-cov-target")).unwrap();
+        let (sym_total, _, sym_cov) = slot_dir_sizes_and_mtimes(&sym_slot);
+        assert_eq!(sym_total, 123);
+        assert!(sym_cov.is_none());
     }
 }

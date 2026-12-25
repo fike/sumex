@@ -1441,6 +1441,15 @@ async fn run_server_with_shutdown(
         }
     };
 
+    let swept_tempdirs =
+        sumex_core::sweep_stale_tempdirs(&std::env::temp_dir(), Duration::from_secs(3600));
+    if swept_tempdirs > 0 {
+        tracing::info!(
+            swept = swept_tempdirs,
+            "swept stale base-tree cache tempdirs on startup"
+        );
+    }
+
     let mut k8s_reaper_handle = None;
     if let Some(ref k8s) = k8s_runner_handle {
         let now_secs = sumex_core::cas::unix_now_ms() / 1000;
@@ -1518,15 +1527,6 @@ async fn run_server_with_shutdown(
     );
 
     let mirrors_dir = args.data_dir.join("mirrors");
-    let scheduler = Arc::new(PipelineScheduler::new(
-        engine.clone(),
-        args.repo_root.clone(),
-        Some(mirrors_dir.clone()),
-    ));
-    let scheduler_handle = scheduler
-        .clone()
-        .spawn_with_shutdown(args.scheduler_tick_secs, Some(shutdown_rx.clone()));
-
     let mut poller_handle = None;
     let github_poller = if !args.github_repos.is_empty() {
         let poller = Arc::new(
@@ -1538,7 +1538,7 @@ async fn run_server_with_shutdown(
                     poll_interval_secs: args.github_poll_secs,
                     api_base_url: args.github_api_url.clone(),
                     git_clone_base_url: args.github_clone_url.clone(),
-                    mirrors_dir,
+                    mirrors_dir: mirrors_dir.clone(),
                     state_path: Some(args.data_dir.join("github_poller_state.json")),
                     seed_initial_refs: true,
                     dry_run_status: args.github_dry_run,
@@ -1557,6 +1557,20 @@ async fn run_server_with_shutdown(
     } else {
         None
     };
+
+    let mut scheduler_builder = PipelineScheduler::new(
+        engine.clone(),
+        args.repo_root.clone(),
+        Some(mirrors_dir),
+    )
+    .with_state_path(args.data_dir.join("scheduler_state.json"));
+    if let Some(ref poller) = github_poller {
+        scheduler_builder = scheduler_builder.with_mirror_locks(poller.mirror_locks_handle());
+    }
+    let scheduler = Arc::new(scheduler_builder);
+    let scheduler_handle = scheduler
+        .clone()
+        .spawn_with_shutdown(args.scheduler_tick_secs, Some(shutdown_rx.clone()));
 
     let cp_service = ControlPlaneService::new(engine.clone());
     let cp_drain = cp_service.clone();
