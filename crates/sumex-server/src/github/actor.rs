@@ -1760,14 +1760,14 @@ impl GitHubPoller {
             };
 
         let next_attempt = prior_attempts.saturating_add(1);
-        match self.process_pr_inner(repo, &pr, next_attempt, pre_cancel).await {
+        match self
+            .process_pr_inner(repo, &pr, next_attempt, pre_cancel)
+            .await
+        {
             Ok(()) => {
                 self.pr_failures.write().await.remove(&fail_key);
                 insert_cursor_sha(&mut *self.seen_shas.write().await, key);
-                insert_cursor_pr_key(
-                    &mut self.cursors.write().await.seen_pr_keys,
-                    detailed_key,
-                );
+                insert_cursor_pr_key(&mut self.cursors.write().await.seen_pr_keys, detailed_key);
                 self.persist_cursors().await;
                 PrEvalOutcome::SkippedOrSucceeded
             }
@@ -1907,7 +1907,8 @@ impl GitHubPoller {
     }
 
     pub(super) async fn poll_default_branch(&self, repo: &str, token: Option<&str>) -> Result<()> {
-        self.poll_default_branch_with_cancel(repo, token, None).await
+        self.poll_default_branch_with_cancel(repo, token, None)
+            .await
     }
 
     pub(super) async fn poll_default_branch_with_cancel(
@@ -2214,7 +2215,12 @@ impl GitHubPoller {
             }
 
             match self
-                .process_release_tag_with_cancel(repo, &tag.name, &tag.commit.sha, cancel_rx.clone())
+                .process_release_tag_with_cancel(
+                    repo,
+                    &tag.name,
+                    &tag.commit.sha,
+                    cancel_rx.clone(),
+                )
                 .await
             {
                 Ok(()) => {
@@ -2751,14 +2757,7 @@ impl GitHubPoller {
                     )
                     .await;
                 let _ = self
-                    .post_commit_status(
-                        repo,
-                        &pr.head.sha,
-                        "Sumex CI",
-                        "error",
-                        &status_desc,
-                        None,
-                    )
+                    .post_commit_status(repo, &pr.head.sha, "Sumex CI", "error", &status_desc, None)
                     .await;
                 return Err(e);
             }

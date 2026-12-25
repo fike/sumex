@@ -2401,7 +2401,8 @@ impl K8sSandboxPoolRunner {
                         )));
                     }
                     let effective_deadline = wait_deadline.min(hard_deadline);
-                    let Some(rem) = effective_deadline.checked_duration_since(Instant::now()) else {
+                    let Some(rem) = effective_deadline.checked_duration_since(Instant::now())
+                    else {
                         return Err(RunnerError::Remote(format!(
                             "timed out waiting {}ms for Pool B slot for run '{run_id}'",
                             wait_timeout.as_millis()
@@ -2538,7 +2539,8 @@ impl K8sSandboxPoolRunner {
                         .active
                         .iter()
                         .filter(|c| {
-                            !Arc::ptr_eq(c, &active) && !c.draining_for_yield.load(Ordering::Acquire)
+                            !Arc::ptr_eq(c, &active)
+                                && !c.draining_for_yield.load(Ordering::Acquire)
                         })
                         .count();
                     if should_drain_surplus_claim(other_non_draining, in_flight, waiters) {

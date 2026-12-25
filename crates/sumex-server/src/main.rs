@@ -1558,12 +1558,9 @@ async fn run_server_with_shutdown(
         None
     };
 
-    let mut scheduler_builder = PipelineScheduler::new(
-        engine.clone(),
-        args.repo_root.clone(),
-        Some(mirrors_dir),
-    )
-    .with_state_path(args.data_dir.join("scheduler_state.json"));
+    let mut scheduler_builder =
+        PipelineScheduler::new(engine.clone(), args.repo_root.clone(), Some(mirrors_dir))
+            .with_state_path(args.data_dir.join("scheduler_state.json"));
     if let Some(ref poller) = github_poller {
         scheduler_builder = scheduler_builder.with_mirror_locks(poller.mirror_locks_handle());
     }
@@ -1684,12 +1681,7 @@ async fn run_server_with_shutdown(
     if let Some(ref k8s) = k8s_runner_handle {
         let _ = k8s.drain_claim_cleanups(Duration::from_secs(10)).await;
     }
-    match tokio::time::timeout(
-        Duration::from_secs(5),
-        engine.cas.checkpoint_wal_truncate(),
-    )
-    .await
-    {
+    match tokio::time::timeout(Duration::from_secs(5), engine.cas.checkpoint_wal_truncate()).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => {
             tracing::warn!(error = %e, "failed to truncate SQLite WAL during shutdown");

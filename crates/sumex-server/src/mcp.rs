@@ -463,8 +463,9 @@ pub(super) async fn admin_github_rerun(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let tag = req.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let target_count =
-        usize::from(req.pr_number.is_some()) + usize::from(branch.is_some()) + usize::from(tag.is_some());
+    let target_count = usize::from(req.pr_number.is_some())
+        + usize::from(branch.is_some())
+        + usize::from(tag.is_some());
     if target_count != 1 {
         return (
             StatusCode::BAD_REQUEST,
@@ -3134,10 +3135,7 @@ export default definePipeline({
                 "/repos/acme/ref",
                 get(|| async { Json(json!({ "default_branch": "main" })) }),
             )
-            .route(
-                "/repos/acme/ref/pulls",
-                get(|| async { Json(json!([])) }),
-            )
+            .route("/repos/acme/ref/pulls", get(|| async { Json(json!([])) }))
             .route(
                 "/repos/acme/ref/branches/main",
                 get(move || {
@@ -3222,7 +3220,11 @@ export default definePipeline({
             r#"{"repo":"acme/ref","tag":"../bad"}"#,
             r#"{"repo":"acme/ref","branch":"main","head_sha":"--bad"}"#,
         ] {
-            assert_eq!(send(bad).await.status(), StatusCode::BAD_REQUEST, "body={bad}");
+            assert_eq!(
+                send(bad).await.status(),
+                StatusCode::BAD_REQUEST,
+                "body={bad}"
+            );
         }
         assert_eq!(
             send(r#"{"repo":"acme/unknown","branch":"main"}"#)
@@ -3238,9 +3240,12 @@ export default definePipeline({
         // Branch rerun clears cursor/failure and forces execution despite seed_initial_refs: true.
         let br_resp = send(r#"{"repo":"ACME/REF","branch":"main"}"#).await;
         assert_eq!(br_resp.status(), StatusCode::ACCEPTED);
-        let br_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(br_resp.into_body(), 16 * 1024).await.unwrap())
-                .unwrap();
+        let br_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(br_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(br_json["kind"], "branch");
         assert_eq!(br_json["reference"], "main");
         assert_eq!(br_json["cleared_seen_keys"], 1);
@@ -3258,9 +3263,12 @@ export default definePipeline({
         // Tag rerun removes only v1.0.0 while keeping v0.9.0 seeded (so only v1.0.0 runs).
         let tg_resp = send(r#"{"repo":"acme/ref","tag":"v1.0.0"}"#).await;
         assert_eq!(tg_resp.status(), StatusCode::ACCEPTED);
-        let tg_json: Value =
-            serde_json::from_slice(&axum::body::to_bytes(tg_resp.into_body(), 16 * 1024).await.unwrap())
-                .unwrap();
+        let tg_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tg_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(tg_json["kind"], "tag");
         assert_eq!(tg_json["reference"], "v1.0.0");
         assert_eq!(tg_json["cleared_seen_keys"], 1);

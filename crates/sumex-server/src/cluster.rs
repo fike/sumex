@@ -13556,9 +13556,7 @@ mod issue_112_k8s_token_tests {
             let mut guard = SandboxClaimGuard::new(
                 reqwest::Client::new(),
                 format!("http://127.0.0.1:1/{name}"),
-                Arc::new(
-                    K8sTokenProvider::new("t".into(), None, Duration::from_secs(60)).unwrap(),
-                ),
+                Arc::new(K8sTokenProvider::new("t".into(), None, Duration::from_secs(60)).unwrap()),
                 name.into(),
             );
             guard.disarm();
@@ -13688,11 +13686,20 @@ mod issue_112_k8s_token_tests {
         // Regular reap spares live_claim_names and non-expired foreign claims.
         assert_eq!(runner.reap_orphaned_claims(2000).await.unwrap(), 0);
         // Startup reap deletes non-expired foreign-owner claim while sparing live and own-fresh.
-        assert_eq!(runner.reap_orphaned_claims_on_startup(2000).await.unwrap(), 1);
+        assert_eq!(
+            runner.reap_orphaned_claims_on_startup(2000).await.unwrap(),
+            1
+        );
         assert_eq!(*deleted.lock().await, vec!["sumex-claim-foreign"]);
 
         live_guard.disarm();
-        assert!(!runner.live_claim_names.lock().unwrap().contains("sumex-claim-live"));
+        assert!(
+            !runner
+                .live_claim_names
+                .lock()
+                .unwrap()
+                .contains("sumex-claim-live")
+        );
         srv.abort();
     }
 
@@ -13712,7 +13719,8 @@ mod issue_112_k8s_token_tests {
             async fn ping(
                 &self,
                 _req: tonic::Request<pb::WorkerPingRequest>,
-            ) -> std::result::Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status> {
+            ) -> std::result::Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status>
+            {
                 let n = self.ping_calls.fetch_add(1, Ordering::SeqCst) + 1;
                 Ok(tonic::Response::new(pb::WorkerPingResponse {
                     worker_id: "w-flaky".into(),
@@ -13725,10 +13733,8 @@ mod issue_112_k8s_token_tests {
             async fn execute_remote_step(
                 &self,
                 _req: tonic::Request<pb::ExecuteRemoteStepRequest>,
-            ) -> std::result::Result<
-                tonic::Response<pb::ExecuteRemoteStepResponse>,
-                tonic::Status,
-            > {
+            ) -> std::result::Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status>
+            {
                 Err(tonic::Status::unimplemented("unused"))
             }
         }
@@ -13739,18 +13745,19 @@ mod issue_112_k8s_token_tests {
         let w_incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
         let w_srv = tokio::spawn(async move {
             let _ = Server::builder()
-                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(
-                    FlakyPingWorker {
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(FlakyPingWorker {
                         ping_calls: Arc::clone(&ping_calls),
                         ready_from_call: 2,
-                    },
-                ))
+                    }),
+                )
                 .serve_with_incoming(w_incoming)
                 .await;
         });
 
-        let w_ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", w_addr.port()))
-            .unwrap();
+        let w_ep =
+            tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", w_addr.port()))
+                .unwrap();
         let w_ch = w_ep.connect().await.unwrap();
 
         // K8s mock that returns pod ready with worker port pointing to an unready gRPC server.
@@ -13760,12 +13767,12 @@ mod issue_112_k8s_token_tests {
         let u_incoming = tokio_stream::wrappers::TcpListenerStream::new(u_listener);
         let u_srv = tokio::spawn(async move {
             let _ = Server::builder()
-                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(
-                    FlakyPingWorker {
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(FlakyPingWorker {
                         ping_calls: Arc::clone(&unready_calls),
                         ready_from_call: u32::MAX,
-                    },
-                ))
+                    }),
+                )
                 .serve_with_incoming(u_incoming)
                 .await;
         });
@@ -13827,7 +13834,10 @@ mod issue_112_k8s_token_tests {
             Ok(_) => panic!("expected readiness ping failure"),
             Err(e) => e,
         };
-        assert!(err.to_string().contains("failed readiness ping"), "got: {err}");
+        assert!(
+            err.to_string().contains("failed readiness ping"),
+            "got: {err}"
+        );
         let (_, failures) = runner.circuit_breaker.snapshot(Instant::now());
         assert_eq!(failures, 1);
 

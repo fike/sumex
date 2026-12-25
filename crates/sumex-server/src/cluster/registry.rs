@@ -274,8 +274,13 @@ pub fn compute_effective_slots(
     capacity_vcpus: u32,
     pressure: Option<&WorkerPressureSnapshot>,
 ) -> u32 {
-    compute_effective_slots_with_hysteresis(max_slots, capacity_vcpus, pressure, PressureTier::Normal)
-        .0
+    compute_effective_slots_with_hysteresis(
+        max_slots,
+        capacity_vcpus,
+        pressure,
+        PressureTier::Normal,
+    )
+    .0
 }
 
 #[derive(Debug, Clone)]
@@ -516,9 +521,9 @@ impl WorkerRegistry {
                 Some(prev) => {
                     let prev_gen = prev.generation;
                     topology_changed = true;
-                    state.active_leases.retain(|_, l| {
-                        !(l.worker_id == req.worker_id && l.generation == prev_gen)
-                    });
+                    state
+                        .active_leases
+                        .retain(|_, l| !(l.worker_id == req.worker_id && l.generation == prev_gen));
                     let next_gen = state.next_generation;
                     state.next_generation = state.next_generation.saturating_add(1);
                     (next_gen, 0, None, PressureTier::Normal, 0)

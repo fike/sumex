@@ -1118,8 +1118,10 @@ impl GitHubPoller {
                     if attempt == MAX_STICKY_COMMENT_WRITE_ATTEMPTS {
                         return StickyCommentWriteOutcome::Failed;
                     }
-                    let delay =
-                        super::checks::check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
+                    let delay = super::checks::check_run_retry_delay_ms(
+                        self.check_run_retry_base_ms,
+                        attempt,
+                    );
                     tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
                     continue;
                 }

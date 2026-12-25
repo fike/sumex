@@ -204,13 +204,12 @@ impl GitHubPoller {
         for (repo, _, head_sha, _) in loaded_cursors.seen_pr_keys.iter() {
             insert_cursor_sha(&mut seen_pr_shas, (repo.clone(), head_sha.clone()));
         }
-        let restored_pr_failures: HashMap<(String, u64, String), PrFailureBackoff> =
-            loaded_cursors
-                .exhausted_pr_failures
-                .iter()
-                .take(actor::MAX_PR_FAILURE_ENTRIES)
-                .cloned()
-                .collect();
+        let restored_pr_failures: HashMap<(String, u64, String), PrFailureBackoff> = loaded_cursors
+            .exhausted_pr_failures
+            .iter()
+            .take(actor::MAX_PR_FAILURE_ENTRIES)
+            .cloned()
+            .collect();
         let restored_ref_failures: HashMap<(String, String), PrFailureBackoff> = loaded_cursors
             .exhausted_ref_failures
             .iter()
@@ -16865,7 +16864,8 @@ export default definePipeline({
             get(move || {
                 let code = sc.load(Ordering::SeqCst);
                 async move {
-                    let st = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    let st =
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
                     if st == StatusCode::OK {
                         (
                             st,
@@ -16928,14 +16928,20 @@ export default definePipeline({
             .await
             .insert("acme/br".into(), ("develop".into(), 0));
         assert_eq!(
-            poller.resolve_default_branch("acme/br", None).await.unwrap(),
+            poller
+                .resolve_default_branch("acme/br", None)
+                .await
+                .unwrap(),
             "develop"
         );
 
         // Rate limit active with stale cache -> returns stale; without cache -> Err.
         *poller.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(60_000);
         assert_eq!(
-            poller.resolve_default_branch("acme/br", None).await.unwrap(),
+            poller
+                .resolve_default_branch("acme/br", None)
+                .await
+                .unwrap(),
             "develop"
         );
         poller.default_branches.write().await.clear();
@@ -16950,7 +16956,10 @@ export default definePipeline({
         // 200 OK refreshes cache.
         status_code.store(200, Ordering::SeqCst);
         assert_eq!(
-            poller.resolve_default_branch("acme/br", None).await.unwrap(),
+            poller
+                .resolve_default_branch("acme/br", None)
+                .await
+                .unwrap(),
             "trunk"
         );
         srv.abort();
@@ -17146,27 +17155,49 @@ export default definePipeline({
             attempts: 1,
             next_retry_ms: unix_now_ms().saturating_add(60_000),
         };
-        poller.pr_failures.write().await.insert(pr_key.clone(), exhausted);
-        poller.pr_failures.write().await.insert(
-            ("acme/ov".to_string(), 8, "b".repeat(40)),
-            non_exhausted,
-        );
-        poller.ref_failures.write().await.insert(br_key.clone(), exhausted);
-        poller.ref_failures.write().await.insert(tg_key.clone(), exhausted);
+        poller
+            .pr_failures
+            .write()
+            .await
+            .insert(pr_key.clone(), exhausted);
+        poller
+            .pr_failures
+            .write()
+            .await
+            .insert(("acme/ov".to_string(), 8, "b".repeat(40)), non_exhausted);
+        poller
+            .ref_failures
+            .write()
+            .await
+            .insert(br_key.clone(), exhausted);
+        poller
+            .ref_failures
+            .write()
+            .await
+            .insert(tg_key.clone(), exhausted);
         poller.persist_cursors().await;
 
         let restarted = mk_poller();
-        assert_eq!(restarted.pr_failures.read().await.get(&pr_key), Some(&exhausted));
+        assert_eq!(
+            restarted.pr_failures.read().await.get(&pr_key),
+            Some(&exhausted)
+        );
         assert!(
-            !restarted
-                .pr_failures
-                .read()
-                .await
-                .contains_key(&("acme/ov".to_string(), 8, "b".repeat(40))),
+            !restarted.pr_failures.read().await.contains_key(&(
+                "acme/ov".to_string(),
+                8,
+                "b".repeat(40)
+            )),
             "non-exhausted failures must not be persisted"
         );
-        assert_eq!(restarted.ref_failures.read().await.get(&br_key), Some(&exhausted));
-        assert_eq!(restarted.ref_failures.read().await.get(&tg_key), Some(&exhausted));
+        assert_eq!(
+            restarted.ref_failures.read().await.get(&br_key),
+            Some(&exhausted)
+        );
+        assert_eq!(
+            restarted.ref_failures.read().await.get(&tg_key),
+            Some(&exhausted)
+        );
 
         // Clearing exhausted failure persists removal across restart.
         restarted.ref_failures.write().await.clear();
@@ -17470,7 +17501,9 @@ export default definePipeline({
                 get(move || {
                     let s = s_tg.clone();
                     async move {
-                        axum::Json(serde_json::json!([{ "name": "v2.0.0", "commit": { "sha": s } }]))
+                        axum::Json(
+                            serde_json::json!([{ "name": "v2.0.0", "commit": { "sha": s } }]),
+                        )
                     }
                 }),
             )
@@ -17680,7 +17713,12 @@ export default definePipeline({
             )
             .route(
                 "/repos/acme/intra/check-runs",
-                post(|| async { (StatusCode::CREATED, axum::Json(serde_json::json!({ "id": 1 }))) }),
+                post(|| async {
+                    (
+                        StatusCode::CREATED,
+                        axum::Json(serde_json::json!({ "id": 1 })),
+                    )
+                }),
             )
             .route(
                 "/repos/acme/intra/check-runs/{id}",
@@ -17974,16 +18012,8 @@ export default definePipeline({
         let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
         let engine = Arc::new(
-            SumexEngine::new(
-                cas,
-                runner,
-                None,
-                None,
-                audit,
-                None,
-                SecretVault::new(),
-            )
-            .with_shutdown(shut_rx.clone()),
+            SumexEngine::new(cas, runner, None, None, audit, None, SecretVault::new())
+                .with_shutdown(shut_rx.clone()),
         );
         let poller = Arc::new(GitHubPoller::new(
             GitHubConfig {

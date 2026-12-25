@@ -535,13 +535,14 @@ impl PipelineScheduler {
             .context("discover_targets task failed")?;
             let mut seen_paths: HashSet<PathBuf> = targets
                 .iter()
-                .map(|t| std::fs::canonicalize(&t.repo_path).unwrap_or_else(|_| t.repo_path.clone()))
+                .map(|t| {
+                    std::fs::canonicalize(&t.repo_path).unwrap_or_else(|_| t.repo_path.clone())
+                })
                 .collect();
             if let Some(mirrors) = mirrors_dir {
-                let candidates =
-                    tokio::task::spawn_blocking(move || sorted_dir_paths(&mirrors))
-                        .await
-                        .context("list mirror directories task failed")?;
+                let candidates = tokio::task::spawn_blocking(move || sorted_dir_paths(&mirrors))
+                    .await
+                    .context("list mirror directories task failed")?;
                 for path in candidates {
                     if !path.is_dir() {
                         continue;
@@ -1632,7 +1633,10 @@ export default definePipeline({
         ));
         let scheduler = Arc::new(PipelineScheduler::new(engine, Some(repo_dir), None));
         let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
-        let handle = scheduler.clone().spawn_with_shutdown(1, Some(shut_rx)).unwrap();
+        let handle = scheduler
+            .clone()
+            .spawn_with_shutdown(1, Some(shut_rx))
+            .unwrap();
 
         // Wait until the scheduled run is launched and in-flight.
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -1783,14 +1787,15 @@ export default definePipeline({
         let now_secs = unix_now_ms() / 1000;
         assert_eq!(s_iv1.tick_at(now_secs).await.unwrap(), 1);
         s_iv1.wait_for_idle().await;
-        let s_iv2 = PipelineScheduler::new(engine.clone(), Some(iv_root), None)
-            .with_state_path(iv_state);
+        let s_iv2 =
+            PipelineScheduler::new(engine.clone(), Some(iv_root), None).with_state_path(iv_state);
         assert_eq!(s_iv2.tick_at(now_secs + 10).await.unwrap(), 0);
 
         // 5. Corrupt state JSON is quarantined and recovered cleanly.
         let corrupt_path = dir.path().join("corrupt_sched.json");
         std::fs::write(&corrupt_path, b"{not json").unwrap();
-        let _s_corrupt = PipelineScheduler::new(engine, None, None).with_state_path(corrupt_path.clone());
+        let _s_corrupt =
+            PipelineScheduler::new(engine, None, None).with_state_path(corrupt_path.clone());
         assert!(!corrupt_path.exists());
     }
 }
