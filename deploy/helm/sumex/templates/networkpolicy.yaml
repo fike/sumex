@@ -44,7 +44,9 @@ spec:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.httpPort }}
     {{- else }}
-    - ports:
+    - from:
+        - podSelector: {}
+      ports:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.httpPort }}
     {{- end }}

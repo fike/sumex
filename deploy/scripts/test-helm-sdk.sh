@@ -63,6 +63,7 @@ render_full_yaml() {
       --set networkPolicy.controlPlane.egressEnabled=true \
       --set controlPlane.ingress.enabled=true \
       --set controlPlane.auth.existingSecret=my-auth \
+      --set kataPool.auth.existingSecret=my-kata-auth \
       --set workerPool.pdb.enabled=true)"
   fi
 }
@@ -106,7 +107,9 @@ echo "[4/5] Rendering and verifying Helm deployment topologies..."
 DEFAULT_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system)"
 grep -q "kind: PersistentVolumeClaim" <<< "$DEFAULT_YAML"
 grep -q "sumex-worker-warm" <<< "$DEFAULT_YAML"
-grep -q -- "--runner=hybrid" <<< "$DEFAULT_YAML"
+grep -q -- "--runner=cluster" <<< "$DEFAULT_YAML"
+grep -q -- "--kernel-isolation=best-effort" <<< "$DEFAULT_YAML"
+grep -q -- "--hybrid-local-backend=overlay" <<< "$DEFAULT_YAML"
 grep -q -- "--cluster-no-worker-timeout-secs=600" <<< "$DEFAULT_YAML"
 grep -q -- "--cluster-queue-timeout-secs=1800" <<< "$DEFAULT_YAML"
 
@@ -246,11 +249,12 @@ assert kata_pod.get("automountServiceAccountToken") is False, "kata automountSer
 assert "--max-slots=1" in kata_ctr.get("args", []), f"expected default kataPool.maxSlots=1 in args: {kata_ctr.get('args', [])}"
 assert "--share-cargo-target" in kata_ctr.get("args", []), f"expected default kataPool.shareCargoTarget=true in args: {kata_ctr.get('args', [])}"
 assert_tmp_mount(kata_pod, kata_ctr, "full kata")
-assert env_map(kata_ctr)["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
-    "name": "my-auth",
-    "key": "auth-token",
+assert "SUMEX_AUTH_TOKEN" not in env_map(kata_ctr), "kata must not mount admin SUMEX_AUTH_TOKEN"
+assert env_map(kata_ctr)["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
+    "name": "my-kata-auth",
+    "key": "kata-worker-auth-token",
     "optional": False,
-}, "kata SUMEX_AUTH_TOKEN secretKeyRef mismatch"
+}, "kata SUMEX_WORKER_AUTH_TOKEN secretKeyRef mismatch"
 
 trig_auth = find_doc(full_docs, "TriggerAuthentication", "sumex-worker-keda-auth")
 assert trig_auth["apiVersion"] == "keda.sh/v1alpha1"
@@ -279,6 +283,13 @@ cp_ingress_ports = {
     for p in rule.get("ports", [])
 }
 assert {50051, 8080}.issubset(cp_ingress_ports), f"control-plane NetworkPolicy missing ports: {cp_ingress_ports}"
+http_rules = [
+    rule for rule in cp_np["spec"].get("ingress", [])
+    if any(p.get("port") == 8080 for p in rule.get("ports", []))
+]
+assert http_rules and http_rules[0].get("from") == [{"podSelector": {}}], (
+    f"control-plane HTTP NetworkPolicy must default to same-namespace podSelector: {http_rules}"
+)
 grpc_sources = cp_np["spec"]["ingress"][0].get("from", [])
 grpc_components = {
     src.get("podSelector", {}).get("matchLabels", {}).get("app.kubernetes.io/component")
@@ -1145,7 +1156,19 @@ assert ("UDP", 53) in mt_ports and ("TCP", 53) in mt_ports, (
 for dep_name in ("sumex-worker-warm",):
     w = next(d for d in mt_docs if d.get("kind") == "Deployment" and d["metadata"]["name"] == dep_name)
     assert w["spec"]["template"]["spec"].get("automountServiceAccountToken") is False
+    w_env = {item["name"]: item for item in w["spec"]["template"]["spec"]["containers"][0].get("env", [])}
+    assert "SUMEX_AUTH_TOKEN" not in w_env
+    assert w_env["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-worker-auth"
 assert mt_kata["spec"]["podTemplate"]["spec"].get("automountServiceAccountToken") is False
+mt_cp_args = mt_cp["spec"]["template"]["spec"]["containers"][0].get("args", [])
+assert any(a.startswith("--allowed-worker-hosts=") for a in mt_cp_args), f"missing --allowed-worker-hosts: {mt_cp_args}"
+mt_cp_env = {item["name"]: item for item in mt_cp["spec"]["template"]["spec"]["containers"][0].get("env", [])}
+assert mt_cp_env["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-auth"
+assert mt_cp_env["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-worker-auth"
+assert mt_cp_env["SUMEX_KATA_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-kata-auth"
+mt_kata_env = {item["name"]: item for item in mt_kata["spec"]["podTemplate"]["spec"]["containers"][0].get("env", [])}
+assert "SUMEX_AUTH_TOKEN" not in mt_kata_env
+assert mt_kata_env["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-kata-auth"
 PY
 }
 

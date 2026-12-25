@@ -28,6 +28,10 @@
 {{- if and (eq .Values.controlPlane.provenance.signing "cosign-key") (empty .Values.controlPlane.provenance.existingSecret) -}}
 {{- fail "controlPlane.provenance.existingSecret is required when controlPlane.provenance.signing is cosign-key" -}}
 {{- end -}}
+{{- $cpNeedsKernelIso := or (eq .Values.controlPlane.runner "local") (and (eq .Values.controlPlane.runner "hybrid") (eq .Values.controlPlane.hybrid.localBackend "local")) -}}
+{{- if and $cpNeedsKernelIso (or (empty .Values.controlPlane.kernelIsolation) (eq .Values.controlPlane.kernelIsolation "off")) -}}
+{{- fail "controlPlane.kernelIsolation must be 'best-effort' or 'strict' when running local steps on the control plane" -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
