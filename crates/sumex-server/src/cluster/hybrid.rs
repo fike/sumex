@@ -560,4 +560,159 @@ mod tests {
             .isolates_workspace()
         );
     }
+
+    struct StubLocalRunner {
+        exit_code: i32,
+        write_file: &'static str,
+    }
+
+    #[async_trait]
+    impl SandboxRunner for StubLocalRunner {
+        fn backend_name(&self) -> &'static str {
+            "local_isolated"
+        }
+
+        fn isolates_workspace(&self) -> bool {
+            false
+        }
+
+        async fn execute_step(
+            &self,
+            workspace_root: &Path,
+            step: &StepSpec,
+        ) -> Result<StepExecutionOutput, RunnerError> {
+            self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+                .await
+        }
+
+        async fn execute_step_with_context(
+            &self,
+            workspace_root: &Path,
+            _step: &StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<StepExecutionOutput, RunnerError> {
+            std::fs::write(workspace_root.join(self.write_file), "produced")?;
+            Ok(StepExecutionOutput {
+                exit_code: self.exit_code,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "local_isolated".into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_306_hybrid_run_local_syncs_outputs_only_when_exit_zero_and_declared() {
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let overlay: Arc<dyn SandboxRunner> = Arc::new(sumex_runner::OverlayIsolatedRunner);
+        let cfg = HybridSpilloverConfig {
+            pool: "pool_a".into(),
+            local_slots: 1,
+            local_vcpus: 1,
+            queue_for_autoscaler: true,
+        };
+        let make_step = |outputs: Vec<String>| StepSpec {
+            id: "s".into(),
+            name: None,
+            depends_on: vec![],
+            stage: Stage::PrePr,
+            command: vec![],
+            commands: vec![],
+            workdir: String::new(),
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs,
+            env: BTreeMap::new(),
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::ReadWrite,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            isolation: IsolationTier::Warm,
+            flakiness: sumex_core::FlakinessConfig::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            concurrency_group: None,
+            services: vec![],
+        };
+
+        // Non-zero exit with declared outputs must NOT copy output to workspace_root.
+        let ws_fail = tempfile::tempdir().unwrap();
+        let runner_fail = HybridSpilloverRunner::new(
+            Arc::new(StubLocalRunner {
+                exit_code: 1,
+                write_file: "out.txt",
+            }),
+            Arc::clone(&overlay),
+            None,
+            Arc::clone(&registry),
+            cfg.clone(),
+        );
+        let permit = runner_fail.local_scheduler.try_acquire_fast(1).unwrap();
+        let out = runner_fail
+            .run_local_with_permit(
+                ws_fail.path(),
+                &make_step(vec!["out.txt".into()]),
+                &StepDispatchContext::default(),
+                permit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 1);
+        assert!(!ws_fail.path().join("out.txt").exists());
+
+        // Zero exit with empty outputs must NOT copy output to workspace_root.
+        let ws_empty = tempfile::tempdir().unwrap();
+        let runner_ok = HybridSpilloverRunner::new(
+            Arc::new(StubLocalRunner {
+                exit_code: 0,
+                write_file: "out.txt",
+            }),
+            Arc::clone(&overlay),
+            None,
+            Arc::clone(&registry),
+            cfg,
+        );
+        let permit = runner_ok.local_scheduler.try_acquire_fast(1).unwrap();
+        let out = runner_ok
+            .run_local_with_permit(
+                ws_empty.path(),
+                &make_step(vec![]),
+                &StepDispatchContext::default(),
+                permit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(!ws_empty.path().join("out.txt").exists());
+
+        // Zero exit with declared outputs MUST copy output to workspace_root.
+        let ws_ok = tempfile::tempdir().unwrap();
+        let permit = runner_ok.local_scheduler.try_acquire_fast(1).unwrap();
+        let out = runner_ok
+            .run_local_with_permit(
+                ws_ok.path(),
+                &make_step(vec!["out.txt".into()]),
+                &StepDispatchContext::default(),
+                permit,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(
+            std::fs::read_to_string(ws_ok.path().join("out.txt")).unwrap(),
+            "produced"
+        );
+    }
 }

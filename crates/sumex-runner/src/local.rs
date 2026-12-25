@@ -748,4 +748,37 @@ mod tests {
             .with_cargo_target_seed_publish(cfg.clone());
         assert_eq!(overlay.cargo_seed_publish, Some(cfg));
     }
+
+    #[tokio::test]
+    async fn issue_306_sync_overlay_declared_outputs_requires_zero_exit_and_outputs() {
+        let ws = tempfile::tempdir().unwrap();
+        let outputs = vec!["out.txt".to_string()];
+
+        // Non-zero exit must NOT sync declared outputs back to workspace_root.
+        let ovl_fail = OverlayMount::copy_fallback(ws.path()).unwrap();
+        std::fs::write(ovl_fail.merged_dir.join("out.txt"), "fail").unwrap();
+        sync_overlay_declared_outputs_async(ovl_fail, ws.path(), &outputs, 1)
+            .await
+            .unwrap();
+        assert!(!ws.path().join("out.txt").exists());
+
+        // Zero exit with empty outputs must NOT sync anything.
+        let ovl_empty = OverlayMount::copy_fallback(ws.path()).unwrap();
+        std::fs::write(ovl_empty.merged_dir.join("out.txt"), "skip").unwrap();
+        sync_overlay_declared_outputs_async(ovl_empty, ws.path(), &[], 0)
+            .await
+            .unwrap();
+        assert!(!ws.path().join("out.txt").exists());
+
+        // Zero exit with declared outputs MUST sync them back.
+        let ovl_ok = OverlayMount::copy_fallback(ws.path()).unwrap();
+        std::fs::write(ovl_ok.merged_dir.join("out.txt"), "ok").unwrap();
+        sync_overlay_declared_outputs_async(ovl_ok, ws.path(), &outputs, 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("out.txt")).unwrap(),
+            "ok"
+        );
+    }
 }
