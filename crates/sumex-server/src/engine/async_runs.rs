@@ -289,29 +289,8 @@ impl SumexEngine {
             let exec_fut =
                 engine.execute_patch_with_events_and_id(sub, Some(obs_tx), Some(run_id_bg.clone()));
             let forward_fut = async {
-                while let Some(mut ev) = obs_rx.recv().await {
-                    ev.run_id = run_id_bg.clone();
-                    match &ev.payload {
-                        Some(pb::run_event::Payload::RunCompleted(_)) => {
-                            continue;
-                        }
-                        Some(pb::run_event::Payload::DiagnosticsReady(d)) => {
-                            let diag =
-                                serde_json::from_str::<DistilledDiagnostics>(&d.distilled_json)
-                                    .ok();
-                            let mut guard = entry.lock().await;
-                            if let Some(parsed) = diag {
-                                guard.diagnostics.push(parsed);
-                            }
-                            guard.push_history(ev.clone());
-                            let _ = guard.tx.send(ev);
-                        }
-                        _ => {
-                            let mut guard = entry.lock().await;
-                            guard.push_history(ev.clone());
-                            let _ = guard.tx.send(ev);
-                        }
-                    }
+                while let Some(ev) = obs_rx.recv().await {
+                    forward_async_obs_event(&entry, ev, &run_id_bg).await;
                 }
             };
 
@@ -433,6 +412,31 @@ impl SumexEngine {
             guard.history.iter().cloned().collect(),
             guard.tx.subscribe(),
         ))
+    }
+}
+
+async fn forward_async_obs_event(
+    entry: &Arc<Mutex<AsyncRunState>>,
+    mut ev: pb::RunEvent,
+    run_id: &str,
+) {
+    ev.run_id = run_id.to_string();
+    match &ev.payload {
+        Some(pb::run_event::Payload::RunCompleted(_)) => {}
+        Some(pb::run_event::Payload::DiagnosticsReady(d)) => {
+            let diag = serde_json::from_str::<DistilledDiagnostics>(&d.distilled_json).ok();
+            let mut guard = entry.lock().await;
+            if let Some(parsed) = diag {
+                guard.diagnostics.push(parsed);
+            }
+            guard.push_history(ev.clone());
+            let _ = guard.tx.send(ev);
+        }
+        _ => {
+            let mut guard = entry.lock().await;
+            guard.push_history(ev.clone());
+            let _ = guard.tx.send(ev);
+        }
     }
 }
 
@@ -605,5 +609,109 @@ export default definePipeline({
         }
         assert!(engine.drain_async_runs(Duration::from_secs(3)).await);
         assert_eq!(completed_count, 1);
+    }
+
+    #[tokio::test]
+    async fn issue_301_forward_async_obs_event_captures_diagnostics_and_skips_completed() {
+        let (tx, mut rx) = broadcast::channel(8);
+        let entry = Arc::new(Mutex::new(AsyncRunState {
+            state: "RUNNING".into(),
+            policy: None,
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: None,
+            patch_to_feedback_ms: 0,
+            history: VecDeque::new(),
+            tx,
+        }));
+
+        forward_async_obs_event(
+            &entry,
+            pb::RunEvent {
+                run_id: "old".into(),
+                timestamp_unix_ms: 1,
+                payload: Some(pb::run_event::Payload::RunCompleted(
+                    pb::RunCompletedEvent::default(),
+                )),
+            },
+            "run_diag",
+        )
+        .await;
+        assert!(entry.lock().await.history.is_empty());
+
+        let diag = DistilledDiagnostics {
+            schema_version: "1".into(),
+            run_id: "run_diag".into(),
+            step_id: "test".into(),
+            flakiness: sumex_distill::FlakinessReport {
+                verified_deterministic: true,
+                reexecutions: 0,
+                flaky_detected: false,
+            },
+            compression: sumex_distill::CompressionStats {
+                raw_bytes: 100,
+                distilled_bytes: 20,
+                compression_ratio: 0.8,
+                estimated_tokens_saved: 20,
+            },
+            raw_log_cas_hash: "sha256:raw".into(),
+            diagnostics: vec![],
+            truncated_count: 0,
+            workdir: None,
+        };
+        let diag_json = serde_json::to_string(&diag).unwrap();
+        forward_async_obs_event(
+            &entry,
+            pb::RunEvent {
+                run_id: "old".into(),
+                timestamp_unix_ms: 2,
+                payload: Some(pb::run_event::Payload::DiagnosticsReady(
+                    pb::DiagnosticsReadyEvent {
+                        step_id: "test".into(),
+                        distilled_json: diag_json,
+                        compression_ratio: 0.8,
+                    },
+                )),
+            },
+            "run_diag",
+        )
+        .await;
+        {
+            let guard = entry.lock().await;
+            assert_eq!(guard.diagnostics.len(), 1);
+            assert_eq!(guard.diagnostics[0].step_id, "test");
+            assert_eq!(guard.history.len(), 1);
+            assert_eq!(guard.history[0].run_id, "run_diag");
+        }
+        let received = rx.recv().await.unwrap();
+        assert_eq!(received.run_id, "run_diag");
+        assert!(matches!(
+            received.payload,
+            Some(pb::run_event::Payload::DiagnosticsReady(_))
+        ));
+
+        forward_async_obs_event(
+            &entry,
+            pb::RunEvent {
+                run_id: "old".into(),
+                timestamp_unix_ms: 3,
+                payload: Some(pb::run_event::Payload::StepStarted(pb::StepStartedEvent {
+                    step_id: "test".into(),
+                    runner_backend: "local".into(),
+                    vm_boot_ms: 0,
+                })),
+            },
+            "run_diag",
+        )
+        .await;
+        assert_eq!(entry.lock().await.history.len(), 2);
+        let received2 = rx.recv().await.unwrap();
+        assert_eq!(received2.run_id, "run_diag");
+        assert!(matches!(
+            received2.payload,
+            Some(pb::run_event::Payload::StepStarted(_))
+        ));
     }
 }
