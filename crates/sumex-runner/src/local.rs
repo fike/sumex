@@ -443,6 +443,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        let _ = resolve_contained_workdir(workspace_root, &step.workdir)?;
         let overlay = OverlayMount::mount_or_copy(workspace_root)?;
         let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
         let mut extra_env = BTreeMap::new();
@@ -483,6 +484,7 @@ impl SandboxRunner for EnvOverlayRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        let _ = resolve_contained_workdir(workspace_root, &step.workdir)?;
         let ws_root_for_ovl = workspace_root.to_path_buf();
         let overlay =
             tokio::task::spawn_blocking(move || OverlayMount::mount_or_copy(&ws_root_for_ovl))
