@@ -548,27 +548,26 @@ pub(super) fn hex_val(b: u8) -> Option<u8> {
 }
 
 pub(super) fn percent_decode_path(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while let Some(cur) = bytes.get(i).copied() {
+    let mut rest = input.as_bytes();
+    let mut out = Vec::with_capacity(rest.len());
+    while let Some((&cur, tail)) = rest.split_first() {
         if cur == b'%'
-            && let (Some(b1), Some(b2)) = (bytes.get(i + 1).copied(), bytes.get(i + 2).copied())
-            && let (Some(hi), Some(lo)) = (hex_val(b1), hex_val(b2))
+            && let [b1, b2, after @ ..] = tail
+            && let (Some(hi), Some(lo)) = (hex_val(*b1), hex_val(*b2))
         {
-            let b = (hi << 4) | lo;
+            let b = hi * 16 + lo;
             if b == 0 {
                 return None;
             }
             out.push(b);
-            i += 3;
+            rest = after;
             continue;
         }
         if cur == 0 {
             return None;
         }
         out.push(cur);
-        i += 1;
+        rest = tail;
     }
     String::from_utf8(out).ok()
 }

@@ -3318,4 +3318,21 @@ pkg/other.go:7:3: syntax error\n";
         assert!(exact_rich[0].diagnostics[0].ast_context.is_some());
         assert!(exact_rich[0].diagnostics[0].hint.is_some());
     }
+
+    #[test]
+    fn issue_326_percent_decode_path_edge_cases() {
+        assert_eq!(
+            sarif::percent_decode_path("%20a%41%2fb"),
+            Some(" aA/b".into())
+        );
+        assert_eq!(sarif::percent_decode_path("%09"), Some("\t".into()));
+        assert_eq!(
+            sarif::percent_decode_path("src/lib.rs"),
+            Some("src/lib.rs".into())
+        );
+        assert_eq!(sarif::percent_decode_path("%00"), None);
+        assert_eq!(sarif::percent_decode_path("a\0b"), None);
+        assert_eq!(sarif::percent_decode_path("%ZZ%2%"), Some("%ZZ%2%".into()));
+        assert_eq!(sarif::percent_decode_path("%ff"), None);
+    }
 }
