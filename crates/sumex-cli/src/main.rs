@@ -594,7 +594,7 @@ fn render_rust_starter_steps(multi: bool) -> String {
         "    step(\"{check_id}\", {{\n\
       command: [\"cargo\", \"check\", \"--workspace\", \"--message-format=json\"],\n\
       inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n\
-      env: {{ CARGO_PROFILE_DEV_DEBUG: \"0\", CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
+      env: {{ CARGO_INCREMENTAL: \"0\", CARGO_PROFILE_DEV_DEBUG: \"0\", CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
       env_allowlist: [\"CARGO_TARGET_DIR\"],\n\
       distiller: \"cargo\",\n\
       resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: 300000 }},\n\
@@ -603,7 +603,7 @@ fn render_rust_starter_steps(multi: bool) -> String {
       depends_on: [\"{check_id}\"],\n\
       command: [\"cargo\", \"test\", \"--workspace\", \"--lib\", \"--bins\"],\n\
       inputs: [\"Cargo.toml\", \"**/Cargo.toml\", \"Cargo.lock\", \"**/*.rs\"],\n\
-      env: {{ CARGO_PROFILE_DEV_DEBUG: \"0\", CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
+      env: {{ CARGO_INCREMENTAL: \"0\", CARGO_PROFILE_DEV_DEBUG: \"0\", CARGO_PROFILE_TEST_DEBUG: \"0\" }},\n\
       env_allowlist: [\"CARGO_TARGET_DIR\"],\n\
       distiller: \"cargo\",\n\
       resources: {{ vcpus: 4, memory_mb: 4096, timeout_ms: 600000 }},\n\
@@ -2180,6 +2180,7 @@ mod tests {
         assert!(rust_ts.contains("step(\"test\""));
         assert!(rust_ts.contains("depends_on: [\"check\"]"));
         assert!(rust_ts.contains("\"cargo\", \"check\""));
+        assert!(rust_ts.contains("CARGO_INCREMENTAL: \"0\""));
         assert!(rust_ts.contains("CARGO_PROFILE_DEV_DEBUG: \"0\""));
         assert!(rust_ts.contains("CARGO_TARGET_DIR"));
         assert!(rust_ts.contains("distiller: \"cargo\""));

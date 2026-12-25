@@ -257,13 +257,22 @@ pub fn build_landlock_policy_paths(
         } else {
             None
         };
-    if let Some(ref cargo_home) = resolved_cargo_home
-        && !is_cargo_offline_env(step_env)
-    {
-        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
-            let candidate = cargo_home.join(sub);
-            if candidate.exists() {
-                push_safe_derived_path(&mut rw_paths, candidate);
+    if let Some(ref cargo_home) = resolved_cargo_home {
+        if !is_cargo_offline_env(step_env) {
+            for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+                let candidate = cargo_home.join(sub);
+                if candidate.exists() {
+                    push_safe_derived_path(&mut rw_paths, candidate);
+                }
+            }
+        } else {
+            for sub in ["registry/src", ".package-cache", ".package-cache-mutate"] {
+                let candidate = cargo_home.join(sub);
+                if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                    && !meta.file_type().is_symlink()
+                {
+                    push_safe_derived_path(&mut rw_paths, candidate);
+                }
             }
         }
     }
@@ -303,12 +312,12 @@ pub fn build_landlock_policy_paths(
         if adv_dbs.is_dir() {
             push_safe_derived_path(&mut rw_paths, adv_dbs);
         }
-        let adv_db = cargo_home.join("advisory-db");
-        if let Ok(canon) = std::fs::canonicalize(&adv_db)
-            && canon.is_dir()
-        {
-            let ch_canon = std::fs::canonicalize(cargo_home).unwrap_or_else(|_| cargo_home.clone());
-            if !canon.starts_with(&ch_canon) {
+        let ch_canon = std::fs::canonicalize(cargo_home).unwrap_or_else(|_| cargo_home.clone());
+        for rel in ["advisory-db", "registry/index", "registry/cache", "git/db"] {
+            if let Ok(canon) = std::fs::canonicalize(cargo_home.join(rel))
+                && canon.is_dir()
+                && !canon.starts_with(&ch_canon)
+            {
                 push_safe_derived_path(&mut ro_paths, canon);
             }
         }
@@ -708,14 +717,21 @@ mod tests {
                 std::fs::create_dir_all(&p).unwrap();
             }
         }
+        std::fs::create_dir_all(explicit_cargo.join("registry/src")).unwrap();
         let online_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
         for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
             assert!(online_policy.rw_paths.contains(&explicit_cargo.join(sub)));
         }
         env.insert("CARGO_NET_OFFLINE".into(), "true".into());
         let offline_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
-        for sub in ["registry", "git", ".package-cache", ".package-cache-mutate"] {
+        for sub in ["registry", "git"] {
             assert!(!offline_policy.rw_paths.contains(&explicit_cargo.join(sub)));
+        }
+        for sub in ["registry/src", ".package-cache", ".package-cache-mutate"] {
+            assert!(
+                offline_policy.rw_paths.contains(&explicit_cargo.join(sub)),
+                "offline CARGO_HOME must keep non-symlink {sub} writable"
+            );
         }
         env.insert("CARGO_NET_OFFLINE".into(), "1".into());
         let offline_one = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
@@ -723,6 +739,21 @@ mod tests {
             !offline_one
                 .rw_paths
                 .contains(&explicit_cargo.join("registry"))
+        );
+        assert!(
+            offline_one
+                .rw_paths
+                .contains(&explicit_cargo.join("registry/src"))
+        );
+        assert!(
+            offline_one
+                .rw_paths
+                .contains(&explicit_cargo.join(".package-cache"))
+        );
+        assert!(
+            offline_one
+                .rw_paths
+                .contains(&explicit_cargo.join(".package-cache-mutate"))
         );
         env.remove("CARGO_NET_OFFLINE");
 
@@ -778,6 +809,40 @@ mod tests {
             assert!(offline_adv_policy.rw_paths.contains(&adv_dbs));
             assert!(offline_adv_policy.ro_paths.contains(&ext_canon));
             assert!(!offline_adv_policy.rw_paths.contains(&ext_canon));
+
+            // External symlinks for registry/index, registry/cache, and git/db are added RO;
+            // a symlinked registry/src must NOT be granted RW.
+            let ext_root = tmp.path().join("external-offline-cargo");
+            for rel in ["registry/index", "registry/cache", "git/db", "registry/src"] {
+                let target = ext_root.join(rel);
+                std::fs::create_dir_all(&target).unwrap();
+                let link = explicit_cargo.join(rel);
+                if link.exists() {
+                    std::fs::remove_dir_all(&link).unwrap();
+                }
+                if let Some(parent) = link.parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                std::os::unix::fs::symlink(&target, &link).unwrap();
+            }
+            let offline_sym_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
+            for rel in ["registry/index", "registry/cache", "git/db"] {
+                let canon = std::fs::canonicalize(ext_root.join(rel)).unwrap();
+                assert!(
+                    offline_sym_policy.ro_paths.contains(&canon),
+                    "expected external offline symlink {rel} target in ro_paths"
+                );
+                assert!(
+                    !offline_sym_policy.rw_paths.contains(&canon),
+                    "external offline symlink {rel} target must never be in rw_paths"
+                );
+            }
+            assert!(
+                !offline_sym_policy
+                    .rw_paths
+                    .contains(&explicit_cargo.join("registry/src")),
+                "symlinked registry/src must not be granted RW offline"
+            );
             env.remove("CARGO_NET_OFFLINE");
 
             let local_db = cargo_dir.join("advisory-db");

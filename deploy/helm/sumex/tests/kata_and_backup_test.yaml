@@ -100,9 +100,17 @@ tests:
           path: spec.podTemplate.spec.containers[0].args
           content: "--l1-cas-max-gb=1"
       - documentIndex: 0
+        matchRegex:
+          path: spec.podTemplate.spec.initContainers[0].command[2]
+          pattern: "touch \"\\$\\{CARGO_HOME\\}/\\.package-cache\" \"\\$\\{CARGO_HOME\\}/\\.package-cache-mutate\""
+      - documentIndex: 0
+        equal:
+          path: spec.podTemplate.spec.volumes[0].emptyDir.sizeLimit
+          value: 8Gi
+      - documentIndex: 0
         contains:
           path: spec.podTemplate.spec.containers[0].args
-          content: "--max-cargo-target-gb=2"
+          content: "--max-cargo-target-gb=5"
       - documentIndex: 0
         contains:
           path: spec.podTemplate.spec.containers[0].args

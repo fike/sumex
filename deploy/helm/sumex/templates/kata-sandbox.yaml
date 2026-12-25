@@ -128,6 +128,7 @@ spec:
                 CACHE_CARGO="${SUMEX_OFFLINE_CACHE_DIR}"
               fi
               mkdir -p "${CARGO_HOME}/registry/src" "${CARGO_HOME}/git"
+              touch "${CARGO_HOME}/.package-cache" "${CARGO_HOME}/.package-cache-mutate"
               for sub in index cache; do
                 if [ -d "${CACHE_CARGO}/registry/${sub}" ]; then
                   rm -rf "${CARGO_HOME}/registry/${sub}"

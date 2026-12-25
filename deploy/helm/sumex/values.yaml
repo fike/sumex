@@ -222,7 +222,7 @@ workerPool:
   shareCargoTarget: false
   l1CasMaxGb: 6
   maxCargoTargetGb: 8
-  cacheSizeLimit: 10Gi
+  cacheSizeLimit: 20Gi
   tmpSizeLimit: 2Gi
   # Opt-in sccache compiler cache for Pool A workers (use readOnly: true for untrusted pools).
   compilerCache:
@@ -335,8 +335,8 @@ kataPool:
   circuitBreakerThreshold: 3
   circuitBreakerBackoffSecs: 30
   l1CasMaxGb: 1
-  maxCargoTargetGb: 2
-  cacheSizeLimit: 2Gi
+  maxCargoTargetGb: 5
+  cacheSizeLimit: 8Gi
   tmpSizeLimit: 1Gi
   networkPolicyManagement: Managed
   networkPolicy:
@@ -380,7 +380,7 @@ kataPool:
     enabled: false
     mountPath: /var/cache/sumex-target-seed
     mode: auto
-    maxCopyMb: 2048
+    maxCopyMb: 4096
     existingClaim: ""
     subPath: ""
     imageVolume:
