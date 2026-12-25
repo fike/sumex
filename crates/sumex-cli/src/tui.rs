@@ -375,8 +375,8 @@ fn format_eval_verdicts_section(verdicts: &[pb::EvalVerdictSummary]) -> String {
 }
 
 fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: StatusTone) -> String {
-    let eval_section = (!resp.eval_verdicts.is_empty())
-        .then(|| format_eval_verdicts_section(&resp.eval_verdicts));
+    let eval_section =
+        (!resp.eval_verdicts.is_empty()).then(|| format_eval_verdicts_section(&resp.eval_verdicts));
     if !resp.distilled_diagnostics_json.is_empty() {
         let mut out = resp.distilled_diagnostics_json.join("\n---\n");
         if let Some(evals) = eval_section {
@@ -1999,7 +1999,10 @@ mod tests {
             .unwrap();
         let compact_txt = buffer_text(&compact_term);
         assert!(compact_txt.contains("polling retry"), "{compact_txt}");
-        assert!(compact_txt.contains("Bundle: sha256:bundle308"), "{compact_txt}");
+        assert!(
+            compact_txt.contains("Bundle: sha256:bundle308"),
+            "{compact_txt}"
+        );
         assert!(compact_txt.contains("Evals: 1/2 passed"), "{compact_txt}");
         assert!(
             compact_txt.contains("FAIL bad-eval (model=m2 score=0.20): missed auth check"),
@@ -2034,7 +2037,10 @@ mod tests {
         resp.state = pb::RunState::Passed as i32;
         resp.eval_verdicts.retain(|v| v.passed);
         let ok_only = format_diagnostics_fallback(&resp, StatusTone::Ok);
-        assert!(ok_only.contains("No errors — all steps passed!"), "{ok_only}");
+        assert!(
+            ok_only.contains("No errors — all steps passed!"),
+            "{ok_only}"
+        );
         assert!(ok_only.contains("Evals: 1/1 passed"), "{ok_only}");
     }
 }

@@ -18662,7 +18662,11 @@ export default definePipeline({
             name: Some(format!("Build | `fast`\n{secret}")),
             depends_on: vec![],
             stage: sumex_core::Stage::PrePr,
-            command: vec!["sh".into(), "-ec".into(), format!("echo hi | cat `{secret}`\nexit 0")],
+            command: vec![
+                "sh".into(),
+                "-ec".into(),
+                format!("echo hi | cat `{secret}`\nexit 0"),
+            ],
             commands: vec![],
             workdir: String::new(),
             inputs: vec![],
@@ -18701,16 +18705,15 @@ export default definePipeline({
             &|s| vault.redact_str(s),
         );
         let md = out["summary"].as_str().unwrap();
-        assert!(!md.contains(&secret), "secret leaked in check summary:\n{md}");
+        assert!(
+            !md.contains(&secret),
+            "secret leaked in check summary:\n{md}"
+        );
         assert!(md.contains("[REDACTED_BY_SUMEX]"), "{md}");
         for line in md.lines() {
             if line.starts_with("| **") {
                 let unescaped_pipes = line.matches('|').count() - line.matches("\\|").count();
-                assert_eq!(
-                    unescaped_pipes,
-                    3,
-                    "unescaped pipe broke table row: {line}"
-                );
+                assert_eq!(unescaped_pipes, 3, "unescaped pipe broke table row: {line}");
             }
         }
         assert!(md.contains("Build \\| \\`fast\\`"), "{md}");
@@ -18777,7 +18780,10 @@ export default definePipeline({
             provenance_bundle_cas_hash: None,
         };
         let sticky = poller.build_ref_evidence_markdown(&res, "PR #9").await;
-        assert!(!sticky.contains(&secret), "secret leaked in sticky:\n{sticky}");
+        assert!(
+            !sticky.contains(&secret),
+            "secret leaked in sticky:\n{sticky}"
+        );
         let head = sticky_comment::parse_sticky_head_entry(&sticky)
             .expect("sticky head entry should parse");
         assert!(
@@ -18795,7 +18801,10 @@ export default definePipeline({
             .expect("sticky should contain Log Evidence");
         assert!(!sticky.contains("BAD|RULE`1"), "{sticky}");
         assert!(!before_log_ev.contains("fail|step`1"), "{before_log_ev}");
-        assert!(sticky.contains("BAD RULE 1 [REDACTED_BY_SUMEX]"), "{sticky}");
+        assert!(
+            sticky.contains("BAD RULE 1 [REDACTED_BY_SUMEX]"),
+            "{sticky}"
+        );
         assert!(
             before_log_ev.contains("fail step 1 [REDACTED_BY_SUMEX]"),
             "{before_log_ev}"

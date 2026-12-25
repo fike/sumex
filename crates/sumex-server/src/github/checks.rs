@@ -1708,7 +1708,9 @@ impl GitHubPoller {
     ) -> Result<(String, u64, Option<String>), CheckRunWriteError> {
         let check_name = format!("{check_prefix} / {}", spec.id);
         let cmd_preview = super::sticky_comment::sanitize_code_cell(
-            &self.engine.redact_str(&format_step_command_preview(spec, 240)),
+            &self
+                .engine
+                .redact_str(&format_step_command_preview(spec, 240)),
         );
         let output = serde_json::json!({
             "title": truncate(&format!("Queued — {}", spec.id), 255),
