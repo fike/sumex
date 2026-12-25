@@ -938,6 +938,7 @@ export default definePipeline({
     step("verify-mutants-diff", {
       command: ["./deploy/scripts/test-mutants-diff.sh"],
       inputs: [
+        "Cargo.toml",
         "deploy/scripts/run-mutants.sh",
         "deploy/scripts/run-mutants-diff.sh",
         "deploy/scripts/test-mutants-diff.sh",
@@ -949,6 +950,7 @@ export default definePipeline({
       command: ["./deploy/scripts/lint-scripts.sh"],
       inputs: [
         "deploy/scripts/*.sh",
+        "deploy/scripts/lib/*.sh",
         "deploy/scripts/verify-site-a11y.py",
         "deploy/scripts/lib/sumex_yaml.py",
       ],
@@ -967,7 +969,7 @@ export default definePipeline({
         "deploy/k8s/**/*",
         "deploy/docker/**/*",
         "deploy/scripts/test-helm-sdk.sh",
-        "deploy/scripts/lib/sumex_yaml.py",
+        "deploy/scripts/lib/**/*",
         "deploy/scripts/hydrate-cargo-cache.sh",
         "deploy/scripts/audit-rustsec.sh",
         "deploy/scripts/check-image-digests.sh",
@@ -1052,6 +1054,10 @@ export default definePipeline({
         "sdks/typescript/package.json",
         "deploy/helm/sumex/Chart.yaml",
         "CHANGELOG.md",
+        "site/index.html",
+        "site/404.html",
+        "deploy/scripts/run-mutants.sh",
+        "deploy/scripts/run-mutants-diff.sh",
         "deploy/scripts/verify-versions.sh",
         "deploy/scripts/test-verify-versions.sh",
       ],

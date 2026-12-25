@@ -55,7 +55,7 @@ command -v shellcheck >/dev/null 2>&1 || {
   exit 1
 }
 
-SCRIPTS=("${ROOT_DIR}"/deploy/scripts/*.sh)
+SCRIPTS=("${ROOT_DIR}"/deploy/scripts/*.sh "${ROOT_DIR}"/deploy/scripts/lib/*.sh)
 if [[ "${#SCRIPTS[@]}" -eq 0 ]]; then
   echo "error: no shell scripts found in ${ROOT_DIR}/deploy/scripts" >&2
   exit 1
