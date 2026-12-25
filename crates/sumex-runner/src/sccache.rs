@@ -22,13 +22,145 @@ const SCCACHE_STATS_TIMEOUT: Duration = Duration::from_secs(2);
 const SCCACHE_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
 
+/// Remote WebDAV storage backend configuration for `sccache`.
+/// `Debug` redacts `bearer_token` so credentials never leak into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SccacheRemoteConfig {
+    pub endpoint: String,
+    pub bearer_token: Option<String>,
+    pub key_prefix: Option<String>,
+}
+
+impl std::fmt::Debug for SccacheRemoteConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SccacheRemoteConfig")
+            .field("endpoint", &self.endpoint)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("key_prefix", &self.key_prefix)
+            .finish()
+    }
+}
+
 /// Configuration for worker-managed `sccache` compiler caching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SccacheConfig {
     pub binary: PathBuf,
-    pub cache_dir: PathBuf,
+    pub cache_dir: Option<PathBuf>,
     pub max_size: String,
     pub force_read_only: bool,
+    pub remote: Option<SccacheRemoteConfig>,
+    pub persistent_daemon: bool,
+}
+
+const MAX_SCCACHE_KEY_PREFIX_BYTES: usize = 128;
+
+/// Validates a remote WebDAV endpoint URL for `sccache` and normalizes a trailing `/`.
+pub fn validate_sccache_remote_endpoint(raw: &str) -> Result<String, String> {
+    if raw.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return Err("remote sccache endpoint must not contain control characters".into());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("remote sccache endpoint must be non-empty without whitespace".into());
+    }
+    let (scheme, rest) = if let Some(r) = trimmed
+        .get(..7)
+        .filter(|s| s.eq_ignore_ascii_case("http://"))
+        .and_then(|_| trimmed.get(7..))
+    {
+        ("http", r)
+    } else if let Some(r) = trimmed
+        .get(..8)
+        .filter(|s| s.eq_ignore_ascii_case("https://"))
+        .and_then(|_| trimmed.get(8..))
+    {
+        ("https", r)
+    } else {
+        return Err("remote sccache endpoint must use http:// or https://".into());
+    };
+    if rest.contains('?') || rest.contains('#') || rest.contains('\\') {
+        return Err(
+            "remote sccache endpoint must not contain query, fragment, or backslash".into(),
+        );
+    }
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (
+            rest.get(..idx).unwrap_or(""),
+            rest.get(idx..).unwrap_or("/"),
+        ),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() || authority.contains('@') {
+        return Err(
+            "remote sccache endpoint must have a host and must not contain userinfo".into(),
+        );
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("remote sccache endpoint has unclosed IPv6 host bracket".into());
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("remote sccache endpoint has invalid IPv6 host".into());
+        }
+        if tail.is_empty() {
+            (ipv6, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (ipv6, Some(p))
+        } else {
+            return Err("remote sccache endpoint has invalid characters after IPv6 bracket".into());
+        }
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+    {
+        return Err("remote sccache endpoint has invalid host".into());
+    }
+    if let Some(port_str) = port_opt {
+        let Ok(port) = port_str.parse::<u16>() else {
+            return Err("remote sccache endpoint has invalid port".into());
+        };
+        if port == 0 {
+            return Err("remote sccache endpoint port must be between 1 and 65535".into());
+        }
+    }
+    let trimmed_path = path.trim_matches('/');
+    if !trimmed_path.is_empty() && !sumex_core::is_valid_compiler_cache_key(trimmed_path) {
+        return Err("remote sccache endpoint path contains invalid segments".into());
+    }
+    let normalized_path = if trimmed_path.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{trimmed_path}/")
+    };
+    Ok(format!("{scheme}://{authority}{normalized_path}"))
+}
+
+/// Validates an optional `SCCACHE_WEBDAV_KEY_PREFIX` value.
+pub fn validate_sccache_key_prefix(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SCCACHE_KEY_PREFIX_BYTES
+        || !sumex_core::is_valid_compiler_cache_key(trimmed)
+    {
+        return Err(format!(
+            "remote sccache key prefix must be 1..={MAX_SCCACHE_KEY_PREFIX_BYTES} bytes of safe relative path segments"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Returns `true` iff `raw` is safe to pass as a Bearer token in `SCCACHE_WEBDAV_TOKEN`.
+pub fn is_valid_sccache_bearer_token(raw: &str) -> bool {
+    !raw.trim().is_empty() && !raw.bytes().any(|b| matches!(b, b'\0' | b'\r' | b'\n'))
 }
 
 /// Aggregated `sccache` hit/miss counters collected after a step finishes.
@@ -116,14 +248,275 @@ pub fn parse_sccache_stats_json(raw: &[u8]) -> Option<SccacheStats> {
     Some(SccacheStats { hits, misses })
 }
 
-/// Injects trusted runner-owned `RUSTC_WRAPPER` / `SCCACHE_*` environment variables and returns
-/// a short-lived Unix socket tempdir guard that must outlive the step execution.
-pub(crate) fn prepare_sccache_env(
+fn resolve_local_cache_dir(cfg: &SccacheConfig, read_only: bool) -> Option<PathBuf> {
+    let cache_dir = cfg.cache_dir.as_ref()?;
+    if !is_safe_landlock_derived_path(cache_dir) {
+        warn!(
+            cache_dir = %cache_dir.display(),
+            "rejected unsafe sccache cache directory"
+        );
+        return None;
+    }
+    if !read_only {
+        if let Err(err) = std::fs::create_dir_all(cache_dir) {
+            warn!(
+                cache_dir = %cache_dir.display(),
+                error = %err,
+                "failed creating sccache cache directory; proceeding without sccache"
+            );
+            return None;
+        }
+    } else if !cache_dir.is_dir() {
+        debug!(
+            cache_dir = %cache_dir.display(),
+            "read-only sccache cache directory absent; skipping wrapper"
+        );
+        return None;
+    }
+    let canon_dir = std::fs::canonicalize(cache_dir).ok()?;
+    if !is_safe_landlock_derived_path(&canon_dir) {
+        warn!(
+            cache_dir = %canon_dir.display(),
+            "rejected unsafe canonical sccache cache directory"
+        );
+        return None;
+    }
+    Some(canon_dir)
+}
+
+fn populate_sccache_backend_env(
+    cfg: &SccacheConfig,
+    read_only: bool,
+    target_env: &mut BTreeMap<String, String>,
+) -> Option<bool> {
+    let rw_mode = if read_only { "READ_ONLY" } else { "READ_WRITE" };
+    if let Some(ref remote) = cfg.remote {
+        let endpoint = match validate_sccache_remote_endpoint(&remote.endpoint) {
+            Ok(ep) => ep,
+            Err(err) => {
+                warn!(error = %err, "rejected invalid remote sccache endpoint");
+                return None;
+            }
+        };
+        target_env.insert("SCCACHE_WEBDAV_ENDPOINT".to_string(), endpoint);
+        target_env.insert("SCCACHE_WEBDAV_RW_MODE".to_string(), rw_mode.to_string());
+        target_env.insert(
+            "SCCACHE_WEBDAV_DISABLE_CREATE_DIR".to_string(),
+            "true".to_string(),
+        );
+        if let Some(ref prefix) = remote.key_prefix {
+            match validate_sccache_key_prefix(prefix) {
+                Ok(valid_prefix) => {
+                    target_env.insert("SCCACHE_WEBDAV_KEY_PREFIX".to_string(), valid_prefix);
+                }
+                Err(err) => {
+                    warn!(error = %err, "rejected invalid remote sccache key prefix");
+                    return None;
+                }
+            }
+        }
+        if let Some(ref token) = remote.bearer_token {
+            if !is_valid_sccache_bearer_token(token) {
+                warn!("rejected invalid remote sccache bearer token");
+                return None;
+            }
+            target_env.insert("SCCACHE_WEBDAV_TOKEN".to_string(), token.clone());
+        }
+        return Some(false);
+    }
+    let canon_dir = resolve_local_cache_dir(cfg, read_only)?;
+    target_env.insert(
+        "SCCACHE_DIR".to_string(),
+        canon_dir.to_string_lossy().into_owned(),
+    );
+    target_env.insert("SCCACHE_LOCAL_RW_MODE".to_string(), rw_mode.to_string());
+    if !read_only && is_valid_sccache_max_size(&cfg.max_size) {
+        target_env.insert(
+            "SCCACHE_CACHE_SIZE".to_string(),
+            cfg.max_size.trim().to_string(),
+        );
+    }
+    Some(true)
+}
+
+fn allocate_sccache_socket_dir(prefix: &str) -> Option<(tempfile::TempDir, PathBuf)> {
+    let sock_dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in("/tmp")
+        .or_else(|_| tempfile::Builder::new().prefix(prefix).tempdir())
+        .ok()?;
+    let sock_path = sock_dir.path().join("s.sock");
+    if sock_path.as_os_str().len() >= MAX_UNIX_SOCKET_PATH_BYTES {
+        warn!(
+            sock_len = sock_path.as_os_str().len(),
+            "sccache socket path exceeds safe SUN_LEN budget; skipping wrapper"
+        );
+        return None;
+    }
+    Some((sock_dir, sock_path))
+}
+
+/// Prepared `sccache` runtime context attached to a single step invocation.
+pub(crate) struct PreparedSccacheSession {
+    pub(crate) mode: SccacheRuntimeMode,
+    pub(crate) redaction_secrets: Vec<String>,
+}
+
+pub(crate) enum SccacheRuntimeMode {
+    PerStep {
+        daemon_env: BTreeMap<String, String>,
+        apply_step_sandbox: bool,
+        _sock_dir: tempfile::TempDir,
+    },
+    Persistent {
+        pool: Arc<SccacheDaemonPool>,
+        read_only: bool,
+    },
+}
+
+struct PersistentSccacheDaemon {
+    bin: PathBuf,
+    _sock_dir: tempfile::TempDir,
+    sock_path: PathBuf,
+    path_env: Option<String>,
+    #[cfg(unix)]
+    pg_guard: super::process::ProcessGroupGuard,
+    child: Child,
+    last_reported: SccacheStats,
+}
+
+impl PersistentSccacheDaemon {
+    fn is_healthy(&mut self) -> bool {
+        if !matches!(self.child.try_wait(), Ok(None)) {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::net::UnixStream::connect(&self.sock_path).is_ok()
+        }
+        #[cfg(not(unix))]
+        {
+            self.sock_path.exists()
+        }
+    }
+}
+
+/// Per-worker persistent `sccache` daemon pool strictly partitioned into isolated `READ_ONLY`
+/// and `READ_WRITE` Unix domain sockets so untrusted steps never share a writable daemon.
+#[derive(Default)]
+pub(crate) struct SccacheDaemonPool {
+    read_only: tokio::sync::Mutex<Option<PersistentSccacheDaemon>>,
+    read_write: tokio::sync::Mutex<Option<PersistentSccacheDaemon>>,
+}
+
+impl std::fmt::Debug for SccacheDaemonPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SccacheDaemonPool").finish()
+    }
+}
+
+impl SccacheDaemonPool {
+    pub(crate) async fn ensure_started(
+        &self,
+        bin_path: &Path,
+        cfg: &SccacheConfig,
+        read_only: bool,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let slot = if read_only {
+            &self.read_only
+        } else {
+            &self.read_write
+        };
+        let mut guard = slot.lock().await;
+        if let Some(daemon) = guard.as_mut() {
+            if daemon.bin == bin_path && daemon.is_healthy() {
+                return Some((daemon.bin.clone(), daemon.sock_path.clone()));
+            }
+            #[cfg(unix)]
+            daemon.pg_guard.kill_now();
+            let _ = daemon.child.kill().await;
+            let _ = daemon.child.wait().await;
+        }
+        *guard = None;
+
+        let prefix = if read_only { "sxsc-ro-" } else { "sxsc-rw-" };
+        let (sock_dir, sock_path) = allocate_sccache_socket_dir(prefix)?;
+        let mut daemon_env = BTreeMap::new();
+        for key in ["PATH", "TMPDIR"] {
+            if let Ok(val) = std::env::var(key) {
+                daemon_env.insert(key.to_string(), val);
+            }
+        }
+        let path_env = daemon_env.get("PATH").cloned();
+        daemon_env.insert(
+            "RUSTC_WRAPPER".to_string(),
+            bin_path.to_string_lossy().into_owned(),
+        );
+        daemon_env.insert(
+            "SCCACHE_SERVER_UDS".to_string(),
+            sock_path.to_string_lossy().into_owned(),
+        );
+        daemon_env.insert(
+            "SCCACHE_IDLE_TIMEOUT".to_string(),
+            SCCACHE_IDLE_TIMEOUT_SECS.to_string(),
+        );
+        daemon_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
+        let _is_local = populate_sccache_backend_env(cfg, read_only, &mut daemon_env)?;
+
+        let started = spawn_sccache_daemon(bin_path, &sock_path, &daemon_env, None).await?;
+        *guard = Some(PersistentSccacheDaemon {
+            bin: bin_path.to_path_buf(),
+            _sock_dir: sock_dir,
+            sock_path: sock_path.clone(),
+            path_env,
+            #[cfg(unix)]
+            pg_guard: started.pg_guard,
+            child: started.child,
+            last_reported: SccacheStats::default(),
+        });
+        Some((bin_path.to_path_buf(), sock_path))
+    }
+
+    pub(crate) async fn collect_stats_delta(
+        &self,
+        read_only: bool,
+        collect_stats: bool,
+    ) -> SccacheStats {
+        if !collect_stats {
+            return SccacheStats::default();
+        }
+        let slot = if read_only {
+            &self.read_only
+        } else {
+            &self.read_write
+        };
+        let mut guard = slot.lock().await;
+        let Some(daemon) = guard.as_mut() else {
+            return SccacheStats::default();
+        };
+        let Some(current) =
+            fetch_sccache_stats(&daemon.bin, &daemon.sock_path, daemon.path_env.as_deref()).await
+        else {
+            return SccacheStats::default();
+        };
+        let delta = SccacheStats {
+            hits: current.hits.saturating_sub(daemon.last_reported.hits),
+            misses: current.misses.saturating_sub(daemon.last_reported.misses),
+        };
+        daemon.last_reported = current;
+        delta
+    }
+}
+
+/// Injects trusted runner-owned `RUSTC_WRAPPER` / `SCCACHE_*` environment variables (never
+/// injecting `SCCACHE_WEBDAV_TOKEN` into step env) and returns the prepared runtime session.
+pub(crate) async fn prepare_sccache_session(
     cfg: Option<&SccacheConfig>,
+    pool: &Arc<SccacheDaemonPool>,
     step: &StepSpec,
     ctx: &StepDispatchContext,
     scoped_env: &mut BTreeMap<String, String>,
-) -> Option<tempfile::TempDir> {
+) -> Option<PreparedSccacheSession> {
     let cfg = cfg?;
     let path_env = std::env::var("PATH").ok();
     let Some(bin_path) = resolve_sccache_binary(&cfg.binary, path_env.as_deref()) else {
@@ -134,64 +527,46 @@ pub(crate) fn prepare_sccache_env(
         return None;
     };
     let read_only = resolve_sccache_read_only(cfg, step, ctx);
-    if !is_safe_landlock_derived_path(&cfg.cache_dir) {
-        warn!(
-            cache_dir = %cfg.cache_dir.display(),
-            "rejected unsafe sccache cache directory"
-        );
-        return None;
+    let mut redaction_secrets = Vec::new();
+    if let Some(token) = cfg
+        .remote
+        .as_ref()
+        .and_then(|r| r.bearer_token.as_ref())
+        .filter(|t| !t.trim().is_empty())
+    {
+        redaction_secrets.push(token.clone());
     }
-    if !read_only {
-        if let Err(err) = std::fs::create_dir_all(&cfg.cache_dir) {
-            warn!(
-                cache_dir = %cfg.cache_dir.display(),
-                error = %err,
-                "failed creating sccache cache directory; proceeding without sccache"
-            );
-            return None;
-        }
-    } else if !cfg.cache_dir.is_dir() {
-        debug!(
-            cache_dir = %cfg.cache_dir.display(),
-            "read-only sccache cache directory absent; skipping wrapper"
+
+    if cfg.persistent_daemon {
+        let (daemon_bin, sock_path) = pool.ensure_started(&bin_path, cfg, read_only).await?;
+        scoped_env.insert(
+            "RUSTC_WRAPPER".to_string(),
+            daemon_bin.to_string_lossy().into_owned(),
         );
-        return None;
-    }
-    let canon_dir = std::fs::canonicalize(&cfg.cache_dir).ok()?;
-    if !is_safe_landlock_derived_path(&canon_dir) {
-        warn!(
-            cache_dir = %canon_dir.display(),
-            "rejected unsafe canonical sccache cache directory"
+        scoped_env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
+        scoped_env.insert(
+            "SCCACHE_SERVER_UDS".to_string(),
+            sock_path.to_string_lossy().into_owned(),
         );
-        return None;
+        scoped_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
+        return Some(PreparedSccacheSession {
+            mode: SccacheRuntimeMode::Persistent {
+                pool: Arc::clone(pool),
+                read_only,
+            },
+            redaction_secrets,
+        });
     }
-    let sock_dir = tempfile::Builder::new()
-        .prefix("sxsc-")
-        .tempdir_in("/tmp")
-        .or_else(|_| tempfile::Builder::new().prefix("sxsc-").tempdir())
-        .ok()?;
-    let sock_path = sock_dir.path().join("s.sock");
-    if sock_path.as_os_str().len() >= MAX_UNIX_SOCKET_PATH_BYTES {
-        warn!(
-            sock_len = sock_path.as_os_str().len(),
-            "sccache socket path exceeds safe SUN_LEN budget; skipping wrapper"
-        );
-        return None;
-    }
+
+    let mut daemon_env = BTreeMap::new();
+    let apply_step_sandbox = populate_sccache_backend_env(cfg, read_only, &mut daemon_env)?;
+    let (sock_dir, sock_path) = allocate_sccache_socket_dir("sxsc-")?;
 
     scoped_env.insert(
         "RUSTC_WRAPPER".to_string(),
         bin_path.to_string_lossy().into_owned(),
     );
     scoped_env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
-    scoped_env.insert(
-        "SCCACHE_DIR".to_string(),
-        canon_dir.to_string_lossy().into_owned(),
-    );
-    scoped_env.insert(
-        "SCCACHE_LOCAL_RW_MODE".to_string(),
-        if read_only { "READ_ONLY" } else { "READ_WRITE" }.to_string(),
-    );
     scoped_env.insert(
         "SCCACHE_SERVER_UDS".to_string(),
         sock_path.to_string_lossy().into_owned(),
@@ -201,12 +576,77 @@ pub(crate) fn prepare_sccache_env(
         SCCACHE_IDLE_TIMEOUT_SECS.to_string(),
     );
     scoped_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
-    if !read_only && is_valid_sccache_max_size(&cfg.max_size) {
-        scoped_env.insert(
-            "SCCACHE_CACHE_SIZE".to_string(),
-            cfg.max_size.trim().to_string(),
-        );
+
+    if apply_step_sandbox {
+        // Local-disk per-step mode keeps SCCACHE_DIR/RW_MODE in scoped_env so Landlock confines
+        // the step's foreground sccache server strictly to READ_ONLY or READ_WRITE cache access.
+        for (k, v) in &daemon_env {
+            scoped_env.insert(k.clone(), v.clone());
+        }
     }
+    for key in ["PATH", "TMPDIR"] {
+        if let Ok(val) = std::env::var(key) {
+            daemon_env.entry(key.to_string()).or_insert(val);
+        }
+    }
+    daemon_env.insert(
+        "RUSTC_WRAPPER".to_string(),
+        bin_path.to_string_lossy().into_owned(),
+    );
+    daemon_env.insert(
+        "SCCACHE_SERVER_UDS".to_string(),
+        sock_path.to_string_lossy().into_owned(),
+    );
+    daemon_env.insert(
+        "SCCACHE_IDLE_TIMEOUT".to_string(),
+        SCCACHE_IDLE_TIMEOUT_SECS.to_string(),
+    );
+    daemon_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
+
+    Some(PreparedSccacheSession {
+        mode: SccacheRuntimeMode::PerStep {
+            daemon_env,
+            apply_step_sandbox,
+            _sock_dir: sock_dir,
+        },
+        redaction_secrets,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn prepare_sccache_env(
+    cfg: Option<&SccacheConfig>,
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+    scoped_env: &mut BTreeMap<String, String>,
+) -> Option<tempfile::TempDir> {
+    let cfg = cfg?;
+    let path_env = std::env::var("PATH").ok();
+    let bin_path = resolve_sccache_binary(&cfg.binary, path_env.as_deref())?;
+    let read_only = resolve_sccache_read_only(cfg, step, ctx);
+    let mut backend_env = BTreeMap::new();
+    let is_local = populate_sccache_backend_env(cfg, read_only, &mut backend_env)?;
+    let (sock_dir, sock_path) = allocate_sccache_socket_dir("sxsc-")?;
+
+    scoped_env.insert(
+        "RUSTC_WRAPPER".to_string(),
+        bin_path.to_string_lossy().into_owned(),
+    );
+    scoped_env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
+    if is_local {
+        for (k, v) in backend_env {
+            scoped_env.insert(k, v);
+        }
+    }
+    scoped_env.insert(
+        "SCCACHE_SERVER_UDS".to_string(),
+        sock_path.to_string_lossy().into_owned(),
+    );
+    scoped_env.insert(
+        "SCCACHE_IDLE_TIMEOUT".to_string(),
+        SCCACHE_IDLE_TIMEOUT_SECS.to_string(),
+    );
+    scoped_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
     Some(sock_dir)
 }
 
@@ -216,7 +656,113 @@ pub(crate) fn strip_sccache_env(env: &mut BTreeMap<String, String>) {
     env.retain(|k, _| !k.starts_with("SCCACHE_"));
 }
 
-/// Per-step foreground `sccache` server spawned inside the step's kernel sandbox.
+struct SpawnedSccacheDaemon {
+    child: Child,
+    #[cfg(unix)]
+    pg_guard: super::process::ProcessGroupGuard,
+}
+
+async fn spawn_sccache_daemon(
+    bin: &Path,
+    sock_path: &Path,
+    daemon_env: &BTreeMap<String, String>,
+    sandbox: Option<&Arc<PreparedStepSandbox>>,
+) -> Option<SpawnedSccacheDaemon> {
+    let mut cmd = Command::new(bin);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .env_clear()
+        .envs(daemon_env)
+        .env("SCCACHE_START_SERVER", "1")
+        .env("SCCACHE_NO_DAEMON", "1");
+    #[cfg(unix)]
+    cmd.process_group(0);
+    #[cfg(target_os = "linux")]
+    if let Some(sb) = sandbox
+        && sb.has_pre_exec_hooks()
+    {
+        let sandbox_for_child = Arc::clone(sb);
+        // SAFETY: `PreparedStepSandbox::apply_in_pre_exec` performs only async-signal-safe
+        // syscalls on pre-opened fds and pre-formatted buffers owned by `sandbox_for_child`.
+        unsafe {
+            cmd.pre_exec(move || sandbox_for_child.apply_in_pre_exec());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = sandbox;
+
+    let mut child = match super::process::spawn_command_retrying_etxtbsy(&mut cmd).await {
+        Ok(c) => c,
+        Err(err) => {
+            warn!(bin = %bin.display(), error = %err, "failed spawning sccache server");
+            return None;
+        }
+    };
+    #[cfg(unix)]
+    let mut pg_guard = super::process::ProcessGroupGuard::new(child.id());
+
+    let deadline = Instant::now() + SCCACHE_START_TIMEOUT;
+    loop {
+        #[cfg(unix)]
+        let ready = std::os::unix::net::UnixStream::connect(sock_path).is_ok();
+        #[cfg(not(unix))]
+        let ready = sock_path.exists();
+        if ready {
+            return Some(SpawnedSccacheDaemon {
+                child,
+                #[cfg(unix)]
+                pg_guard,
+            });
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            debug!(%status, "sccache server exited before creating socket");
+            #[cfg(unix)]
+            pg_guard.kill_now();
+            return None;
+        }
+        if Instant::now() >= deadline {
+            warn!(sock = %sock_path.display(), "timed out waiting for sccache server socket");
+            #[cfg(unix)]
+            pg_guard.kill_now();
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return None;
+        }
+        tokio::time::sleep(SCCACHE_START_POLL).await;
+    }
+}
+
+async fn fetch_sccache_stats(
+    bin: &Path,
+    sock_path: &Path,
+    path_env: Option<&str>,
+) -> Option<SccacheStats> {
+    let sock_str = sock_path.to_string_lossy().into_owned();
+    let mut stats_cmd = Command::new(bin);
+    stats_cmd
+        .args(["--show-stats", "--stats-format=json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .env_clear()
+        .env("SCCACHE_SERVER_UDS", &sock_str)
+        .env("SCCACHE_NO_DAEMON", "1");
+    #[cfg(unix)]
+    stats_cmd.process_group(0);
+    if let Some(path) = path_env {
+        stats_cmd.env("PATH", path);
+    }
+    match tokio::time::timeout(SCCACHE_STATS_TIMEOUT, stats_cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => parse_sccache_stats_json(&out.stdout),
+        _ => None,
+    }
+}
+
+/// Per-step foreground `sccache` server spawned inside the step's kernel sandbox (for local disk)
+/// or outside the step's network sandbox (for remote WebDAV so credentials stay out of step env).
 pub(crate) struct SccacheServerGuard {
     bin: PathBuf,
     sock_path: PathBuf,
@@ -227,109 +773,34 @@ pub(crate) struct SccacheServerGuard {
 }
 
 impl SccacheServerGuard {
-    pub(crate) async fn maybe_start(
-        trusted_env: &BTreeMap<String, String>,
-        sandbox: &Arc<PreparedStepSandbox>,
+    pub(crate) async fn maybe_start_with_env(
+        daemon_env: &BTreeMap<String, String>,
+        sandbox: Option<&Arc<PreparedStepSandbox>>,
     ) -> Option<Self> {
-        let bin = PathBuf::from(trusted_env.get("RUSTC_WRAPPER")?);
-        let sock_path = PathBuf::from(trusted_env.get("SCCACHE_SERVER_UDS")?);
-        let path_env = trusted_env.get("PATH").cloned();
-
-        let mut cmd = Command::new(&bin);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .env_clear()
-            .envs(trusted_env)
-            .env("SCCACHE_START_SERVER", "1")
-            .env("SCCACHE_NO_DAEMON", "1");
-        #[cfg(unix)]
-        cmd.process_group(0);
-        #[cfg(target_os = "linux")]
-        if sandbox.has_pre_exec_hooks() {
-            let sandbox_for_child = Arc::clone(sandbox);
-            // SAFETY: `PreparedStepSandbox::apply_in_pre_exec` performs only async-signal-safe
-            // syscalls on pre-opened fds and pre-formatted buffers owned by `sandbox_for_child`.
-            unsafe {
-                cmd.pre_exec(move || sandbox_for_child.apply_in_pre_exec());
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = sandbox;
-
-        let mut child = match super::process::spawn_command_retrying_etxtbsy(&mut cmd).await {
-            Ok(c) => c,
-            Err(err) => {
-                warn!(bin = %bin.display(), error = %err, "failed spawning sccache server");
-                return None;
-            }
-        };
-        #[cfg(unix)]
-        let mut pg_guard = super::process::ProcessGroupGuard::new(child.id());
-
-        let deadline = Instant::now() + SCCACHE_START_TIMEOUT;
-        loop {
+        let bin = PathBuf::from(daemon_env.get("RUSTC_WRAPPER")?);
+        let sock_path = PathBuf::from(daemon_env.get("SCCACHE_SERVER_UDS")?);
+        let path_env = daemon_env.get("PATH").cloned();
+        let started = spawn_sccache_daemon(&bin, &sock_path, daemon_env, sandbox).await?;
+        Some(Self {
+            bin,
+            sock_path,
+            path_env,
             #[cfg(unix)]
-            let ready = std::os::unix::net::UnixStream::connect(&sock_path).is_ok();
-            #[cfg(not(unix))]
-            let ready = sock_path.exists();
-            if ready {
-                return Some(Self {
-                    bin,
-                    sock_path,
-                    path_env,
-                    #[cfg(unix)]
-                    pg_guard,
-                    child,
-                });
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                debug!(%status, "sccache server exited before creating socket");
-                #[cfg(unix)]
-                pg_guard.kill_now();
-                return None;
-            }
-            if Instant::now() >= deadline {
-                warn!(sock = %sock_path.display(), "timed out waiting for sccache server socket");
-                #[cfg(unix)]
-                pg_guard.kill_now();
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return None;
-            }
-            tokio::time::sleep(SCCACHE_START_POLL).await;
-        }
+            pg_guard: started.pg_guard,
+            child: started.child,
+        })
     }
 
     pub(crate) async fn collect_stats_and_stop(mut self, collect_stats: bool) -> SccacheStats {
-        let sock_str = self.sock_path.to_string_lossy().into_owned();
         let stats = if collect_stats {
-            let mut stats_cmd = Command::new(&self.bin);
-            stats_cmd
-                .args(["--show-stats", "--stats-format=json"])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .env_clear()
-                .env("SCCACHE_SERVER_UDS", &sock_str)
-                .env("SCCACHE_NO_DAEMON", "1");
-            #[cfg(unix)]
-            stats_cmd.process_group(0);
-            if let Some(ref path) = self.path_env {
-                stats_cmd.env("PATH", path);
-            }
-            match tokio::time::timeout(SCCACHE_STATS_TIMEOUT, stats_cmd.output()).await {
-                Ok(Ok(out)) if out.status.success() => {
-                    parse_sccache_stats_json(&out.stdout).unwrap_or_default()
-                }
-                _ => SccacheStats::default(),
-            }
+            fetch_sccache_stats(&self.bin, &self.sock_path, self.path_env.as_deref())
+                .await
+                .unwrap_or_default()
         } else {
             SccacheStats::default()
         };
 
+        let sock_str = self.sock_path.to_string_lossy().into_owned();
         let mut stop_cmd = Command::new(&self.bin);
         stop_cmd
             .arg("--stop-server")
@@ -431,9 +902,11 @@ mod tests {
 
         let base_cfg = SccacheConfig {
             binary: bin.clone(),
-            cache_dir: tmp.path().join("cache"),
+            cache_dir: Some(tmp.path().join("cache")),
             max_size: "10G".into(),
             force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
         };
         let trusted_step = mk_step("build", vec!["true"]);
         let trusted_ctx = StepDispatchContext {
@@ -582,9 +1055,11 @@ exit 0
 
         let cfg = SccacheConfig {
             binary: fake_bin.clone(),
-            cache_dir: cache_dir.clone(),
+            cache_dir: Some(cache_dir.clone()),
             max_size: "4G".into(),
             force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
         };
 
         // 1. Trusted READ_WRITE run populates hits/misses, writes probe, ignores hostile step.env.
@@ -663,16 +1138,20 @@ exit 0
         let mut env = BTreeMap::new();
         let bad_cfg = SccacheConfig {
             binary: fake_bin.clone(),
-            cache_dir: PathBuf::from("/"),
+            cache_dir: Some(PathBuf::from("/")),
             max_size: "1G".into(),
             force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
         };
         assert!(prepare_sccache_env(Some(&bad_cfg), &ro_step, &trusted_ctx, &mut env).is_none());
         let missing_ro = SccacheConfig {
             binary: fake_bin,
-            cache_dir: tmp.path().join("does-not-exist"),
+            cache_dir: Some(tmp.path().join("does-not-exist")),
             max_size: "1G".into(),
             force_read_only: true,
+            remote: None,
+            persistent_daemon: false,
         };
         assert!(prepare_sccache_env(Some(&missing_ro), &ro_step, &trusted_ctx, &mut env).is_none());
         assert!(env.is_empty());
@@ -683,9 +1162,11 @@ exit 0
         std::fs::set_permissions(&fail_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let fail_cfg = SccacheConfig {
             binary: fail_bin,
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_size: "1G".into(),
             force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
         };
         let fail_step = mk_step(
             "build-fallback",
@@ -754,9 +1235,11 @@ exit 0
 
         let cfg = SccacheConfig {
             binary: fake_bin,
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_size: "1G".into(),
             force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
         };
         let step = mk_step("noop", vec!["true"]);
         let ctx = StepDispatchContext {
@@ -831,9 +1314,11 @@ exit 0
 
         let cfg = SccacheConfig {
             binary: fake_bin,
-            cache_dir,
+            cache_dir: Some(cache_dir),
             max_size: "1G".into(),
             force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
         };
         let mut scoped_env = BTreeMap::new();
         let step = mk_step("env-check", vec!["true"]);
@@ -865,5 +1350,298 @@ exit 0
             !stats_marker.exists(),
             "--show-stats must be skipped when step times out"
         );
+    }
+
+    #[test]
+    fn issue_309_validates_remote_endpoint_prefix_token_and_redacts_debug() {
+        assert_eq!(
+            validate_sccache_remote_endpoint("http://sumex-cp:8080/cache/sccache").unwrap(),
+            "http://sumex-cp:8080/cache/sccache/"
+        );
+        assert_eq!(
+            validate_sccache_remote_endpoint("HTTPS://cache.internal/").unwrap(),
+            "https://cache.internal/"
+        );
+        assert_eq!(
+            validate_sccache_remote_endpoint("http://[::1]:8080/cache/sccache/").unwrap(),
+            "http://[::1]:8080/cache/sccache/"
+        );
+        assert_eq!(
+            validate_sccache_remote_endpoint("http://[::1]/cache").unwrap(),
+            "http://[::1]/cache/"
+        );
+        for bad in [
+            "",
+            "   ",
+            "ftp://cache/path",
+            "http://",
+            "http://user:pass@cache/path",
+            "http://cache/path?q=1",
+            "http://cache/path#frag",
+            "http://cache/path\\x",
+            "http://cache/../escape",
+            "http://cache/a//b",
+            "http://cache:0/path",
+            "http://cache:99999/path",
+            "http://[::1/path",
+            "http://[::1]bad/path",
+            "http://[not-ipv6]/path",
+            "http://ca che/path",
+            "http://cache/path\n",
+        ] {
+            assert!(
+                validate_sccache_remote_endpoint(bad).is_err(),
+                "expected invalid endpoint: {bad:?}"
+            );
+        }
+
+        assert_eq!(
+            validate_sccache_key_prefix("  rust/pool-a  ").unwrap(),
+            "rust/pool-a"
+        );
+        let max_prefix = "p".repeat(MAX_SCCACHE_KEY_PREFIX_BYTES);
+        assert!(validate_sccache_key_prefix(&max_prefix).is_ok());
+        assert!(
+            validate_sccache_key_prefix(&"p".repeat(MAX_SCCACHE_KEY_PREFIX_BYTES + 1)).is_err()
+        );
+        assert!(validate_sccache_key_prefix("../bad").is_err());
+        assert!(validate_sccache_key_prefix("").is_err());
+
+        assert!(is_valid_sccache_bearer_token("tok_abc_123"));
+        assert!(!is_valid_sccache_bearer_token(""));
+        assert!(!is_valid_sccache_bearer_token("   "));
+        assert!(!is_valid_sccache_bearer_token("tok\nheader"));
+        assert!(!is_valid_sccache_bearer_token("tok\rheader"));
+        assert!(!is_valid_sccache_bearer_token("tok\0null"));
+
+        let secret_val = format!("tok_{}", "z".repeat(24));
+        let remote = SccacheRemoteConfig {
+            endpoint: "http://127.0.0.1:8080/cache/sccache/".into(),
+            bearer_token: Some(secret_val.clone()),
+            key_prefix: Some("pool-a".into()),
+        };
+        let dbg = format!("{remote:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&secret_val));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_309_remote_webdav_hides_token_and_persistent_daemon_isolates_ro_rw_with_deltas()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let fake_bin = tmp.path().join("sccache-remote");
+        let script = format!(
+            r#"#!/bin/sh
+STATE_DIR="{}"
+if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
+  TAG="${{SCCACHE_WEBDAV_RW_MODE:-unknown}}"
+  printf '%s|%s|%s|%s|%s|%s\n' "$$" "$SCCACHE_SERVER_UDS" "${{SCCACHE_WEBDAV_ENDPOINT:-}}" "${{SCCACHE_WEBDAV_TOKEN:-}}" "${{SCCACHE_WEBDAV_KEY_PREFIX:-}}" "${{SCCACHE_WEBDAV_DISABLE_CREATE_DIR:-}}" >> "$STATE_DIR/started-$TAG.log"
+  printf '0\n' > "$STATE_DIR/count-$TAG"
+  PY=/usr/bin/python3
+  [ -x "$PY" ] || PY=python3
+  exec "$PY" -c 'import os, signal, socket
+p = os.environ["SCCACHE_SERVER_UDS"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p); s.listen(8); s.settimeout(0.1)
+run = True
+def stop(*_):
+    global run
+    run = False
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while run and os.path.exists(p):
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+s.close()
+if os.path.exists(p):
+    os.unlink(p)
+'
+fi
+if [ "${{1:-}}" = "--show-stats" ]; then
+  CASE_TAG="RW"
+  case "${{SCCACHE_SERVER_UDS:-}}" in
+    *sxsc-ro-*) CASE_TAG="RO" ;;
+  esac
+  COUNT_FILE="$STATE_DIR/stats-$CASE_TAG"
+  N=0
+  if [ -f "$COUNT_FILE" ]; then
+    N=$(cat "$COUNT_FILE")
+  fi
+  N=$((N + 1))
+  printf '%s\n' "$N" > "$COUNT_FILE"
+  if [ "$CASE_TAG" = "RO" ]; then
+    printf '{{"stats":{{"cache_hits":{{"counts":{{"Rust":2}}}},"cache_misses":{{"counts":{{"Rust":1}}}}}}}}\n'
+  elif [ "$N" -eq 1 ]; then
+    printf '{{"stats":{{"cache_hits":{{"counts":{{"Rust":3}}}},"cache_misses":{{"counts":{{"Rust":1}}}}}}}}\n'
+  else
+    printf '{{"stats":{{"cache_hits":{{"counts":{{"Rust":7}}}},"cache_misses":{{"counts":{{"Rust":2}}}}}}}}\n'
+  fi
+  exit 0
+fi
+if [ "${{1:-}}" = "--stop-server" ]; then
+  rm -f "${{SCCACHE_SERVER_UDS}}"
+  exit 0
+fi
+exit 0
+"#,
+            state_dir.display()
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let token = format!("wk_{}", "s".repeat(20));
+
+        // 1. Per-step remote WebDAV mode hides SCCACHE_WEBDAV_TOKEN from child and scrubs echo.
+        let per_step_cfg = SccacheConfig {
+            binary: fake_bin.clone(),
+            cache_dir: None,
+            max_size: "10G".into(),
+            force_read_only: false,
+            remote: Some(SccacheRemoteConfig {
+                endpoint: "http://127.0.0.1:8080/cache/sccache".into(),
+                bearer_token: Some(token.clone()),
+                key_prefix: Some("rust/v1".into()),
+            }),
+            persistent_daemon: false,
+        };
+        let step = mk_step(
+            "check-env",
+            vec![
+                "sh",
+                "-c",
+                &format!(
+                    "printf '%s|%s|%s|%s' \"${{RUSTC_WRAPPER:-none}}\" \"${{SCCACHE_WEBDAV_TOKEN:-hidden}}\" \"${{SCCACHE_SERVER_UDS:-none}}\" '{token}'"
+                ),
+            ],
+        );
+        let rw_ctx = StepDispatchContext {
+            repo_id: "fike/sumex".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let per_step_runner =
+            LocalIsolatedRunner::with_extra_env(BTreeMap::new()).with_sccache(per_step_cfg);
+        let out_ps = per_step_runner
+            .execute_step_with_context(ws.path(), &step, &rw_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_ps.exit_code, 0);
+        let stdout_ps = String::from_utf8_lossy(&out_ps.stdout);
+        assert!(stdout_ps.contains("|hidden|"));
+        assert!(stdout_ps.contains("[REDACTED_BY_SUMEX]"));
+        assert!(!stdout_ps.contains(&token));
+        let rw_log_ps = std::fs::read_to_string(state_dir.join("started-READ_WRITE.log")).unwrap();
+        assert!(rw_log_ps.contains(&format!(
+            "|http://127.0.0.1:8080/cache/sccache/|{token}|rust/v1|true"
+        )));
+
+        // Reset log before testing persistent daemon pool.
+        std::fs::remove_file(state_dir.join("started-READ_WRITE.log")).unwrap();
+        std::fs::remove_file(state_dir.join("stats-RW")).unwrap();
+
+        // 2. Persistent daemon reuses RW PID/socket, reports non-cumulative deltas, isolates RO,
+        //    and auto-restarts if the RW daemon dies.
+        let persistent_cfg = SccacheConfig {
+            binary: fake_bin,
+            cache_dir: None,
+            max_size: "10G".into(),
+            force_read_only: false,
+            remote: Some(SccacheRemoteConfig {
+                endpoint: "http://127.0.0.1:8080/cache/sccache/".into(),
+                bearer_token: Some(token),
+                key_prefix: Some("rust/v1".into()),
+            }),
+            persistent_daemon: true,
+        };
+        let persistent_runner =
+            LocalIsolatedRunner::with_extra_env(BTreeMap::new()).with_sccache(persistent_cfg);
+        let sock_step = mk_step(
+            "print-uds",
+            vec![
+                "sh",
+                "-c",
+                "printf '%s|%s' \"${SCCACHE_SERVER_UDS:-none}\" \"${SCCACHE_WEBDAV_TOKEN:-hidden}\"",
+            ],
+        );
+        let out1 = persistent_runner
+            .execute_step_with_context(ws.path(), &sock_step, &rw_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out1.compiler_cache_hits, 3);
+        assert_eq!(out1.compiler_cache_misses, 1);
+        let s1 = String::from_utf8_lossy(&out1.stdout).into_owned();
+        assert!(s1.contains("sxsc-rw-") && s1.ends_with("|hidden"));
+
+        let out2 = persistent_runner
+            .execute_step_with_context(ws.path(), &sock_step, &rw_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out2.compiler_cache_hits, 4);
+        assert_eq!(out2.compiler_cache_misses, 1);
+        assert_eq!(String::from_utf8_lossy(&out2.stdout), s1);
+
+        let ro_ctx = StepDispatchContext {
+            repo_id: "fike/sumex".into(),
+            risk_level: "HIGH".into(),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let out_ro = persistent_runner
+            .execute_step_with_context(ws.path(), &sock_step, &ro_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out_ro.compiler_cache_hits, 2);
+        assert_eq!(out_ro.compiler_cache_misses, 1);
+        let s_ro = String::from_utf8_lossy(&out_ro.stdout).into_owned();
+        assert!(s_ro.contains("sxsc-ro-") && s_ro.ends_with("|hidden"));
+        assert_ne!(s_ro, s1);
+
+        let rw_lines: Vec<String> =
+            std::fs::read_to_string(state_dir.join("started-READ_WRITE.log"))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect();
+        assert_eq!(rw_lines.len(), 1, "RW daemon must be reused across steps");
+        let rw_pid: i32 = rw_lines[0].split('|').next().unwrap().parse().unwrap();
+        // Simulate daemon crash -> next step must respawn a fresh healthy RW daemon.
+        // SAFETY: `rw_pid` is the live PID of our test's fake sccache daemon.
+        unsafe {
+            libc::kill(rw_pid, libc::SIGKILL);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let out3 = persistent_runner
+            .execute_step_with_context(ws.path(), &sock_step, &rw_ctx)
+            .await
+            .unwrap();
+        assert_eq!(out3.exit_code, 0);
+        assert_ne!(String::from_utf8_lossy(&out3.stdout), s1);
+        let rw_lines_after: Vec<String> =
+            std::fs::read_to_string(state_dir.join("started-READ_WRITE.log"))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect();
+        assert_eq!(rw_lines_after.len(), 2, "crashed RW daemon must respawn");
+        let ro_lines: Vec<String> =
+            std::fs::read_to_string(state_dir.join("started-READ_ONLY.log"))
+                .unwrap()
+                .lines()
+                .map(String::from)
+                .collect();
+        assert_eq!(ro_lines.len(), 1, "RO daemon must stay isolated");
+        // Drop cleans up persistent daemon process groups automatically.
+        drop(persistent_runner);
     }
 }

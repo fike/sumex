@@ -42,8 +42,9 @@ pub use sandbox::{
     LayerStatus, probe_kernel_capabilities,
 };
 pub use sccache::{
-    SccacheConfig, SccacheStats, is_valid_sccache_max_size, parse_sccache_stats_json,
-    resolve_sccache_binary, resolve_sccache_read_only,
+    SccacheConfig, SccacheRemoteConfig, SccacheStats, is_valid_sccache_bearer_token,
+    is_valid_sccache_max_size, parse_sccache_stats_json, resolve_sccache_binary,
+    resolve_sccache_read_only, validate_sccache_key_prefix, validate_sccache_remote_endpoint,
 };
 pub use services::{
     CowCloneMode, CowCloneResult, ExternalBranchHandle, StepServicesGuard,

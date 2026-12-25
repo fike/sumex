@@ -1318,9 +1318,11 @@ fn resolve_sccache_config_with(
     };
     Ok(Some(SccacheConfig {
         binary,
-        cache_dir,
+        cache_dir: Some(cache_dir),
         max_size: args.sccache_max_size.trim().to_string(),
         force_read_only: args.sccache_read_only,
+        remote: None,
+        persistent_daemon: false,
     }))
 }
 
@@ -1523,7 +1525,7 @@ async fn run_worker_with_shutdown(
             }
             if let Some(sc_cfg) = sccache_config.clone() {
                 info!(
-                    cache_dir = %sc_cfg.cache_dir.display(),
+                    cache_dir = ?sc_cfg.cache_dir,
                     binary = %sc_cfg.binary.display(),
                     max_size = %sc_cfg.max_size,
                     force_read_only = sc_cfg.force_read_only,
@@ -1577,7 +1579,7 @@ async fn run_worker_with_shutdown(
             }
             if let Some(sc_cfg) = sccache_config.clone() {
                 info!(
-                    cache_dir = %sc_cfg.cache_dir.display(),
+                    cache_dir = ?sc_cfg.cache_dir,
                     binary = %sc_cfg.binary.display(),
                     max_size = %sc_cfg.max_size,
                     force_read_only = sc_cfg.force_read_only,
@@ -3109,7 +3111,7 @@ mod tests {
             .unwrap()
             .expect("sccache config expected");
         assert_eq!(sc_cfg.binary, fake_bin);
-        assert_eq!(sc_cfg.cache_dir, PathBuf::from("/var/cache/sccache"));
+        assert_eq!(sc_cfg.cache_dir, Some(PathBuf::from("/var/cache/sccache")));
         assert_eq!(sc_cfg.max_size, "20GiB");
         assert!(sc_cfg.force_read_only);
 
@@ -3117,7 +3119,10 @@ mod tests {
             .unwrap()
             .expect("live sccache config expected");
         assert_eq!(live_sc_cfg.binary, fake_bin);
-        assert_eq!(live_sc_cfg.cache_dir, PathBuf::from("/var/cache/sccache"));
+        assert_eq!(
+            live_sc_cfg.cache_dir,
+            Some(PathBuf::from("/var/cache/sccache"))
+        );
 
         let pub_no_share = Args::try_parse_from([
             "sumex-worker",

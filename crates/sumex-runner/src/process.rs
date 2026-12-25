@@ -506,15 +506,25 @@ fn maybe_stage_ephemeral_cargo_home(
     Some(eph)
 }
 
+pub(super) struct StepExecRuntime<'a> {
+    pub(super) sandbox_config: &'a KernelSandboxConfig,
+    pub(super) allowed_branch_hook_origins: &'a [String],
+    pub(super) sccache_session: Option<super::sccache::PreparedSccacheSession>,
+}
+
 pub(super) async fn execute_in_dir_with_env_and_sandbox(
     backend_name: &'static str,
     workspace_root: &Path,
     workdir: &Path,
     step: &StepSpec,
     extra_env: &BTreeMap<String, String>,
-    sandbox_config: &KernelSandboxConfig,
-    allowed_branch_hook_origins: &[String],
+    runtime: StepExecRuntime<'_>,
 ) -> Result<(StepExecutionOutput, KernelIsolationReport), RunnerError> {
+    let StepExecRuntime {
+        sandbox_config,
+        allowed_branch_hook_origins,
+        sccache_session,
+    } = runtime;
     let commands = step.effective_commands();
     if commands.is_empty()
         || commands
@@ -593,16 +603,31 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             return Err(err);
         }
     };
-    let sccache_guard = if trusted_env.contains_key("RUSTC_WRAPPER")
-        && trusted_env.contains_key("SCCACHE_SERVER_UDS")
-    {
-        let guard = super::sccache::SccacheServerGuard::maybe_start(&trusted_env, &sandbox).await;
-        if guard.is_none() {
-            super::sccache::strip_sccache_env(&mut step_env);
+    let mut redaction_secrets = services_guard.redaction_values().to_vec();
+    let (sccache_guard, sccache_persistent) = match sccache_session {
+        Some(session) => {
+            redaction_secrets.extend(session.redaction_secrets);
+            match session.mode {
+                super::sccache::SccacheRuntimeMode::PerStep {
+                    daemon_env,
+                    apply_step_sandbox,
+                    _sock_dir,
+                } => {
+                    let sb = apply_step_sandbox.then_some(&sandbox);
+                    let guard =
+                        super::sccache::SccacheServerGuard::maybe_start_with_env(&daemon_env, sb)
+                            .await;
+                    if guard.is_none() {
+                        super::sccache::strip_sccache_env(&mut step_env);
+                    }
+                    (guard.map(|g| (g, _sock_dir)), None)
+                }
+                super::sccache::SccacheRuntimeMode::Persistent { pool, read_only } => {
+                    (None, Some((pool, read_only)))
+                }
+            }
         }
-        guard
-    } else {
-        None
+        None => (None, None),
     };
     let report = sandbox.report.clone();
 
@@ -630,7 +655,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
 
     let exec_res: Result<i32, RunnerError> = async {
         let mut last_exit_code = 0;
-        let redactions = services_guard.redaction_values();
+        let redactions = redaction_secrets.as_slice();
         for argv in commands {
             let Some(remaining) = deadline
                 .checked_duration_since(Instant::now())
@@ -720,11 +745,14 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     .await;
 
     let collect_sccache_stats = !matches!(exec_res, Err(RunnerError::TimedOut { .. }));
-    let sccache_stats = match sccache_guard {
-        Some(guard) => guard.collect_stats_and_stop(collect_sccache_stats).await,
-        None => super::sccache::SccacheStats::default(),
+    let sccache_stats = match (sccache_guard, sccache_persistent) {
+        (Some((guard, _sock_dir)), _) => guard.collect_stats_and_stop(collect_sccache_stats).await,
+        (None, Some((pool, read_only))) => {
+            pool.collect_stats_delta(read_only, collect_sccache_stats)
+                .await
+        }
+        (None, None) => super::sccache::SccacheStats::default(),
     };
-    let redactions = services_guard.redaction_values().to_vec();
     let verify_res = match &exec_res {
         Ok(0) => services_guard.verify_all().await,
         _ => Ok(()),
@@ -735,8 +763,8 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     let last_exit_code = exec_res?;
     verify_res?;
 
-    stdout_acc = scrub_sensitive_bytes(&stdout_acc, &redactions);
-    stderr_acc = scrub_sensitive_bytes(&stderr_acc, &redactions);
+    stdout_acc = scrub_sensitive_bytes(&stdout_acc, &redaction_secrets);
+    stderr_acc = scrub_sensitive_bytes(&stderr_acc, &redaction_secrets);
 
     let duration_ms = t0.elapsed().as_millis() as u64;
     Ok((
@@ -803,8 +831,11 @@ mod tests {
             ws.path(),
             &step,
             &extra,
-            &KernelSandboxConfig::off(),
-            &[],
+            StepExecRuntime {
+                sandbox_config: &KernelSandboxConfig::off(),
+                allowed_branch_hook_origins: &[],
+                sccache_session: None,
+            },
         )
         .await
         .unwrap();

@@ -8,9 +8,9 @@ use super::cargo_slots::{
     CargoTargetSlotAllocator, derive_cargo_repo_scope, scope_extra_env_for_repo,
 };
 use super::overlay::OverlayMount;
-use super::process::execute_in_dir_with_env_and_sandbox;
+use super::process::{StepExecRuntime, execute_in_dir_with_env_and_sandbox};
 use super::sandbox::{KernelIsolationReport, KernelSandboxConfig};
-use super::sccache::{SccacheConfig, prepare_sccache_env};
+use super::sccache::{SccacheConfig, SccacheDaemonPool, prepare_sccache_session};
 use super::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
@@ -34,6 +34,7 @@ impl LocalIsolatedRunner {
             cargo_seed_publish: None,
             last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
             sccache: None,
+            sccache_pool: Arc::new(SccacheDaemonPool::default()),
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::off(),
             allowed_branch_hook_origins: Vec::new(),
@@ -50,6 +51,7 @@ impl LocalIsolatedRunner {
             cargo_seed_publish: None,
             last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
             sccache: None,
+            sccache_pool: Arc::new(SccacheDaemonPool::default()),
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
             allowed_branch_hook_origins: Vec::new(),
@@ -67,6 +69,7 @@ pub struct EnvLocalRunner {
     cargo_seed_publish: Option<CargoTargetSeedPublishConfig>,
     last_seed_publish: Arc<Mutex<HashMap<String, Instant>>>,
     sccache: Option<SccacheConfig>,
+    sccache_pool: Arc<SccacheDaemonPool>,
     seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
     allowed_branch_hook_origins: Vec<String>,
@@ -221,8 +224,11 @@ impl SandboxRunner for LocalIsolatedRunner {
             &workdir,
             step,
             &extra_env,
-            &KernelSandboxConfig::off(),
-            &[],
+            StepExecRuntime {
+                sandbox_config: &KernelSandboxConfig::off(),
+                allowed_branch_hook_origins: &[],
+                sccache_session: None,
+            },
         )
         .await?;
         Ok(out)
@@ -272,8 +278,14 @@ impl SandboxRunner for EnvLocalRunner {
             &mut scoped_env,
         )
         .await;
-        let _sccache_sock_dir =
-            prepare_sccache_env(self.sccache.as_ref(), step, ctx, &mut scoped_env);
+        let sccache_session = prepare_sccache_session(
+            self.sccache.as_ref(),
+            &self.sccache_pool,
+            step,
+            ctx,
+            &mut scoped_env,
+        )
+        .await;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
@@ -281,8 +293,11 @@ impl SandboxRunner for EnvLocalRunner {
             &workdir,
             step,
             &scoped_env,
-            &self.sandbox,
-            &self.allowed_branch_hook_origins,
+            StepExecRuntime {
+                sandbox_config: &self.sandbox,
+                allowed_branch_hook_origins: &self.allowed_branch_hook_origins,
+                sccache_session,
+            },
         )
         .await?;
         let hydration_report = maybe_hydrate_after_step(
@@ -329,6 +344,7 @@ impl OverlayIsolatedRunner {
             cargo_seed_publish: None,
             last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
             sccache: None,
+            sccache_pool: Arc::new(SccacheDaemonPool::default()),
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
             allowed_branch_hook_origins: Vec::new(),
@@ -345,6 +361,7 @@ impl OverlayIsolatedRunner {
             cargo_seed_publish: None,
             last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
             sccache: None,
+            sccache_pool: Arc::new(SccacheDaemonPool::default()),
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox,
             allowed_branch_hook_origins: Vec::new(),
@@ -362,6 +379,7 @@ pub struct EnvOverlayRunner {
     cargo_seed_publish: Option<CargoTargetSeedPublishConfig>,
     last_seed_publish: Arc<Mutex<HashMap<String, Instant>>>,
     sccache: Option<SccacheConfig>,
+    sccache_pool: Arc<SccacheDaemonPool>,
     seed_overlays: Arc<Mutex<HashMap<PathBuf, OverlayMount>>>,
     sandbox: KernelSandboxConfig,
     allowed_branch_hook_origins: Vec<String>,
@@ -377,6 +395,7 @@ impl Default for EnvOverlayRunner {
             cargo_seed_publish: None,
             last_seed_publish: Arc::new(Mutex::new(HashMap::new())),
             sccache: None,
+            sccache_pool: Arc::new(SccacheDaemonPool::default()),
             seed_overlays: Arc::new(Mutex::new(HashMap::new())),
             sandbox: KernelSandboxConfig::best_effort(),
             allowed_branch_hook_origins: Vec::new(),
@@ -454,8 +473,11 @@ impl SandboxRunner for OverlayIsolatedRunner {
             &workdir,
             step,
             &extra_env,
-            &KernelSandboxConfig::best_effort(),
-            &[],
+            StepExecRuntime {
+                sandbox_config: &KernelSandboxConfig::best_effort(),
+                allowed_branch_hook_origins: &[],
+                sccache_session: None,
+            },
         )
         .await?;
         sync_overlay_declared_outputs(overlay, workspace_root, &step.outputs, &out)?;
@@ -508,8 +530,14 @@ impl SandboxRunner for EnvOverlayRunner {
             &mut scoped_env,
         )
         .await;
-        let _sccache_sock_dir =
-            prepare_sccache_env(self.sccache.as_ref(), step, ctx, &mut scoped_env);
+        let sccache_session = prepare_sccache_session(
+            self.sccache.as_ref(),
+            &self.sccache_pool,
+            step,
+            ctx,
+            &mut scoped_env,
+        )
+        .await;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
@@ -517,8 +545,11 @@ impl SandboxRunner for EnvOverlayRunner {
             &workdir,
             step,
             &scoped_env,
-            &self.sandbox,
-            &self.allowed_branch_hook_origins,
+            StepExecRuntime {
+                sandbox_config: &self.sandbox,
+                allowed_branch_hook_origins: &self.allowed_branch_hook_origins,
+                sccache_session,
+            },
         )
         .await?;
         let hydration_report = maybe_hydrate_after_step(
