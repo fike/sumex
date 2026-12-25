@@ -445,6 +445,27 @@ impl GitHubApiMergeExecutor {
             .unwrap_or_else(|| repo.to_string())
     }
 
+    fn is_token_fresh(now_ms: u64, exp_ms: u64) -> bool {
+        now_ms < exp_ms.saturating_sub(120_000)
+    }
+
+    async fn read_cached_token(
+        tokens: &tokio::sync::RwLock<HashMap<String, (String, u64)>>,
+        key: &str,
+        force_refresh: bool,
+    ) -> Option<String> {
+        if force_refresh {
+            return None;
+        }
+        let now_ms = sumex_core::cas::unix_now_ms();
+        tokens
+            .read()
+            .await
+            .get(key)
+            .filter(|(_, exp_ms)| Self::is_token_fresh(now_ms, *exp_ms))
+            .map(|(tok, _)| tok.clone())
+    }
+
     async fn resolve_bearer_token(
         &self,
         repo: &str,
@@ -458,13 +479,8 @@ impl GitHubApiMergeExecutor {
                 refresh_locks,
             } => {
                 let key = Self::cache_key(auth, repo);
-                if !force_refresh {
-                    let now_ms = sumex_core::cas::unix_now_ms();
-                    if let Some((tok, exp_ms)) = tokens.read().await.get(&key)
-                        && now_ms < exp_ms.saturating_sub(120_000)
-                    {
-                        return Ok(tok.clone());
-                    }
+                if let Some(tok) = Self::read_cached_token(tokens, &key, force_refresh).await {
+                    return Ok(tok);
                 }
                 let lock = {
                     let mut map = refresh_locks.lock().unwrap_or_else(|p| p.into_inner());
@@ -473,13 +489,8 @@ impl GitHubApiMergeExecutor {
                         .clone()
                 };
                 let _guard = lock.lock().await;
-                if !force_refresh {
-                    let now_ms = sumex_core::cas::unix_now_ms();
-                    if let Some((tok, exp_ms)) = tokens.read().await.get(&key)
-                        && now_ms < exp_ms.saturating_sub(120_000)
-                    {
-                        return Ok(tok.clone());
-                    }
+                if let Some(tok) = Self::read_cached_token(tokens, &key, force_refresh).await {
+                    return Ok(tok);
                 }
                 let (tok, exp_ms) = crate::github::auth::mint_installation_token(
                     &self.client,
@@ -552,8 +563,8 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 };
             }
         };
-        let mut retried_401 = false;
-        let resp = loop {
+        let mut resp_opt = None;
+        for attempt in 0..=1 {
             match self
                 .client
                 .put(&url)
@@ -565,11 +576,10 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 .await
             {
                 Ok(r)
-                    if r.status() == reqwest::StatusCode::UNAUTHORIZED
-                        && is_app
-                        && !retried_401 =>
+                    if attempt == 0
+                        && r.status() == reqwest::StatusCode::UNAUTHORIZED
+                        && is_app =>
                 {
-                    retried_401 = true;
                     self.invalidate_cached_token(&req.repo_id).await;
                     active_token = match self.resolve_bearer_token(&req.repo_id, true).await {
                         Ok(tok) => tok,
@@ -582,7 +592,10 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                         }
                     };
                 }
-                Ok(r) => break r,
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
                 Err(e) => {
                     return MergeExecutionReceipt {
                         status: MergeExecutionStatus::Failed,
@@ -594,6 +607,13 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                     };
                 }
             }
+        }
+        let Some(resp) = resp_opt else {
+            return MergeExecutionReceipt {
+                status: MergeExecutionStatus::Failed,
+                commit_oid: None,
+                message: "GitHub merge exhausted retry attempts".to_string(),
+            };
         };
 
         let status = resp.status();
@@ -2921,6 +2941,7 @@ mod tests {
             token_mints: Arc<AtomicUsize>,
             fail_next_merge_401: Arc<AtomicBool>,
             fail_merge_500: Arc<AtomicBool>,
+            omit_expires_at: Arc<AtomicBool>,
             seen_auths: Arc<Mutex<Vec<String>>>,
         }
 
@@ -2934,6 +2955,7 @@ mod tests {
             token_mints: Arc::new(AtomicUsize::new(0)),
             fail_next_merge_401: Arc::new(AtomicBool::new(false)),
             fail_merge_500: Arc::new(AtomicBool::new(false)),
+            omit_expires_at: Arc::new(AtomicBool::new(false)),
             seen_auths: Arc::new(Mutex::new(Vec::new())),
         };
         let app = Router::new()
@@ -2946,19 +2968,35 @@ mod tests {
             )
             .route(
                 "/app/installations/77/access_tokens",
-                post(move |State(s): State<AppMockState>| {
+                post(move |State(s): State<AppMockState>, headers: HeaderMap| {
                     let t1 = tok1_mint.clone();
                     let t2 = tok2_mint.clone();
                     async move {
+                        use base64::Engine as _;
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let jwt = auth.strip_prefix("Bearer ").unwrap_or("");
+                        let payload_b64 = jwt.split('.').nth(1).unwrap_or("");
+                        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(payload_b64)
+                            .expect("valid base64url JWT payload");
+                        let claims: serde_json::Value =
+                            serde_json::from_slice(&payload_bytes).expect("valid JWT JSON");
+                        let now_secs = sumex_core::cas::unix_now_ms() / 1000;
+                        let iat = claims["iat"].as_u64().expect("iat");
+                        let exp = claims["exp"].as_u64().expect("exp");
+                        assert!(iat <= now_secs && exp > now_secs && exp <= now_secs + 600);
+                        assert_eq!(claims["iss"], "123");
+
                         let n = s.token_mints.fetch_add(1, Ordering::SeqCst);
                         let tok = if n == 0 { t1 } else { t2 };
-                        (
-                            StatusCode::CREATED,
-                            Json(serde_json::json!({
-                                "token": tok,
-                                "expires_at": "2099-01-01T00:00:00Z"
-                            })),
-                        )
+                        let mut body = serde_json::json!({ "token": tok });
+                        if !s.omit_expires_at.load(Ordering::SeqCst) {
+                            body["expires_at"] = serde_json::json!("2099-01-01T00:00:00Z");
+                        }
+                        (StatusCode::CREATED, Json(body))
                     }
                 }),
             )
@@ -3065,6 +3103,7 @@ mod tests {
         let inst_before_explicit = st.inst_lookups.load(Ordering::SeqCst);
         assert_eq!(inst_before_explicit, 2);
         st.fail_merge_500.store(false, Ordering::SeqCst);
+        let pem_fallback = pem.clone();
         let exec_explicit = GitHubApiMergeExecutor::with_github_app(
             format!("http://{addr}"),
             crate::github::GitHubAppAuth {
@@ -3081,6 +3120,71 @@ mod tests {
         );
         assert_eq!(st.inst_lookups.load(Ordering::SeqCst), inst_before_explicit);
         assert_eq!(st.token_mints.load(Ordering::SeqCst), 3);
+
+        // Helper predicates: cache_key, token freshness boundary, force_refresh, invalidate, and fallback expiry.
+        assert_eq!(
+            GitHubApiMergeExecutor::cache_key(
+                &crate::github::GitHubAppAuth {
+                    app_id: "123".into(),
+                    private_key_pem: vec![],
+                    installation_id: None,
+                },
+                "fike/sumex",
+            ),
+            "fike/sumex"
+        );
+        assert_eq!(
+            GitHubApiMergeExecutor::cache_key(
+                &crate::github::GitHubAppAuth {
+                    app_id: "123".into(),
+                    private_key_pem: vec![],
+                    installation_id: Some(77),
+                },
+                "fike/sumex",
+            ),
+            "77"
+        );
+        assert!(!GitHubApiMergeExecutor::is_token_fresh(1_000, 121_000));
+        assert!(!GitHubApiMergeExecutor::is_token_fresh(1_000, 120_999));
+        assert!(GitHubApiMergeExecutor::is_token_fresh(1_000, 121_001));
+
+        // force_refresh=true bypasses the warm cache and mints a fresh token.
+        let forced_tok = exec_explicit
+            .resolve_bearer_token("fike/sumex", true)
+            .await
+            .unwrap();
+        assert_eq!(forced_tok, tok2);
+        assert_eq!(st.token_mints.load(Ordering::SeqCst), 4);
+        // invalidate_cached_token removes the cached entry so the next resolve mints again.
+        exec_explicit.invalidate_cached_token("fike/sumex").await;
+        if let GitHubMergeAuth::App { tokens, .. } = &exec_explicit.auth {
+            assert!(tokens.read().await.is_empty());
+        } else {
+            panic!("expected App auth");
+        }
+        // Fallback expiry when expires_at is omitted equals now + 55 minutes.
+        st.omit_expires_at.store(true, Ordering::SeqCst);
+        let before_ms = sumex_core::cas::unix_now_ms();
+        let (fallback_tok, fallback_exp_ms) = crate::github::auth::mint_installation_token(
+            &exec_explicit.client,
+            &format!("http://{addr}"),
+            &crate::github::GitHubAppAuth {
+                app_id: "123".into(),
+                private_key_pem: pem_fallback,
+                installation_id: Some(77),
+            },
+            "fike/sumex",
+        )
+        .await
+        .expect("mint fallback expiry token");
+        let after_ms = sumex_core::cas::unix_now_ms();
+        assert_eq!(fallback_tok, tok2);
+        let expected_offset = 55 * 60 * 1000;
+        assert!(
+            fallback_exp_ms >= before_ms + expected_offset
+                && fallback_exp_ms <= after_ms + expected_offset,
+            "unexpected fallback expiry {fallback_exp_ms} vs [{before_ms}, {after_ms}] + {expected_offset}"
+        );
 
         server.abort();
     }

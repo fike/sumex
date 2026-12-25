@@ -18885,6 +18885,9 @@ export default definePipeline({
         assert!(parse_merge_comment_command("/sumex queue"));
         assert!(!parse_merge_comment_command("```\n/merge\n```"));
         assert!(!parse_merge_comment_command("~~~\n/sumex merge\n~~~"));
+        assert!(!parse_merge_comment_command("```\n``\n/merge\n```"));
+        assert!(!parse_merge_comment_command("```\n```js\n/merge\n```"));
+        assert!(parse_merge_comment_command("```\ncode\n```\n/merge"));
         assert!(!parse_merge_comment_command("> /merge"));
         assert!(!parse_merge_comment_command("/recheck"));
         assert!(!parse_merge_comment_command(&format!(
@@ -19327,6 +19330,97 @@ export default definePipeline({
         poller.poll_repo("acme/app").await.unwrap();
         assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
         // Re-poll does not replay handled comment id 101.
+        poller.poll_repo("acme/app").await.unwrap();
+        assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
+
+        // Distinct /recheck (102) and /merge (103) comments must NOT advance recheck cursor to 103.
+        st.pr1_comments.lock().await.push(serde_json::json!({
+            "id": 102,
+            "body": "/recheck",
+            "author_association": "OWNER",
+            "user": { "login": "alice", "type": "User" }
+        }));
+        st.pr1_comments.lock().await.push(serde_json::json!({
+            "id": 103,
+            "body": "/merge",
+            "author_association": "OWNER",
+            "user": { "login": "alice", "type": "User" }
+        }));
+        poller.etags.write().await.clear();
+        let trig = poller.check_pr_comment_commands("acme/app", 1, None).await;
+        assert!(matches!(trig, Some(PrCommentTrigger::Merge)));
+        {
+            let cur = poller.cursors.read().await;
+            assert_eq!(
+                cur.handled_merge_comment_id.get("acme/app#1").copied(),
+                Some(103)
+            );
+            assert_eq!(
+                cur.handled_recheck_comment_id.get("acme/app#1").copied(),
+                None
+            );
+        }
+
+        // Combined /recheck + /merge in comment 104 advances both cursors.
+        st.pr1_comments.lock().await.push(serde_json::json!({
+            "id": 104,
+            "body": "/recheck\n/merge",
+            "author_association": "OWNER",
+            "user": { "login": "alice", "type": "User" }
+        }));
+        poller.etags.write().await.clear();
+        let trig2 = poller.check_pr_comment_commands("acme/app", 1, None).await;
+        assert!(matches!(trig2, Some(PrCommentTrigger::Merge)));
+        {
+            let cur = poller.cursors.read().await;
+            assert_eq!(
+                cur.handled_merge_comment_id.get("acme/app#1").copied(),
+                Some(104)
+            );
+            assert_eq!(
+                cur.handled_recheck_comment_id.get("acme/app#1").copied(),
+                Some(104)
+            );
+        }
+
+        // advance_handled_merge_comment_id with equal id (0 == 0) must not persist state file.
+        let no_write_path = data_dir.path().join("should_not_exist.json");
+        let poller_sp = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/app".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 0,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: work_dir.path().to_string_lossy().into_owned(),
+                mirrors_dir: data_dir.path().join("mirrors2"),
+                state_path: Some(no_write_path.clone()),
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine.clone(),
+        );
+        poller_sp
+            .advance_handled_merge_comment_id("acme/app", 1, 0)
+            .await;
+        assert!(!no_write_path.exists());
+
+        // Already-seen PR with open circuit breaker MUST NOT auto-trigger label_queue.
+        poller
+            .cursors
+            .write()
+            .await
+            .queued_pr_keys
+            .retain(|(_, n, _, _)| *n != 1);
+        poller.pr_failures.write().await.insert(
+            ("acme/app".into(), 1, pr1_sha.clone()),
+            PrFailureBackoff {
+                attempts: poller.max_pr_failure_attempts,
+                next_retry_ms: u64::MAX,
+            },
+        );
+        st.pr1_labeled.store(true, Ordering::SeqCst);
+        poller.etags.write().await.clear();
         poller.poll_repo("acme/app").await.unwrap();
         assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
 

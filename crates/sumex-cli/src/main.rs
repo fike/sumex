@@ -1860,6 +1860,26 @@ mod tests {
         .into_inner();
         assert!(queued_req.speculative_queue);
 
+        let wait_req = build_submit_patch_request_with_wait(
+            "org/repo".into(),
+            LocalWorkspacePatch {
+                base_commit: "abc".into(),
+                unified_diff: "diff".into(),
+                extra_files: vec![],
+            },
+            vec!["lint".into()],
+            "post_merge".into(),
+            false,
+        )
+        .into_inner();
+        assert_eq!(wait_req.repo_id, "org/repo");
+        assert_eq!(wait_req.base_commit, "abc");
+        assert_eq!(wait_req.unified_diff, "diff");
+        assert_eq!(wait_req.target_steps, vec!["lint"]);
+        assert_eq!(wait_req.stage, "post_merge");
+        assert!(!wait_req.speculative_queue);
+        assert!(!wait_req.wait_for_completion);
+
         // Every flag/arg across root and all subcommands must define help text.
         use clap::CommandFactory;
         let root_cmd = Cli::command();
