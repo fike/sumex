@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::env::{build_step_env, build_trusted_runner_env};
-use super::sandbox::{
-    KernelIsolationMode, KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox,
-};
+use super::sandbox::{KernelIsolationReport, KernelSandboxConfig, PreparedStepSandbox};
 use super::services::{StepServicesGuard, parse_allowed_branch_hook_origins};
 use super::{
     MAX_STEP_OUTPUT_BYTES, MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES, RunnerError, StepExecutionOutput,
@@ -11,7 +9,7 @@ use super::{
 };
 use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -437,19 +435,10 @@ pub(super) fn resolve_effective_sandbox_config<'a>(
     sandbox_config: &'a KernelSandboxConfig,
 ) -> Result<Cow<'a, KernelSandboxConfig>, RunnerError> {
     if !step.services.is_empty() && sandbox_config.is_enabled() && sandbox_config.isolate_network {
-        if sandbox_config.mode == KernelIsolationMode::Strict {
-            return Err(RunnerError::ServiceFailed(format!(
-                "step '{}' cannot combine declarative services with strict isolate_network",
-                step.id
-            )));
-        }
-        tracing::warn!(
-            step_id = %step.id,
-            "disabling isolate_network for step with loopback declarative services in best-effort mode"
-        );
-        let mut cloned = sandbox_config.clone();
-        cloned.isolate_network = false;
-        return Ok(Cow::Owned(cloned));
+        return Err(RunnerError::ServiceFailed(format!(
+            "step '{}' cannot combine declarative services with isolate_network (mode={:?})",
+            step.id, sandbox_config.mode
+        )));
     }
     Ok(Cow::Borrowed(sandbox_config))
 }
@@ -490,7 +479,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         return Err(RunnerError::EmptyCommand(step.id.clone()));
     }
 
-    let effective_sandbox = resolve_effective_sandbox_config(step, sandbox_config)?;
+    let mut effective_sandbox = resolve_effective_sandbox_config(step, sandbox_config)?;
     let env_origins;
     let resolved_allowed_origins: &[String] = if allowed_branch_hook_origins.is_empty() {
         env_origins = parse_allowed_branch_hook_origins(
@@ -518,7 +507,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     )
     .await?;
 
-    let effective_extra_env: Cow<'_, BTreeMap<String, String>> =
+    let mut effective_extra_env: Cow<'_, BTreeMap<String, String>> =
         if step_tmp.is_some() || !services_guard.env().is_empty() {
             let mut cloned = extra_env.clone();
             if let Some(ref t) = step_tmp {
@@ -534,6 +523,51 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         } else {
             Cow::Borrowed(extra_env)
         };
+
+    let _ephemeral_cargo_home = if effective_sandbox.is_enabled()
+        && effective_sandbox.enable_landlock
+    {
+        let orig_cargo_home = effective_extra_env
+            .get("CARGO_HOME")
+            .filter(|v| !v.trim().is_empty())
+            .cloned()
+            .or_else(|| {
+                std::env::var("CARGO_HOME")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
+            .or_else(|| {
+                effective_extra_env
+                    .get("HOME")
+                    .filter(|v| !v.trim().is_empty())
+                    .cloned()
+                    .or_else(|| std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()))
+                    .map(|h| {
+                        PathBuf::from(h)
+                            .join(".cargo")
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+            })
+            .map(PathBuf::from);
+        if let Some(orig) = orig_cargo_home
+            && let Some(eph) =
+                super::cache_layout::stage_ephemeral_cargo_home_with_advisory_dbs(&orig)
+        {
+            let sb = effective_sandbox.to_mut();
+            sb.extra_ro_paths.push(eph.orig_cargo_home_ro.clone());
+            sb.extra_rw_paths.push(eph.advisory_dbs_rw.clone());
+            effective_extra_env.to_mut().insert(
+                "CARGO_HOME".to_string(),
+                eph.cargo_home.to_string_lossy().into_owned(),
+            );
+            Some(eph)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let trusted_env =
         build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());

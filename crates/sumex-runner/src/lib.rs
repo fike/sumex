@@ -1367,6 +1367,17 @@ mod tests {
             "GCP_PROJECT",
             "GOOGLE_CLOUD_PROJECT",
             "KUBERNETES_SERVICE_HOST",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "GH_ENTERPRISE_TOKEN",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "PGPASSWORD",
+            "REDIS_PASSWORD",
+            "DOCKER_PASSWORD",
+            "GITLAB_TOKEN",
+            "CI_JOB_TOKEN",
+            "NEON_API_KEY",
         ];
         for key in denied_keys {
             assert!(
@@ -2029,16 +2040,15 @@ mod tests {
         );
         assert!(matches!(
             resolve_effective_sandbox_config(&svc_step, &strict_net),
-            Err(RunnerError::ServiceFailed(msg)) if msg.contains("strict isolate_network")
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("isolate_network")
         ));
 
         let mut best_net = KernelSandboxConfig::best_effort();
         best_net.isolate_network = true;
-        assert!(
-            !resolve_effective_sandbox_config(&svc_step, &best_net)
-                .unwrap()
-                .isolate_network
-        );
+        assert!(matches!(
+            resolve_effective_sandbox_config(&svc_step, &best_net),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("isolate_network")
+        ));
 
         let mut off_net = KernelSandboxConfig::off();
         off_net.isolate_network = true;

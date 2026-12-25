@@ -321,17 +321,55 @@ async fn wait_for_service_readiness(
     }
 }
 
+const MAX_MOLOCK_CONFIG_BYTES: u64 = 1024 * 1024;
+
 fn load_molock_config(path: Option<&Path>) -> Result<MolockConfig, RunnerError> {
     let Some(cfg_path) = path else {
         return Ok(MolockConfig::default());
     };
-    let raw = std::fs::read_to_string(cfg_path).map_err(|e| {
+    let meta = std::fs::metadata(cfg_path).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "failed to stat molock config '{}': {e}",
+            cfg_path.display()
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(RunnerError::ServiceFailed(format!(
+            "molock config '{}' must be a regular file",
+            cfg_path.display()
+        )));
+    }
+    if meta.len() > MAX_MOLOCK_CONFIG_BYTES {
+        return Err(RunnerError::ServiceFailed(format!(
+            "molock config '{}' ({} bytes) exceeds {MAX_MOLOCK_CONFIG_BYTES}-byte limit",
+            cfg_path.display(),
+            meta.len()
+        )));
+    }
+    let file = std::fs::File::open(cfg_path).map_err(|e| {
+        RunnerError::ServiceFailed(format!(
+            "failed to open molock config '{}': {e}",
+            cfg_path.display()
+        ))
+    })?;
+    let mut raw = Vec::new();
+    std::io::Read::read_to_end(
+        &mut std::io::Read::take(file, MAX_MOLOCK_CONFIG_BYTES + 1),
+        &mut raw,
+    )
+    .map_err(|e| {
         RunnerError::ServiceFailed(format!(
             "failed to read molock config '{}': {e}",
             cfg_path.display()
         ))
     })?;
-    serde_json::from_str(&raw).map_err(|e| {
+    if raw.len() as u64 > MAX_MOLOCK_CONFIG_BYTES {
+        return Err(RunnerError::ServiceFailed(format!(
+            "molock config '{}' exceeds {MAX_MOLOCK_CONFIG_BYTES}-byte limit",
+            cfg_path.display()
+        )));
+    }
+    serde_json::from_slice(&raw).map_err(|e| {
         RunnerError::ServiceFailed(format!(
             "invalid molock config JSON '{}': {e}",
             cfg_path.display()
@@ -1557,5 +1595,27 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
         assert!(g1 > 1);
         assert!(g2 > 1);
         assert_ne!(g1, g2);
+    }
+
+    #[test]
+    fn issue_300_load_molock_config_caps_size_and_requires_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_path = dir.path().join("ok.json");
+        std::fs::write(&ok_path, r#"{"routes":[]}"#).unwrap();
+        assert!(load_molock_config(Some(&ok_path)).is_ok());
+
+        let big_path = dir.path().join("big.json");
+        std::fs::write(
+            &big_path,
+            vec![b' '; (MAX_MOLOCK_CONFIG_BYTES as usize) + 1],
+        )
+        .unwrap();
+        let big_err = load_molock_config(Some(&big_path)).unwrap_err();
+        assert!(matches!(big_err, RunnerError::ServiceFailed(msg) if msg.contains("limit")));
+
+        let dir_err = load_molock_config(Some(dir.path())).unwrap_err();
+        assert!(
+            matches!(dir_err, RunnerError::ServiceFailed(msg) if msg.contains("regular file"))
+        );
     }
 }
