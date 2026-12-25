@@ -644,6 +644,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         Ok(s) => s,
         Err(err) => {
             services_guard.shutdown().await;
+            let _ = sandbox.cleanup().await;
             return Err(err.into());
         }
     };
@@ -758,7 +759,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         _ => Ok(()),
     };
     services_guard.shutdown().await;
-    drop(sandbox);
+    let _ = sandbox.cleanup().await;
 
     let last_exit_code = exec_res?;
     verify_res?;

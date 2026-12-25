@@ -72,6 +72,7 @@ proptest.workspace = true
 rcgen.workspace = true
 serde-saphyr.workspace = true
 sumex-cli = { path = "../sumex-cli" }
+tokio = { workspace = true, features = ["test-util"] }
 tower.workspace = true
 
 [build-dependencies]

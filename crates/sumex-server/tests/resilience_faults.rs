@@ -144,7 +144,11 @@ async fn k8s_sandbox_claim_cancelled_mid_wait_deletes_claim() {
     let step = basic_step("cancel-claim", vec!["echo".into(), "ok".into()], 5_000);
 
     let created_wait = st.created.notified();
+    tokio::pin!(created_wait);
+    created_wait.as_mut().enable();
     let deleted_wait = st.deleted.notified();
+    tokio::pin!(deleted_wait);
+    deleted_wait.as_mut().enable();
     let handle = tokio::spawn({
         let runner = Arc::clone(&runner);
         let ws = ws_dir.clone();
@@ -968,7 +972,11 @@ async fn issue_217_k8s_cancelled_waiters_and_shutdown_do_not_leak_permits_or_cla
     );
 
     let created_1 = st.created.notified();
+    tokio::pin!(created_1);
+    created_1.as_mut().enable();
     let deleted_1 = st.deleted.notified();
+    tokio::pin!(deleted_1);
+    deleted_1.as_mut().enable();
     let h1 = tokio::spawn({
         let r = Arc::clone(&runner_a);
         let ws = ws_dir.clone();

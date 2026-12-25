@@ -66,6 +66,14 @@ pub(super) fn step_mutated_in_place(retry_enabled: bool, isolates_workspace: boo
     !retry_enabled && !isolates_workspace
 }
 
+pub(super) fn should_compute_ast_action_key(
+    cache_policy: &CachePolicy,
+    ast_enabled: bool,
+    all_deps_passed: bool,
+) -> bool {
+    *cache_policy != CachePolicy::Disabled && ast_enabled && all_deps_passed
+}
+
 struct DagExecutionOutcome {
     dag: sumex_core::DagSpec,
     pipeline_sha256: Option<String>,
@@ -488,14 +496,25 @@ impl SumexEngine {
         let run_id = run_id.to_string();
 
         let is_agent = sub.actor.kind == "AGENT";
-        let initial_ws = VirtualWorkspace::materialize_with_options(
-            base_repo.as_deref(),
-            &sub.base_commit,
-            &sub.unified_diff,
-            &sub.extra_files,
-            !sub.preapplied_diff,
-        )
-        .context("failed to materialize virtual workspace")?;
+        let initial_ws = {
+            let base_repo_mat = base_repo.clone();
+            let base_commit_mat = sub.base_commit.clone();
+            let unified_diff_mat = sub.unified_diff.clone();
+            let extra_files_mat = sub.extra_files.clone();
+            let apply_unified_diff = !sub.preapplied_diff;
+            tokio::task::spawn_blocking(move || {
+                VirtualWorkspace::materialize_with_options(
+                    base_repo_mat.as_deref(),
+                    &base_commit_mat,
+                    &unified_diff_mat,
+                    &extra_files_mat,
+                    apply_unified_diff,
+                )
+            })
+            .await
+            .context("virtual workspace materialization task panicked")?
+            .context("failed to materialize virtual workspace")?
+        };
 
         // 1. Individual policy evaluation (Stage 1: Secrets, `.sumex/`, Test Integrity Delta; Stage 2: Blast Radius)
         let mut preimages = initial_ws.extra_file_preimages.clone();
@@ -797,28 +816,50 @@ impl SumexEngine {
             {
                 reused
             } else {
-                let mut stack_layers: Vec<StackPatch<'_>> = Vec::with_capacity(total_layers);
+                struct OwnedStackLayer {
+                    patch_id: String,
+                    unified_diff: String,
+                    extra_files: Vec<sumex_core::FileDelta>,
+                    apply_unified_diff: bool,
+                }
+                let mut owned_layers: Vec<OwnedStackLayer> = Vec::with_capacity(total_layers);
                 for pr in &promoted {
-                    stack_layers.push(StackPatch {
-                        patch_id: &pr.patch_id,
-                        unified_diff: &pr.unified_diff,
-                        extra_files: &pr.extra_files,
+                    owned_layers.push(OwnedStackLayer {
+                        patch_id: pr.patch_id.clone(),
+                        unified_diff: pr.unified_diff.clone(),
+                        extra_files: pr.extra_files.clone(),
                         apply_unified_diff: pr.apply_unified_diff,
                     });
                 }
                 for (p, (apply_diff, _, _, _)) in stack.patches.iter().zip(layer_metas.iter()) {
-                    stack_layers.push(StackPatch {
-                        patch_id: &p.patch_id,
-                        unified_diff: &p.unified_diff,
-                        extra_files: &p.extra_files,
+                    owned_layers.push(OwnedStackLayer {
+                        patch_id: p.patch_id.clone(),
+                        unified_diff: p.unified_diff.clone(),
+                        extra_files: p.extra_files.clone(),
                         apply_unified_diff: *apply_diff,
                     });
                 }
-                match VirtualWorkspace::materialize_stack(
-                    base_repo.as_deref(),
-                    &sub.base_commit,
-                    &stack_layers,
-                ) {
+                let base_repo_mat = base_repo.clone();
+                let base_commit_mat = sub.base_commit.clone();
+                let stack_res = tokio::task::spawn_blocking(move || {
+                    let stack_layers: Vec<StackPatch<'_>> = owned_layers
+                        .iter()
+                        .map(|layer| StackPatch {
+                            patch_id: &layer.patch_id,
+                            unified_diff: &layer.unified_diff,
+                            extra_files: &layer.extra_files,
+                            apply_unified_diff: layer.apply_unified_diff,
+                        })
+                        .collect();
+                    VirtualWorkspace::materialize_stack(
+                        base_repo_mat.as_deref(),
+                        &base_commit_mat,
+                        &stack_layers,
+                    )
+                })
+                .await
+                .context("stacked virtual workspace materialization task panicked")?;
+                match stack_res {
                     Ok(ws) => ws,
                     Err(PatchError::StackConflict { patch_id, reason }) => {
                         if should_wait_after_stack_conflict(stack.patches.len()) {
@@ -1939,7 +1980,11 @@ impl SumexEngine {
                         .transitive_dependencies(&step.id)
                         .iter()
                         .all(|dep| passed_steps.contains(dep));
-                let ast_action_key = if step.ast_early_cutoff.enabled && all_deps_passed {
+                let ast_action_key = if should_compute_ast_action_key(
+                    &step.cache_policy,
+                    step.ast_early_cutoff.enabled,
+                    all_deps_passed,
+                ) {
                     file_index
                         .compute_ast_action_key(
                             &ws.root,
@@ -2442,7 +2487,14 @@ impl SumexEngine {
                                 duration_ms: exec.duration_ms,
                                 outputs: cached_outputs.clone(),
                             };
-                            let _ = cas.put_action_cache(&entry).await;
+                            if let Err(err) = cas.put_action_cache(&entry).await {
+                                warn!(
+                                    run_id = %run_id_c,
+                                    step_id = %step.id,
+                                    error = %err,
+                                    "failed persisting exact action cache entry"
+                                );
+                            }
 
                             if let Some(ast_key) = ast_action_key {
                                 let ast_entry = ActionCacheEntry {
@@ -2453,7 +2505,14 @@ impl SumexEngine {
                                     duration_ms: exec.duration_ms,
                                     outputs: cached_outputs.clone(),
                                 };
-                                let _ = cas.put_action_cache(&ast_entry).await;
+                                if let Err(err) = cas.put_action_cache(&ast_entry).await {
+                                    warn!(
+                                        run_id = %run_id_c,
+                                        step_id = %step.id,
+                                        error = %err,
+                                        "failed persisting AST action cache entry"
+                                    );
+                                }
                             }
                             cached_outputs
                         } else if !step.outputs.is_empty() {
