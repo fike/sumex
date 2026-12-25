@@ -87,6 +87,23 @@ pub struct StoredRun {
     pub eval_verdicts_json: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunSummaryRow {
+    pub run_id: String,
+    pub repo_id: String,
+    pub base_commit: String,
+    pub state: String,
+    pub patch_to_feedback_ms: u64,
+    pub created_at_ms: i64,
+    pub actor_id: String,
+    pub actor_kind: String,
+    pub decision: Option<String>,
+    pub risk_level: Option<String>,
+    pub cache_hits_exact: u64,
+    pub cache_hits_ast: u64,
+    pub cache_misses: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct RepoFinOpsSummary {
     pub repo_id: String,
@@ -730,6 +747,64 @@ impl CasStore {
             cache_misses: r.get::<i64, _>("cache_misses") as u64,
             eval_verdicts_json: r.get("eval_verdicts_json"),
         }))
+    }
+
+    /// Lists recent runs ordered newest-first (`created_at DESC, rowid DESC`), with optional
+    /// exact `repo_id` and case-insensitive `state` filters.
+    ///
+    /// A `limit` of `0` defaults to `25`; values above `200` are clamped to `200`.
+    pub async fn list_runs(
+        &self,
+        repo_id: Option<&str>,
+        state: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunSummaryRow>> {
+        let clamped_limit = clamp_list_runs_limit(limit);
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "SELECT run_id, repo_id, base_commit, state, patch_to_feedback_ms, created_at, \
+                    actor_id, actor_kind, \
+                    CASE WHEN json_valid(policy_json) AND json_type(policy_json, '$.decision') = 'text' \
+                         THEN json_extract(policy_json, '$.decision') ELSE NULL END AS policy_decision, \
+                    CASE WHEN json_valid(policy_json) AND json_type(policy_json, '$.risk_level') = 'text' \
+                         THEN json_extract(policy_json, '$.risk_level') ELSE NULL END AS policy_risk_level, \
+                    cache_hits_exact, cache_hits_ast, cache_misses \
+             FROM runs WHERE 1 = 1",
+        );
+        if let Some(repo) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND repo_id = ");
+            qb.push_bind(repo);
+        }
+        if let Some(st) = state.map(str::trim).filter(|s| !s.is_empty()) {
+            qb.push(" AND UPPER(state) = ");
+            qb.push_bind(st.to_ascii_uppercase());
+        }
+        qb.push(" ORDER BY created_at DESC, rowid DESC LIMIT ");
+        qb.push_bind(clamped_limit);
+
+        let rows = qb.build().fetch_all(&self.pool).await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let decision_raw: Option<String> = r.get("policy_decision");
+            let risk_raw: Option<String> = r.get("policy_risk_level");
+            let decision = normalize_policy_decision(decision_raw.as_deref());
+            let risk_level = normalize_policy_text(risk_raw.as_deref());
+            out.push(RunSummaryRow {
+                run_id: r.get("run_id"),
+                repo_id: r.get("repo_id"),
+                base_commit: r.get("base_commit"),
+                state: r.get("state"),
+                patch_to_feedback_ms: r.get::<i64, _>("patch_to_feedback_ms").max(0) as u64,
+                created_at_ms: r.get("created_at"),
+                actor_id: r.get("actor_id"),
+                actor_kind: r.get("actor_kind"),
+                decision,
+                risk_level,
+                cache_hits_exact: r.get::<i64, _>("cache_hits_exact").max(0) as u64,
+                cache_hits_ast: r.get::<i64, _>("cache_hits_ast").max(0) as u64,
+                cache_misses: r.get::<i64, _>("cache_misses").max(0) as u64,
+            });
+        }
+        Ok(out)
     }
 
     /// Transitions any orphaned `QUEUED` or `RUNNING` rows left behind by an abrupt crash to `FAILED`.
@@ -1494,6 +1569,28 @@ fn system_time_ms(mtime: Option<std::time::SystemTime>) -> Option<u64> {
         t.duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
+    })
+}
+
+fn clamp_list_runs_limit(limit: usize) -> i64 {
+    if limit == 0 {
+        25
+    } else {
+        i64::try_from(limit.min(200)).unwrap_or(200)
+    }
+}
+
+fn normalize_policy_text(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn normalize_policy_decision(raw: Option<&str>) -> Option<String> {
+    normalize_policy_text(raw).map(|s| match s.as_str() {
+        "HUMANREVIEWREQUIRED" => "HUMAN_REVIEW_REQUIRED".to_string(),
+        "AUTOMERGE" => "AUTO_MERGE".to_string(),
+        _ => s,
     })
 }
 
@@ -4266,5 +4363,122 @@ mod tests {
             .unwrap();
         assert_eq!(stats_expire.removed_cache_entries, 3);
         assert_eq!(cas.compiler_cache_stats().await.unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn issue_305_clamp_list_runs_limit_and_policy_fields() {
+        assert_eq!(clamp_list_runs_limit(0), 25);
+        assert_eq!(clamp_list_runs_limit(1), 1);
+        assert_eq!(clamp_list_runs_limit(200), 200);
+        assert_eq!(clamp_list_runs_limit(201), 200);
+        assert_eq!(clamp_list_runs_limit(usize::MAX), 200);
+
+        assert_eq!(normalize_policy_text(None), None);
+        assert_eq!(normalize_policy_text(Some("   ")), None);
+        assert_eq!(normalize_policy_text(Some(" LOW ")), Some("LOW".into()));
+        assert_eq!(normalize_policy_decision(None), None);
+        assert_eq!(normalize_policy_decision(Some("")), None);
+        assert_eq!(
+            normalize_policy_decision(Some("HUMANREVIEWREQUIRED")),
+            Some("HUMAN_REVIEW_REQUIRED".into())
+        );
+        assert_eq!(
+            normalize_policy_decision(Some("AUTOMERGE")),
+            Some("AUTO_MERGE".into())
+        );
+        assert_eq!(
+            normalize_policy_decision(Some("BLOCKED")),
+            Some("BLOCKED".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_305_list_runs_filters_orders_and_clamps_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        for idx in 0..27u32 {
+            let repo = if idx % 2 == 0 {
+                "acme/alpha"
+            } else {
+                "acme/beta"
+            };
+            let state = if idx % 3 == 0 { "FAILED" } else { "PASSED" };
+            let policy = if idx == 26 {
+                r#"{"decision":"AUTO_MERGE","risk_level":"LOW"}"#
+            } else if idx == 24 {
+                "not-json"
+            } else if idx == 23 {
+                r#"{"decision":123,"risk_level":"   "}"#
+            } else {
+                r#"{"decision":"HUMANREVIEWREQUIRED","risk_level":"HIGH"}"#
+            };
+            cas.upsert_run(&StoredRun {
+                run_id: format!("r-{idx:02}"),
+                repo_id: repo.into(),
+                base_commit: format!("sha-{idx:02}"),
+                virtual_tree_hash: "sha256:v".into(),
+                state: state.into(),
+                patch_to_feedback_ms: u64::from(idx) + 10,
+                policy_json: policy.into(),
+                steps_json: "[]".into(),
+                diagnostics_json: "[]".into(),
+                actor_id: "alice".into(),
+                actor_kind: "HUMAN".into(),
+                cache_hits_exact: 1,
+                cache_hits_ast: 2,
+                cache_misses: 3,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        }
+        // Force identical timestamps on the top two rows to assert rowid DESC tie-breaking.
+        sqlx::query("UPDATE runs SET created_at = 5000")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runs SET created_at = 6000 WHERE run_id = 'r-05'")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+
+        let default_rows = cas.list_runs(None, None, 0).await.unwrap();
+        assert_eq!(default_rows.len(), 25);
+        assert_eq!(default_rows[0].run_id, "r-05");
+        assert_eq!(default_rows[1].run_id, "r-26");
+        assert_eq!(default_rows[1].decision.as_deref(), Some("AUTO_MERGE"));
+        assert_eq!(default_rows[1].risk_level.as_deref(), Some("LOW"));
+        assert_eq!(default_rows[1].created_at_ms, 5000);
+        assert_eq!(default_rows[1].patch_to_feedback_ms, 36);
+        assert_eq!(default_rows[1].cache_hits_exact, 1);
+        assert_eq!(default_rows[1].cache_hits_ast, 2);
+        assert_eq!(default_rows[1].cache_misses, 3);
+        assert_eq!(default_rows[2].run_id, "r-25");
+        assert_eq!(
+            default_rows[2].decision.as_deref(),
+            Some("HUMAN_REVIEW_REQUIRED")
+        );
+        let malformed = default_rows.iter().find(|r| r.run_id == "r-24").unwrap();
+        assert_eq!(malformed.decision, None);
+        assert_eq!(malformed.risk_level, None);
+        let typed = default_rows.iter().find(|r| r.run_id == "r-23").unwrap();
+        assert_eq!(typed.decision, None);
+        assert_eq!(typed.risk_level, None);
+
+        let all_rows = cas.list_runs(Some("   "), Some("  "), 500).await.unwrap();
+        assert_eq!(all_rows.len(), 27);
+
+        let alpha_failed = cas
+            .list_runs(Some(" acme/alpha "), Some(" failed "), 10)
+            .await
+            .unwrap();
+        assert!(!alpha_failed.is_empty());
+        assert!(alpha_failed.len() <= 10);
+        assert!(
+            alpha_failed
+                .iter()
+                .all(|r| r.repo_id == "acme/alpha" && r.state == "FAILED")
+        );
     }
 }

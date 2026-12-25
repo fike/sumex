@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Sumex Run Inspector</title>
+  <link rel="stylesheet" href="/ui/app.css">
+  <script src="/ui/app.js" defer></script>
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+  <header class="site-header">
+    <div class="header-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">S</span>
+        <div class="brand-copy">
+          <h1>Sumex Run Inspector</h1>
+          <p class="subtitle">Read-only speculative CI/CD telemetry</p>
+        </div>
+      </div>
+
+      <div class="auth-controls" role="search" aria-label="Session authentication">
+        <label for="bearer-token" class="token-label">Bearer token (in memory only)</label>
+        <input id="bearer-token" type="password" autocomplete="off" spellcheck="false" aria-describedby="token-hint">
+        <button id="apply-token" type="button">Apply</button>
+        <button id="refresh-all" type="button">Refresh</button>
+        <span id="token-hint" class="visually-hidden">Stored only in page memory for this tab and never written to storage or URLs.</span>
+      </div>
+    </div>
+
+    <div class="tabs-bar">
+      <div id="inspector-tablist" role="tablist" aria-label="Inspector sections">
+        <button type="button" role="tab" id="tab-runs" aria-selected="true" tabindex="0">Runs</button>
+        <button type="button" role="tab" id="tab-run-detail" aria-selected="false" tabindex="-1">Run Detail</button>
+        <button type="button" role="tab" id="tab-finops" aria-selected="false" tabindex="-1">FinOps</button>
+        <button type="button" role="tab" id="tab-cluster" aria-selected="false" tabindex="-1">Cluster</button>
+        <button type="button" role="tab" id="tab-queue" aria-selected="false" tabindex="-1">Queue</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" tabindex="-1" class="container">
+    <div id="status-banner" class="banner" role="status" aria-live="polite" hidden></div>
+    <div id="error-banner" class="banner banner-error" role="alert" hidden></div>
+
+    <section id="panel-runs" role="tabpanel" aria-labelledby="tab-runs" tabindex="0">
+      <div class="panel-body">
+        <div class="panel-toolbar">
+          <h2>Recent Runs</h2>
+          <form id="runs-filter-form" class="filter-form">
+            <div class="field">
+              <label for="filter-repo">Repository</label>
+              <input id="filter-repo" type="text" placeholder="owner/repo" autocomplete="off">
+            </div>
+            <div class="field">
+              <label for="filter-state">State</label>
+              <select id="filter-state">
+                <option value="">All states</option>
+                <option value="PASSED">PASSED</option>
+                <option value="FAILED">FAILED</option>
+                <option value="BLOCKED_BY_POLICY">BLOCKED_BY_POLICY</option>
+                <option value="RUNNING">RUNNING</option>
+                <option value="QUEUED">QUEUED</option>
+                <option value="CANCELLED">CANCELLED</option>
+              </select>
+            </div>
+            <button type="submit">Filter</button>
+          </form>
+        </div>
+
+        <div tabindex="0" role="region" aria-labelledby="runs-table-caption" class="table-wrapper">
+          <table id="runs-table" class="data-table runs-table">
+            <caption id="runs-table-caption">Recent speculative pipeline runs ordered newest first</caption>
+            <thead>
+              <tr>
+                <th scope="col">Run</th>
+                <th scope="col">Repository</th>
+                <th scope="col">State</th>
+                <th scope="col">Policy</th>
+                <th scope="col">Latency</th>
+                <th scope="col">Cache (E/A/M)</th>
+                <th scope="col">Actor</th>
+                <th scope="col">Created</th>
+              </tr>
+            </thead>
+            <tbody id="runs-tbody"></tbody>
+          </table>
+        </div>
+        <p id="runs-empty" class="empty-state" hidden>No matching runs found.</p>
+      </div>
+    </section>
+
+    <section id="panel-run-detail" role="tabpanel" aria-labelledby="tab-run-detail" hidden="until-found">
+      <div class="panel-body">
+        <div class="panel-toolbar">
+          <h2>Run Detail</h2>
+          <form id="run-lookup-form" class="filter-form">
+            <div class="field">
+              <label for="lookup-run-id">Run ID</label>
+              <input id="lookup-run-id" type="text" autocomplete="off" spellcheck="false">
+            </div>
+            <button type="submit">Inspect</button>
+            <button id="stream-toggle" type="button" hidden>Stream Events</button>
+          </form>
+        </div>
+
+        <div id="run-summary" class="summary-grid" aria-live="polite"></div>
+
+        <h3>Policy Evaluation</h3>
+        <div id="run-policy" class="card"></div>
+
+        <h3>Steps</h3>
+        <div tabindex="0" role="region" aria-labelledby="steps-table-caption" class="table-wrapper">
+          <table id="steps-table" class="data-table steps-table">
+            <caption id="steps-table-caption">Execution steps for the selected run</caption>
+            <thead>
+              <tr>
+                <th scope="col">Step</th>
+                <th scope="col">State</th>
+                <th scope="col">Cache</th>
+                <th scope="col">Exit</th>
+                <th scope="col">Duration</th>
+                <th scope="col">Backend</th>
+                <th scope="col">Logs</th>
+              </tr>
+            </thead>
+            <tbody id="steps-tbody"></tbody>
+          </table>
+        </div>
+
+        <h3>Diagnostics</h3>
+        <div id="diagnostics-list" class="diagnostics-list"></div>
+
+        <h3>Step Log Tail</h3>
+        <div class="card">
+          <p id="log-meta" class="meta-line">Select a step log button above to view redacted output.</p>
+          <pre id="log-viewer" class="log-viewer" tabindex="0"></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-finops" role="tabpanel" aria-labelledby="tab-finops" hidden="until-found">
+      <div class="panel-body">
+        <h2>FinOps Summary</h2>
+        <div id="finops-metrics" class="summary-grid"></div>
+        <h3>By Repository</h3>
+        <div tabindex="0" role="region" aria-labelledby="finops-repo-caption" class="table-wrapper">
+          <table id="finops-repo-table" class="data-table finops-repo-table">
+            <caption id="finops-repo-caption">Token savings and cache hits grouped by repository</caption>
+            <thead>
+              <tr>
+                <th scope="col">Repository</th>
+                <th scope="col">Runs</th>
+                <th scope="col">Pass / Fail / Block</th>
+                <th scope="col">Tokens Saved</th>
+                <th scope="col">vCPU ms</th>
+                <th scope="col">Cache (E/A/M)</th>
+              </tr>
+            </thead>
+            <tbody id="finops-repo-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-cluster" role="tabpanel" aria-labelledby="tab-cluster" hidden="until-found">
+      <div class="panel-body">
+        <h2>Cluster Workers</h2>
+        <div id="cluster-summary" class="summary-grid"></div>
+        <div tabindex="0" role="region" aria-labelledby="cluster-workers-caption" class="table-wrapper">
+          <table id="cluster-table" class="data-table cluster-table">
+            <caption id="cluster-workers-caption">Connected distributed execution workers</caption>
+            <thead>
+              <tr>
+                <th scope="col">Worker</th>
+                <th scope="col">State</th>
+                <th scope="col">Slots (used/eff/max)</th>
+                <th scope="col">vCPUs</th>
+                <th scope="col">Memory (MB)</th>
+              </tr>
+            </thead>
+            <tbody id="cluster-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-queue" role="tabpanel" aria-labelledby="tab-queue" hidden="until-found">
+      <div class="panel-body">
+        <h2>Speculative Merge Queue</h2>
+        <div id="queue-summary" class="summary-grid"></div>
+        <div tabindex="0" role="region" aria-labelledby="queue-active-caption" class="table-wrapper">
+          <table id="queue-table" class="data-table queue-table">
+            <caption id="queue-active-caption">Active queued patches awaiting speculative verification</caption>
+            <thead>
+              <tr>
+                <th scope="col">Patch</th>
+                <th scope="col">Repository</th>
+                <th scope="col">Status</th>
+                <th scope="col">Base</th>
+                <th scope="col">Touched Paths</th>
+              </tr>
+            </thead>
+            <tbody id="queue-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <p>Sumex read-only inspector · Strict CSP &amp; Trusted Types enforced · Zero external dependencies</p>
+  </footer>
+</body>
+</html>
