@@ -285,7 +285,7 @@ spec:
             {{- end }}
             {{- if .Values.kataPool.compilerCache.enabled }}
             {{- if .Values.kataPool.compilerCache.remote.enabled }}
-            - "--sccache-remote-url={{ default (printf "%s/cache/sccache/" (include "sumex.controlPlaneHttpUrl" .)) .Values.kataPool.compilerCache.remote.endpoint }}"
+            - "--sccache-remote-url={{ default (printf "%s/cache/sccache" (include "sumex.controlPlaneHttpUrl" .)) .Values.kataPool.compilerCache.remote.endpoint }}"
             {{- if .Values.kataPool.compilerCache.remote.keyPrefix }}
             - "--sccache-remote-key-prefix={{ .Values.kataPool.compilerCache.remote.keyPrefix }}"
             {{- end }}
