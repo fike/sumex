@@ -171,6 +171,31 @@ Security invariants enforced in code, Helm, and OPA/Rego (`deploy/policies/k8s/k
 - `SandboxTemplate` manifests may never pass `--cargo-target-seed-publish-dir`.
 - Writable Pool A PVCs automatically switch the worker `Deployment` strategy to `Recreate` to avoid RWO Multi-Attach deadlocks.
 
+### Zero-PVC Remote L2 CAS `sccache` (Recommended for Multi-Node Clusters)
+
+To eliminate RWO/RWX PVC coupling and `virtiofs` seed copies on Pool B Kata pods, point both pools at the Control Plane's WebDAV-compatible L2 CAS endpoint (`/cache/sccache/`). Pool A authenticates with `--worker-auth-token` (read-write) and Pool B authenticates with `--kata-worker-auth-token` (strictly read-only; writes return `403`):
+
+```yaml
+workerPool:
+  compilerCache:
+    enabled: true
+    persistentDaemon: true
+    remote:
+      enabled: true
+      keyPrefix: rust/v1
+
+kataPool:
+  enabled: true
+  compilerCache:
+    enabled: true
+    persistentDaemon: true
+    remote:
+      enabled: true
+      keyPrefix: rust/v1
+```
+
+When `remote.enabled: true`, Helm skips PVC/`imageVolume` mounts and `Recreate` strategies, defaults `--sccache-remote-url` to `http://<control-plane>:8080/cache/sccache/`, keeps `--sccache-read-only` unconditional on Pool B, keeps `SCCACHE_WEBDAV_TOKEN` strictly inside the worker-owned `sccache` daemon (never injected into step environments), and automatically adds `httpPort` egress/ingress rules to the `NetworkPolicy` and Kata `SandboxTemplate`.
+
 For Go (`GOMODCACHE`), Maven, or npm offline caches in Pool B Pods, attach additional init staging or read-only volumes with `kataPool.extraInitContainers`, `kataPool.extraVolumes`, and `kataPool.extraVolumeMounts`:
 
 ```yaml

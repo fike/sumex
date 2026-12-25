@@ -48,11 +48,17 @@
 {{- if .Values.kataPool.compilerCache.enabled -}}
 {{- $ccHasPvc := not (empty .Values.kataPool.compilerCache.existingClaim) -}}
 {{- $ccHasImg := not (empty .Values.kataPool.compilerCache.imageVolume.image) -}}
+{{- if .Values.kataPool.compilerCache.remote.enabled -}}
+{{- if or $ccHasPvc $ccHasImg -}}
+{{- fail "kataPool.compilerCache.remote.enabled cannot be combined with existingClaim or imageVolume.image" -}}
+{{- end -}}
+{{- else -}}
 {{- if and (not $ccHasPvc) (not $ccHasImg) -}}
 {{- fail "kataPool.compilerCache.enabled requires either kataPool.compilerCache.existingClaim or kataPool.compilerCache.imageVolume.image" -}}
 {{- end -}}
 {{- if and $ccHasPvc $ccHasImg -}}
 {{- fail "kataPool.compilerCache.existingClaim and kataPool.compilerCache.imageVolume.image are mutually exclusive" -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
@@ -87,6 +93,10 @@ spec:
         ports:
           - protocol: TCP
             port: {{ .Values.controlPlane.service.grpcPort | int64 }}
+          {{- if and .Values.kataPool.compilerCache.enabled .Values.kataPool.compilerCache.remote.enabled }}
+          - protocol: TCP
+            port: {{ .Values.controlPlane.service.httpPort | int64 }}
+          {{- end }}
       - to:
           - namespaceSelector:
               matchLabels:
@@ -274,7 +284,17 @@ spec:
             - "--cargo-target-seed-max-copy-mb={{ .Values.kataPool.compileCacheSeed.maxCopyMb | int64 }}"
             {{- end }}
             {{- if .Values.kataPool.compilerCache.enabled }}
+            {{- if .Values.kataPool.compilerCache.remote.enabled }}
+            - "--sccache-remote-url={{ default (printf "%s/cache/sccache/" (include "sumex.controlPlaneHttpUrl" .)) .Values.kataPool.compilerCache.remote.endpoint }}"
+            {{- if .Values.kataPool.compilerCache.remote.keyPrefix }}
+            - "--sccache-remote-key-prefix={{ .Values.kataPool.compilerCache.remote.keyPrefix }}"
+            {{- end }}
+            {{- else }}
             - "--sccache-dir={{ .Values.kataPool.compilerCache.mountPath }}"
+            {{- end }}
+            {{- if .Values.kataPool.compilerCache.persistentDaemon }}
+            - "--sccache-persistent-daemon"
+            {{- end }}
             - "--sccache-read-only"
             {{- end }}
             {{- if .Values.kataPool.grpcTls.enabled }}
@@ -350,7 +370,7 @@ spec:
               subPath: {{ .Values.kataPool.compileCacheSeed.subPath | quote }}
               {{- end }}
             {{- end }}
-            {{- if .Values.kataPool.compilerCache.enabled }}
+            {{- if and .Values.kataPool.compilerCache.enabled (not .Values.kataPool.compilerCache.remote.enabled) }}
             - name: compiler-cache
               mountPath: {{ .Values.kataPool.compilerCache.mountPath | quote }}
               readOnly: true
@@ -397,7 +417,7 @@ spec:
             pullPolicy: {{ .Values.kataPool.compileCacheSeed.imageVolume.pullPolicy }}
           {{- end }}
         {{- end }}
-        {{- if .Values.kataPool.compilerCache.enabled }}
+        {{- if and .Values.kataPool.compilerCache.enabled (not .Values.kataPool.compilerCache.remote.enabled) }}
         - name: compiler-cache
           {{- if .Values.kataPool.compilerCache.existingClaim }}
           persistentVolumeClaim:
