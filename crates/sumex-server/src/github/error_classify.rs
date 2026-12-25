@@ -175,15 +175,20 @@ mod tests {
 
     #[test]
     fn issue_307_classify_runner_anyhow_error_prefers_typed_variants() {
-        // Wrap typed errors in opaque/misleading outer context so string fallback on header line
-        // would NOT return the expected category, proving downcast arms are exercised.
+        // Wrap typed errors in a newline-terminated opaque outer context so the header-line
+        // string fallback sees only "outer opaque wrapper" and returns PipelineOrGit, proving
+        // each typed downcast arm is exercised.
         let pool_q = anyhow::Error::new(RunnerError::PoolQueueTimedOut {
             pool: "warm".into(),
             timeout_ms: 1000,
             active_workers: 1,
             queued_steps: 2,
         })
-        .context("outer opaque wrapper");
+        .context("outer opaque wrapper\n");
+        assert_eq!(
+            classify_runner_error(&format!("{pool_q:#}")),
+            RunnerErrorCategory::PipelineOrGit
+        );
         assert_eq!(
             classify_runner_anyhow_error(&pool_q),
             RunnerErrorCategory::QueueTimeout
@@ -191,14 +196,22 @@ mod tests {
         assert!(!is_non_retryable_step_timeout_error(&pool_q));
 
         let conc_q = anyhow::Error::new(RunnerError::ConcurrencyQueueTimedOut("group full".into()))
-            .context("outer opaque wrapper");
+            .context("outer opaque wrapper\n");
+        assert_eq!(
+            classify_runner_error(&format!("{conc_q:#}")),
+            RunnerErrorCategory::PipelineOrGit
+        );
         assert_eq!(
             classify_runner_anyhow_error(&conc_q),
             RunnerErrorCategory::QueueTimeout
         );
 
         let pool_b = anyhow::Error::new(RunnerError::PoolBUnavailable("kata down".into()))
-            .context("outer opaque wrapper");
+            .context("outer opaque wrapper\n");
+        assert_eq!(
+            classify_runner_error(&format!("{pool_b:#}")),
+            RunnerErrorCategory::PipelineOrGit
+        );
         assert_eq!(
             classify_runner_anyhow_error(&pool_b),
             RunnerErrorCategory::PoolBUnavailable
@@ -209,7 +222,11 @@ mod tests {
             timeout_ms: 500,
             partial_output: String::new(),
         })
-        .context("outer opaque wrapper");
+        .context("outer opaque wrapper\n");
+        assert_eq!(
+            classify_runner_error(&format!("{timed_out:#}")),
+            RunnerErrorCategory::PipelineOrGit
+        );
         assert_eq!(
             classify_runner_anyhow_error(&timed_out),
             RunnerErrorCategory::WorkerTimeoutOrTransport
