@@ -600,6 +600,65 @@ fn parse_loadavg_1m(raw: &str) -> Option<f64> {
     (val.is_finite() && val >= 0.0).then_some(val)
 }
 
+fn parse_linux_cpu_list_count(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut total: u32 = 0;
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return None;
+        }
+        if let Some((start_s, end_s)) = token.split_once('-') {
+            let start = start_s.trim().parse::<u32>().ok()?;
+            let end = end_s.trim().parse::<u32>().ok()?;
+            if end < start {
+                return None;
+            }
+            let span = end.checked_sub(start)?.checked_add(1)?;
+            total = total.checked_add(span)?;
+        } else {
+            let _cpu = token.parse::<u32>().ok()?;
+            total = total.checked_add(1)?;
+        }
+    }
+    Some(total)
+}
+
+fn parse_proc_cpuinfo_count(raw: &str) -> Option<u32> {
+    let mut count: u32 = 0;
+    for line in raw.lines() {
+        let Some((key, _)) = line.split_once(':') else {
+            continue;
+        };
+        if key.trim() == "processor" {
+            count = count.checked_add(1)?;
+        }
+    }
+    (count > 0).then_some(count)
+}
+
+fn resolve_host_vcpus(
+    online_cpu_list: Option<&str>,
+    proc_cpuinfo: Option<&str>,
+    fallback_parallelism: Option<usize>,
+) -> u32 {
+    online_cpu_list
+        .and_then(parse_linux_cpu_list_count)
+        .or_else(|| proc_cpuinfo.and_then(parse_proc_cpuinfo_count))
+        .or_else(|| fallback_parallelism.and_then(|n| u32::try_from(n).ok()))
+        .unwrap_or(0)
+}
+
+fn detect_host_vcpus() -> u32 {
+    let online = std::fs::read_to_string("/sys/devices/system/cpu/online").ok();
+    let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+    let par = std::thread::available_parallelism().ok().map(|n| n.get());
+    resolve_host_vcpus(online.as_deref(), cpuinfo.as_deref(), par)
+}
+
 fn parse_meminfo_kb(meminfo: &str, key: &str) -> Option<u64> {
     for line in meminfo.lines() {
         if let Some(rest) = line.strip_prefix(key)
@@ -740,6 +799,7 @@ fn sample_worker_pressure_paths(
         disk_available_bytes: fs_space.map_or(0, |s| s.available_bytes),
         disk_total_bytes: fs_space.map_or(0, |s| s.total_bytes),
         cargo_target_bytes,
+        host_vcpus: detect_host_vcpus(),
     }
 }
 
@@ -2564,6 +2624,44 @@ mod tests {
         assert_eq!(sample.cargo_target_bytes, 4096);
         assert!(sample.disk_total_bytes > 0);
         assert!(sample.disk_available_bytes <= sample.disk_total_bytes);
+        let min_host_vcpus =
+            u32::try_from(std::thread::available_parallelism().map_or(1, |n| n.get())).unwrap_or(1);
+        assert!(sample.host_vcpus >= min_host_vcpus);
+    }
+
+    #[test]
+    fn issue_330_parses_host_vcpus_from_cpu_list_and_cpuinfo() {
+        assert_eq!(parse_linux_cpu_list_count("0-31"), Some(32));
+        assert_eq!(parse_linux_cpu_list_count("0"), Some(1));
+        assert_eq!(parse_linux_cpu_list_count("3-3"), Some(1));
+        assert_eq!(parse_linux_cpu_list_count("0,2-3,5"), Some(4));
+        assert_eq!(parse_linux_cpu_list_count("0-1,4"), Some(3));
+        assert_eq!(parse_linux_cpu_list_count(""), None);
+        assert_eq!(parse_linux_cpu_list_count(" \n"), None);
+        assert_eq!(parse_linux_cpu_list_count("0,,1"), None);
+        assert_eq!(parse_linux_cpu_list_count("0,"), None);
+        assert_eq!(parse_linux_cpu_list_count("5-3"), None);
+        assert_eq!(parse_linux_cpu_list_count("abc"), None);
+        assert_eq!(parse_linux_cpu_list_count("0-abc"), None);
+
+        assert_eq!(
+            parse_proc_cpuinfo_count("processor\t: 0\nmodel name : x\nprocessor : 1\n"),
+            Some(2)
+        );
+        assert_eq!(parse_proc_cpuinfo_count(""), None);
+        assert_eq!(parse_proc_cpuinfo_count("model name : x\nno colon\n"), None);
+
+        assert_eq!(
+            resolve_host_vcpus(Some("0-31"), Some("processor : 0\n"), Some(8)),
+            32
+        );
+        assert_eq!(
+            resolve_host_vcpus(Some("bad"), Some("processor : 0\nprocessor : 1\n"), Some(8)),
+            2
+        );
+        assert_eq!(resolve_host_vcpus(None, None, Some(8)), 8);
+        assert_eq!(resolve_host_vcpus(None, None, None), 0);
+        assert_eq!(resolve_host_vcpus(None, None, Some(usize::MAX)), 0);
     }
 
     #[test]

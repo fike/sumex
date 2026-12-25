@@ -208,7 +208,7 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | `--max-cargo-target-gb` | `SUMEX_WORKER_MAX_CARGO_TARGET_GB` | `0` | Maximum shared `CARGO_TARGET_DIR` disk quota in GiB before idle slots are pruned in LRU order (`llvm-cov-target` first; `0` = unlimited) |
 | `--cargo-target-gc-interval-secs` | `SUMEX_WORKER_CARGO_TARGET_GC_INTERVAL_SECS` | `300` | Interval in seconds between shared `CARGO_TARGET_DIR` GC sweeps (minimum `10s`) |
 | `--cargo-target-idle-max-age-secs` | `SUMEX_WORKER_CARGO_TARGET_IDLE_MAX_AGE_SECS` | `21600` | Maximum idle age in seconds for cached `CARGO_TARGET_DIR` slots before age-based pruning (`0` disables) |
-| `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds (reports Linux PSI CPU/IO/memory, load average, available memory, disk usage ratio, and `CARGO_TARGET_DIR` bytes for dynamic `effective_slots` throttling) |
+| `--heartbeat-secs` | `SUMEX_WORKER_HEARTBEAT_SECS` | `5` | Control Plane heartbeat interval in seconds (reports Linux PSI CPU/IO/memory, load average normalized by host online vCPUs for cgroup-safe throttling, available memory, disk usage ratio, and `CARGO_TARGET_DIR` bytes for dynamic `effective_slots` throttling) |
 | `--drain-timeout-secs` | `SUMEX_WORKER_DRAIN_TIMEOUT_SECS` | `30` | Maximum seconds to wait for in-flight steps on `SIGTERM` drain |
 | `--runner` | `SUMEX_RUNNER` | `local` | Worker local isolation backend: `local`, `overlay`, or `firecracker` |
 | `--kernel-isolation` | `SUMEX_KERNEL_ISOLATION` | `best-effort` (`overlay`), `off` (`local`) | Linux kernel isolation mode (`off`, `best-effort`, or `strict`) for worker `local`/`overlay` execution |

@@ -1999,6 +1999,7 @@ export default definePipeline({
                         disk_total_bytes: 100_000_000_000,
                         disk_used_ratio: 0.9,
                         cargo_target_bytes: 12_345_678,
+                        host_vcpus: 4,
                     }),
                     age_ms: 50,
                 }],

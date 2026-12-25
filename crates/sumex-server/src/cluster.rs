@@ -7834,6 +7834,7 @@ mod issue_112_k8s_token_tests {
             disk_available_bytes: 0,
             disk_total_bytes: 0,
             cargo_target_bytes: 123,
+            host_vcpus: 0,
         });
         assert_eq!(bad.psi_cpu_some_avg10, 0.0);
         assert_eq!(bad.psi_io_some_avg10, 0.0);
@@ -8382,6 +8383,7 @@ mod issue_112_k8s_token_tests {
                 disk_available_bytes: 500,
                 disk_total_bytes: 1000,
                 cargo_target_bytes: 0,
+                host_vcpus: 0,
             }),
         }));
         let snap = registry.snapshot();
@@ -8398,6 +8400,38 @@ mod issue_112_k8s_token_tests {
                 .unwrap();
             assert_eq!(lease.worker_id, "w-ok");
         }
+    }
+
+    #[test]
+    fn issue_330_load_ratio_uses_host_vcpus_for_cgroup_workers() {
+        let snap = WorkerPressureSnapshot::from_proto(&pb::WorkerPressureTelemetry {
+            host_vcpus: 32,
+            ..Default::default()
+        });
+        assert_eq!(snap.host_vcpus, 32);
+
+        let check = |max_slots: u32, cap: u32, host: u32, load: f64| {
+            compute_effective_slots_with_hysteresis(
+                max_slots,
+                cap,
+                Some(&WorkerPressureSnapshot {
+                    load_avg_1m: load,
+                    host_vcpus: host,
+                    ..Default::default()
+                }),
+                PressureTier::Normal,
+            )
+        };
+        assert_eq!(check(2, 8, 32, 25.0), (2, PressureTier::Normal));
+        assert_eq!(check(2, 8, 32, 32.0), (1, PressureTier::Moderate));
+        assert_eq!(check(2, 8, 32, 48.0), (1, PressureTier::Severe));
+        assert_eq!(check(2, 8, 32, 79.9), (1, PressureTier::Severe));
+        assert_eq!(check(2, 8, 32, 80.0), (0, PressureTier::Critical));
+
+        assert_eq!(check(4, 4, 0, 10.0), (0, PressureTier::Critical));
+        assert_eq!(check(4, 0, 4, 10.0), (0, PressureTier::Critical));
+        assert_eq!(check(4, 0, 0, 10.0), (4, PressureTier::Normal));
+        assert_eq!(check(4, 8, 4, 10.0), (2, PressureTier::Moderate));
     }
 
     #[tokio::test]
@@ -8435,6 +8469,7 @@ mod issue_112_k8s_token_tests {
                 disk_available_bytes: 500,
                 disk_total_bytes: 1000,
                 cargo_target_bytes: 2048,
+                host_vcpus: 0,
             }),
         }));
         let snap = registry.snapshot();
@@ -8485,6 +8520,7 @@ mod issue_112_k8s_token_tests {
                 disk_available_bytes: 700,
                 disk_total_bytes: 1000,
                 cargo_target_bytes: 1024,
+                host_vcpus: 0,
             }),
         }));
         let lease2 = tokio::time::timeout(Duration::from_secs(1), waiter)
@@ -10686,6 +10722,7 @@ mod issue_112_k8s_token_tests {
             disk_available_bytes: 500,
             disk_total_bytes: 1000,
             cargo_target_bytes: 100,
+            host_vcpus: 0,
         };
         assert!(registry.heartbeat(&pb::HeartbeatRequest {
             worker_id: "w-reg".into(),
