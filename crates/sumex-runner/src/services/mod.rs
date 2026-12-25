@@ -339,13 +339,6 @@ fn load_molock_config(path: Option<&Path>) -> Result<MolockConfig, RunnerError> 
             cfg_path.display()
         )));
     }
-    if meta.len() > MAX_MOLOCK_CONFIG_BYTES {
-        return Err(RunnerError::ServiceFailed(format!(
-            "molock config '{}' ({} bytes) exceeds {MAX_MOLOCK_CONFIG_BYTES}-byte limit",
-            cfg_path.display(),
-            meta.len()
-        )));
-    }
     let file = std::fs::File::open(cfg_path).map_err(|e| {
         RunnerError::ServiceFailed(format!(
             "failed to open molock config '{}': {e}",
@@ -1599,17 +1592,28 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
     #[test]
     fn issue_300_load_molock_config_caps_size_and_requires_regular_file() {
+        assert_eq!(MAX_MOLOCK_CONFIG_BYTES, 1_048_576);
         let dir = tempfile::tempdir().unwrap();
         let ok_path = dir.path().join("ok.json");
         std::fs::write(&ok_path, r#"{"routes":[]}"#).unwrap();
         assert!(load_molock_config(Some(&ok_path)).is_ok());
 
+        let open = br#"{"routes":["#;
+        let close = br#"]}"#;
+        let mut exact = Vec::with_capacity(MAX_MOLOCK_CONFIG_BYTES as usize);
+        exact.extend_from_slice(open);
+        exact.resize((MAX_MOLOCK_CONFIG_BYTES as usize) - close.len(), b' ');
+        exact.extend_from_slice(close);
+        assert_eq!(exact.len() as u64, MAX_MOLOCK_CONFIG_BYTES);
+        let exact_path = dir.path().join("exact.json");
+        std::fs::write(&exact_path, &exact).unwrap();
+        assert!(load_molock_config(Some(&exact_path)).is_ok());
+
+        let mut big = Vec::with_capacity((MAX_MOLOCK_CONFIG_BYTES as usize) + 1);
+        big.extend_from_slice(br#"{"routes":[]}"#);
+        big.resize((MAX_MOLOCK_CONFIG_BYTES as usize) + 1, b' ');
         let big_path = dir.path().join("big.json");
-        std::fs::write(
-            &big_path,
-            vec![b' '; (MAX_MOLOCK_CONFIG_BYTES as usize) + 1],
-        )
-        .unwrap();
+        std::fs::write(&big_path, &big).unwrap();
         let big_err = load_molock_config(Some(&big_path)).unwrap_err();
         assert!(matches!(big_err, RunnerError::ServiceFailed(msg) if msg.contains("limit")));
 

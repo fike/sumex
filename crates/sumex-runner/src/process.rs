@@ -461,6 +461,51 @@ fn scrub_sensitive_bytes(buf: &[u8], secrets: &[String]) -> Vec<u8> {
     scrubbed.map_or_else(|| buf.to_vec(), String::into_bytes)
 }
 
+fn resolve_orig_cargo_home(
+    extra_env: &BTreeMap<String, String>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<PathBuf> {
+    extra_env
+        .get("CARGO_HOME")
+        .filter(|v| !v.trim().is_empty())
+        .cloned()
+        .or_else(|| lookup("CARGO_HOME").filter(|v| !v.trim().is_empty()))
+        .or_else(|| {
+            extra_env
+                .get("HOME")
+                .filter(|v| !v.trim().is_empty())
+                .cloned()
+                .or_else(|| lookup("HOME").filter(|v| !v.trim().is_empty()))
+                .map(|h| {
+                    PathBuf::from(h)
+                        .join(".cargo")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+        })
+        .map(PathBuf::from)
+}
+
+fn maybe_stage_ephemeral_cargo_home(
+    effective_sandbox: &mut Cow<'_, KernelSandboxConfig>,
+    effective_extra_env: &mut Cow<'_, BTreeMap<String, String>>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<super::cache_layout::EphemeralCargoHome> {
+    if !effective_sandbox.is_enabled() || !effective_sandbox.enable_landlock {
+        return None;
+    }
+    let orig = resolve_orig_cargo_home(effective_extra_env.as_ref(), lookup)?;
+    let eph = super::cache_layout::stage_ephemeral_cargo_home_with_advisory_dbs(&orig)?;
+    let sb = effective_sandbox.to_mut();
+    sb.extra_ro_paths.push(eph.orig_cargo_home_ro.clone());
+    sb.extra_rw_paths.push(eph.advisory_dbs_rw.clone());
+    effective_extra_env.to_mut().insert(
+        "CARGO_HOME".to_string(),
+        eph.cargo_home.to_string_lossy().into_owned(),
+    );
+    Some(eph)
+}
+
 pub(super) async fn execute_in_dir_with_env_and_sandbox(
     backend_name: &'static str,
     workspace_root: &Path,
@@ -525,48 +570,9 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         };
 
     let _ephemeral_cargo_home =
-        if effective_sandbox.is_enabled() && effective_sandbox.enable_landlock {
-            let orig_cargo_home = effective_extra_env
-                .get("CARGO_HOME")
-                .filter(|v| !v.trim().is_empty())
-                .cloned()
-                .or_else(|| {
-                    std::env::var("CARGO_HOME")
-                        .ok()
-                        .filter(|v| !v.trim().is_empty())
-                })
-                .or_else(|| {
-                    effective_extra_env
-                        .get("HOME")
-                        .filter(|v| !v.trim().is_empty())
-                        .cloned()
-                        .or_else(|| std::env::var("HOME").ok().filter(|v| !v.trim().is_empty()))
-                        .map(|h| {
-                            PathBuf::from(h)
-                                .join(".cargo")
-                                .to_string_lossy()
-                                .into_owned()
-                        })
-                })
-                .map(PathBuf::from);
-            if let Some(orig) = orig_cargo_home
-                && let Some(eph) =
-                    super::cache_layout::stage_ephemeral_cargo_home_with_advisory_dbs(&orig)
-            {
-                let sb = effective_sandbox.to_mut();
-                sb.extra_ro_paths.push(eph.orig_cargo_home_ro.clone());
-                sb.extra_rw_paths.push(eph.advisory_dbs_rw.clone());
-                effective_extra_env.to_mut().insert(
-                    "CARGO_HOME".to_string(),
-                    eph.cargo_home.to_string_lossy().into_owned(),
-                );
-                Some(eph)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        maybe_stage_ephemeral_cargo_home(&mut effective_sandbox, &mut effective_extra_env, |k| {
+            std::env::var(k).ok()
+        });
 
     let trusted_env =
         build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());
@@ -806,6 +812,101 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "/nonexistent/custom-wrapper"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_300_maybe_stage_ephemeral_cargo_home_respects_sandbox_and_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("cargo-orig");
+        std::fs::create_dir_all(orig.join("advisory-db")).unwrap();
+        let empty = BTreeMap::new();
+
+        // Precedence and whitespace filtering.
+        assert_eq!(resolve_orig_cargo_home(&empty, |_| None), None);
+        assert_eq!(
+            resolve_orig_cargo_home(&empty, |k| { (k == "HOME").then(|| "   ".to_string()) }),
+            None
+        );
+        assert_eq!(
+            resolve_orig_cargo_home(&empty, |k| { (k == "HOME").then(|| "/h".to_string()) }),
+            Some(PathBuf::from("/h/.cargo"))
+        );
+        let mut home_ws = BTreeMap::new();
+        home_ws.insert("HOME".to_string(), "  ".to_string());
+        assert_eq!(
+            resolve_orig_cargo_home(&home_ws, |k| {
+                (k == "HOME").then(|| "/fallback".to_string())
+            }),
+            Some(PathBuf::from("/fallback/.cargo"))
+        );
+        let mut home_env = BTreeMap::new();
+        home_env.insert("HOME".to_string(), "/envhome".to_string());
+        assert_eq!(
+            resolve_orig_cargo_home(&home_env, |k| {
+                (k == "CARGO_HOME").then(|| "   ".to_string())
+            }),
+            Some(PathBuf::from("/envhome/.cargo"))
+        );
+        assert_eq!(
+            resolve_orig_cargo_home(&home_env, |k| match k {
+                "CARGO_HOME" => Some("/lookup-cargo".to_string()),
+                _ => None,
+            }),
+            Some(PathBuf::from("/lookup-cargo"))
+        );
+        let mut cargo_ws = BTreeMap::new();
+        cargo_ws.insert("CARGO_HOME".to_string(), "  ".to_string());
+        assert_eq!(
+            resolve_orig_cargo_home(&cargo_ws, |k| {
+                (k == "CARGO_HOME").then(|| "/lookup-cargo".to_string())
+            }),
+            Some(PathBuf::from("/lookup-cargo"))
+        );
+        let mut cargo_env = BTreeMap::new();
+        cargo_env.insert(
+            "CARGO_HOME".to_string(),
+            orig.to_string_lossy().into_owned(),
+        );
+        assert_eq!(
+            resolve_orig_cargo_home(&cargo_env, |_| Some("/ignored".to_string())),
+            Some(orig.clone())
+        );
+
+        // Disabled sandbox or disabled landlock must NOT stage ephemeral CARGO_HOME.
+        let off_cfg = KernelSandboxConfig::off();
+        let mut sb_off = Cow::Borrowed(&off_cfg);
+        let mut env_off = Cow::Owned(cargo_env.clone());
+        assert!(maybe_stage_ephemeral_cargo_home(&mut sb_off, &mut env_off, |_| None).is_none());
+
+        let mut off_with_ll = KernelSandboxConfig::off();
+        off_with_ll.enable_landlock = true;
+        let mut sb_off_ll = Cow::Borrowed(&off_with_ll);
+        let mut env_off_ll = Cow::Owned(cargo_env.clone());
+        assert!(
+            maybe_stage_ephemeral_cargo_home(&mut sb_off_ll, &mut env_off_ll, |_| None).is_none()
+        );
+
+        let mut no_ll_cfg = KernelSandboxConfig::best_effort();
+        no_ll_cfg.enable_landlock = false;
+        let mut sb_no_ll = Cow::Borrowed(&no_ll_cfg);
+        let mut env_no_ll = Cow::Owned(cargo_env.clone());
+        assert!(
+            maybe_stage_ephemeral_cargo_home(&mut sb_no_ll, &mut env_no_ll, |_| None).is_none()
+        );
+
+        // Enabled sandbox + landlock stages ephemeral CARGO_HOME and updates ro/rw/env.
+        let on_cfg = KernelSandboxConfig::best_effort();
+        let mut sb_on = Cow::Borrowed(&on_cfg);
+        let mut env_on = Cow::Owned(cargo_env);
+        let eph = maybe_stage_ephemeral_cargo_home(&mut sb_on, &mut env_on, |_| None)
+            .expect("should stage ephemeral CARGO_HOME");
+        assert!(sb_on.extra_ro_paths.contains(&eph.orig_cargo_home_ro));
+        assert!(sb_on.extra_rw_paths.contains(&eph.advisory_dbs_rw));
+        assert_eq!(
+            env_on.get("CARGO_HOME").map(String::as_str),
+            Some(eph.cargo_home.to_string_lossy().as_ref())
         );
     }
 }

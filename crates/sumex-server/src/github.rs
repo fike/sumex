@@ -15408,6 +15408,145 @@ export default definePipeline({
     }
 
     #[tokio::test]
+    async fn issue_300_process_branch_push_skips_same_sha_and_propagates_truncated_violation() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let work = dir.path().join("work");
+        let bare = repos_root.join("acme/trunk300.git");
+        let mirrors_dir = dir.path().join("mirrors");
+        std::fs::create_dir_all(work.join(".sumex")).unwrap();
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.email", "ci@sumex.dev"]);
+        git(&work, &["config", "user.name", "Sumex"]);
+        git(&work, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(
+            work.join(".sumex/pipeline.ts"),
+            "import { definePipeline, step } from '@sumex/sdk';\nexport default definePipeline({ name: 't', steps: [step('ok', { command: ['echo', 'ok'], stage: 'post_merge' })] });\n",
+        )
+        .unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "c1"]);
+        std::fs::write(work.join("f.txt"), "v2\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "c2"]);
+        let sha = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            repos_root.as_path(),
+            &[
+                "clone",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/trunk300".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:9".into(),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir,
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let fetch_last_policy = || async {
+            let run_id = poller
+                .telemetry
+                .read()
+                .await
+                .evaluated_events
+                .last()
+                .expect("expected evaluated_event")
+                .run_id
+                .clone();
+            let stored = poller.engine.get_run(&run_id).await.unwrap().unwrap();
+            stored.policy
+        };
+
+        // prev_sha == Some(sha) and prev_sha == Some("") skip diffing with no truncation violation.
+        poller
+            .process_branch_push("acme/trunk300", "main", &sha, Some(&sha))
+            .await
+            .unwrap();
+        let p_same = fetch_last_policy().await;
+        assert!(
+            !p_same
+                .violations
+                .iter()
+                .any(|v| v.starts_with("BRANCH_DIFF_")),
+            "unexpected diff violation on same sha: {:?}",
+            p_same.violations
+        );
+        poller
+            .process_branch_push("acme/trunk300", "main", &sha, Some(""))
+            .await
+            .unwrap();
+        let p_empty = fetch_last_policy().await;
+        assert!(
+            !p_empty
+                .violations
+                .iter()
+                .any(|v| v.starts_with("BRANCH_DIFF_")),
+            "unexpected diff violation on empty prev sha: {:?}",
+            p_empty.violations
+        );
+
+        // Missing/non-ancestor prev_sha propagates BRANCH_DIFF_TRUNCATED_NON_ANCESTOR and forces HIGH risk.
+        let missing = "0".repeat(40);
+        poller
+            .process_branch_push("acme/trunk300", "main", &sha, Some(&missing))
+            .await
+            .unwrap();
+        let p_trunc = fetch_last_policy().await;
+        assert_eq!(p_trunc.risk_level, sumex_policy::RiskLevel::High);
+        assert!(
+            p_trunc
+                .violations
+                .iter()
+                .any(|v| v == "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR"),
+            "missing truncation violation: {:?}",
+            p_trunc.violations
+        );
+    }
+
+    #[tokio::test]
     async fn pr_r1_policy_check_patch_reuse_and_401_refresh_on_branch_and_checks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let key_out = std::process::Command::new("openssl")
@@ -16263,6 +16402,23 @@ export default definePipeline({
             .await
             .expect("valid pipeline should evaluate");
         assert_eq!(dag.steps.len(), 1);
+
+        // 1b. Exact MAX_PIPELINE_TS_BYTES boundary succeeds.
+        let mut exact_ts = valid_ts.to_string();
+        exact_ts.push_str("// ");
+        exact_ts.push_str(&"a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES - exact_ts.len()));
+        assert_eq!(exact_ts.len(), sumex_dsl::MAX_PIPELINE_TS_BYTES);
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), &exact_ts).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "exact-limit"]);
+        let exact_sha = git(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            git_mirror::read_pipeline_ts_from_commit(&repo_dir, &exact_sha)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(exact_ts.as_str())
+        );
 
         // 2. Oversized blob (> MAX_PIPELINE_TS_BYTES).
         let huge_ts = format!("// {}\n", "a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 16));

@@ -50,7 +50,7 @@ pub fn is_valid_git_oid(oid: &str) -> bool {
 
 /// Returns `true` if `repo` is a strict `owner/name` repository slug safe for Git and URL paths.
 pub fn is_safe_repo_slug(repo: &str) -> bool {
-    if repo.is_empty() || repo.starts_with('-') || repo.contains("..") {
+    if repo.contains("..") {
         return false;
     }
     let mut parts = repo.split('/');

@@ -744,10 +744,19 @@ mod tests {
         let dangle_err = OverlayMount::copy_fallback(dangle_ws.path()).unwrap_err();
         assert_eq!(dangle_err.kind(), std::io::ErrorKind::PermissionDenied);
 
-        // 4. Depth > MAX_OVERLAY_COPY_DEPTH is rejected.
+        // 4. Exact MAX_OVERLAY_COPY_DEPTH succeeds; MAX_OVERLAY_COPY_DEPTH + 1 is rejected.
+        let exact_ws = TempDir::new().unwrap();
+        let mut exact_cur = exact_ws.path().to_path_buf();
+        for i in 0..MAX_OVERLAY_COPY_DEPTH {
+            exact_cur.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&exact_cur).unwrap();
+        let mut exact_mount = OverlayMount::copy_fallback(exact_ws.path()).unwrap();
+        assert!(exact_mount.unmount());
+
         let deep_ws = TempDir::new().unwrap();
         let mut cur = deep_ws.path().to_path_buf();
-        for i in 0..=MAX_OVERLAY_COPY_DEPTH + 1 {
+        for i in 0..=MAX_OVERLAY_COPY_DEPTH {
             cur.push(format!("d{i}"));
         }
         std::fs::create_dir_all(&cur).unwrap();

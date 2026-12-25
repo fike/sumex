@@ -1269,6 +1269,7 @@ mod tests {
         for bad_url in [
             "http://api.github.com",
             "https://user:pass@api.github.com",
+            "https://user@api.github.com",
             "https://api.github.com?foo=bar",
             "https://api.github.com#frag",
             "file:///etc/passwd",
