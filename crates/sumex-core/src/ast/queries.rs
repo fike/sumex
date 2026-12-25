@@ -151,8 +151,8 @@ pub const TYPESCRIPT_TEST_INTEGRITY_SCM: &str = r#"
   (#match? @_skip_obj "^(it|test|describe)$")
   (#match? @_skip_prop "^(skip|todo)$")) @suppression
 
-(comment) @suppression
-  (#match? @suppression "(@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable)")
+((comment) @suppression
+  (#match? @suppression "(@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable)"))
 "#;
 
 pub const TYPESCRIPT_ENCLOSING_SYMBOL_SCM: &str = r#"
@@ -232,8 +232,8 @@ pub const PYTHON_TEST_INTEGRITY_SCM: &str = r#"
   (#eq? @_skip_obj "pytest")
   (#eq? @_skip_attr "skip")) @suppression
 
-(comment) @suppression
-  (#match? @suppression "(#\\s*noqa|#\\s*ruff:\\s*noqa|#\\s*type:\\s*ignore|#\\s*pylint:\\s*disable)")
+((comment) @suppression
+  (#match? @suppression "(#\\s*noqa|#\\s*ruff:\\s*noqa|#\\s*type:\\s*ignore|#\\s*pylint:\\s*disable)"))
 "#;
 
 pub const PYTHON_ENCLOSING_SYMBOL_SCM: &str = r#"
@@ -255,8 +255,8 @@ pub const GO_PUBLIC_API_SCM: &str = r#"
     (var_declaration)
   ] @api.item)
 
-(comment) @api.exact
-  (#match? @api.exact "^//(go:linkname|go:embed|export )")
+((comment) @api.exact
+  (#match? @api.exact "^//(go:linkname|go:embed|export )"))
 "#;
 
 pub const GO_TEST_INTEGRITY_SCM: &str = r#"
@@ -284,8 +284,8 @@ pub const GO_TEST_INTEGRITY_SCM: &str = r#"
   (#eq? @_srecv "t")
   (#match? @_smeth "^(Skip|Skipf|SkipNow)$")) @suppression
 
-(comment) @suppression
-  (#match? @suppression "//\\s*nolint")
+((comment) @suppression
+  (#match? @suppression "//\\s*nolint"))
 "#;
 
 pub const GO_ENCLOSING_SYMBOL_SCM: &str = r#"
