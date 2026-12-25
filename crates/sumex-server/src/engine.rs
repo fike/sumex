@@ -762,16 +762,6 @@ pub fn slice_step_logs(
     let lines: Vec<&str> = redacted_logs.lines().collect();
     let total_lines = lines.len();
     let (candidate, mut truncated) = match tail_lines {
-        Some(0) => {
-            return (
-                String::new(),
-                total_lines,
-                0,
-                total_bytes,
-                0,
-                total_lines > 0,
-            );
-        }
         Some(n) if n < total_lines => {
             let start = total_lines - n;
             (lines.get(start..).unwrap_or(&[]).join("\n"), true)
@@ -5624,6 +5614,18 @@ export default definePipeline({
         let (out2, tot2, ret2, tb2, rb2, trunc2) = slice_step_logs(text, Some(2), None);
         assert_eq!(out2, "line3\nline4");
         assert_eq!((tot2, ret2, tb2, rb2, trunc2), (4, 2, text.len(), 11, true));
+
+        // Non-power-of-two line count distinguishes `total_lines - n` from `total_lines / n`.
+        let five = "l1\nl2\nl3\nl4\nl5";
+        let (out5, tot5, ret5, _, _, trunc5) = slice_step_logs(five, Some(2), None);
+        assert_eq!(out5, "l4\nl5");
+        assert_eq!((tot5, ret5, trunc5), (5, 2, true));
+
+        // Exact token byte boundary (8 bytes == 2 * 4) is NOT truncated.
+        let exact = "12345678";
+        let (out_exact, _, _, _, rb_exact, trunc_exact) = slice_step_logs(exact, None, Some(2));
+        assert_eq!(out_exact, exact);
+        assert_eq!((rb_exact, trunc_exact), (8, false));
 
         let (out_all, _, ret_all, _, _, trunc_all) = slice_step_logs(text, Some(4), None);
         assert_eq!(out_all, text);

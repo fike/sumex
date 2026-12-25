@@ -168,6 +168,34 @@ pub(crate) fn default_queued_policy() -> PolicyEvaluation {
     }
 }
 
+fn build_async_stored_run(
+    run_id: &str,
+    repo_id: &str,
+    base_commit: &str,
+    state: &str,
+    patch_to_feedback_ms: u64,
+    policy_json: String,
+    actor: &sumex_policy::AuditActor,
+) -> StoredRun {
+    StoredRun {
+        run_id: run_id.to_string(),
+        repo_id: repo_id.to_string(),
+        base_commit: base_commit.to_string(),
+        state: state.to_string(),
+        patch_to_feedback_ms,
+        policy_json,
+        steps_json: "[]".to_string(),
+        diagnostics_json: "[]".to_string(),
+        actor_json: serde_json::to_string(actor).unwrap_or_default(),
+        actor_id: actor.identity.clone(),
+        actor_kind: actor.kind.clone(),
+        model_name: actor.model_name.clone(),
+        session_id: actor.session_id.clone(),
+        eval_verdicts_json: "[]".to_string(),
+        ..Default::default()
+    }
+}
+
 impl SumexEngine {
     /// Accepts a patch submission for non-blocking background execution, registering both
     /// live event broadcast and cooperative cancellation channels before returning `QUEUED`.
@@ -194,26 +222,16 @@ impl SumexEngine {
         let accepted_at_unix_ms = unix_now_ms();
         let run_id = format!("run_{}", Ulid::generate());
         let queued_policy = default_queued_policy();
-        let queued_row = StoredRun {
-            run_id: run_id.clone(),
-            repo_id: sub.repo_id.clone(),
-            base_commit: sub.base_commit.clone(),
-            virtual_tree_hash: String::new(),
-            state: "QUEUED".to_string(),
-            patch_to_feedback_ms: 0,
-            policy_json: serde_json::to_string(&queued_policy)
+        let queued_row = build_async_stored_run(
+            &run_id,
+            &sub.repo_id,
+            &sub.base_commit,
+            "QUEUED",
+            0,
+            serde_json::to_string(&queued_policy)
                 .map_err(|e| AsyncSubmitError::Execution(self.redact_str(&e.to_string())))?,
-            steps_json: "[]".to_string(),
-            diagnostics_json: "[]".to_string(),
-            provenance_cas_hash: String::new(),
-            actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
-            actor_id: sub.actor.identity.clone(),
-            actor_kind: sub.actor.kind.clone(),
-            model_name: sub.actor.model_name.clone(),
-            session_id: sub.actor.session_id.clone(),
-            eval_verdicts_json: "[]".to_string(),
-            ..Default::default()
-        };
+            &sub.actor,
+        );
         self.cas
             .upsert_run(&queued_row)
             .await
@@ -315,26 +333,16 @@ impl SumexEngine {
                         Err(_) => false,
                     };
                     if needs_failed_row {
-                        let stored = StoredRun {
-                            run_id: run_id_bg.clone(),
-                            repo_id: repo_id_bg,
-                            base_commit: base_commit_bg,
-                            virtual_tree_hash: String::new(),
-                            state: "FAILED".to_string(),
-                            patch_to_feedback_ms: elapsed_ms,
-                            policy_json: serde_json::to_string(&fail_policy)
+                        let stored = build_async_stored_run(
+                            &run_id_bg,
+                            &repo_id_bg,
+                            &base_commit_bg,
+                            "FAILED",
+                            elapsed_ms,
+                            serde_json::to_string(&fail_policy)
                                 .unwrap_or_else(|_| "{}".to_string()),
-                            steps_json: "[]".to_string(),
-                            diagnostics_json: "[]".to_string(),
-                            provenance_cas_hash: String::new(),
-                            actor_json: serde_json::to_string(&actor_bg).unwrap_or_default(),
-                            actor_id: actor_bg.identity.clone(),
-                            actor_kind: actor_bg.kind.clone(),
-                            model_name: actor_bg.model_name.clone(),
-                            session_id: actor_bg.session_id.clone(),
-                            eval_verdicts_json: "[]".to_string(),
-                            ..Default::default()
-                        };
+                            &actor_bg,
+                        );
                         let _ = engine.cas.upsert_run(&stored).await;
                         engine.invalidate_metrics_finops_cache().await;
                     }
@@ -441,4 +449,161 @@ async fn record_async_completion(entry: &Arc<Mutex<AsyncRunState>>, res: RunResu
     guard.patch_to_feedback_ms = res.patch_to_feedback_ms;
     guard.push_history(ev.clone());
     let _ = guard.tx.send(ev);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sumex_core::{CasStore, FileDelta, FileDeltaOp, Stage};
+    use sumex_policy::{AuditActor, AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[tokio::test]
+    async fn issue_301_build_stored_run_and_record_completion_preserve_all_fields() {
+        let actor = AuditActor {
+            kind: "AGENT".into(),
+            identity: "bot-301".into(),
+            model_name: Some("model-x".into()),
+            model_version: None,
+            session_id: Some("sess-1".into()),
+            origin_ref: None,
+        };
+        let row = build_async_stored_run(
+            "run_a",
+            "org/repo",
+            "abc123",
+            "QUEUED",
+            77,
+            "{\"risk_level\":\"LOW\"}".into(),
+            &actor,
+        );
+        assert_eq!(row.run_id, "run_a");
+        assert_eq!(row.repo_id, "org/repo");
+        assert_eq!(row.base_commit, "abc123");
+        assert_eq!(row.state, "QUEUED");
+        assert_eq!(row.patch_to_feedback_ms, 77);
+        assert_eq!(row.policy_json, "{\"risk_level\":\"LOW\"}");
+        assert_eq!(row.steps_json, "[]");
+        assert_eq!(row.diagnostics_json, "[]");
+        assert_eq!(row.actor_id, "bot-301");
+        assert_eq!(row.actor_kind, "AGENT");
+        assert_eq!(row.model_name.as_deref(), Some("model-x"));
+        assert_eq!(row.session_id.as_deref(), Some("sess-1"));
+        assert!(row.actor_json.contains("bot-301"));
+        assert_eq!(row.eval_verdicts_json, "[]");
+
+        let (tx, mut rx) = broadcast::channel(8);
+        let entry = Arc::new(Mutex::new(AsyncRunState {
+            state: "RUNNING".into(),
+            policy: None,
+            steps: vec![],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: None,
+            patch_to_feedback_ms: 0,
+            history: VecDeque::new(),
+            tx,
+        }));
+        let res = RunResult {
+            run_id: "run_a".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "abc123".into(),
+            virtual_tree_hash: "sha256:t".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 19,
+            policy: default_queued_policy(),
+            steps: vec![RunStepResult {
+                step_id: "ok".into(),
+                state: "PASSED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 5,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:l".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+            }],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:p".into(),
+            provenance_bundle_cas_hash: Some("sha256:b".into()),
+        };
+        record_async_completion(&entry, res).await;
+        {
+            let guard = entry.lock().await;
+            assert_eq!(guard.state, "PASSED");
+            assert!(guard.policy.is_some());
+            assert_eq!(guard.steps.len(), 1);
+            assert_eq!(guard.provenance_cas_hash, "sha256:p");
+            assert_eq!(
+                guard.provenance_bundle_cas_hash.as_deref(),
+                Some("sha256:b")
+            );
+            assert_eq!(guard.patch_to_feedback_ms, 19);
+            assert_eq!(guard.history.len(), 1);
+        }
+        let ev = rx.recv().await.unwrap();
+        assert!(matches!(
+            ev.payload,
+            Some(pb::run_event::Payload::RunCompleted(_))
+        ));
+
+        // Verify submit_patch_async forwards exactly ONE RunCompleted event (ignoring obs_rx's copy).
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "single-completed",
+  steps: [step("wait", { command: ["sleep", "0.08"] })]
+});"#;
+        let accepted = engine
+            .submit_patch_async(
+                PatchSubmission {
+                    repo_id: "mem".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: pipeline.as_bytes().to_vec(),
+                        mode: None,
+                    }],
+                    actor,
+                    target_steps: vec![],
+                    stages: vec![Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                },
+                4,
+            )
+            .await
+            .unwrap();
+        let (history, mut sub_rx) = engine.subscribe_async_run(&accepted.run_id).await.unwrap();
+        let mut completed_count = history
+            .iter()
+            .filter(|e| matches!(e.payload, Some(pb::run_event::Payload::RunCompleted(_))))
+            .count();
+        while let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(3), sub_rx.recv()).await {
+            if matches!(ev.payload, Some(pb::run_event::Payload::RunCompleted(_))) {
+                completed_count += 1;
+            }
+        }
+        assert!(engine.drain_async_runs(Duration::from_secs(3)).await);
+        assert_eq!(completed_count, 1);
+    }
 }

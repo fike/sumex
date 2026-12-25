@@ -32,7 +32,9 @@ fn accepts_sse(headers: &HeaderMap) -> bool {
         .any(|v| v.to_ascii_lowercase().contains("text/event-stream"))
 }
 
-fn extract_streaming_submit_patch(raw: &Value) -> Option<(Value, Value, Value)> {
+fn extract_streaming_submit_patch(
+    raw: &Value,
+) -> Option<(Value, Value, serde_json::Map<String, Value>)> {
     let obj = raw.as_object()?;
     let id = obj.get("id")?.clone();
     if !id.is_string() && !id.is_number() && !id.is_null() {
@@ -55,13 +57,13 @@ fn extract_streaming_submit_patch(raw: &Value) -> Option<(Value, Value, Value)> 
         .filter(|t| t.is_string() || t.is_number())?
         .clone();
     let args = match params.get("arguments") {
-        None | Some(Value::Null) => json!({}),
-        Some(v) if v.is_object() => {
+        None | Some(Value::Null) => serde_json::Map::new(),
+        Some(Value::Object(map)) => {
             if matches!(
-                v.as_object().and_then(|a| a.get("wait_for_completion")),
+                map.get("wait_for_completion"),
                 None | Some(Value::Null) | Some(Value::Bool(true))
             ) {
-                v.clone()
+                map.clone()
             } else {
                 return None;
             }
@@ -118,16 +120,9 @@ async fn handle_streaming_submit_patch(
     state: HttpState,
     id: Value,
     progress_token: Value,
-    args: Value,
+    args_obj: serde_json::Map<String, Value>,
 ) -> Response {
-    let Some(args_obj) = args.as_object() else {
-        return (
-            StatusCode::OK,
-            Json(err_resp(id, -32602, "arguments must be an object")),
-        )
-            .into_response();
-    };
-    let parsed = match parse_submit_patch_args(args_obj) {
+    let parsed = match parse_submit_patch_args(&args_obj) {
         Ok(p) => p,
         Err(err) => return (StatusCode::OK, Json(tool_error_resp(id, err))).into_response(),
     };
@@ -571,7 +566,7 @@ mod tests {
         let (id, tok, args) = extract_streaming_submit_patch(&valid_num_tok_no_args).unwrap();
         assert_eq!(id, "abc");
         assert_eq!(tok, 7);
-        assert_eq!(args, json!({}));
+        assert!(args.is_empty());
 
         let valid_null_args = json!({
             "jsonrpc": "2.0",
@@ -675,6 +670,11 @@ mod tests {
         assert_eq!(parse_optional_nonneg_usize(map, "num").unwrap(), Some(42));
         assert!(matches!(
             parse_optional_nonneg_usize(map, "neg"),
+            Err(ToolDispatchError::InvalidParams(_))
+        ));
+        let bad_actor = json!({ "repo_id": "r", "actor": "not-an-object" });
+        assert!(matches!(
+            super::super::tools::parse_submit_patch_args(bad_actor.as_object().unwrap()),
             Err(ToolDispatchError::InvalidParams(_))
         ));
 

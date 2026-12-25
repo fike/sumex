@@ -1796,6 +1796,7 @@ export default definePipeline({
         let sresp = svc.submit_patch(sreq).await.unwrap().into_inner();
         assert!(!sresp.provenance_cas_hash.is_empty());
         let spol = sresp.policy.unwrap();
+        assert_eq!(LOG_CHUNK_BYTES, 65_536);
         assert_eq!(spol.decision, "HUMAN_REVIEW_REQUIRED");
         assert!(
             spol.blast_radius_contributors

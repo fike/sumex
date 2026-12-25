@@ -503,6 +503,19 @@ mod tests {
                 .unwrap()
                 .contains("exit=0, 12ms")
         );
+        let finished_empty = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 3,
+            payload: Some(crate::engine::pb::run_event::Payload::StepFinished(
+                crate::engine::pb::StepFinishedEvent { summary: None },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&finished_empty, &tok, 3).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exit=-1, 0ms")
+        );
 
         let diag = crate::engine::pb::RunEvent {
             run_id: "r1".into(),

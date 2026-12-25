@@ -1444,6 +1444,12 @@ export default definePipeline({
         .find(|m| m.get("id") == Some(&json!(20)))
         .expect("final JSON-RPC response in SSE stream");
     assert_eq!(final_msg["result"]["structuredContent"]["state"], "PASSED");
+    assert!(
+        final_msg["result"]["structuredContent"]["virtual_tree_hash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected persisted RunResult virtual_tree_hash from get_run, got {final_msg}"
+    );
 
     // 5. Active async run cancelled via MCP cancel_run transitions to CANCELLED.
     let slow_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
