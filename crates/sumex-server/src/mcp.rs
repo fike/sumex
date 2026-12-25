@@ -3440,6 +3440,7 @@ export default definePipeline({
             scheduler: None,
             rate_limiter: HttpRateLimiter::new(100, 100),
             http_concurrency: Arc::new(tokio::sync::Semaphore::new(0)),
+            compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(64)),
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
             sse_idle_timeout: Duration::from_secs(5),
         };
