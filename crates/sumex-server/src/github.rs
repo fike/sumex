@@ -463,6 +463,7 @@ export default definePipeline({
                             "number": 7,
                             "title": "Test PR",
                             "head": { "sha": st.head_sha, "ref": "feat/test", "repo": { "full_name": "acme/demo" } },
+                            "author_association": "OWNER",
                             "user": { "login": "fike" }
                         }]);
                         let mut resp = Json(body).into_response();
@@ -752,6 +753,7 @@ export default definePipeline({
                             "number": 1,
                             "title": "Failing PR",
                             "head": { "sha": st.head_sha, "ref": "feat/fail", "repo": { "full_name": "acme/demo" } },
+                            "author_association": "OWNER",
                             "user": { "login": "fike" }
                         }]))
                     },
@@ -1713,6 +1715,7 @@ export default definePipeline({
                         "number": 42,
                         "title": "Live check logs PR",
                         "head": { "sha": s.sha, "ref": "feat/live", "repo": { "full_name": "acme/live" } },
+                        "author_association": "OWNER",
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -2156,6 +2159,7 @@ export default definePipeline({
             "title": "Clean PR",
             "head": { "sha": clean_sha, "ref": "pr-clean", "repo": { "full_name": "acme/sec" } },
             "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/sec" } },
+            "author_association": "OWNER",
             "user": { "login": "fike", "type": "User" }
         })];
         poller.poll_repo("acme/sec").await.unwrap();
@@ -2505,6 +2509,10 @@ export default definePipeline({
             "acme/demo",
             &mk_pr(Some("Acme/Demo"), Some("acme/demo"), Some("COLLABORATOR"))
         ));
+        assert!(!is_untrusted_pr(
+            "acme/demo",
+            &mk_pr(Some("acme/demo"), Some("acme/demo"), Some("OWNER"))
+        ));
         // Cross-repo fork PRs are untrusted regardless of author_association.
         assert!(is_untrusted_pr(
             "acme/demo",
@@ -2515,14 +2523,23 @@ export default definePipeline({
             "acme/demo",
             &mk_pr(None, Some("acme/demo"), Some("CONTRIBUTOR"))
         ));
-        // Untrusted author_association values are untrusted even on same-repo PRs.
-        for assoc in ["NONE", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", "MANNEQUIN"] {
+        // Untrusted, unknown, or missing author_association values fail closed even on same-repo PRs.
+        for assoc in [
+            None,
+            Some(""),
+            Some("CONTRIBUTOR"),
+            Some("NONE"),
+            Some("FIRST_TIME_CONTRIBUTOR"),
+            Some("FIRST_TIMER"),
+            Some("MANNEQUIN"),
+            Some("UNKNOWN"),
+        ] {
             assert!(
                 is_untrusted_pr(
                     "acme/demo",
-                    &mk_pr(Some("acme/demo"), Some("acme/demo"), Some(assoc))
+                    &mk_pr(Some("acme/demo"), Some("acme/demo"), assoc)
                 ),
-                "expected author_association={assoc} to be classified untrusted"
+                "expected author_association={assoc:?} to be classified untrusted"
             );
         }
 
@@ -3646,6 +3663,7 @@ export default definePipeline({{
                         "number": 5,
                         "title": "Fallback test PR",
                         "head": { "sha": s.sha, "ref": "feat/fallback", "repo": { "full_name": "acme/fallback" } },
+                        "author_association": "OWNER",
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -3949,6 +3967,7 @@ export default definePipeline({
                             "number": 10,
                             "title": "Retry PR",
                             "head": { "sha": sha, "ref": "feat/retry", "repo": { "full_name": "acme/retry" } },
+                            "author_association": "OWNER",
                             "user": { "login": "fike" }
                         }]))
                         .into_response();
@@ -4213,6 +4232,7 @@ export default definePipeline({
                                 "number": 1,
                                 "title": "PR 1",
                                 "head": { "sha": s.sha1, "ref": "feat/1", "repo": { "full_name": "acme/page" } },
+                                "author_association": "OWNER",
                                 "user": { "login": "fike" }
                             }]))
                             .into_response();
@@ -4226,6 +4246,7 @@ export default definePipeline({
                                 "number": 2,
                                 "title": "PR 2",
                                 "head": { "sha": s.sha2, "ref": "feat/2", "repo": { "full_name": "acme/page" } },
+                                "author_association": "OWNER",
                                 "user": { "login": "fike" }
                             }]))
                             .into_response();
@@ -6142,6 +6163,7 @@ export default definePipeline({
                         "number": 7,
                         "title": "SARIF annotations PR",
                         "head": { "sha": s.sha, "ref": "feat/sarif", "repo": { "full_name": "acme/sarif-pr" } },
+                        "author_association": "OWNER",
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -6696,6 +6718,7 @@ export default definePipeline({
                             "number": 5,
                             "title": "Multi-command preview",
                             "head": { "sha": s.sha, "ref": "feat/multi", "repo": { "full_name": "acme/multi-cmd" } },
+                            "author_association": "OWNER",
                             "user": { "login": "fike" }
                         }]))
                     },
@@ -11203,6 +11226,7 @@ export default definePipeline({
                         "number": 11,
                         "title": "Retry test PR",
                         "head": { "sha": s.sha, "ref": "feat/retry", "repo": { "full_name": "acme/retry" } },
+                        "author_association": "OWNER",
                         "user": { "login": "fike" }
                     }]))
                 }),
@@ -15384,6 +15408,145 @@ export default definePipeline({
     }
 
     #[tokio::test]
+    async fn issue_300_process_branch_push_skips_same_sha_and_propagates_truncated_violation() {
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let work = dir.path().join("work");
+        let bare = repos_root.join("acme/trunk300.git");
+        let mirrors_dir = dir.path().join("mirrors");
+        std::fs::create_dir_all(work.join(".sumex")).unwrap();
+        std::fs::create_dir_all(bare.parent().unwrap()).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.email", "ci@sumex.dev"]);
+        git(&work, &["config", "user.name", "Sumex"]);
+        git(&work, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(
+            work.join(".sumex/pipeline.ts"),
+            "import { definePipeline, step } from '@sumex/sdk';\nexport default definePipeline({ name: 't', steps: [step('ok', { command: ['echo', 'ok'], stage: 'post_merge' })] });\n",
+        )
+        .unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "c1"]);
+        std::fs::write(work.join("f.txt"), "v2\n").unwrap();
+        git(&work, &["add", "."]);
+        git(&work, &["commit", "-q", "-m", "c2"]);
+        let sha = git(&work, &["rev-parse", "HEAD"]);
+        git(
+            repos_root.as_path(),
+            &[
+                "clone",
+                "--bare",
+                work.to_str().unwrap(),
+                bare.to_str().unwrap(),
+            ],
+        );
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/trunk300".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:9".into(),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir,
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let fetch_last_policy = || async {
+            let run_id = poller
+                .telemetry
+                .read()
+                .await
+                .evaluated_events
+                .last()
+                .expect("expected evaluated_event")
+                .run_id
+                .clone();
+            let stored = poller.engine.get_run(&run_id).await.unwrap().unwrap();
+            stored.policy
+        };
+
+        // prev_sha == Some(sha) and prev_sha == Some("") skip diffing with no truncation violation.
+        poller
+            .process_branch_push("acme/trunk300", "main", &sha, Some(&sha))
+            .await
+            .unwrap();
+        let p_same = fetch_last_policy().await;
+        assert!(
+            !p_same
+                .violations
+                .iter()
+                .any(|v| v.starts_with("BRANCH_DIFF_")),
+            "unexpected diff violation on same sha: {:?}",
+            p_same.violations
+        );
+        poller
+            .process_branch_push("acme/trunk300", "main", &sha, Some(""))
+            .await
+            .unwrap();
+        let p_empty = fetch_last_policy().await;
+        assert!(
+            !p_empty
+                .violations
+                .iter()
+                .any(|v| v.starts_with("BRANCH_DIFF_")),
+            "unexpected diff violation on empty prev sha: {:?}",
+            p_empty.violations
+        );
+
+        // Missing/non-ancestor prev_sha propagates BRANCH_DIFF_TRUNCATED_NON_ANCESTOR and forces HIGH risk.
+        let missing = "0".repeat(40);
+        poller
+            .process_branch_push("acme/trunk300", "main", &sha, Some(&missing))
+            .await
+            .unwrap();
+        let p_trunc = fetch_last_policy().await;
+        assert_eq!(p_trunc.risk_level, sumex_policy::RiskLevel::High);
+        assert!(
+            p_trunc
+                .violations
+                .iter()
+                .any(|v| v == "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR"),
+            "missing truncation violation: {:?}",
+            p_trunc.violations
+        );
+    }
+
+    #[tokio::test]
     async fn pr_r1_policy_check_patch_reuse_and_401_refresh_on_branch_and_checks() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let key_out = std::process::Command::new("openssl")
@@ -16068,9 +16231,13 @@ export default definePipeline({
         );
 
         // 2-commit push (<= MAX): diff includes both c1 and c2.
-        let diff_2 = poller
+        let diff_2 = match poller
             .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, &shas[1], None)
-            .await;
+            .await
+        {
+            git_mirror::BranchPushDiff::Complete(d) => d,
+            other => panic!("expected Complete for 2-commit push, got {other:?}"),
+        };
         assert!(
             diff_2.contains("c1.txt"),
             "diff_2 missing c1.txt:\n{diff_2}"
@@ -16081,9 +16248,13 @@ export default definePipeline({
         );
 
         // 5-commit push (exact MAX_BRANCH_PUSH_DIFF_COMMITS boundary): diff includes c1..c5.
-        let diff_5 = poller
+        let diff_5 = match poller
             .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, &shas[4], None)
-            .await;
+            .await
+        {
+            git_mirror::BranchPushDiff::Complete(d) => d,
+            other => panic!("expected Complete for 5-commit push, got {other:?}"),
+        };
         assert!(
             diff_5.contains("c1.txt"),
             "diff_5 missing c1.txt:\n{diff_5}"
@@ -16093,10 +16264,17 @@ export default definePipeline({
             "diff_5 missing c5.txt:\n{diff_5}"
         );
 
-        // 6-commit push (MAX_BRANCH_PUSH_DIFF_COMMITS + 1): bounded to head^1..head (c6 only).
-        let diff_6 = poller
+        // 6-commit push (MAX_BRANCH_PUSH_DIFF_COMMITS + 1): bounded to head^1..head (c6 only) and flagged Truncated.
+        let diff_6 = match poller
             .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, &shas[5], None)
-            .await;
+            .await
+        {
+            git_mirror::BranchPushDiff::Truncated { diff, reason } => {
+                assert_eq!(reason, "BRANCH_DIFF_TRUNCATED_SPAN");
+                diff
+            }
+            other => panic!("expected Truncated for 6-commit push, got {other:?}"),
+        };
         assert!(
             diff_6.contains("c6.txt"),
             "diff_6 missing c6.txt:\n{diff_6}"
@@ -16106,10 +16284,17 @@ export default definePipeline({
             "diff_6 must bound to head^1..head and exclude c1.txt:\n{diff_6}"
         );
 
-        // Non-ancestor / force-push: bounded to head^1..head (c6 only, excludes side.txt).
-        let diff_force = poller
+        // Non-ancestor / force-push: bounded to head^1..head (c6 only, excludes side.txt) and flagged Truncated.
+        let diff_force = match poller
             .compute_branch_push_diff("acme/demo", "main", &repo_dir, &side_sha, &shas[5], None)
-            .await;
+            .await
+        {
+            git_mirror::BranchPushDiff::Truncated { diff, reason } => {
+                assert_eq!(reason, "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR");
+                diff
+            }
+            other => panic!("expected Truncated for non-ancestor push, got {other:?}"),
+        };
         assert!(
             diff_force.contains("c6.txt"),
             "diff_force missing c6.txt:\n{diff_force}"
@@ -16119,11 +16304,18 @@ export default definePipeline({
             "diff_force must exclude side.txt:\n{diff_force}"
         );
 
-        // Missing/GC'd prev SHA falls back to head^1..head (c6 only, excludes c1.txt).
+        // Missing/GC'd prev SHA falls back to head^1..head (c6 only, excludes c1.txt) and flagged Truncated.
         let missing_sha = "0".repeat(40);
-        let diff_missing = poller
+        let diff_missing = match poller
             .compute_branch_push_diff("acme/demo", "main", &repo_dir, &missing_sha, &shas[5], None)
-            .await;
+            .await
+        {
+            git_mirror::BranchPushDiff::Truncated { diff, reason } => {
+                assert_eq!(reason, "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR");
+                diff
+            }
+            other => panic!("expected Truncated for missing prev SHA, got {other:?}"),
+        };
         assert!(
             diff_missing.contains("c6.txt"),
             "diff_missing missing c6.txt:\n{diff_missing}"
@@ -16133,7 +16325,7 @@ export default definePipeline({
             "diff_missing must bound to head^1..head and exclude c1.txt:\n{diff_missing}"
         );
 
-        // Root commit fallback with missing prev SHA returns empty diff.
+        // Root commit fallback with missing prev SHA returns Unavailable (fail-closed).
         assert_eq!(
             poller
                 .compute_branch_push_diff(
@@ -16145,22 +16337,133 @@ export default definePipeline({
                     None
                 )
                 .await,
-            ""
+            git_mirror::BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE")
         );
 
-        // Unsafe revisions return empty diff.
+        // Unsafe revisions return Unavailable (fail-closed).
         assert_eq!(
             poller
                 .compute_branch_push_diff("acme/demo", "main", &repo_dir, "-evil", &shas[5], None)
                 .await,
-            ""
+            git_mirror::BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE")
         );
         assert_eq!(
             poller
                 .compute_branch_push_diff("acme/demo", "main", &repo_dir, &prev_sha, "-evil", None)
                 .await,
-            ""
+            git_mirror::BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE")
         );
+    }
+
+    #[tokio::test]
+    async fn issue_300_read_pipeline_ts_and_evaluate_commit_dag_enforce_size_and_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(&repo_dir)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["config", "commit.gpgsign", "false"]);
+
+        // 1. Valid regular blob.
+        let valid_ts = "import { definePipeline, step } from '@sumex/sdk';\nexport default definePipeline({ name: 'ok', steps: [step('s1', { command: ['echo', 'ok'], stage: 'pre_pr' })] });\n";
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), valid_ts).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "valid"]);
+        let valid_sha = git(&["rev-parse", "HEAD"]);
+
+        let sem = tokio::sync::Semaphore::new(1);
+        assert_eq!(
+            git_mirror::read_pipeline_ts_from_commit(&repo_dir, &valid_sha)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(valid_ts)
+        );
+        let dag = git_mirror::evaluate_commit_dag(&repo_dir, &valid_sha, &sem)
+            .await
+            .expect("valid pipeline should evaluate");
+        assert_eq!(dag.steps.len(), 1);
+
+        // 1b. Exact MAX_PIPELINE_TS_BYTES boundary succeeds.
+        let mut exact_ts = valid_ts.to_string();
+        exact_ts.push_str("// ");
+        exact_ts.push_str(&"a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES - exact_ts.len()));
+        assert_eq!(exact_ts.len(), sumex_dsl::MAX_PIPELINE_TS_BYTES);
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), &exact_ts).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "exact-limit"]);
+        let exact_sha = git(&["rev-parse", "HEAD"]);
+        assert_eq!(
+            git_mirror::read_pipeline_ts_from_commit(&repo_dir, &exact_sha)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(exact_ts.as_str())
+        );
+
+        // 2. Oversized blob (> MAX_PIPELINE_TS_BYTES).
+        let huge_ts = format!("// {}\n", "a".repeat(sumex_dsl::MAX_PIPELINE_TS_BYTES + 16));
+        std::fs::write(repo_dir.join(".sumex/pipeline.ts"), huge_ts).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "oversized"]);
+        let huge_sha = git(&["rev-parse", "HEAD"]);
+        let huge_err = git_mirror::read_pipeline_ts_from_commit(&repo_dir, &huge_sha)
+            .await
+            .unwrap_err();
+        assert!(
+            huge_err
+                .to_string()
+                .contains("exceeds maximum allowed size"),
+            "unexpected error: {huge_err}"
+        );
+        assert!(
+            git_mirror::evaluate_commit_dag(&repo_dir, &huge_sha, &sem)
+                .await
+                .is_none()
+        );
+
+        // 3. Symlink .sumex/pipeline.ts.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(repo_dir.join(".sumex/pipeline.ts")).unwrap();
+            std::fs::write(repo_dir.join("target.ts"), valid_ts).unwrap();
+            std::os::unix::fs::symlink("../target.ts", repo_dir.join(".sumex/pipeline.ts"))
+                .unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "symlink"]);
+            let sym_sha = git(&["rev-parse", "HEAD"]);
+            let sym_err = git_mirror::read_pipeline_ts_from_commit(&repo_dir, &sym_sha)
+                .await
+                .unwrap_err();
+            assert!(
+                sym_err.to_string().contains("unsafe git object mode"),
+                "unexpected error: {sym_err}"
+            );
+            assert!(
+                git_mirror::evaluate_commit_dag(&repo_dir, &sym_sha, &sem)
+                    .await
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

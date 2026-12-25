@@ -50,6 +50,7 @@ helm template sumex "$CHART_REL" --namespace sumex-system \
   --set networkPolicy.controlPlane.egressEnabled=true \
   --set controlPlane.ingress.enabled=true \
   --set controlPlane.auth.existingSecret=my-auth \
+  --set kataPool.auth.existingSecret=my-kata-auth \
   --set workerPool.pdb.enabled=true \
   --set controlPlane.backup.enabled=true \
   --set controlPlane.backup.destinationClaim=sumex-backups \

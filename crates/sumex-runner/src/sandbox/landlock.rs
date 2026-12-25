@@ -308,10 +308,6 @@ pub fn build_landlock_policy_paths(
         push_safe_derived_path(&mut ro_paths, PathBuf::from(diff_file));
     }
     if let Some(ref cargo_home) = resolved_cargo_home {
-        let adv_dbs = cargo_home.join("advisory-dbs");
-        if adv_dbs.is_dir() {
-            push_safe_derived_path(&mut rw_paths, adv_dbs);
-        }
         let ch_canon = std::fs::canonicalize(cargo_home).unwrap_or_else(|_| cargo_home.clone());
         for rel in ["advisory-db", "registry/index", "registry/cache", "git/db"] {
             if let Ok(canon) = std::fs::canonicalize(cargo_home.join(rel))
@@ -785,7 +781,7 @@ mod tests {
                 .contains(&PathBuf::from("/tmp/../etc"))
         );
 
-        // Symlinked advisory-db outside CARGO_HOME is added to ro_paths; advisory-dbs is RW for db.lock; in-tree dir is not duplicated.
+        // Symlinked advisory-db outside CARGO_HOME is added to ro_paths; persistent advisory-dbs is never RW.
         #[cfg(unix)]
         {
             let ext_db = tmp.path().join("external-advisory-db");
@@ -801,12 +797,12 @@ mod tests {
             .unwrap();
             let symlink_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
             assert!(symlink_policy.ro_paths.contains(&ext_canon));
-            assert!(symlink_policy.rw_paths.contains(&adv_dbs));
+            assert!(!symlink_policy.rw_paths.contains(&adv_dbs));
             assert!(!symlink_policy.rw_paths.contains(&ext_canon));
 
             env.insert("CARGO_NET_OFFLINE".into(), "true".into());
             let offline_adv_policy = build_landlock_policy_paths(&ws, None, &env, &[], &[]);
-            assert!(offline_adv_policy.rw_paths.contains(&adv_dbs));
+            assert!(!offline_adv_policy.rw_paths.contains(&adv_dbs));
             assert!(offline_adv_policy.ro_paths.contains(&ext_canon));
             assert!(!offline_adv_policy.rw_paths.contains(&ext_canon));
 

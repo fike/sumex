@@ -321,6 +321,65 @@ mod tests {
                 .backend_name(),
             "pool_a"
         );
+        let mut auto_step = mk_test_step("auto-step", vec!["echo", "ok"]);
+        auto_step.isolation = IsolationTier::Auto;
+        // #300: allow_warm_trunk_routing only routes explicit Warm steps under HIGH risk; Auto/EphemeralVm/untrusted stay on Pool B.
+        assert_eq!(
+            with_eph
+                .select_tier_checked_with_trunk(&warm_step, "HIGH", false, true)
+                .unwrap()
+                .backend_name(),
+            "pool_a"
+        );
+        assert_eq!(
+            with_eph
+                .select_tier_checked_with_trunk(&warm_step, "HIGH", false, false)
+                .unwrap()
+                .backend_name(),
+            "pool_b"
+        );
+        assert_eq!(
+            with_eph
+                .select_tier_checked_with_trunk(&auto_step, "HIGH", false, true)
+                .unwrap()
+                .backend_name(),
+            "pool_b"
+        );
+        assert_eq!(
+            with_eph
+                .select_tier_checked_with_trunk(&eph_step, "HIGH", false, true)
+                .unwrap()
+                .backend_name(),
+            "pool_b"
+        );
+        assert_eq!(
+            with_eph
+                .select_tier_checked_with_trunk(&warm_step, "HIGH", true, true)
+                .unwrap()
+                .backend_name(),
+            "pool_b"
+        );
+        let trunk_warm_ctx = StepDispatchContext {
+            risk_level: "HIGH".into(),
+            allow_warm_trunk_routing: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            with_eph
+                .execute_step_with_context(dir.path(), &warm_step, &trunk_warm_ctx)
+                .await
+                .unwrap()
+                .runner_backend,
+            "pool_a"
+        );
+        assert_eq!(
+            with_eph
+                .execute_step_with_context(dir.path(), &auto_step, &trunk_warm_ctx)
+                .await
+                .unwrap()
+                .runner_backend,
+            "pool_b"
+        );
 
         // Missing Pool B fails closed for both untrusted fork PR and EphemeralVm.
         let no_eph = TieredClusterRunner::new(warm.clone(), None);

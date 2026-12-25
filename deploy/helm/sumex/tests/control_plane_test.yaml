@@ -10,7 +10,7 @@ templates:
   - templates/certificate.yaml
   - templates/secret.yaml
 tests:
-  - it: renders single-replica Recreate deployment with hybrid defaults and hardened securityContext
+  - it: renders single-replica Recreate deployment with hardened cluster defaults and securityContext
     templates:
       - templates/control-plane-deployment.yaml
     asserts:
@@ -35,7 +35,13 @@ tests:
           value: 60
       - contains:
           path: spec.template.spec.containers[0].args
-          content: "--runner=hybrid"
+          content: "--runner=cluster"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--kernel-isolation=best-effort"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--hybrid-local-backend=overlay"
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--cluster-no-worker-timeout-secs=600"
@@ -463,3 +469,24 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "controlPlane.provenance.existingSecret is required when controlPlane.provenance.signing is cosign-key"
+
+  - it: rejects local controlPlane runner when kernelIsolation is off or empty
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.runner: local
+      controlPlane.kernelIsolation: off
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.kernelIsolation must be 'best-effort' or 'strict' when running local steps on the control plane"
+
+  - it: rejects hybrid localBackend=local when kernelIsolation is empty
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.runner: hybrid
+      controlPlane.hybrid.localBackend: local
+      controlPlane.kernelIsolation: ""
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.kernelIsolation must be 'best-effort' or 'strict' when running local steps on the control plane"

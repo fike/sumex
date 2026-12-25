@@ -157,6 +157,7 @@ pub struct StepDispatchContext {
     pub step_diff: Option<std::sync::Arc<String>>,
     pub allow_compiler_cache_write: bool,
     pub hydrate_cargo_target_seed: bool,
+    pub allow_warm_trunk_routing: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -722,9 +723,6 @@ mod tests {
         std::fs::create_dir_all(ws.join("sub/dir")).unwrap();
         std::fs::write(ws.join("plain_file"), "not a dir").unwrap();
 
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
-
         let runners: Vec<Box<dyn SandboxRunner>> = vec![
             Box::new(LocalIsolatedRunner),
             Box::new(LocalIsolatedRunner::with_extra_env(BTreeMap::new())),
@@ -732,16 +730,27 @@ mod tests {
             Box::new(OverlayIsolatedRunner::with_extra_env(BTreeMap::new())),
         ];
 
+        // Phase 1: keep workspace clean while verifying valid workdirs across all runners
+        // (pods without fuse-overlayfs fall back to copy_fallback, which rejects escape_link).
         for runner in &runners {
-            // Valid workdir variants succeed (`"."`, `""`, `"sub/dir"`).
             for ok_wd in [".", "", "sub/dir"] {
                 let mut step = mk_step(vec!["pwd"], 5000);
                 step.workdir = ok_wd.into();
                 let out = runner.execute_step(&ws, &step).await.unwrap();
                 assert_eq!(out.exit_code, 0);
             }
+        }
 
-            // Reject absolute, traversal, NUL, file-as-workdir, and symlink escape workdir.
+        // Phase 2: introduce an escaping symlink and verify workdir validation fails fast
+        // before overlay copy_fallback runs, while copy_fallback itself rejects the symlink.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape_link")).unwrap();
+            let copy_err = OverlayMount::copy_fallback(&ws).unwrap_err();
+            assert_eq!(copy_err.kind(), std::io::ErrorKind::PermissionDenied);
+        }
+
+        for runner in &runners {
             let mut bad_workdirs = vec![
                 "/etc",
                 "../..",
@@ -1366,6 +1375,17 @@ mod tests {
             "GCP_PROJECT",
             "GOOGLE_CLOUD_PROJECT",
             "KUBERNETES_SERVICE_HOST",
+            "OTEL_EXPORTER_OTLP_HEADERS",
+            "GH_ENTERPRISE_TOKEN",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "PGPASSWORD",
+            "REDIS_PASSWORD",
+            "DOCKER_PASSWORD",
+            "GITLAB_TOKEN",
+            "CI_JOB_TOKEN",
+            "NEON_API_KEY",
         ];
         for key in denied_keys {
             assert!(
@@ -2028,16 +2048,15 @@ mod tests {
         );
         assert!(matches!(
             resolve_effective_sandbox_config(&svc_step, &strict_net),
-            Err(RunnerError::ServiceFailed(msg)) if msg.contains("strict isolate_network")
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("isolate_network")
         ));
 
         let mut best_net = KernelSandboxConfig::best_effort();
         best_net.isolate_network = true;
-        assert!(
-            !resolve_effective_sandbox_config(&svc_step, &best_net)
-                .unwrap()
-                .isolate_network
-        );
+        assert!(matches!(
+            resolve_effective_sandbox_config(&svc_step, &best_net),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("isolate_network")
+        ));
 
         let mut off_net = KernelSandboxConfig::off();
         off_net.isolate_network = true;

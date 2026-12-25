@@ -166,10 +166,11 @@ impl OverlayMount {
     /// Materializes a filtered writable copy of `lower_dir` inside an ephemeral TempDir.
     pub fn copy_fallback(lower_dir: &Path) -> std::io::Result<Self> {
         ensure_lower_dir_exists(lower_dir)?;
+        let canon_root = std::fs::canonicalize(lower_dir)?;
         let work_root = TempDir::new()?;
         let merged = work_root.path().join("merged");
         std::fs::create_dir_all(&merged)?;
-        copy_dir_filtered(lower_dir, &merged, 0)?;
+        copy_dir_filtered(&canon_root, &canon_root, &merged, 0)?;
         Ok(Self {
             _work_root: Some(work_root),
             merged_dir: merged,
@@ -178,7 +179,36 @@ impl OverlayMount {
     }
 }
 
-fn copy_dir_filtered(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()> {
+const MAX_OVERLAY_COPY_DEPTH: usize = 64;
+
+fn normalize_lexical_path(base: &Path, rel: &Path) -> std::path::PathBuf {
+    let mut out = base.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            std::path::Component::Prefix(p) => out.push(p.as_os_str()),
+            std::path::Component::RootDir => out = std::path::PathBuf::from(comp.as_os_str()),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::Normal(n) => out.push(n),
+        }
+    }
+    out
+}
+
+fn copy_dir_filtered(
+    canon_root: &Path,
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+) -> std::io::Result<()> {
+    if depth > MAX_OVERLAY_COPY_DEPTH {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("overlay copy depth exceeds limit of {MAX_OVERLAY_COPY_DEPTH}"),
+        ));
+    }
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -196,11 +226,41 @@ fn copy_dir_filtered(src: &Path, dst: &Path, depth: usize) -> std::io::Result<()
         let target = dst.join(&name);
         if meta.file_type().is_symlink() {
             let link_target = std::fs::read_link(entry.path())?;
+            if link_target.is_absolute() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "absolute symlink '{}' rejected during overlay copy",
+                        entry.path().display()
+                    ),
+                ));
+            }
+            let lexical = normalize_lexical_path(src, &link_target);
+            if !lexical.starts_with(canon_root) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "escaping symlink '{}' rejected during overlay copy",
+                        entry.path().display()
+                    ),
+                ));
+            }
+            if let Ok(canon_target) = std::fs::canonicalize(entry.path())
+                && !canon_target.starts_with(canon_root)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!(
+                        "symlink '{}' resolves outside workspace root",
+                        entry.path().display()
+                    ),
+                ));
+            }
             #[cfg(unix)]
             std::os::unix::fs::symlink(link_target, &target)?;
         } else if meta.is_dir() {
             std::fs::create_dir_all(&target)?;
-            copy_dir_filtered(&entry.path(), &target, depth + 1)?;
+            copy_dir_filtered(canon_root, &entry.path(), &target, depth + 1)?;
         } else if meta.is_file() {
             std::fs::copy(entry.path(), &target)?;
         }
@@ -644,5 +704,63 @@ mod tests {
         let fallback_root = fallback._work_root.as_ref().unwrap().path().to_path_buf();
         assert!(fallback.unmount());
         assert!(!fallback_root.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_300_overlay_copy_fallback_bounds_depth_and_rejects_escaping_symlinks() {
+        // 1. Valid relative in-workspace symlink succeeds.
+        let ok_ws = TempDir::new().unwrap();
+        std::fs::create_dir_all(ok_ws.path().join("sub")).unwrap();
+        std::fs::write(ok_ws.path().join("real.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink("../real.txt", ok_ws.path().join("sub/link.txt")).unwrap();
+        let mut ok_mount = OverlayMount::copy_fallback(ok_ws.path()).unwrap();
+        assert_eq!(
+            std::fs::read_link(ok_mount.merged_dir.join("sub/link.txt")).unwrap(),
+            Path::new("../real.txt")
+        );
+        assert!(ok_mount.unmount());
+
+        // 2. Absolute symlink is rejected.
+        let abs_ws = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", abs_ws.path().join("abs-link")).unwrap();
+        let abs_err = OverlayMount::copy_fallback(abs_ws.path()).unwrap_err();
+        assert_eq!(abs_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 3. Escaping relative symlink (both existing target and dangling) is rejected.
+        let outside = TempDir::new().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "nope").unwrap();
+        let esc_ws = TempDir::new().unwrap();
+        let esc_target = format!(
+            "../{}/secret.txt",
+            outside.path().file_name().unwrap().to_string_lossy()
+        );
+        std::os::unix::fs::symlink(&esc_target, esc_ws.path().join("esc-link")).unwrap();
+        let esc_err = OverlayMount::copy_fallback(esc_ws.path()).unwrap_err();
+        assert_eq!(esc_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let dangle_ws = TempDir::new().unwrap();
+        std::os::unix::fs::symlink("../../nonexistent", dangle_ws.path().join("dangle")).unwrap();
+        let dangle_err = OverlayMount::copy_fallback(dangle_ws.path()).unwrap_err();
+        assert_eq!(dangle_err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        // 4. Exact MAX_OVERLAY_COPY_DEPTH succeeds; MAX_OVERLAY_COPY_DEPTH + 1 is rejected.
+        let exact_ws = TempDir::new().unwrap();
+        let mut exact_cur = exact_ws.path().to_path_buf();
+        for i in 0..MAX_OVERLAY_COPY_DEPTH {
+            exact_cur.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&exact_cur).unwrap();
+        let mut exact_mount = OverlayMount::copy_fallback(exact_ws.path()).unwrap();
+        assert!(exact_mount.unmount());
+
+        let deep_ws = TempDir::new().unwrap();
+        let mut cur = deep_ws.path().to_path_buf();
+        for i in 0..=MAX_OVERLAY_COPY_DEPTH {
+            cur.push(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        let deep_err = OverlayMount::copy_fallback(deep_ws.path()).unwrap_err();
+        assert_eq!(deep_err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

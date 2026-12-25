@@ -611,3 +611,118 @@ test_worker_local_runner_requires_kernel_isolation if {
 	}
 	count(res_ok) == 0
 }
+
+test_server_local_and_hybrid_runner_require_kernel_isolation_or_overlay if {
+	res_local := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-server",
+					"args": ["--runner=local"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some m1 in res_local
+	contains(m1, "--runner=local requires --kernel-isolation")
+
+	res_hybrid_local := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-server",
+					"args": ["--runner=hybrid"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some m2 in res_hybrid_local
+	contains(m2, "--runner=hybrid without --hybrid-local-backend=overlay")
+
+	res_hybrid_overlay_ok := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-server",
+					"args": ["--runner=hybrid", "--hybrid-local-backend=overlay"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	count(res_hybrid_overlay_ok) == 0
+
+	res_local_isolated_ok := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-server",
+					"args": ["--runner=local", "--kernel-isolation=best-effort"],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	count(res_local_isolated_ok) == 0
+}
+
+test_sandbox_template_rejects_admin_auth_token if {
+	res := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"env": [{"name": "SUMEX_AUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "sumex-auth", "key": "auth-token"}}}],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "SUMEX_AUTH_TOKEN")
+
+	res_ok := deny with input as {
+		"kind": "SandboxTemplate",
+		"metadata": {"name": "sumex-kata-template"},
+		"spec": {
+			"networkPolicy": {"egress": [{"ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}]},
+			"podTemplate": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"env": [{"name": "SUMEX_WORKER_AUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "sumex-kata-auth", "key": "worker-auth-token"}}}],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	count(res_ok) == 0
+}

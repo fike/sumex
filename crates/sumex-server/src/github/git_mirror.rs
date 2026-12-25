@@ -21,6 +21,13 @@ pub(super) const MAX_GIT_STDERR_BYTES: usize = 1024 * 1024;
 /// inherits an unbounded multi-PR accumulated diff.
 pub(super) const MAX_BRANCH_PUSH_DIFF_COMMITS: usize = 5;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BranchPushDiff {
+    Complete(String),
+    Truncated { diff: String, reason: &'static str },
+    Unavailable(&'static str),
+}
+
 pub(super) async fn read_pipeline_ts_from_commit(
     mirror_dir: &Path,
     sha: &str,
@@ -54,6 +61,25 @@ pub(super) async fn read_pipeline_ts_from_commit(
         );
     }
     let spec = format!("{sha}:.sumex/pipeline.ts");
+    let size_out = run_git_local(mirror_dir, &["cat-file", "-s", &spec], "cat-file")
+        .await
+        .context("failed to stat base .sumex/pipeline.ts")?;
+    if !size_out.status.success() {
+        anyhow::bail!(
+            "git cat-file -s {spec} failed: {}",
+            String::from_utf8_lossy(&size_out.stderr).trim()
+        );
+    }
+    let size: usize = String::from_utf8_lossy(&size_out.stdout)
+        .trim()
+        .parse()
+        .context("invalid blob size for base .sumex/pipeline.ts")?;
+    if size > sumex_dsl::MAX_PIPELINE_TS_BYTES {
+        anyhow::bail!(
+            "base .sumex/pipeline.ts ({size} bytes) exceeds maximum allowed size ({} bytes)",
+            sumex_dsl::MAX_PIPELINE_TS_BYTES
+        );
+    }
     let show_out = run_git_local(mirror_dir, &["show", &spec, "--"], "show")
         .await
         .context("failed to read base .sumex/pipeline.ts")?;
@@ -61,6 +87,13 @@ pub(super) async fn read_pipeline_ts_from_commit(
         anyhow::bail!(
             "git show {spec} failed: {}",
             String::from_utf8_lossy(&show_out.stderr).trim()
+        );
+    }
+    if show_out.stdout.len() > sumex_dsl::MAX_PIPELINE_TS_BYTES {
+        anyhow::bail!(
+            "base .sumex/pipeline.ts ({} bytes) exceeds maximum allowed size ({} bytes)",
+            show_out.stdout.len(),
+            sumex_dsl::MAX_PIPELINE_TS_BYTES
         );
     }
     let ts =
@@ -73,17 +106,7 @@ pub(super) async fn evaluate_commit_dag(
     sha: &str,
     dsl_eval_semaphore: &tokio::sync::Semaphore,
 ) -> Option<sumex_core::DagSpec> {
-    if !is_safe_git_rev(sha) {
-        return None;
-    }
-    let spec = format!("{sha}:.sumex/pipeline.ts");
-    let out = run_git_local(mirror_dir, &["show", &spec, "--"], "show")
-        .await
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let ts = String::from_utf8_lossy(&out.stdout).into_owned();
+    let ts = read_pipeline_ts_from_commit(mirror_dir, sha).await.ok()??;
     let _permit = dsl_eval_semaphore.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || evaluate_pipeline_ts(&ts))
         .await
@@ -252,15 +275,19 @@ impl Drop for GitAskPassGuard {
 }
 
 pub(super) fn sanitize_git_command_env(cmd: &mut tokio::process::Command) {
-    for var in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-    ] {
+    for var in sumex_core::patch::SCRUBBED_GIT_ENV_VARS {
         cmd.env_remove(var);
     }
-    cmd.env("GIT_TERMINAL_PROMPT", "0")
+    for (key, _) in std::env::vars_os() {
+        if let Some(s) = key.to_str()
+            && sumex_core::patch::is_scrubbed_git_config_env(s)
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("LC_ALL", "C")
         .kill_on_drop(true);
@@ -558,28 +585,7 @@ pub(super) async fn is_valid_git_mirror(mirror_dir: &Path) -> bool {
 }
 
 pub(super) fn is_safe_repo_slug(repo: &str) -> bool {
-    if repo.is_empty() || repo.starts_with('-') || repo.contains("..") {
-        return false;
-    }
-    let mut parts = repo.split('/');
-    let Some(owner) = parts.next() else {
-        return false;
-    };
-    let Some(name) = parts.next() else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
-    }
-    [owner, name].into_iter().all(|seg| {
-        !seg.is_empty()
-            && !seg.starts_with('-')
-            && seg != "."
-            && seg != ".."
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-    })
+    sumex_core::patch::is_safe_repo_slug(repo)
 }
 
 pub(super) fn validate_repo_slug(repo: &str) -> Result<()> {
@@ -863,9 +869,9 @@ impl GitHubPoller {
         prev_sha: &str,
         head_sha: &str,
         token: Option<&str>,
-    ) -> String {
+    ) -> BranchPushDiff {
         if !is_safe_git_rev(prev_sha) || !is_safe_git_rev(head_sha) {
-            return String::new();
+            return BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE");
         }
         let _ = self
             .ensure_commit_in_mirror(
@@ -905,28 +911,39 @@ impl GitHubPoller {
         } else {
             None
         };
-        let base_rev = if first_parent_commits.is_some_and(|n| n <= MAX_BRANCH_PUSH_DIFF_COMMITS) {
-            prev_sha.to_string()
-        } else {
-            warn!(
-                repo = %repo,
-                branch = %branch,
-                prev_sha = %prev_sha,
-                head_sha = %head_sha,
-                is_ancestor,
-                first_parent_commits = ?first_parent_commits,
-                max_commits = MAX_BRANCH_PUSH_DIFF_COMMITS,
-                "branch push cursor stale or non-ancestor; bounding diff to head^1..head"
-            );
-            format!("{head_sha}^1")
-        };
+        let (base_rev, truncated_reason) =
+            if first_parent_commits.is_some_and(|n| n <= MAX_BRANCH_PUSH_DIFF_COMMITS) {
+                (prev_sha.to_string(), None)
+            } else {
+                let reason = if is_ancestor {
+                    "BRANCH_DIFF_TRUNCATED_SPAN"
+                } else {
+                    "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR"
+                };
+                warn!(
+                    repo = %repo,
+                    branch = %branch,
+                    prev_sha = %prev_sha,
+                    head_sha = %head_sha,
+                    is_ancestor,
+                    first_parent_commits = ?first_parent_commits,
+                    max_commits = MAX_BRANCH_PUSH_DIFF_COMMITS,
+                    reason,
+                    "branch push cursor stale or non-ancestor; bounding diff to head^1..head"
+                );
+                (format!("{head_sha}^1"), Some(reason))
+            };
         if let Ok(out) =
             run_git_local(mirror_dir, &["diff", &base_rev, head_sha, "--"], "diff").await
             && out.status.success()
         {
-            return String::from_utf8_lossy(&out.stdout).into_owned();
+            let diff = String::from_utf8_lossy(&out.stdout).into_owned();
+            return match truncated_reason {
+                Some(reason) => BranchPushDiff::Truncated { diff, reason },
+                None => BranchPushDiff::Complete(diff),
+            };
         }
-        String::new()
+        BranchPushDiff::Unavailable("BRANCH_DIFF_UNAVAILABLE")
     }
 
     pub(super) async fn ensure_commit_in_mirror(

@@ -482,3 +482,13 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "kataPool.offlineCache.readOnly must be true for untrusted Pool B sandboxes"
+
+  - it: rejects kataPool with controlPlane auth when kataPool.auth.existingSecret is unset
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      controlPlane.auth.existingSecret: client-auth
+    asserts:
+      - failedTemplate:
+          errorMessage: "kataPool.auth.existingSecret is required when kataPool.enabled and controlPlane auth is configured so Pool B never shares Pool A or admin secrets"

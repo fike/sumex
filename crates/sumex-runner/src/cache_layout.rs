@@ -152,6 +152,67 @@ fn ensure_offline_cargo_deny_advisory_db(cargo_home: &Path, advisory_db: &Path) 
     deny_dir.is_dir().then_some(deny_dir)
 }
 
+pub(crate) struct EphemeralCargoHome {
+    pub(crate) _temp_dir: tempfile::TempDir,
+    pub(crate) cargo_home: PathBuf,
+    pub(crate) advisory_dbs_rw: PathBuf,
+    pub(crate) orig_cargo_home_ro: PathBuf,
+}
+
+pub(crate) fn stage_ephemeral_cargo_home_with_advisory_dbs(
+    orig_cargo_home: &Path,
+) -> Option<EphemeralCargoHome> {
+    #[cfg(unix)]
+    {
+        let direct_db = orig_cargo_home.join("advisory-db");
+        let deny_seed = orig_cargo_home
+            .join("advisory-dbs")
+            .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+        let source_db = if direct_db.is_dir() {
+            direct_db
+        } else if deny_seed.is_dir() {
+            deny_seed
+        } else {
+            return None;
+        };
+        let temp_dir = tempfile::Builder::new()
+            .prefix("sumex-cargo-home-")
+            .tempdir()
+            .ok()?;
+        let entries = std::fs::read_dir(orig_cargo_home).ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "advisory-dbs" {
+                continue;
+            }
+            let dst = temp_dir.path().join(&name);
+            if name_str == ".package-cache" || name_str == ".package-cache-mutate" {
+                std::fs::File::create(&dst).ok()?;
+            } else {
+                std::os::unix::fs::symlink(entry.path(), &dst).ok()?;
+            }
+        }
+        let advisory_dbs_rw = temp_dir.path().join("advisory-dbs");
+        let deny_dir = advisory_dbs_rw.join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+        copy_dir_writable(&source_db, &deny_dir).ok()?;
+        let orig_cargo_home_ro = std::fs::canonicalize(orig_cargo_home)
+            .unwrap_or_else(|_| orig_cargo_home.to_path_buf());
+        let cargo_home = temp_dir.path().to_path_buf();
+        Some(EphemeralCargoHome {
+            _temp_dir: temp_dir,
+            cargo_home,
+            advisory_dbs_rw,
+            orig_cargo_home_ro,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = orig_cargo_home;
+        None
+    }
+}
+
 /// Returns `true` when Cargo `config.toml` content enables offline mode via
 /// `[net] offline = true` or top-level `net.offline = true`.
 pub fn cargo_config_is_offline(config_toml: &str) -> bool {
@@ -742,5 +803,83 @@ mod tests {
             String::from_utf8_lossy(&clone_out.stderr)
         );
         assert!(clone_dest.join("README.md").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_300_stage_ephemeral_cargo_home_isolates_advisory_dbs_and_package_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = dir.path().join("orig-cargo");
+        std::fs::create_dir_all(orig.join("advisory-db")).unwrap();
+        std::fs::write(orig.join("advisory-db/db.toml"), "ok = true\n").unwrap();
+        std::fs::create_dir_all(orig.join("registry")).unwrap();
+        std::fs::write(orig.join("config.toml"), "[net]\noffline = true\n").unwrap();
+        std::fs::write(orig.join(".package-cache"), "orig-cache").unwrap();
+        std::fs::write(orig.join(".package-cache-mutate"), "orig-mutate").unwrap();
+
+        let eph = stage_ephemeral_cargo_home_with_advisory_dbs(&orig)
+            .expect("expected ephemeral CARGO_HOME");
+        let eph_path = eph.cargo_home.clone();
+        assert_eq!(eph.advisory_dbs_rw, eph_path.join("advisory-dbs"));
+        assert_eq!(
+            eph.orig_cargo_home_ro,
+            std::fs::canonicalize(&orig).unwrap()
+        );
+        assert!(
+            eph.advisory_dbs_rw
+                .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR)
+                .join("db.toml")
+                .is_file()
+        );
+        // Writable copy in ephemeral dir does not touch orig/advisory-dbs.
+        std::fs::write(eph.advisory_dbs_rw.join("db.lock"), "lock").unwrap();
+        assert!(!orig.join("advisory-dbs").exists());
+        // Other entries are symlinked to orig.
+        assert!(
+            std::fs::symlink_metadata(eph_path.join("config.toml"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::symlink_metadata(eph_path.join("registry"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // .package-cache* are fresh non-symlink files so writes never mutate orig.
+        for cache_file in [".package-cache", ".package-cache-mutate"] {
+            let p = eph_path.join(cache_file);
+            assert!(
+                !std::fs::symlink_metadata(&p)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(std::fs::read(&p).unwrap().len(), 0);
+        }
+        drop(eph);
+        assert!(!eph_path.exists());
+
+        // Missing advisory DB returns None.
+        let empty = dir.path().join("empty-cargo");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(stage_ephemeral_cargo_home_with_advisory_dbs(&empty).is_none());
+
+        // Also seeds from advisory-dbs/<CARGO_DENY_DEFAULT_ADVISORY_DB_DIR> when advisory-db is absent.
+        let deny_only = dir.path().join("deny-only-cargo");
+        let seed_dir = deny_only
+            .join("advisory-dbs")
+            .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
+        std::fs::create_dir_all(&seed_dir).unwrap();
+        std::fs::write(seed_dir.join("marker.txt"), "seed").unwrap();
+        let eph2 = stage_ephemeral_cargo_home_with_advisory_dbs(&deny_only)
+            .expect("expected ephemeral CARGO_HOME from deny seed");
+        assert!(
+            eph2.advisory_dbs_rw
+                .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR)
+                .join("marker.txt")
+                .is_file()
+        );
     }
 }

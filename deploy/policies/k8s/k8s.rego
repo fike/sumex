@@ -482,7 +482,8 @@ deny contains msg if {
 	msg := sprintf("SandboxTemplate '%s' container '%s': must not pass --cargo-target-seed-publish-dir", [input.metadata.name, ctr.name])
 }
 
-# 17. Workers using --runner=local in Deployment or SandboxTemplate must enable kernel isolation (best-effort or strict).
+# 17. Workers/servers running local steps in Deployment or SandboxTemplate must enable kernel isolation (best-effort or strict),
+#     and SandboxTemplate containers must never mount the admin SUMEX_AUTH_TOKEN.
 _uses_local_runner(ctr) if {
 	some arg in object.get(ctr, "args", [])
 	arg == "--runner=local"
@@ -493,6 +494,30 @@ _uses_local_runner(ctr) if {
 	some i
 	args[i] == "--runner"
 	args[i + 1] == "local"
+}
+
+_uses_hybrid_runner(ctr) if {
+	some arg in object.get(ctr, "args", [])
+	arg == "--runner=hybrid"
+}
+
+_uses_hybrid_runner(ctr) if {
+	args := object.get(ctr, "args", [])
+	some i
+	args[i] == "--runner"
+	args[i + 1] == "hybrid"
+}
+
+_uses_overlay_hybrid_backend(ctr) if {
+	some arg in object.get(ctr, "args", [])
+	arg == "--hybrid-local-backend=overlay"
+}
+
+_uses_overlay_hybrid_backend(ctr) if {
+	args := object.get(ctr, "args", [])
+	some i
+	args[i] == "--hybrid-local-backend"
+	args[i + 1] == "overlay"
 }
 
 _has_enabled_kernel_isolation(ctr) if {
@@ -518,4 +543,31 @@ deny contains msg if {
 	_uses_local_runner(ctr)
 	not _has_enabled_kernel_isolation(ctr)
 	msg := sprintf("%s '%s' container '%s': --runner=local requires --kernel-isolation=best-effort or strict", [input.kind, input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "Deployment"
+	some ctr in containers
+	ctr.name == "sumex-server"
+	_uses_local_runner(ctr)
+	not _has_enabled_kernel_isolation(ctr)
+	msg := sprintf("%s '%s' container '%s': --runner=local requires --kernel-isolation=best-effort or strict", [input.kind, input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "Deployment"
+	some ctr in containers
+	ctr.name == "sumex-server"
+	_uses_hybrid_runner(ctr)
+	not _uses_overlay_hybrid_backend(ctr)
+	not _has_enabled_kernel_isolation(ctr)
+	msg := sprintf("%s '%s' container '%s': --runner=hybrid without --hybrid-local-backend=overlay requires --kernel-isolation=best-effort or strict", [input.kind, input.metadata.name, ctr.name])
+}
+
+deny contains msg if {
+	input.kind == "SandboxTemplate"
+	some ctr in containers
+	some e in object.get(ctr, "env", [])
+	e.name == "SUMEX_AUTH_TOKEN"
+	msg := sprintf("SandboxTemplate '%s' container '%s': must not mount admin SUMEX_AUTH_TOKEN; use a dedicated SUMEX_WORKER_AUTH_TOKEN secret", [input.metadata.name, ctr.name])
 }

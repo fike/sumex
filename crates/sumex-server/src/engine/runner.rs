@@ -1314,6 +1314,17 @@ impl SumexEngine {
                 }
             }
         }
+        if !options.extra_policy_violations.is_empty() {
+            for v in &options.extra_policy_violations {
+                if !policy_eval.violations.iter().any(|existing| existing == v) {
+                    policy_eval.violations.push(v.clone());
+                }
+            }
+            policy_eval.risk_level = sumex_policy::RiskLevel::High;
+            if policy_eval.decision == PolicyDecision::AutoMerge {
+                policy_eval.decision = PolicyDecision::HumanReviewRequired;
+            }
+        }
         policy_eval
     }
 
@@ -1776,7 +1787,8 @@ impl SumexEngine {
         let mut passed_steps = std::collections::HashSet::<String>::new();
         let force_high_risk_isolation = options.force_high_risk_isolation;
         let authoritative_trunk_push = options.authoritative_trunk_push;
-        let dispatch_risk_level = effective_dispatch_risk_level(
+        let dispatch_risk_level = policy_eval.risk_level.as_str().to_string();
+        let allow_warm_trunk_routing = compute_allow_warm_trunk_routing(
             policy_eval,
             authoritative_trunk_push,
             sub.preapplied_diff,
@@ -2097,6 +2109,7 @@ impl SumexEngine {
                     },
                     allow_compiler_cache_write,
                     hydrate_cargo_target_seed,
+                    allow_warm_trunk_routing,
                 };
 
                 wave_join_set.spawn(async move {
@@ -2955,23 +2968,24 @@ impl SumexEngine {
     }
 }
 
-fn effective_dispatch_risk_level(
+fn compute_allow_warm_trunk_routing(
     policy_eval: &sumex_policy::PolicyEvaluation,
     authoritative_trunk_push: bool,
     preapplied_diff: bool,
     extra_files_empty: bool,
     force_high_risk_isolation: bool,
-) -> String {
-    if policy_eval.risk_level == sumex_policy::RiskLevel::High
-        && authoritative_trunk_push
+) -> bool {
+    authoritative_trunk_push
         && preapplied_diff
         && extra_files_empty
         && !force_high_risk_isolation
         && policy_eval.decision != sumex_policy::PolicyDecision::Block
-    {
-        return "MEDIUM".to_string();
-    }
-    policy_eval.risk_level.as_str().to_string()
+        && !policy_eval.violations.iter().any(|v| {
+            v.starts_with("PIPELINE_MODIFIED")
+                || v.starts_with("TEST_ASSERTIONS_REMOVED")
+                || v.starts_with("BRANCH_DIFF_TRUNCATED")
+                || v.starts_with("BRANCH_DIFF_UNAVAILABLE")
+        })
 }
 
 fn compute_allow_compiler_cache_write(
@@ -3493,63 +3507,108 @@ mod merge_queue_runner_tests {
     }
 
     #[test]
-    fn issue_294_effective_dispatch_risk_level_honors_warm_on_authoritative_trunk_only() {
-        let mk_eval = |risk: sumex_policy::RiskLevel, decision: PolicyDecision| PolicyEvaluation {
+    fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
+        let mk_eval = |risk: sumex_policy::RiskLevel,
+                       decision: PolicyDecision,
+                       violations: Vec<&str>| PolicyEvaluation {
             risk_level: risk,
             decision,
-            violations: vec![],
+            violations: violations.into_iter().map(String::from).collect(),
             blast_radius_score: 0.0,
             blast_radius_contributors: vec![],
         };
         let high_review = mk_eval(
             sumex_policy::RiskLevel::High,
             PolicyDecision::HumanReviewRequired,
+            vec![],
         );
-        let high_block = mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block);
+        let high_block = mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block, vec![]);
         let med_review = mk_eval(
             sumex_policy::RiskLevel::Medium,
             PolicyDecision::HumanReviewRequired,
+            vec![],
         );
-        let low_auto = mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge);
-
-        // Non-blocked authoritative trunk push with preapplied diff and no extra_files dispatches as MEDIUM.
-        assert_eq!(
-            effective_dispatch_risk_level(&high_review, true, true, true, false),
-            "MEDIUM"
-        );
-        // Flipping any guard keeps HIGH so PRs, blocks, extra_files, and untrusted forks stay on Pool B.
-        assert_eq!(
-            effective_dispatch_risk_level(&high_review, false, true, true, false),
-            "HIGH"
-        );
-        assert_eq!(
-            effective_dispatch_risk_level(&high_review, true, false, true, false),
-            "HIGH"
-        );
-        assert_eq!(
-            effective_dispatch_risk_level(&high_review, true, true, false, false),
-            "HIGH"
-        );
-        assert_eq!(
-            effective_dispatch_risk_level(&high_review, true, true, true, true),
-            "HIGH"
-        );
-        assert_eq!(
-            effective_dispatch_risk_level(&high_block, true, true, true, false),
-            "HIGH"
-        );
-        // Non-HIGH levels pass through unchanged.
-        assert_eq!(
-            effective_dispatch_risk_level(&med_review, true, true, true, false),
-            "MEDIUM"
-        );
-        assert_eq!(
-            effective_dispatch_risk_level(&low_auto, true, true, true, false),
-            "LOW"
+        let low_auto = mk_eval(
+            sumex_policy::RiskLevel::Low,
+            PolicyDecision::AutoMerge,
+            vec![],
         );
 
-        // Warm post_merge trunk step gets cache write & seed hydration; Release & EphemeralVm stay isolated.
-        let dispatch_risk = effective_dispatch_risk_level(&high_review, true, true, true, false);
+        // Non-blocked authoritative trunk push with preapplied diff and no extra_files enables warm routing only.
+        assert!(compute_allow_warm_trunk_routing(
+            &high_review,
+            true,
+            true,
+            true,
+            false
+        ));
+        // Flipping any guard disables warm trunk routing so PRs, blocks, extra_files, and untrusted forks stay on Pool B.
+        assert!(!compute_allow_warm_trunk_routing(
+            &high_review,
+            false,
+            true,
+            true,
+            false
+        ));
+        assert!(!compute_allow_warm_trunk_routing(
+            &high_review,
+            true,
+            false,
+            true,
+            false
+        ));
+        assert!(!compute_allow_warm_trunk_routing(
+            &high_review,
+            true,
+            true,
+            false,
+            false
+        ));
+        assert!(!compute_allow_warm_trunk_routing(
+            &high_review,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(!compute_allow_warm_trunk_routing(
+            &high_block,
+            true,
+            true,
+            true,
+            false
+        ));
+        for violation in [
+            "PIPELINE_MODIFIED",
+            "PIPELINE_MODIFIED_BY_AGENT",
+            "TEST_ASSERTIONS_REMOVED",
+            "TEST_ASSERTIONS_REMOVED:foo",
+            "BRANCH_DIFF_TRUNCATED_SPAN",
+            "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR",
+            "BRANCH_DIFF_UNAVAILABLE",
+        ] {
+            let ev = mk_eval(
+                sumex_policy::RiskLevel::High,
+                PolicyDecision::HumanReviewRequired,
+                vec![violation],
+            );
+            assert!(
+                !compute_allow_warm_trunk_routing(&ev, true, true, true, false),
+                "expected violation {violation} to disable warm trunk routing"
+            );
+        }
+        assert!(compute_allow_warm_trunk_routing(
+            &med_review,
+            true,
+            true,
+            true,
+            false
+        ));
+        assert!(compute_allow_warm_trunk_routing(
+            &low_auto, true, true, true, false
+        ));
+
+        // HIGH risk is never downgraded to MEDIUM, so compiler cache write & seed hydration stay false for HIGH.
         let mut pages_step = sumex_core::StepSpec {
             id: "publish-gh-pages".into(),
             name: None,
@@ -3572,7 +3631,22 @@ mod merge_queue_runner_tests {
             concurrency_group: None,
             services: vec![],
         };
-        let allow_pages = compute_allow_compiler_cache_write(false, &dispatch_risk, &pages_step);
+        assert!(!compute_allow_compiler_cache_write(
+            false,
+            high_review.risk_level.as_str(),
+            &pages_step
+        ));
+        assert!(!compute_hydrate_cargo_target_seed(
+            false,
+            true,
+            true,
+            true,
+            &[sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge],
+            &pages_step
+        ));
+
+        let allow_pages =
+            compute_allow_compiler_cache_write(false, med_review.risk_level.as_str(), &pages_step);
         assert!(allow_pages);
         assert!(compute_hydrate_cargo_target_seed(
             allow_pages,
@@ -3586,7 +3660,7 @@ mod merge_queue_runner_tests {
         pages_step.stage = sumex_core::Stage::Release;
         assert!(!compute_allow_compiler_cache_write(
             false,
-            &dispatch_risk,
+            med_review.risk_level.as_str(),
             &pages_step
         ));
         assert!(!compute_hydrate_cargo_target_seed(
@@ -3602,7 +3676,7 @@ mod merge_queue_runner_tests {
         pages_step.isolation = sumex_core::IsolationTier::EphemeralVm;
         assert!(!compute_allow_compiler_cache_write(
             false,
-            &dispatch_risk,
+            med_review.risk_level.as_str(),
             &pages_step
         ));
         assert!(!compute_hydrate_cargo_target_seed(
@@ -3612,6 +3686,43 @@ mod merge_queue_runner_tests {
             true,
             &[sumex_core::Stage::PostMerge],
             &pages_step
+        ));
+    }
+
+    #[tokio::test]
+    async fn issue_300_extra_policy_violations_force_high_risk_and_review() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let engine = SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let opts = TrustedExecutionOptions {
+            extra_policy_violations: vec![
+                "BRANCH_DIFF_TRUNCATED_SPAN".into(),
+                "BRANCH_DIFF_TRUNCATED_SPAN".into(),
+            ],
+            ..Default::default()
+        };
+        let eval = engine.evaluate_patch_with_options(false, &[], "", &[], dir.path(), &opts);
+        assert_eq!(eval.risk_level, sumex_policy::RiskLevel::High);
+        assert_eq!(eval.decision, PolicyDecision::HumanReviewRequired);
+        assert_eq!(
+            eval.violations
+                .iter()
+                .filter(|v| v.as_str() == "BRANCH_DIFF_TRUNCATED_SPAN")
+                .count(),
+            1
+        );
+        assert!(!compute_allow_warm_trunk_routing(
+            &eval, true, true, true, false
         ));
     }
 

@@ -18,9 +18,9 @@ controlPlane:
     pullPolicy: IfNotPresent
 
   # Execution mode: local | overlay | cluster | hybrid | k8s-sandbox
-  runner: hybrid
+  runner: cluster
   maxConcurrentRuns: 16
-  kernelIsolation: ""
+  kernelIsolation: best-effort
   sandboxIsolateNetwork: false
   sandboxCgroupParent: ""
   clusterPool: warm
@@ -28,7 +28,7 @@ controlPlane:
   clusterQueueTimeoutSecs: 1800
   hybrid:
     localSlots: 4
-    localBackend: local
+    localBackend: overlay
     queueForAutoscaler: false
 
   gc:
