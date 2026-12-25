@@ -18722,6 +18722,7 @@ export default definePipeline({
             flakiness: sumex_core::FlakinessConfig::default(),
             distiller: sumex_core::DistillerKind::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let summary = crate::engine::pb::StepSummary {
