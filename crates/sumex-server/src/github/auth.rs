@@ -35,6 +35,84 @@ pub(super) struct GitHubAppJwtClaims {
     pub(super) iss: String,
 }
 
+/// Mints a GitHub App installation access token for `repo` (auto-discovering `installation_id`
+/// if omitted) and returns `(token, expires_at_unix_ms)`.
+pub(crate) async fn mint_installation_token(
+    client: &reqwest::Client,
+    api_base_url: &str,
+    app: &GitHubAppAuth,
+    repo: &str,
+) -> Result<(String, u64)> {
+    validate_repo_slug(repo)?;
+    let now_ms = unix_now_ms();
+    let jwt = build_app_jwt(&app.app_id, &app.private_key_pem, now_ms / 1000)?;
+    let api_base = api_base_url.trim_end_matches('/');
+
+    let installation_id = match app.installation_id {
+        Some(id) => id,
+        None => {
+            let inst_url = format!("{api_base}/repos/{repo}/installation");
+            let resp = client
+                .get(&inst_url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .bearer_auth(&jwt)
+                .send()
+                .await
+                .context("GitHub API GET repo installation failed")?;
+            let st = resp.status();
+            if !st.is_success() {
+                let raw_body = crate::http_util::read_capped_text(
+                    resp,
+                    crate::http_util::MAX_ERROR_BODY_BYTES,
+                )
+                .await
+                .unwrap_or_default();
+                let body = raw_body.replace(&jwt, "[REDACTED]");
+                anyhow::bail!("GitHub App installation lookup {inst_url} returned {st}: {body}");
+            }
+            let val: serde_json::Value =
+                crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                    .await?;
+            val.get("id")
+                .and_then(|v| v.as_u64())
+                .context("missing installation id in GitHub response")?
+        }
+    };
+
+    let token_url = format!("{api_base}/app/installations/{installation_id}/access_tokens");
+    let resp = client
+        .post(&token_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .bearer_auth(&jwt)
+        .send()
+        .await
+        .context("GitHub API POST installation access_tokens failed")?;
+    let st = resp.status();
+    if !st.is_success() {
+        let raw_body =
+            crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+        let body = raw_body.replace(&jwt, "[REDACTED]");
+        anyhow::bail!("GitHub App access_tokens {token_url} returned {st}: {body}");
+    }
+    let val: serde_json::Value =
+        crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES).await?;
+    let token = val
+        .get("token")
+        .and_then(|v| v.as_str())
+        .context("missing token in GitHub App access_tokens response")?
+        .to_string();
+    let expires_at_ms = val
+        .get("expires_at")
+        .and_then(|v| v.as_str())
+        .and_then(parse_rfc3339_utc_ms)
+        .unwrap_or_else(|| unix_now_ms() + 55 * 60 * 1000);
+    Ok((token, expires_at_ms))
+}
+
 /// Builds a short-lived RS256 JWT (`exp - iat = 600s`) for GitHub App authentication.
 pub fn build_app_jwt(app_id: &str, pem_bytes: &[u8], now_secs: u64) -> Result<String> {
     let claims = GitHubAppJwtClaims {

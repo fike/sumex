@@ -2,7 +2,7 @@
 
 mod actor;
 mod api;
-mod auth;
+pub(crate) mod auth;
 mod checks;
 mod git_mirror;
 mod review_synthesis;
@@ -117,6 +117,7 @@ pub struct GitHubPoller {
     pub(in crate::github) repo_wake_notifies:
         std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     pub(in crate::github) recheck_comments: bool,
+    pub(in crate::github) speculative_queue: bool,
     pub(in crate::github) seen_shas: RwLock<BoundedCursorSet<(String, String)>>,
     pub(in crate::github) cursors: RwLock<PollerCursorState>,
     pub(in crate::github) cursor_persist_lock: Arc<tokio::sync::Mutex<()>>,
@@ -228,6 +229,7 @@ impl GitHubPoller {
             pending_admin_branch_reruns: RwLock::new(HashSet::new()),
             repo_wake_notifies: std::sync::Mutex::new(HashMap::new()),
             recheck_comments: true,
+            speculative_queue: false,
             seen_shas: RwLock::new(seen_pr_shas),
             cursors: RwLock::new(loaded_cursors),
             cursor_persist_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -268,6 +270,12 @@ impl GitHubPoller {
     /// Enables or disables trusted `/recheck` and `/sumex rerun` PR comment triggers.
     pub fn with_recheck_comments(mut self, enabled: bool) -> Self {
         self.recheck_comments = enabled;
+        self
+    }
+
+    /// Enables or disables automatic `SpeculativeMergeQueue` stacking for all open PRs.
+    pub fn with_speculative_queue(mut self, enabled: bool) -> Self {
+        self.speculative_queue = enabled;
         self
     }
 

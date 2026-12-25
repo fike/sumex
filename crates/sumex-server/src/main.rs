@@ -302,6 +302,10 @@ struct Args {
     )]
     github_recheck_comments: bool,
 
+    /// Opt in all open GitHub PRs to `SpeculativeMergeQueue` lane stacking keyed by `(repo, base.sha)`
+    #[arg(long, env = "SUMEX_GITHUB_SPECULATIVE_QUEUE", default_value_t = false)]
+    github_speculative_queue: bool,
+
     /// Optional external base URL attached as `details_url` on GitHub Check Runs
     #[arg(long, env = "SUMEX_GITHUB_DETAILS_BASE_URL")]
     github_details_base_url: Option<String>,
@@ -686,6 +690,7 @@ fn build_merge_queue_config(args: &Args) -> sumex_server::engine::MergeQueueConf
 fn build_merge_executor(
     args: &Args,
     cfg: &sumex_server::engine::MergeQueueConfig,
+    app_auth: Option<&GitHubAppAuth>,
 ) -> Result<Arc<dyn sumex_server::engine::MergeExecutor>> {
     match cfg.auto_merge_mode {
         sumex_server::engine::AutoMergeMode::Disabled => {
@@ -695,13 +700,21 @@ fn build_merge_executor(
             Ok(Arc::new(sumex_server::engine::GitFastForwardMergeExecutor))
         }
         sumex_server::engine::AutoMergeMode::GitHubApi => {
+            if let Some(app) = app_auth {
+                let exec = sumex_server::engine::GitHubApiMergeExecutor::with_github_app(
+                    args.github_api_url.clone(),
+                    app.clone(),
+                    cfg.github_merge_method,
+                )?;
+                return Ok(Arc::new(exec));
+            }
             let token = args
                 .github_token
                 .as_deref()
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .context(
-                    "--github-token (GITHUB_TOKEN) is required for --auto-merge-mode github",
+                    "--github-token (GITHUB_TOKEN) or --github-app-id + --github-app-private-key is required for --auto-merge-mode github",
                 )?;
             let exec = sumex_server::engine::GitHubApiMergeExecutor::new(
                 args.github_api_url.clone(),
@@ -1472,7 +1485,7 @@ async fn run_server_with_shutdown(
     let policy = build_policy_engine(&args);
     let provenance_signing = build_provenance_signing_config(&args)?;
     let merge_queue_config = build_merge_queue_config(&args);
-    let merge_executor = build_merge_executor(&args, &merge_queue_config)?;
+    let merge_executor = build_merge_executor(&args, &merge_queue_config, app_auth.as_ref())?;
     let mut engine_builder = SumexEngine::new(
         cas,
         runner.clone(),
@@ -1549,6 +1562,7 @@ async fn run_server_with_shutdown(
             )
             .with_per_step_checks(args.github_per_step_checks)
             .with_recheck_comments(args.github_recheck_comments)
+            .with_speculative_queue(args.github_speculative_queue)
             .with_details_base_url(args.github_details_base_url.clone())
             .with_bot_actors(args.github_bot_actors.clone()),
         );
@@ -2841,7 +2855,7 @@ mod tests {
             default_cfg.auto_merge_mode,
             sumex_server::engine::AutoMergeMode::Disabled
         );
-        assert!(build_merge_executor(&defaults, &default_cfg).is_ok());
+        assert!(build_merge_executor(&defaults, &default_cfg, None).is_ok());
 
         let git_ff = Args::try_parse_from([
             "sumex-server",
@@ -2863,7 +2877,7 @@ mod tests {
             sumex_server::engine::AutoMergeMode::GitFastForward
         );
         assert_eq!(git_ff_cfg.auto_merge_branch, "release/v0.3");
-        assert!(build_merge_executor(&git_ff, &git_ff_cfg).is_ok());
+        assert!(build_merge_executor(&git_ff, &git_ff_cfg, None).is_ok());
 
         let gh_no_tok = Args::try_parse_from([
             "sumex-server",
@@ -2873,8 +2887,10 @@ mod tests {
             "github",
             "--github-merge-method",
             "rebase",
+            "--github-speculative-queue",
         ])
         .expect("github args without token");
+        assert!(gh_no_tok.github_speculative_queue);
         let gh_cfg = build_merge_queue_config(&gh_no_tok);
         assert_eq!(gh_cfg.max_speculative_depth, 1);
         assert_eq!(
@@ -2885,7 +2901,14 @@ mod tests {
             gh_cfg.github_merge_method,
             sumex_server::engine::GitHubMergeMethod::Rebase
         );
-        assert!(build_merge_executor(&gh_no_tok, &gh_cfg).is_err());
+        assert!(build_merge_executor(&gh_no_tok, &gh_cfg, None).is_err());
+
+        let app_auth = GitHubAppAuth {
+            app_id: "42".into(),
+            private_key_pem: b"dummy-pem".to_vec(),
+            installation_id: Some(7),
+        };
+        assert!(build_merge_executor(&gh_no_tok, &gh_cfg, Some(&app_auth)).is_ok());
 
         let dyn_tok = format!("ghp_{}", "d".repeat(36));
         let gh_with_tok = Args::try_parse_from([
@@ -2898,12 +2921,13 @@ mod tests {
             "merge",
         ])
         .expect("github args with token");
+        assert!(!gh_with_tok.github_speculative_queue);
         let gh_with_tok_cfg = build_merge_queue_config(&gh_with_tok);
         assert_eq!(
             gh_with_tok_cfg.github_merge_method,
             sumex_server::engine::GitHubMergeMethod::Merge
         );
-        assert!(build_merge_executor(&gh_with_tok, &gh_with_tok_cfg).is_ok());
+        assert!(build_merge_executor(&gh_with_tok, &gh_with_tok_cfg, None).is_ok());
     }
 
     #[test]
