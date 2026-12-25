@@ -3906,11 +3906,13 @@ mod tests {
     fn issue_304_sweep_stale_tempdirs_and_prefix() {
         let dir = tempfile::tempdir().unwrap();
         let old_dir = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}old"));
+        let old_file = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}file"));
         let fresh_dir = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}fresh"));
         let unrelated_dir = dir.path().join("other-old");
         let target_dir = dir.path().join("real-target");
         std::fs::create_dir_all(&old_dir).unwrap();
         std::fs::write(old_dir.join("file.txt"), b"old").unwrap();
+        std::fs::write(&old_file, b"regular-file").unwrap();
         std::fs::create_dir_all(&fresh_dir).unwrap();
         std::fs::create_dir_all(&unrelated_dir).unwrap();
         std::fs::create_dir_all(&target_dir).unwrap();
@@ -3962,6 +3964,7 @@ mod tests {
         let removed = sweep_stale_tempdirs(dir.path(), std::time::Duration::from_millis(50));
         assert_eq!(removed, 1);
         assert!(!old_dir.exists());
+        assert!(old_file.exists());
         assert!(fresh_dir.exists());
         assert!(unrelated_dir.exists());
         assert!(target_dir.exists());

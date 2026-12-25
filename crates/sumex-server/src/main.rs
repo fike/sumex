@@ -1443,16 +1443,14 @@ async fn run_server_with_shutdown(
 
     let swept_tempdirs =
         sumex_core::sweep_stale_tempdirs(&std::env::temp_dir(), Duration::from_secs(3600));
-    if swept_tempdirs > 0 {
-        tracing::info!(
-            swept = swept_tempdirs,
-            "swept stale base-tree cache tempdirs on startup"
-        );
-    }
+    tracing::info!(
+        swept = swept_tempdirs,
+        "checked stale base-tree cache tempdirs on startup"
+    );
 
     let mut k8s_reaper_handle = None;
     if let Some(ref k8s) = k8s_runner_handle {
-        let now_secs = sumex_core::cas::unix_now_ms() / 1000;
+        let now_secs = sumex_core::cas::unix_now_secs();
         match k8s.reap_orphaned_claims_on_startup(now_secs).await {
             Ok(0) => {}
             Ok(reaped) => {

@@ -286,6 +286,10 @@ fn get_or_create_mirror_lock(
         .clone()
 }
 
+fn resolve_state_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
 async fn persist_scheduler_state(
     path: PathBuf,
     persist_lock: Arc<Mutex<()>>,
@@ -308,7 +312,7 @@ async fn persist_scheduler_state(
     };
     let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
         use std::io::Write as _;
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = resolve_state_parent(&path);
         if let Some(dir) = parent {
             std::fs::create_dir_all(dir)?;
         }
@@ -1797,5 +1801,12 @@ export default definePipeline({
         let _s_corrupt =
             PipelineScheduler::new(engine, None, None).with_state_path(corrupt_path.clone());
         assert!(!corrupt_path.exists());
+
+        // 6. Bare relative filenames have no parent dir to create/sync.
+        assert_eq!(resolve_state_parent(Path::new("state.json")), None);
+        assert_eq!(
+            resolve_state_parent(Path::new("/tmp/x/state.json")),
+            Some(Path::new("/tmp/x"))
+        );
     }
 }

@@ -1085,7 +1085,7 @@ impl GitHubPoller {
         }
     }
 
-    async fn send_sticky_comment_write(
+    pub(super) async fn send_sticky_comment_write(
         &self,
         repo: &str,
         method: reqwest::Method,
@@ -1189,7 +1189,7 @@ impl GitHubPoller {
     }
 }
 
-enum StickyCommentWriteOutcome {
+pub(super) enum StickyCommentWriteOutcome {
     Ok(serde_json::Value),
     RateLimited,
     HttpError {

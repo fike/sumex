@@ -16858,10 +16858,13 @@ export default definePipeline({
         use std::sync::atomic::{AtomicU16, Ordering};
 
         let status_code = Arc::new(AtomicU16::new(500));
+        let repo_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let sc = status_code.clone();
+        let rc = repo_calls.clone();
         let app = Router::new().route(
             "/repos/acme/br",
             get(move || {
+                rc.fetch_add(1, Ordering::SeqCst);
                 let code = sc.load(Ordering::SeqCst);
                 async move {
                     let st =
@@ -16935,7 +16938,8 @@ export default definePipeline({
             "develop"
         );
 
-        // Rate limit active with stale cache -> returns stale; without cache -> Err.
+        // Rate limit active with stale cache -> returns stale with 0 HTTP calls; without cache -> Err.
+        let calls_before_rl = repo_calls.load(Ordering::SeqCst);
         *poller.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(60_000);
         assert_eq!(
             poller
@@ -16951,9 +16955,10 @@ export default definePipeline({
                 .await
                 .is_err()
         );
+        assert_eq!(repo_calls.load(Ordering::SeqCst), calls_before_rl);
         *poller.rate_limit_until_ms.write().await = 0;
 
-        // 200 OK refreshes cache.
+        // 200 OK refreshes cache; subsequent fresh hit makes 0 HTTP calls.
         status_code.store(200, Ordering::SeqCst);
         assert_eq!(
             poller
@@ -16962,6 +16967,30 @@ export default definePipeline({
                 .unwrap(),
             "trunk"
         );
+        let calls_after_refresh = repo_calls.load(Ordering::SeqCst);
+        assert_eq!(
+            poller
+                .resolve_default_branch("acme/br", None)
+                .await
+                .unwrap(),
+            "trunk"
+        );
+        assert_eq!(repo_calls.load(Ordering::SeqCst), calls_after_refresh);
+
+        // Exact TTL boundary check helper.
+        assert!(api::is_default_branch_cache_fresh(1000, 1000));
+        assert!(api::is_default_branch_cache_fresh(
+            actor::DEFAULT_BRANCH_CACHE_TTL_MS - 1,
+            0
+        ));
+        assert!(!api::is_default_branch_cache_fresh(
+            actor::DEFAULT_BRANCH_CACHE_TTL_MS,
+            0
+        ));
+        assert!(!api::is_default_branch_cache_fresh(
+            actor::DEFAULT_BRANCH_CACHE_TTL_MS + 1,
+            0
+        ));
         srv.abort();
     }
 
@@ -17309,24 +17338,73 @@ export default definePipeline({
                             return (
                                 StatusCode::UNAUTHORIZED,
                                 axum::Json(serde_json::json!({ "message": "expired" })),
-                            );
+                            )
+                                .into_response();
                         }
                         if code == 500 && n <= 2 {
                             return (
                                 StatusCode::INTERNAL_SERVER_ERROR,
                                 axum::Json(serde_json::json!({ "message": "flaky" })),
+                            )
+                                .into_response();
+                        }
+                        if code == 503 {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                axum::Json(serde_json::json!({ "message": "always down" })),
+                            )
+                                .into_response();
+                        }
+                        if code == 404 {
+                            return (
+                                StatusCode::NOT_FOUND,
+                                axum::Json(serde_json::json!({ "message": "gone" })),
+                            )
+                                .into_response();
+                        }
+                        if code == 422 {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                axum::Json(serde_json::json!({ "message": "invalid" })),
+                            )
+                                .into_response();
+                        }
+                        if code == 429 {
+                            let mut resp = (
+                                StatusCode::NOT_FOUND,
+                                axum::Json(serde_json::json!({ "message": "gone" })),
+                            )
+                                .into_response();
+                            resp.headers_mut()
+                                .insert("x-ratelimit-remaining", "0".parse().unwrap());
+                            resp.headers_mut().insert(
+                                "x-ratelimit-reset",
+                                (sumex_core::cas::unix_now_secs() + 60)
+                                    .to_string()
+                                    .parse()
+                                    .unwrap(),
                             );
+                            return resp;
+                        }
+                        if code == 402 {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                axum::Json(serde_json::json!({ "message": "still expired" })),
+                            )
+                                .into_response();
                         }
                         if code == 403 {
                             return (
                                 StatusCode::FORBIDDEN,
                                 axum::Json(serde_json::json!({ "message": "denied" })),
-                            );
+                            )
+                                .into_response();
                         }
                         (
                             StatusCode::OK,
                             axum::Json(serde_json::json!({ "html_url": "http://x/c/55" })),
                         )
+                            .into_response()
                     }
                 }),
             );
@@ -17443,6 +17521,119 @@ export default definePipeline({
             .unwrap();
         assert_eq!(url_fb.as_deref(), Some("http://x/c/new"));
         assert_eq!(comment_post_calls.load(Ordering::SeqCst), 2);
+
+        // PATCH 404 falls back to POST (1 POST after n>=2 already ok); PATCH 422 does NOT fall back.
+        patch_status.store(404, Ordering::SeqCst);
+        comment_post_calls.store(1, Ordering::SeqCst);
+        let url_404 = poller
+            .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+            .await
+            .unwrap();
+        assert_eq!(url_404.as_deref(), Some("http://x/c/new"));
+        assert_eq!(comment_post_calls.load(Ordering::SeqCst), 2);
+
+        patch_status.store(422, Ordering::SeqCst);
+        comment_post_calls.store(0, Ordering::SeqCst);
+        assert!(
+            poller
+                .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(comment_post_calls.load(Ordering::SeqCst), 0);
+
+        // PATCH 404 with Retry-After skips POST fallback due to rate limit.
+        patch_status.store(429, Ordering::SeqCst);
+        comment_post_calls.store(0, Ordering::SeqCst);
+        assert!(
+            poller
+                .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(comment_post_calls.load(Ordering::SeqCst), 0);
+        *poller.rate_limit_until_ms.write().await = 0;
+
+        // Persistent 500 on PATCH retries exact 3 times with 0 POST calls.
+        patch_status.store(503, Ordering::SeqCst);
+        comment_patch_calls.store(0, Ordering::SeqCst);
+        comment_post_calls.store(0, Ordering::SeqCst);
+        assert!(
+            poller
+                .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(comment_patch_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(comment_post_calls.load(Ordering::SeqCst), 0);
+
+        // Persistent 401 on app_auth retries exact 2 times (single refresh).
+        patch_status.store(402, Ordering::SeqCst);
+        comment_patch_calls.store(0, Ordering::SeqCst);
+        assert!(
+            poller
+                .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(comment_patch_calls.load(Ordering::SeqCst), 2);
+
+        // PAT poller (app_auth: None) does NOT retry 401.
+        let pat_poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/ret".into()],
+                token: Some(format!("pat_{}", "p".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors_pat"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            poller.engine.clone(),
+        )
+        .with_check_run_retry_base_ms(1);
+        comment_patch_calls.store(0, Ordering::SeqCst);
+        assert!(
+            pat_poller
+                .upsert_pr_evidence_comment("acme/ret", 1, "<!-- sumex-ci-evidence -->\nnew")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(comment_patch_calls.load(Ordering::SeqCst), 1);
+
+        // Transport EOF retries exact 3 times and returns Failed.
+        let eof_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eof_addr = eof_listener.local_addr().unwrap();
+        let eof_accepts = Arc::new(AtomicU32::new(0));
+        let ea = eof_accepts.clone();
+        let eof_srv = tokio::spawn(async move {
+            while let Ok((sock, _)) = eof_listener.accept().await {
+                ea.fetch_add(1, Ordering::SeqCst);
+                drop(sock);
+            }
+        });
+        assert!(matches!(
+            pat_poller
+                .send_sticky_comment_write(
+                    "acme/ret",
+                    reqwest::Method::PATCH,
+                    &format!("http://{eof_addr}/repos/acme/ret/issues/comments/55"),
+                    &serde_json::json!({ "body": "hi" }),
+                    None,
+                )
+                .await,
+            sticky_comment::StickyCommentWriteOutcome::Failed
+        ));
+        assert_eq!(eof_accepts.load(Ordering::SeqCst), 3);
+        eof_srv.abort();
 
         srv.abort();
     }
@@ -18072,6 +18263,388 @@ export default definePipeline({
                     .is_some_and(|t| t.contains("Sumex Release — Cancelled (v3.0.0)"))),
             "expected release Check Run cancelled on shutdown, got {patches:?}"
         );
+        drop(patches);
+
+        // Non-cancelled errors (e.g., ServerOverloadedError) in branch/release MUST conclude "failure", not "cancelled".
+        patched.lock().await.clear();
+        let cas_ov = CasStore::open(dir.path().join("cas_ov")).await.unwrap();
+        let audit_ov = AuditLog::open(dir.path().join("audit_ov.jsonl")).unwrap();
+        let engine_ov = Arc::new(
+            SumexEngine::new(
+                cas_ov,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit_ov,
+                None,
+                SecretVault::new(),
+            )
+            .with_max_concurrent_runs(1),
+        );
+        let poller_ov = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/shut".into()],
+                token: Some(format!("pat_{}", "s".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors_ov"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine_ov.clone(),
+        );
+        let overload_permit = engine_ov.try_acquire_run_permit_for_test().unwrap();
+        let br_err = poller_ov
+            .process_branch_push_with_cancel("acme/shut", "main", &sha, None, None)
+            .await
+            .unwrap_err();
+        assert!(!crate::engine::is_run_cancelled_error(&br_err));
+        let rel_ov_err = poller_ov
+            .process_release_tag_with_cancel("acme/shut", "v3.0.0", &sha, None)
+            .await
+            .unwrap_err();
+        assert!(!crate::engine::is_run_cancelled_error(&rel_ov_err));
+        drop(overload_permit);
+        let ov_patches = patched.lock().await;
+        assert!(
+            ov_patches.iter().any(|p| p["conclusion"] == "failure"
+                && p["output"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Sumex CI/CD — Runner Error (main)"))),
+            "expected branch non-cancelled error to report failure, got {ov_patches:?}"
+        );
+        assert!(
+            ov_patches.iter().any(|p| p["conclusion"] == "failure"
+                && p["output"]["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("Sumex Release — Runner Error (v3.0.0)"))),
+            "expected release non-cancelled error to report failure, got {ov_patches:?}"
+        );
+        drop(ov_patches);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_actor_helpers_guards_ref_rerun_isolation_and_rate_limit_gates() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // 1. BoundedCursorMap::remove removes key from both map and FIFO order.
+        let mut cmap = actor::BoundedCursorMap::<&str, u32>::new();
+        cmap.insert_bounded("a", 1, 2);
+        cmap.insert_bounded("b", 2, 2);
+        assert_eq!(cmap.remove(&"a"), Some(1));
+        assert_eq!(cmap.remove(&"missing"), None);
+        cmap.insert_bounded("c", 3, 2);
+        cmap.insert_bounded("d", 4, 2);
+        assert_eq!(cmap.get(&"b"), None);
+        assert_eq!(cmap.get(&"c"), Some(&3));
+        assert_eq!(cmap.get(&"d"), Some(&4));
+
+        // 2. ActivePrDropGuard (matching vs stale SHA) & ActiveRefDropGuard.
+        let pr_runs = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx_old, _rx_old) = tokio::sync::watch::channel(false);
+        pr_runs.lock().unwrap().insert(
+            ("acme/a".into(), 1),
+            ActivePrRun {
+                head_sha: "sha_new".into(),
+                cancel_tx: tx_old,
+            },
+        );
+        drop(actor::ActivePrDropGuard {
+            runs: Arc::clone(&pr_runs),
+            key: ("acme/a".into(), 1),
+            head_sha: "sha_old".into(),
+        });
+        assert!(pr_runs.lock().unwrap().contains_key(&("acme/a".into(), 1)));
+        drop(actor::ActivePrDropGuard {
+            runs: Arc::clone(&pr_runs),
+            key: ("acme/a".into(), 1),
+            head_sha: "sha_new".into(),
+        });
+        assert!(pr_runs.lock().unwrap().is_empty());
+
+        let ref_runs = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let (tx_r, _rx_r) = tokio::sync::watch::channel(false);
+        ref_runs.lock().unwrap().insert(
+            ("acme/a".into(), "branch".into()),
+            ActiveRefRun { cancel_tx: tx_r },
+        );
+        drop(actor::ActiveRefDropGuard {
+            runs: Arc::clone(&ref_runs),
+            key: ("acme/a".into(), "branch".into()),
+        });
+        assert!(ref_runs.lock().unwrap().is_empty());
+
+        // 3. update_pulls_etag_after_dispatch covers all 5 combinations.
+        let mut etags = HashMap::new();
+        actor::update_pulls_etag_after_dispatch(
+            &mut etags,
+            "k".into(),
+            Some("e1".into()),
+            false,
+            true,
+            false,
+        );
+        assert_eq!(etags.get("k").map(String::as_str), Some("e1"));
+        actor::update_pulls_etag_after_dispatch(
+            &mut etags,
+            "k".into(),
+            Some("e2".into()),
+            false,
+            true,
+            true,
+        );
+        assert!(!etags.contains_key("k"));
+        etags.insert("k".into(), "e1".into());
+        actor::update_pulls_etag_after_dispatch(
+            &mut etags,
+            "k".into(),
+            Some("e2".into()),
+            false,
+            false,
+            false,
+        );
+        assert!(!etags.contains_key("k"));
+        etags.insert("k".into(), "e1".into());
+        actor::update_pulls_etag_after_dispatch(&mut etags, "k".into(), None, true, true, false);
+        assert_eq!(etags.get("k").map(String::as_str), Some("e1"));
+        actor::update_pulls_etag_after_dispatch(&mut etags, "k".into(), None, true, false, false);
+        assert!(!etags.contains_key("k"));
+
+        // 4. should_wake_after_pr_task truth table.
+        assert!(!actor::should_wake_after_pr_task(
+            actor::PrEvalOutcome::SkippedOrSucceeded,
+            1
+        ));
+        assert!(actor::should_wake_after_pr_task(
+            actor::PrEvalOutcome::SkippedOrSucceeded,
+            0
+        ));
+        assert!(actor::should_wake_after_pr_task(
+            actor::PrEvalOutcome::TransientFailure,
+            1
+        ));
+        assert!(actor::should_wake_after_pr_task(
+            actor::PrEvalOutcome::SupersededCancelled,
+            1
+        ));
+        assert!(!actor::should_wake_after_pr_task(
+            actor::PrEvalOutcome::Exhausted,
+            1
+        ));
+
+        // 5. prune_stale_failure_entries truth table and boundary.
+        let mut f_map = HashMap::new();
+        f_map.insert(
+            "drop_low",
+            actor::PrFailureBackoff {
+                attempts: 2,
+                next_retry_ms: 0,
+            },
+        );
+        f_map.insert(
+            "keep_high",
+            actor::PrFailureBackoff {
+                attempts: 3,
+                next_retry_ms: 0,
+            },
+        );
+        assert!(!actor::prune_stale_failure_entries(&mut f_map, 3, |k| {
+            *k == "drop_low"
+        }));
+        assert!(!f_map.contains_key("drop_low"));
+        assert!(f_map.contains_key("keep_high"));
+        assert!(actor::prune_stale_failure_entries(&mut f_map, 3, |k| {
+            *k == "keep_high"
+        }));
+        assert!(f_map.is_empty());
+
+        // 6. request_ref_rerun isolates repo, ref kind, tag name, SHA, and ETags.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let pulls_calls = Arc::new(AtomicU32::new(0));
+        let tags_calls = Arc::new(AtomicU32::new(0));
+        let set_rl_on_pulls = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pc = pulls_calls.clone();
+        let tc = tags_calls.clone();
+        let srl = set_rl_on_pulls.clone();
+        let app = Router::new()
+            .route(
+                "/repos/acme/a",
+                get(|| async { axum::Json(serde_json::json!({ "default_branch": "main" })) }),
+            )
+            .route(
+                "/repos/acme/a/pulls",
+                get(move || {
+                    pc.fetch_add(1, Ordering::SeqCst);
+                    let rl = srl.load(Ordering::SeqCst);
+                    async move {
+                        let mut resp = axum::Json(serde_json::json!([])).into_response();
+                        if rl {
+                            resp.headers_mut()
+                                .insert("x-ratelimit-remaining", "0".parse().unwrap());
+                            resp.headers_mut().insert(
+                                "x-ratelimit-reset",
+                                (sumex_core::cas::unix_now_secs() + 60)
+                                    .to_string()
+                                    .parse()
+                                    .unwrap(),
+                            );
+                        }
+                        resp
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/a/branches/main",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .route(
+                "/repos/acme/a/tags",
+                get(move || {
+                    tc.fetch_add(1, Ordering::SeqCst);
+                    async move { axum::Json(serde_json::json!([])) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let poller = Arc::new(GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/a".into(), "acme/b".into()],
+                token: Some(format!("pat_{}", "u".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: "https://github.com".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine,
+        ));
+        let sha1 = "1".repeat(40);
+        let sha2 = "2".repeat(40);
+        let dummy_bo = actor::PrFailureBackoff {
+            attempts: 3,
+            next_retry_ms: 0,
+        };
+        {
+            let mut rf = poller.ref_failures.write().await;
+            for key in [
+                ("acme/a".into(), format!("branch:{sha1}")),
+                ("acme/a".into(), format!("branch:{sha2}")),
+                ("acme/b".into(), format!("branch:{sha1}")),
+                ("acme/a".into(), format!("tag:v1.0.0:{sha1}")),
+                ("acme/a".into(), format!("tag:v1.0.0:{sha2}")),
+                ("acme/a".into(), format!("tag:v2.0.0:{sha1}")),
+                ("acme/b".into(), format!("tag:v1.0.0:{sha1}")),
+            ] {
+                rf.insert(key, dummy_bo);
+            }
+        }
+        {
+            let mut et = poller.etags.write().await;
+            et.insert("branch:acme/a:main".into(), "eb-a".into());
+            et.insert("branch:acme/b:main".into(), "eb-b".into());
+            et.insert("tags:acme/a".into(), "et-a".into());
+            et.insert("tags:acme/b".into(), "et-b".into());
+        }
+        let br_res = poller
+            .request_ref_rerun("acme/a", AdminRefTarget::Branch("main"), Some(&sha1))
+            .await
+            .unwrap();
+        assert_eq!(br_res.cleared_failures, 1);
+        assert!(!poller.etags.read().await.contains_key("branch:acme/a:main"));
+        assert!(poller.etags.read().await.contains_key("branch:acme/b:main"));
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&("acme/a".into(), format!("branch:{sha2}")))
+        );
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&("acme/b".into(), format!("branch:{sha1}")))
+        );
+        let tg_res = poller
+            .request_ref_rerun("acme/a", AdminRefTarget::Tag("v1.0.0"), Some(&sha1))
+            .await
+            .unwrap();
+        assert_eq!(tg_res.cleared_failures, 1);
+        assert!(!poller.etags.read().await.contains_key("tags:acme/a"));
+        assert!(poller.etags.read().await.contains_key("tags:acme/b"));
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&("acme/a".into(), format!("tag:v1.0.0:{sha2}")))
+        );
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&("acme/a".into(), format!("tag:v2.0.0:{sha1}")))
+        );
+        assert!(
+            poller
+                .ref_failures
+                .read()
+                .await
+                .contains_key(&("acme/b".into(), format!("tag:v1.0.0:{sha1}")))
+        );
+
+        // 7. poll_repo_nonblocking rate-limit gates and /tags spawn check.
+        let sem = Arc::new(tokio::sync::Semaphore::new(2));
+        let mut tasks = tokio::task::JoinSet::new();
+        *poller.rate_limit_until_ms.write().await = unix_now_ms().saturating_add(60_000);
+        poller
+            .poll_repo_nonblocking("acme/a", &mut tasks, &sem)
+            .await
+            .unwrap();
+        assert_eq!(pulls_calls.load(Ordering::SeqCst), 0);
+        assert!(tasks.is_empty());
+
+        *poller.rate_limit_until_ms.write().await = 0;
+        set_rl_on_pulls.store(true, Ordering::SeqCst);
+        poller
+            .poll_repo_nonblocking("acme/a", &mut tasks, &sem)
+            .await
+            .unwrap();
+        assert_eq!(pulls_calls.load(Ordering::SeqCst), 1);
+        assert!(tasks.is_empty());
+
+        *poller.rate_limit_until_ms.write().await = 0;
+        set_rl_on_pulls.store(false, Ordering::SeqCst);
+        poller
+            .poll_repo_nonblocking("acme/a", &mut tasks, &sem)
+            .await
+            .unwrap();
+        while tasks.join_next().await.is_some() {}
+        assert_eq!(tags_calls.load(Ordering::SeqCst), 1);
         srv.abort();
     }
 }

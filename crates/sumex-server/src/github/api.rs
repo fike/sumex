@@ -389,6 +389,10 @@ pub(super) fn resolve_same_origin_url(base_url: &reqwest::Url, candidate: &str) 
     }
 }
 
+pub(super) fn is_default_branch_cache_fresh(now_ms: u64, cached_at: u64) -> bool {
+    now_ms.saturating_sub(cached_at) < DEFAULT_BRANCH_CACHE_TTL_MS
+}
+
 impl GitHubPoller {
     /// Returns remaining GitHub API rate-limit backoff duration in milliseconds (`0` when clear).
     pub async fn rate_limit_remaining_ms(&self) -> u64 {
@@ -589,9 +593,7 @@ impl GitHubPoller {
         validate_repo_slug(repo)?;
         let now_ms = unix_now_ms();
         let stale_cached = match self.default_branches.read().await.get(repo) {
-            Some((b, cached_at))
-                if now_ms.saturating_sub(*cached_at) < DEFAULT_BRANCH_CACHE_TTL_MS =>
-            {
+            Some((b, cached_at)) if is_default_branch_cache_fresh(now_ms, *cached_at) => {
                 return Ok(b.clone());
             }
             Some((b, _)) => Some(b.clone()),

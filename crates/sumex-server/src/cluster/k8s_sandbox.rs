@@ -837,6 +837,60 @@ pub(super) fn should_yield_surplus_claim(
     active_len > 1 && claim_in_flight_steps == 1 && claim_waiters > 0
 }
 
+pub(super) struct LeaseWaiterTicketGuard {
+    lease: Arc<RunSandboxLease>,
+    pub(super) ticket: Option<u64>,
+}
+
+impl LeaseWaiterTicketGuard {
+    pub(super) fn new(lease: Arc<RunSandboxLease>) -> Self {
+        Self {
+            lease,
+            ticket: None,
+        }
+    }
+
+    pub(super) fn clear(&mut self, inner: &mut RunLeaseInner) {
+        if let Some(t) = self.ticket.take() {
+            inner.waiter_queue.retain(|&q| q != t);
+        }
+    }
+}
+
+impl Drop for LeaseWaiterTicketGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.ticket.take() {
+            let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
+            inner.waiter_queue.retain(|&q| q != t);
+        }
+    }
+}
+
+pub(super) fn push_cleanup_task_pruned(
+    list: &mut Vec<tokio::task::JoinHandle<()>>,
+    task: tokio::task::JoinHandle<()>,
+) {
+    list.retain(|h| !h.is_finished());
+    list.push(task);
+}
+
+pub(super) fn update_surplus_claim_drain_state(
+    active_claims: &[Arc<ActiveRunClaim>],
+    current: &Arc<ActiveRunClaim>,
+    in_flight: usize,
+    waiters: usize,
+) {
+    let other_non_draining = active_claims
+        .iter()
+        .filter(|c| !Arc::ptr_eq(c, current) && !c.draining_for_yield.load(Ordering::Acquire))
+        .count();
+    if should_drain_surplus_claim(other_non_draining, in_flight, waiters) {
+        current.draining_for_yield.store(true, Ordering::Release);
+    } else if waiters == 0 {
+        current.draining_for_yield.store(false, Ordering::Release);
+    }
+}
+
 pub(super) fn should_drain_surplus_claim(
     other_non_draining_claims: usize,
     claim_in_flight_steps: usize,
@@ -2206,29 +2260,7 @@ impl K8sSandboxPoolRunner {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .progress_epoch;
-        struct LeaseWaiterTicketGuard {
-            lease: Arc<RunSandboxLease>,
-            ticket: Option<u64>,
-        }
-        impl LeaseWaiterTicketGuard {
-            fn clear(&mut self, inner: &mut RunLeaseInner) {
-                if let Some(t) = self.ticket.take() {
-                    inner.waiter_queue.retain(|&q| q != t);
-                }
-            }
-        }
-        impl Drop for LeaseWaiterTicketGuard {
-            fn drop(&mut self) {
-                if let Some(t) = self.ticket.take() {
-                    let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
-                    inner.waiter_queue.retain(|&q| q != t);
-                }
-            }
-        }
-        let mut waiter_ticket = LeaseWaiterTicketGuard {
-            lease: Arc::clone(&lease),
-            ticket: None,
-        };
+        let mut waiter_ticket = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
 
         let (active, vm_boot_ms, mut slot_guard) = loop {
             let lease_notified = lease.notify.notified();
@@ -2471,8 +2503,7 @@ impl K8sSandboxPoolRunner {
                     handle.spawn(async move {
                         let task = tokio::spawn(cleanup_active_claim_arc(evicted));
                         let mut list = tasks.lock().await;
-                        list.retain(|h| !h.is_finished());
-                        list.push(task);
+                        push_cleanup_task_pruned(&mut list, task);
                     });
                 }
             }
@@ -2535,19 +2566,7 @@ impl K8sSandboxPoolRunner {
                         .position(|cur| Arc::ptr_eq(cur, &active))
                         .map(|pos| inner.active.swap_remove(pos))
                 } else {
-                    let other_non_draining = inner
-                        .active
-                        .iter()
-                        .filter(|c| {
-                            !Arc::ptr_eq(c, &active)
-                                && !c.draining_for_yield.load(Ordering::Acquire)
-                        })
-                        .count();
-                    if should_drain_surplus_claim(other_non_draining, in_flight, waiters) {
-                        active.draining_for_yield.store(true, Ordering::Release);
-                    } else if waiters == 0 {
-                        active.draining_for_yield.store(false, Ordering::Release);
-                    }
+                    update_surplus_claim_drain_state(&inner.active, &active, in_flight, waiters);
                     None
                 }
             };

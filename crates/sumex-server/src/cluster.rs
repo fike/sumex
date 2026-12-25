@@ -13575,6 +13575,63 @@ mod issue_112_k8s_token_tests {
         assert!(select_claim_with_free_slot(&[Arc::clone(&draining)]).is_none());
         let (picked, _) = select_claim_with_free_slot(&[draining, healthy]).unwrap();
         assert_eq!(picked.sandbox_name, "sb-ok");
+
+        // LeaseWaiterTicketGuard::clear removes only its own ticket; Drop removes remaining ticket.
+        {
+            let mut inner = lease.state.lock().unwrap();
+            inner.waiter_queue.push_back(1);
+            inner.waiter_queue.push_back(2);
+        }
+        let mut g1 = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
+        g1.ticket = Some(1);
+        let mut g2 = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
+        g2.ticket = Some(2);
+        {
+            let mut inner = lease.state.lock().unwrap();
+            g1.clear(&mut inner);
+            assert_eq!(
+                inner.waiter_queue.iter().copied().collect::<Vec<_>>(),
+                vec![2]
+            );
+        }
+        drop(g1);
+        drop(g2);
+        assert!(lease.state.lock().unwrap().waiter_queue.is_empty());
+
+        // push_cleanup_task_pruned drops finished handles while retaining pending and new ones.
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let pending = tokio::spawn(std::future::pending::<()>());
+        let new_task = tokio::spawn(std::future::pending::<()>());
+        let mut list = vec![finished, pending];
+        push_cleanup_task_pruned(&mut list, new_task);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|h| !h.is_finished()));
+        for h in list {
+            h.abort();
+            let _ = h.await;
+        }
+
+        // update_surplus_claim_drain_state covers all 4 drain/undrain transitions.
+        let c1 = mk_claim("sb-c1", false);
+        let c2 = mk_claim("sb-c2", false);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1), Arc::clone(&c2)], &c1, 2, 1);
+        assert!(c1.draining_for_yield.load(Ordering::Acquire));
+
+        c1.draining_for_yield.store(false, Ordering::Release);
+        c2.draining_for_yield.store(true, Ordering::Release);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1), Arc::clone(&c2)], &c1, 2, 1);
+        assert!(!c1.draining_for_yield.load(Ordering::Acquire));
+
+        c1.draining_for_yield.store(true, Ordering::Release);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1)], &c1, 2, 0);
+        assert!(!c1.draining_for_yield.load(Ordering::Acquire));
+
+        c1.draining_for_yield.store(true, Ordering::Release);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1)], &c1, 2, 1);
+        assert!(c1.draining_for_yield.load(Ordering::Acquire));
     }
 
     #[tokio::test]

@@ -662,6 +662,86 @@ pub(super) fn prune_closed_pr_etags(
     });
 }
 
+pub(super) struct ActivePrDropGuard {
+    pub(super) runs: Arc<std::sync::Mutex<HashMap<(String, u64), super::ActivePrRun>>>,
+    pub(super) key: (String, u64),
+    pub(super) head_sha: String,
+}
+
+impl Drop for ActivePrDropGuard {
+    fn drop(&mut self) {
+        let mut guard = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .get(&self.key)
+            .is_some_and(|active| active.head_sha == self.head_sha)
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
+pub(super) struct ActiveRefDropGuard {
+    pub(super) runs: Arc<std::sync::Mutex<HashMap<(String, String), super::ActiveRefRun>>>,
+    pub(super) key: (String, String),
+}
+
+impl Drop for ActiveRefDropGuard {
+    fn drop(&mut self) {
+        let mut guard = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        guard.remove(&self.key);
+    }
+}
+
+pub(super) fn update_pulls_etag_after_dispatch(
+    etags: &mut HashMap<String, String>,
+    etag_key: String,
+    response_etag: Option<String>,
+    from_pulls_cache: bool,
+    cache_etag: bool,
+    truncated: bool,
+) {
+    if !from_pulls_cache {
+        if cache_etag && !truncated {
+            if let Some(etag) = response_etag {
+                etags.insert(etag_key, etag);
+            }
+        } else {
+            etags.remove(&etag_key);
+        }
+    } else if !cache_etag {
+        etags.remove(&etag_key);
+    }
+}
+
+pub(super) fn should_wake_after_pr_task(
+    outcome: PrEvalOutcome,
+    available_permits_before_drop: usize,
+) -> bool {
+    matches!(
+        outcome,
+        PrEvalOutcome::TransientFailure | PrEvalOutcome::SupersededCancelled
+    ) || available_permits_before_drop == 0
+}
+
+pub(super) fn prune_stale_failure_entries<K, F>(
+    failures: &mut HashMap<K, PrFailureBackoff>,
+    max_attempts: u32,
+    mut should_drop: F,
+) -> bool
+where
+    F: FnMut(&K) -> bool,
+{
+    let mut any_exhausted = false;
+    failures.retain(|k, v| {
+        let drop_it = should_drop(k);
+        if drop_it && v.attempts >= max_attempts {
+            any_exhausted = true;
+        }
+        !drop_it
+    });
+    any_exhausted
+}
+
 impl GitHubPoller {
     pub(super) async fn persist_cursors(&self) {
         let Some(path) = self.config.state_path.clone() else {
@@ -927,33 +1007,6 @@ impl GitHubPoller {
         in_flight_tasks: &mut tokio::task::JoinSet<()>,
         pr_sem: &Arc<tokio::sync::Semaphore>,
     ) -> Result<()> {
-        struct ActivePrDropGuard {
-            runs: Arc<std::sync::Mutex<HashMap<(String, u64), super::ActivePrRun>>>,
-            key: (String, u64),
-            head_sha: String,
-        }
-        impl Drop for ActivePrDropGuard {
-            fn drop(&mut self) {
-                let mut guard = self.runs.lock().unwrap_or_else(|p| p.into_inner());
-                if guard
-                    .get(&self.key)
-                    .is_some_and(|active| active.head_sha == self.head_sha)
-                {
-                    guard.remove(&self.key);
-                }
-            }
-        }
-        struct ActiveRefDropGuard {
-            runs: Arc<std::sync::Mutex<HashMap<(String, String), super::ActiveRefRun>>>,
-            key: (String, String),
-        }
-        impl Drop for ActiveRefDropGuard {
-            fn drop(&mut self) {
-                let mut guard = self.runs.lock().unwrap_or_else(|p| p.into_inner());
-                guard.remove(&self.key);
-            }
-        }
-
         validate_repo_slug(repo)?;
         let lock = self.repo_lock(repo);
         let _repo_guard = lock.lock().await;
@@ -1006,17 +1059,14 @@ impl GitHubPoller {
                     }
                 }
             }
-            if !fetched.from_pulls_cache {
-                if cache_etag && !fetched.truncated {
-                    if let Some(etag) = fetched.response_etag {
-                        self.etags.write().await.insert(fetched.etag_key, etag);
-                    }
-                } else {
-                    self.etags.write().await.remove(&fetched.etag_key);
-                }
-            } else if !cache_etag {
-                self.etags.write().await.remove(&fetched.etag_key);
-            }
+            update_pulls_etag_after_dispatch(
+                &mut *self.etags.write().await,
+                fetched.etag_key,
+                fetched.response_etag,
+                fetched.from_pulls_cache,
+                cache_etag,
+                fetched.truncated,
+            );
             let pulls_etag_key = format!("pulls:{repo}");
             for (pr, permit) in to_spawn {
                 let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -1058,10 +1108,8 @@ impl GitHubPoller {
                             Some((cancel_tx, cancel_rx)),
                         )
                         .await;
-                    let should_wake = matches!(
-                        outcome,
-                        PrEvalOutcome::TransientFailure | PrEvalOutcome::SupersededCancelled
-                    ) || sem_ref.available_permits() == 0;
+                    let should_wake =
+                        should_wake_after_pr_task(outcome, sem_ref.available_permits());
                     if matches!(
                         outcome,
                         PrEvalOutcome::TransientFailure | PrEvalOutcome::SupersededCancelled
@@ -1729,18 +1777,11 @@ impl GitHubPoller {
         // Immediately cancel any obsolete in-flight run for an older SHA on this PR and reset
         // stale failure backoff entries so a fresh commit starts cleanly at attempt 1.
         self.cancel_superseded_pr_run(repo, pr.number, &pr.head.sha);
-        let removed_exhausted = {
-            let mut failures = self.pr_failures.write().await;
-            let mut any_exhausted = false;
-            failures.retain(|(r, n, s), v| {
-                let drop_it = r == repo && *n == pr.number && s != &pr.head.sha;
-                if drop_it && v.attempts >= self.max_pr_failure_attempts {
-                    any_exhausted = true;
-                }
-                !drop_it
-            });
-            any_exhausted
-        };
+        let removed_exhausted = prune_stale_failure_entries(
+            &mut *self.pr_failures.write().await,
+            self.max_pr_failure_attempts,
+            |(r, n, s)| r == repo && *n == pr.number && s != &pr.head.sha,
+        );
         if removed_exhausted {
             self.persist_cursors().await;
         }
@@ -2026,18 +2067,11 @@ impl GitHubPoller {
         }
 
         let fail_key = (repo.to_string(), format!("branch:{sha}"));
-        let removed_exhausted = {
-            let mut failures = self.ref_failures.write().await;
-            let mut any_exhausted = false;
-            failures.retain(|(r, k), v| {
-                let drop_it = r == repo && k.starts_with("branch:") && k != &fail_key.1;
-                if drop_it && v.attempts >= self.max_pr_failure_attempts {
-                    any_exhausted = true;
-                }
-                !drop_it
-            });
-            any_exhausted
-        };
+        let removed_exhausted = prune_stale_failure_entries(
+            &mut *self.ref_failures.write().await,
+            self.max_pr_failure_attempts,
+            |(r, k)| r == repo && k.starts_with("branch:") && k != &fail_key.1,
+        );
         if removed_exhausted {
             self.persist_cursors().await;
         }
