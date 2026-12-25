@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+pub(crate) mod async_runs;
 mod auth;
 pub mod merge_queue_exec;
 mod pipeline_io;
@@ -13,6 +14,9 @@ pub mod pb {
     tonic::include_proto!("sumex.v1");
 }
 
+pub use async_runs::{
+    AsyncRunAccepted, AsyncRunSnapshot, AsyncSubmitError, DEFAULT_MAX_ACTIVE_ASYNC_RUNS,
+};
 pub use auth::{constant_time_eq, verify_bearer_token};
 pub use merge_queue_exec::{
     AutoMergeMode, DEFAULT_MAX_SPECULATIVE_DEPTH, GitFastForwardMergeExecutor,
@@ -99,6 +103,9 @@ pub struct SumexEngine {
     pub(in crate::engine) session_attempts: Mutex<SessionAttemptsCache>,
     pub(in crate::engine) events:
         std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
+    pub(in crate::engine) active_cancellations:
+        std::sync::RwLock<HashMap<String, tokio::sync::watch::Sender<bool>>>,
+    pub(crate) async_runs: Arc<async_runs::AsyncRunManager>,
     pub(crate) dsl_eval_semaphore: Arc<tokio::sync::Semaphore>,
     pub(in crate::engine) active_run_semaphore: Arc<tokio::sync::Semaphore>,
     pub(in crate::engine) metrics_finops_cache:
@@ -169,6 +176,8 @@ impl SumexEngine {
             gc_runs_max_age_secs: Some(DEFAULT_GC_RUNS_MAX_AGE_SECS),
             session_attempts: Mutex::new(SessionAttemptsCache::default()),
             events: std::sync::RwLock::new(HashMap::new()),
+            active_cancellations: std::sync::RwLock::new(HashMap::new()),
+            async_runs: Arc::new(async_runs::AsyncRunManager::default()),
             dsl_eval_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_DSL_EVALS)),
             active_run_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 DEFAULT_MAX_CONCURRENT_RUNS,
@@ -461,6 +470,132 @@ impl SumexEngine {
             .remove(run_id);
     }
 
+    pub fn register_cancellation(&self, run_id: &str) -> tokio::sync::watch::Receiver<bool> {
+        let mut guard = self
+            .active_cancellations
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.get(run_id) {
+            return existing.subscribe();
+        }
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        guard.insert(run_id.to_string(), tx);
+        rx
+    }
+
+    pub fn unregister_cancellation(&self, run_id: &str) {
+        self.active_cancellations
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(run_id);
+    }
+
+    /// Requests cooperative cancellation of an active run, or reports non-active/missing state.
+    pub async fn cancel_run(&self, run_id: &str) -> Result<CancelRunOutcome, CancelRunError> {
+        let trimmed = run_id.trim();
+        if trimmed.is_empty() {
+            return Err(CancelRunError::InvalidRunId(
+                "run_id must not be empty".into(),
+            ));
+        }
+        let active_tx = self
+            .active_cancellations
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(trimmed)
+            .cloned();
+        if let Some(tx) = active_tx {
+            let _ = tx.send(true);
+            return Ok(CancelRunOutcome {
+                run_id: trimmed.to_string(),
+                cancelled: true,
+                state: "CANCELLING".into(),
+                message: "cancellation requested for active run".into(),
+            });
+        }
+        match self.get_run(trimmed).await {
+            Ok(Some(run)) => Ok(CancelRunOutcome {
+                run_id: run.run_id,
+                cancelled: false,
+                state: run.state,
+                message: "run is not active".into(),
+            }),
+            Ok(None) => Err(CancelRunError::NotFound(format!(
+                "run '{trimmed}' not found"
+            ))),
+            Err(e) => Err(CancelRunError::Internal(self.redact_str(&e.to_string()))),
+        }
+    }
+
+    /// Reads, secret-redacts, and slices raw CAS logs for a single step in a persisted run.
+    pub async fn get_step_logs(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        tail_lines: Option<usize>,
+        max_tokens: Option<usize>,
+    ) -> Result<StepLogsResult, StepLogsError> {
+        let run_id = run_id.trim();
+        let step_id = step_id.trim();
+        if run_id.is_empty() {
+            return Err(StepLogsError::InvalidInput(
+                "run_id must not be empty".into(),
+            ));
+        }
+        if step_id.is_empty() {
+            return Err(StepLogsError::InvalidInput(
+                "step_id must not be empty".into(),
+            ));
+        }
+        let run = self
+            .get_run(run_id)
+            .await
+            .map_err(|e| StepLogsError::Internal(self.redact_str(&e.to_string())))?
+            .ok_or_else(|| StepLogsError::RunNotFound(format!("run '{run_id}' not found")))?;
+        let step = run
+            .steps
+            .iter()
+            .find(|s| s.step_id == step_id)
+            .ok_or_else(|| {
+                StepLogsError::StepNotFound(format!("step '{step_id}' not found in run '{run_id}'"))
+            })?;
+        if step.raw_log_cas_hash.is_empty() {
+            return Ok(StepLogsResult {
+                run_id: run.run_id,
+                step_id: step.step_id.clone(),
+                raw_log_cas_hash: String::new(),
+                logs: String::new(),
+                total_lines: 0,
+                returned_lines: 0,
+                total_bytes: 0,
+                returned_bytes: 0,
+                estimated_tokens: 0,
+                truncated: false,
+            });
+        }
+        let raw_bytes = self
+            .cas
+            .get_blob(&step.raw_log_cas_hash)
+            .await
+            .map_err(|e| StepLogsError::Internal(self.redact_str(&e.to_string())))?;
+        let redacted = self.redact_str(&String::from_utf8_lossy(&raw_bytes));
+        let (logs, total_lines, returned_lines, total_bytes, returned_bytes, truncated) =
+            slice_step_logs(&redacted, tail_lines, max_tokens);
+        let estimated_tokens = sumex_distill::estimate_tokens(logs.len());
+        Ok(StepLogsResult {
+            run_id: run.run_id,
+            step_id: step.step_id.clone(),
+            raw_log_cas_hash: step.raw_log_cas_hash.clone(),
+            logs,
+            total_lines,
+            returned_lines,
+            total_bytes,
+            returned_bytes,
+            estimated_tokens,
+            truncated,
+        })
+    }
+
     pub async fn subscribe_events(
         &self,
         run_id: &str,
@@ -570,6 +705,107 @@ impl SumexEngine {
             .metrics
             .render_prometheus_with_runtime(&finops, &runtime))
     }
+}
+
+/// Outcome of a cooperative `cancel_run` request.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct CancelRunOutcome {
+    pub run_id: String,
+    pub cancelled: bool,
+    pub state: String,
+    pub message: String,
+}
+
+/// Errors returned by `SumexEngine::cancel_run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelRunError {
+    InvalidRunId(String),
+    NotFound(String),
+    Internal(String),
+}
+
+/// Default approximate token cap returned by `get_step_logs` (`64 KiB` at `4 bytes/token`).
+pub const DEFAULT_STEP_LOGS_MAX_TOKENS: usize = 16_384;
+
+/// Secret-redacted, sliced step log response backed by `CasStore`.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct StepLogsResult {
+    pub run_id: String,
+    pub step_id: String,
+    pub raw_log_cas_hash: String,
+    pub logs: String,
+    pub total_lines: usize,
+    pub returned_lines: usize,
+    pub total_bytes: usize,
+    pub returned_bytes: usize,
+    pub estimated_tokens: usize,
+    pub truncated: bool,
+}
+
+/// Errors returned by `SumexEngine::get_step_logs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepLogsError {
+    InvalidInput(String),
+    RunNotFound(String),
+    StepNotFound(String),
+    Internal(String),
+}
+
+/// Applies optional `tail_lines` and approximate `max_tokens` (UTF-8-safe tail slice) to logs.
+/// Returns `(sliced, total_lines, returned_lines, total_bytes, returned_bytes, truncated)`.
+pub fn slice_step_logs(
+    redacted_logs: &str,
+    tail_lines: Option<usize>,
+    max_tokens: Option<usize>,
+) -> (String, usize, usize, usize, usize, bool) {
+    let total_bytes = redacted_logs.len();
+    let lines: Vec<&str> = redacted_logs.lines().collect();
+    let total_lines = lines.len();
+    let (candidate, mut truncated) = match tail_lines {
+        Some(0) => {
+            return (
+                String::new(),
+                total_lines,
+                0,
+                total_bytes,
+                0,
+                total_lines > 0,
+            );
+        }
+        Some(n) if n < total_lines => {
+            let start = total_lines - n;
+            (lines.get(start..).unwrap_or(&[]).join("\n"), true)
+        }
+        _ => (redacted_logs.to_string(), false),
+    };
+    let budget = max_tokens.unwrap_or(DEFAULT_STEP_LOGS_MAX_TOKENS);
+    let out = if budget == 0 {
+        truncated = truncated || !candidate.is_empty();
+        String::new()
+    } else {
+        let max_bytes = budget.saturating_mul(4);
+        if candidate.len() > max_bytes {
+            truncated = true;
+            let min_start = candidate.len().saturating_sub(max_bytes);
+            let start = candidate
+                .char_indices()
+                .find_map(|(idx, _)| (idx >= min_start).then_some(idx))
+                .unwrap_or(candidate.len());
+            candidate.get(start..).unwrap_or("").to_string()
+        } else {
+            candidate
+        }
+    };
+    let returned_lines = out.lines().count();
+    let returned_bytes = out.len();
+    (
+        out,
+        total_lines,
+        returned_lines,
+        total_bytes,
+        returned_bytes,
+        truncated,
+    )
 }
 
 #[cfg(test)]
@@ -5371,5 +5607,225 @@ export default definePipeline({
             true,
             true
         ));
+    }
+
+    #[test]
+    fn issue_301_slice_step_logs_handles_tail_lines_and_utf8_max_tokens() {
+        let empty = slice_step_logs("", None, None);
+        assert_eq!(empty, (String::new(), 0, 0, 0, 0, false));
+
+        let text = "line1\nline2\nline3\nline4";
+        let (out0, tot0, ret0, _, _, trunc0) = slice_step_logs(text, Some(0), None);
+        assert_eq!((out0.as_str(), tot0, ret0, trunc0), ("", 4, 0, true));
+
+        let (out_empty_0, _, _, _, _, trunc_empty_0) = slice_step_logs("", Some(0), None);
+        assert_eq!((out_empty_0.as_str(), trunc_empty_0), ("", false));
+
+        let (out2, tot2, ret2, tb2, rb2, trunc2) = slice_step_logs(text, Some(2), None);
+        assert_eq!(out2, "line3\nline4");
+        assert_eq!((tot2, ret2, tb2, rb2, trunc2), (4, 2, text.len(), 11, true));
+
+        let (out_all, _, ret_all, _, _, trunc_all) = slice_step_logs(text, Some(4), None);
+        assert_eq!(out_all, text);
+        assert_eq!((ret_all, trunc_all), (4, false));
+
+        let (out_tok0, _, _, _, _, trunc_tok0) = slice_step_logs(text, None, Some(0));
+        assert_eq!((out_tok0.as_str(), trunc_tok0), ("", true));
+
+        let (out_empty_tok0, _, _, _, _, trunc_empty_tok0) = slice_step_logs("", None, Some(0));
+        assert_eq!((out_empty_tok0.as_str(), trunc_empty_tok0), ("", false));
+
+        // UTF-8 multi-byte tail slicing never panics or splits code points.
+        let utf8 = "áéíóú1234";
+        let (out_utf8, _, _, _, rb_u, trunc_u) = slice_step_logs(utf8, None, Some(1));
+        assert!(trunc_u);
+        assert!(rb_u <= 4);
+        assert_eq!(out_utf8, "1234");
+    }
+
+    #[tokio::test]
+    async fn issue_301_get_step_logs_redacts_secrets_and_cancel_run_stops_active_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let secret_val = format!("ghp_{}", "s".repeat(36));
+        let mut vault = SecretVault::new();
+        vault.insert("GH_TOKEN", &secret_val);
+
+        let raw_hash = cas
+            .put_blob(format!("first\nleak={secret_val}\nlast").as_bytes())
+            .await
+            .unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            vault,
+        ));
+        let step_res = RunStepResult {
+            step_id: "build".into(),
+            state: "PASSED".into(),
+            cache_hit: "NONE".into(),
+            duration_ms: 10,
+            exit_code: 0,
+            flaky_detected: false,
+            raw_log_cas_hash: raw_hash.clone(),
+            runner_backend: "local".into(),
+            vm_boot_ms: 0,
+            worker_id: None,
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+            output_digests: vec![],
+        };
+        let empty_step = RunStepResult {
+            step_id: "empty".into(),
+            raw_log_cas_hash: String::new(),
+            ..step_res.clone()
+        };
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: "run_logs".into(),
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 10,
+            policy_json: serde_json::to_string(&sumex_policy::PolicyEvaluation {
+                risk_level: sumex_policy::RiskLevel::Low,
+                decision: sumex_policy::PolicyDecision::AutoMerge,
+                violations: vec![],
+                blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
+            })
+            .unwrap(),
+            steps_json: serde_json::to_string(&vec![step_res, empty_step]).unwrap(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert!(matches!(
+            engine.get_step_logs(" ", "build", None, None).await,
+            Err(StepLogsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine.get_step_logs("run_logs", "", None, None).await,
+            Err(StepLogsError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            engine.get_step_logs("missing", "build", None, None).await,
+            Err(StepLogsError::RunNotFound(_))
+        ));
+        assert!(matches!(
+            engine
+                .get_step_logs("run_logs", "missing", None, None)
+                .await,
+            Err(StepLogsError::StepNotFound(_))
+        ));
+        let empty_logs = engine
+            .get_step_logs("run_logs", "empty", None, None)
+            .await
+            .unwrap();
+        assert!(empty_logs.logs.is_empty());
+        assert_eq!(empty_logs.total_lines, 0);
+
+        let logs = engine
+            .get_step_logs("run_logs", "build", Some(2), None)
+            .await
+            .unwrap();
+        assert!(!logs.logs.contains(&secret_val));
+        assert!(logs.logs.contains("[REDACTED_BY_SUMEX]"));
+        assert_eq!(logs.total_lines, 3);
+        assert_eq!(logs.returned_lines, 2);
+        assert!(logs.truncated);
+        assert_eq!(logs.raw_log_cas_hash, raw_hash);
+
+        // cancel_run validation & already-finished run behavior
+        assert!(matches!(
+            engine.cancel_run("  ").await,
+            Err(CancelRunError::InvalidRunId(_))
+        ));
+        assert!(matches!(
+            engine.cancel_run("nope").await,
+            Err(CancelRunError::NotFound(_))
+        ));
+        let finished = engine.cancel_run("run_logs").await.unwrap();
+        assert!(!finished.cancelled);
+        assert_eq!(finished.state, "PASSED");
+
+        // Cancel an active in-flight async run cooperatively.
+        let repo_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.path().join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "cancel-test",
+  steps: [step("slow", { command: ["sleep", "5"] })],
+});
+"#,
+        )
+        .unwrap();
+        let init_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo_dir.path())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        };
+        init_git(&["init"]);
+        init_git(&["config", "user.email", "t@example.com"]);
+        init_git(&["config", "user.name", "t"]);
+        init_git(&["add", "."]);
+        init_git(&["commit", "-m", "init"]);
+
+        let engine_repo = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            Some(repo_dir.path().to_path_buf()),
+            None,
+            AuditLog::open(dir.path().join("data/audit2.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        ));
+        let accepted = engine_repo
+            .submit_patch_async(
+                PatchSubmission {
+                    repo_id: repo_dir.path().to_string_lossy().into_owned(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: AuditActor {
+                        kind: "AGENT".into(),
+                        identity: "bot".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                },
+                4,
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let cancel_out = engine_repo.cancel_run(&accepted.run_id).await.unwrap();
+        assert!(cancel_out.cancelled);
+        assert_eq!(cancel_out.state, "CANCELLING");
+        assert!(engine_repo.drain_async_runs(Duration::from_secs(3)).await);
+        let done = engine_repo
+            .get_run(&accepted.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.state, "CANCELLED");
     }
 }

@@ -1,131 +1,23 @@
 use crate::engine::{
-    PatchSubmission, RunResult, RunStepResult, SumexEngine, pb, policy_to_pb,
-    run_result_to_completed_event, state_str_to_pb, step_to_pb,
+    AsyncSubmitError, CancelRunError, DEFAULT_MAX_ACTIVE_ASYNC_RUNS, PatchSubmission, RunResult,
+    SumexEngine, pb, policy_to_pb, run_result_to_completed_event, state_str_to_pb, step_to_pb,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::pin::Pin;
 use std::sync::Arc;
 use sumex_core::cas::unix_now_ms;
-use sumex_core::{FileDelta, FileDeltaOp, StoredRun};
-use sumex_distill::DistilledDiagnostics;
-use sumex_policy::{AuditActor, PolicyDecision, PolicyEvaluation, RiskLevel};
-use tokio::sync::{Mutex, broadcast, mpsc};
+use sumex_core::{FileDelta, FileDeltaOp};
+use sumex_policy::AuditActor;
+use tokio::sync::{broadcast, mpsc};
 use tokio_stream::Stream;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
-use tracing::warn;
-use ulid::Ulid;
 
 const LOG_CHUNK_BYTES: usize = 64 * 1024;
-const MAX_ASYNC_RUN_HISTORY: usize = 1024;
-pub const DEFAULT_MAX_ACTIVE_ASYNC_RUNS: usize = 64;
-
-struct AsyncRunState {
-    state: String,
-    policy: Option<PolicyEvaluation>,
-    steps: Vec<RunStepResult>,
-    diagnostics: Vec<DistilledDiagnostics>,
-    eval_verdicts: Vec<sumex_distill::EvalVerdict>,
-    provenance_cas_hash: String,
-    provenance_bundle_cas_hash: Option<String>,
-    patch_to_feedback_ms: u64,
-    history: VecDeque<pb::RunEvent>,
-    tx: broadcast::Sender<pb::RunEvent>,
-}
-
-impl AsyncRunState {
-    fn push_history(&mut self, ev: pb::RunEvent) {
-        if self.history.len() >= MAX_ASYNC_RUN_HISTORY {
-            self.history.pop_front();
-        }
-        self.history.push_back(ev);
-    }
-}
-
-struct AsyncRunGuard {
-    async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
-    engine: Arc<SumexEngine>,
-    run_id: String,
-    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
-    drain_notify: Arc<tokio::sync::Notify>,
-}
-
-impl Drop for AsyncRunGuard {
-    fn drop(&mut self) {
-        self.async_runs
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(&self.run_id);
-        self.engine.unregister_events(&self.run_id);
-        if self
-            .active_async_runs
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-            == 1
-        {
-            self.drain_notify.notify_waiters();
-        }
-    }
-}
-
-struct ActiveAsyncSlotReservation {
-    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
-    drain_notify: Arc<tokio::sync::Notify>,
-    armed: bool,
-}
-
-impl ActiveAsyncSlotReservation {
-    fn try_acquire(
-        active_async_runs: &Arc<std::sync::atomic::AtomicUsize>,
-        drain_notify: &Arc<tokio::sync::Notify>,
-        max_active: usize,
-    ) -> Option<Self> {
-        let mut cur = active_async_runs.load(std::sync::atomic::Ordering::Acquire);
-        loop {
-            if cur >= max_active {
-                return None;
-            }
-            match active_async_runs.compare_exchange_weak(
-                cur,
-                cur + 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(Self {
-                        active_async_runs: Arc::clone(active_async_runs),
-                        drain_notify: Arc::clone(drain_notify),
-                        armed: true,
-                    });
-                }
-                Err(next) => cur = next,
-            }
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ActiveAsyncSlotReservation {
-    fn drop(&mut self) {
-        if self.armed
-            && self
-                .active_async_runs
-                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-                == 1
-        {
-            self.drain_notify.notify_waiters();
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct ControlPlaneService {
     engine: Arc<SumexEngine>,
-    async_runs: Arc<std::sync::RwLock<HashMap<String, Arc<Mutex<AsyncRunState>>>>>,
-    active_async_runs: Arc<std::sync::atomic::AtomicUsize>,
-    drain_notify: Arc<tokio::sync::Notify>,
     max_active_async_runs: usize,
 }
 
@@ -133,9 +25,6 @@ impl ControlPlaneService {
     pub fn new(engine: Arc<SumexEngine>) -> Self {
         Self {
             engine,
-            async_runs: Arc::new(std::sync::RwLock::new(HashMap::new())),
-            active_async_runs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
-            drain_notify: Arc::new(tokio::sync::Notify::new()),
             max_active_async_runs: DEFAULT_MAX_ACTIVE_ASYNC_RUNS,
         }
     }
@@ -147,23 +36,7 @@ impl ControlPlaneService {
 
     /// Waits up to `timeout` for all accepted async `submit_patch` runs to finish.
     pub async fn drain_async_runs(&self, timeout: std::time::Duration) -> bool {
-        tokio::time::timeout(timeout, async {
-            loop {
-                let notified = self.drain_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                if self
-                    .active_async_runs
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    == 0
-                {
-                    return;
-                }
-                notified.await;
-            }
-        })
-        .await
-        .is_ok()
+        self.engine.drain_async_runs(timeout).await
     }
 
     fn check_auth<T>(&self, req: &Request<T>) -> Result<(), Status> {
@@ -238,16 +111,6 @@ fn parse_grpc_extra_files(files: Vec<pb::FileDelta>) -> Result<Vec<FileDelta>, S
         });
     }
     Ok(out)
-}
-
-fn default_queued_policy() -> PolicyEvaluation {
-    PolicyEvaluation {
-        risk_level: RiskLevel::Low,
-        decision: PolicyDecision::Allow,
-        violations: vec![],
-        blast_radius_score: 0.0,
-        blast_radius_contributors: vec![],
-    }
 }
 
 fn is_terminal_run_state(state: &str) -> bool {
@@ -472,211 +335,24 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         let accepted_at_unix_ms = unix_now_ms();
 
         if !req.wait_for_completion {
-            let mut slot_reservation = ActiveAsyncSlotReservation::try_acquire(
-                &self.active_async_runs,
-                &self.drain_notify,
-                self.max_active_async_runs,
-            )
-            .ok_or_else(|| {
-                Status::resource_exhausted(format!(
-                    "too many concurrent async submit_patch runs (limit={})",
-                    self.max_active_async_runs
-                ))
-            })?;
-            let run_id = format!("run_{}", Ulid::generate());
-            let queued_policy = default_queued_policy();
-            let queued_row = StoredRun {
-                run_id: run_id.clone(),
-                repo_id: sub.repo_id.clone(),
-                base_commit: sub.base_commit.clone(),
-                virtual_tree_hash: String::new(),
-                state: "QUEUED".to_string(),
-                patch_to_feedback_ms: 0,
-                policy_json: serde_json::to_string(&queued_policy)
-                    .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?,
-                steps_json: "[]".to_string(),
-                diagnostics_json: "[]".to_string(),
-                provenance_cas_hash: String::new(),
-                actor_json: serde_json::to_string(&sub.actor).unwrap_or_default(),
-                actor_id: sub.actor.identity.clone(),
-                actor_kind: sub.actor.kind.clone(),
-                model_name: sub.actor.model_name.clone(),
-                session_id: sub.actor.session_id.clone(),
-                eval_verdicts_json: "[]".to_string(),
-                ..Default::default()
-            };
-            self.engine
-                .cas
-                .upsert_run(&queued_row)
+            let accepted = self
+                .engine
+                .submit_patch_async(sub, self.max_active_async_runs)
                 .await
-                .map_err(|e| Status::internal(self.engine.redact_str(&e.to_string())))?;
-
-            let (tx, _) = broadcast::channel(128);
-            let entry = Arc::new(Mutex::new(AsyncRunState {
-                state: "QUEUED".to_string(),
-                policy: None,
-                steps: vec![],
-                diagnostics: vec![],
-                eval_verdicts: vec![],
-                provenance_cas_hash: String::new(),
-                provenance_bundle_cas_hash: None,
-                patch_to_feedback_ms: 0,
-                history: VecDeque::new(),
-                tx,
-            }));
-            self.async_runs
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(run_id.clone(), Arc::clone(&entry));
-            // Register live broadcast channel before returning QUEUED so immediate SSE
-            // subscribers never fall through to SQLite and emit a premature QUEUED completion.
-            let _ = self.engine.register_events(&run_id);
-
-            slot_reservation.disarm();
-            let async_guard = AsyncRunGuard {
-                async_runs: Arc::clone(&self.async_runs),
-                engine: Arc::clone(&self.engine),
-                run_id: run_id.clone(),
-                active_async_runs: Arc::clone(&self.active_async_runs),
-                drain_notify: Arc::clone(&self.drain_notify),
-            };
-            let engine = Arc::clone(&self.engine);
-            let run_id_bg = run_id.clone();
-            let repo_id_bg = sub.repo_id.clone();
-            let base_commit_bg = sub.base_commit.clone();
-            let actor_bg = sub.actor.clone();
-
-            tokio::spawn(async move {
-                let _async_guard = async_guard;
-                {
-                    let mut guard = entry.lock().await;
-                    guard.state = "RUNNING".to_string();
-                }
-                let mut running_row = queued_row;
-                running_row.state = "RUNNING".to_string();
-                if let Err(e) = engine.cas.upsert_run(&running_row).await {
-                    let redacted = engine.redact_str(&e.to_string());
-                    warn!(run_id = %run_id_bg, error = %redacted, "failed persisting RUNNING state for async submit_patch");
-                }
-
-                let (obs_tx, mut obs_rx) =
-                    mpsc::channel::<pb::RunEvent>(crate::engine::RUN_EVENT_CHANNEL_CAPACITY);
-                let exec_fut = engine.execute_patch_with_events_and_id(
-                    sub,
-                    Some(obs_tx),
-                    Some(run_id_bg.clone()),
-                );
-                let forward_fut = async {
-                    while let Some(mut ev) = obs_rx.recv().await {
-                        ev.run_id = run_id_bg.clone();
-                        match &ev.payload {
-                            Some(pb::run_event::Payload::RunCompleted(_)) => {
-                                continue;
-                            }
-                            Some(pb::run_event::Payload::DiagnosticsReady(d)) => {
-                                let diag =
-                                    serde_json::from_str::<DistilledDiagnostics>(&d.distilled_json)
-                                        .ok();
-                                let mut guard = entry.lock().await;
-                                if let Some(parsed) = diag {
-                                    guard.diagnostics.push(parsed);
-                                }
-                                guard.push_history(ev.clone());
-                                let _ = guard.tx.send(ev);
-                            }
-                            _ => {
-                                let mut guard = entry.lock().await;
-                                guard.push_history(ev.clone());
-                                let _ = guard.tx.send(ev);
-                            }
-                        }
+                .map_err(|e| match e {
+                    AsyncSubmitError::ShuttingDown => {
+                        Status::unavailable("server is shutting down")
                     }
-                };
-
-                let (exec_res, ()) = tokio::join!(exec_fut, forward_fut);
-
-                match exec_res {
-                    Ok(res) => {
-                        let ev = run_result_to_completed_event(&res);
-                        let mut guard = entry.lock().await;
-                        guard.state = res.state;
-                        guard.policy = Some(res.policy);
-                        guard.steps = res.steps;
-                        guard.diagnostics = res.diagnostics;
-                        guard.eval_verdicts = res.eval_verdicts;
-                        guard.provenance_cas_hash = res.provenance_cas_hash;
-                        guard.provenance_bundle_cas_hash = res.provenance_bundle_cas_hash;
-                        guard.patch_to_feedback_ms = res.patch_to_feedback_ms;
-                        guard.push_history(ev.clone());
-                        let _ = guard.tx.send(ev);
-                    }
-                    Err(err) => {
-                        let redacted_err = engine.redact_str(&err.to_string());
-                        warn!(run_id = %run_id_bg, error = %redacted_err, "async submit_patch execution failed");
-                        let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
-                        let fail_policy = default_queued_policy();
-                        let needs_failed_row = match engine.cas.get_run(&run_id_bg).await {
-                            Ok(None) => true,
-                            Ok(Some(StoredRun { state, .. })) => {
-                                matches!(state.as_str(), "QUEUED" | "RUNNING")
-                            }
-                            Err(_) => false,
-                        };
-                        if needs_failed_row {
-                            let stored = StoredRun {
-                                run_id: run_id_bg.clone(),
-                                repo_id: repo_id_bg,
-                                base_commit: base_commit_bg,
-                                virtual_tree_hash: String::new(),
-                                state: "FAILED".to_string(),
-                                patch_to_feedback_ms: elapsed_ms,
-                                policy_json: serde_json::to_string(&fail_policy)
-                                    .unwrap_or_else(|_| "{}".to_string()),
-                                steps_json: "[]".to_string(),
-                                diagnostics_json: "[]".to_string(),
-                                provenance_cas_hash: String::new(),
-                                actor_json: serde_json::to_string(&actor_bg).unwrap_or_default(),
-                                actor_id: actor_bg.identity.clone(),
-                                actor_kind: actor_bg.kind.clone(),
-                                model_name: actor_bg.model_name.clone(),
-                                session_id: actor_bg.session_id.clone(),
-                                eval_verdicts_json: "[]".to_string(),
-                                ..Default::default()
-                            };
-                            let _ = engine.cas.upsert_run(&stored).await;
-                            engine.invalidate_metrics_finops_cache().await;
-                        }
-                        let ev = pb::RunEvent {
-                            run_id: run_id_bg.clone(),
-                            timestamp_unix_ms: unix_now_ms(),
-                            payload: Some(pb::run_event::Payload::RunCompleted(
-                                pb::RunCompletedEvent {
-                                    final_state: pb::RunState::Failed as i32,
-                                    patch_to_feedback_ms: elapsed_ms,
-                                    steps: vec![],
-                                    policy: Some(policy_to_pb(&fail_policy)),
-                                    provenance_cas_hash: String::new(),
-                                    provenance_bundle_cas_hash: String::new(),
-                                    eval_verdicts: vec![],
-                                },
-                            )),
-                        };
-                        let mut guard = entry.lock().await;
-                        guard.state = "FAILED".to_string();
-                        guard.policy = Some(fail_policy);
-                        guard.patch_to_feedback_ms = elapsed_ms;
-                        guard.push_history(ev.clone());
-                        let _ = guard.tx.send(ev);
-                    }
-                }
-            });
+                    AsyncSubmitError::Overloaded(msg) => Status::resource_exhausted(msg),
+                    AsyncSubmitError::Execution(msg) => Status::internal(msg),
+                })?;
 
             return Ok(Response::new(pb::SubmitPatchResponse {
-                run_id,
+                run_id: accepted.run_id,
                 virtual_tree_hash: String::new(),
                 state: pb::RunState::Queued as i32,
                 policy: None,
-                accepted_at_unix_ms,
+                accepted_at_unix_ms: accepted.accepted_at_unix_ms,
                 patch_to_feedback_ms: 0,
                 steps: vec![],
                 distilled_diagnostics_json: vec![],
@@ -737,20 +413,7 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         let run_id = req.run_id;
         let include_raw_logs = req.include_raw_logs;
 
-        let entry = self
-            .async_runs
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&run_id)
-            .cloned();
-        if let Some(entry) = entry {
-            let (history, rx) = {
-                let guard = entry.lock().await;
-                (
-                    guard.history.iter().cloned().collect(),
-                    guard.tx.subscribe(),
-                )
-            };
+        if let Some((history, rx)) = self.engine.subscribe_async_run(&run_id).await {
             let engine = Arc::clone(&self.engine);
             let (out_tx, out_rx) = mpsc::channel::<Result<pb::RunEvent, Status>>(128);
             tokio::spawn(drive_live_stream(
@@ -800,6 +463,37 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         Ok(Response::new(Box::pin(ReceiverStream::new(out_rx))))
     }
 
+    async fn cancel_run(
+        &self,
+        request: Request<pb::CancelRunRequest>,
+    ) -> Result<Response<pb::CancelRunResponse>, Status> {
+        self.check_auth(&request)?;
+        if self.engine.is_shutting_down() {
+            return Err(Status::unavailable("server is shutting down"));
+        }
+        let req = request.into_inner();
+        let outcome = self
+            .engine
+            .cancel_run(&req.run_id)
+            .await
+            .map_err(|e| match e {
+                CancelRunError::InvalidRunId(msg) => Status::invalid_argument(msg),
+                CancelRunError::NotFound(msg) => Status::not_found(msg),
+                CancelRunError::Internal(msg) => Status::internal(msg),
+            })?;
+        let state = if outcome.cancelled {
+            pb::RunState::Cancelled as i32
+        } else {
+            state_str_to_pb(&outcome.state)
+        };
+        Ok(Response::new(pb::CancelRunResponse {
+            run_id: outcome.run_id,
+            cancelled: outcome.cancelled,
+            state,
+            message: outcome.message,
+        }))
+    }
+
     async fn get_run_status(
         &self,
         request: Request<pb::GetRunStatusRequest>,
@@ -810,32 +504,22 @@ impl pb::control_plane_server::ControlPlane for ControlPlaneService {
         }
         let req = request.into_inner();
 
-        let entry = self
-            .async_runs
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&req.run_id)
-            .cloned();
-        if let Some(entry) = entry {
-            let guard = entry.lock().await;
-            let distilled_diagnostics_json = guard
+        if let Some(snap) = self.engine.get_async_run_snapshot(&req.run_id).await {
+            let distilled_diagnostics_json = snap
                 .diagnostics
                 .iter()
                 .filter_map(|d| serde_json::to_string(d).ok())
                 .collect();
             return Ok(Response::new(pb::GetRunStatusResponse {
                 run_id: req.run_id,
-                state: state_str_to_pb(&guard.state),
-                patch_to_feedback_ms: guard.patch_to_feedback_ms,
-                steps: guard.steps.iter().map(step_to_pb).collect(),
-                policy: guard.policy.as_ref().map(policy_to_pb),
+                state: state_str_to_pb(&snap.state),
+                patch_to_feedback_ms: snap.patch_to_feedback_ms,
+                steps: snap.steps.iter().map(step_to_pb).collect(),
+                policy: snap.policy.as_ref().map(policy_to_pb),
                 distilled_diagnostics_json,
-                provenance_cas_hash: guard.provenance_cas_hash.clone(),
-                provenance_bundle_cas_hash: guard
-                    .provenance_bundle_cas_hash
-                    .clone()
-                    .unwrap_or_default(),
-                eval_verdicts: guard
+                provenance_cas_hash: snap.provenance_cas_hash,
+                provenance_bundle_cas_hash: snap.provenance_bundle_cas_hash.unwrap_or_default(),
+                eval_verdicts: snap
                     .eval_verdicts
                     .iter()
                     .map(crate::engine::eval_verdict_to_pb)
@@ -1526,6 +1210,9 @@ export default definePipeline({
 
     #[tokio::test]
     async fn issue_165_async_run_guard_cleans_up_async_runs_and_events_on_drop_and_completion() {
+        use crate::engine::async_runs::{AsyncRunGuard, AsyncRunState};
+        use std::collections::VecDeque;
+        use tokio::sync::Mutex;
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
@@ -1555,21 +1242,30 @@ export default definePipeline({
             history: VecDeque::new(),
             tx,
         }));
-        svc.async_runs
+        svc.engine
+            .async_runs
+            .runs
             .write()
             .unwrap()
             .insert(aborted_run_id.clone(), state);
         assert!(engine.subscribe_events(&aborted_run_id).await.is_some());
-        assert!(svc.async_runs.read().unwrap().contains_key(&aborted_run_id));
+        assert!(
+            svc.engine
+                .async_runs
+                .runs
+                .read()
+                .unwrap()
+                .contains_key(&aborted_run_id)
+        );
 
-        svc.active_async_runs
+        svc.engine
+            .async_runs
+            .active_async_runs
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let guard = AsyncRunGuard {
-            async_runs: svc.async_runs.clone(),
+            manager: svc.engine.async_runs.clone(),
             engine: engine.clone(),
             run_id: aborted_run_id.clone(),
-            active_async_runs: svc.active_async_runs.clone(),
-            drain_notify: svc.drain_notify.clone(),
         };
         let handle = tokio::spawn(async move {
             let _guard = guard;
@@ -1579,7 +1275,12 @@ export default definePipeline({
         let _ = handle.await;
 
         assert!(
-            !svc.async_runs.read().unwrap().contains_key(&aborted_run_id),
+            !svc.engine
+                .async_runs
+                .runs
+                .read()
+                .unwrap()
+                .contains_key(&aborted_run_id),
             "aborting task must drop AsyncRunGuard and evict async_runs"
         );
         assert!(
@@ -1626,7 +1327,7 @@ export default definePipeline({
 
         // Poll briefly so the spawned task's post-send guard drop runs.
         for _ in 0..50 {
-            if svc.async_runs.read().unwrap().is_empty()
+            if svc.engine.async_runs.runs.read().unwrap().is_empty()
                 && engine.subscribe_events(&resp.run_id).await.is_none()
             {
                 break;
@@ -1634,7 +1335,12 @@ export default definePipeline({
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            !svc.async_runs.read().unwrap().contains_key(&resp.run_id),
+            !svc.engine
+                .async_runs
+                .runs
+                .read()
+                .unwrap()
+                .contains_key(&resp.run_id),
             "async_runs entry should be cleaned up when async run finishes"
         );
         assert!(
@@ -1695,6 +1401,8 @@ export default definePipeline({
 
     #[test]
     fn issue_204_async_run_state_bounds_history_ring() {
+        use crate::engine::async_runs::{AsyncRunState, MAX_ASYNC_RUN_HISTORY};
+        use std::collections::VecDeque;
         let (tx, _rx) = broadcast::channel(8);
         let mut st = AsyncRunState {
             state: "RUNNING".into(),
@@ -1771,7 +1479,9 @@ export default definePipeline({
             SecretVault::new(),
         ));
         let svc = ControlPlaneService::new(engine);
-        svc.active_async_runs
+        svc.engine
+            .async_runs
+            .active_async_runs
             .store(1, std::sync::atomic::Ordering::Release);
         assert!(
             !svc.drain_async_runs(std::time::Duration::from_millis(40))
@@ -1784,14 +1494,17 @@ export default definePipeline({
                 .await
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        svc.active_async_runs
+        svc.engine
+            .async_runs
+            .active_async_runs
             .store(0, std::sync::atomic::Ordering::Release);
-        svc.drain_notify.notify_waiters();
+        svc.engine.async_runs.drain_notify.notify_waiters();
         assert!(waiter.await.unwrap());
     }
 
     #[tokio::test]
     async fn s1_async_submit_patch_enforces_concurrency_cap_before_db_insert() {
+        use crate::engine::async_runs::ActiveAsyncSlotReservation;
         use crate::engine::pb::control_plane_server::ControlPlane as _;
         let dir = tempfile::tempdir().unwrap();
         let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
@@ -1806,7 +1519,9 @@ export default definePipeline({
             SecretVault::new(),
         ));
         let svc = ControlPlaneService::new(engine).with_max_active_async_runs(1);
-        svc.active_async_runs
+        svc.engine
+            .async_runs
+            .active_async_runs
             .store(1, std::sync::atomic::Ordering::Release);
         let mk_req = || {
             Request::new(pb::SubmitPatchRequest {
@@ -1831,7 +1546,9 @@ export default definePipeline({
         assert_eq!(cas.count_session_runs("cap-sess").await.unwrap(), 0);
 
         // Releasing the slot lets the next async submit_patch proceed.
-        svc.active_async_runs
+        svc.engine
+            .async_runs
+            .active_async_runs
             .store(0, std::sync::atomic::Ordering::Release);
         let resp = svc.submit_patch(mk_req()).await.unwrap().into_inner();
         assert!(!resp.run_id.is_empty());
@@ -1841,24 +1558,34 @@ export default definePipeline({
         );
 
         // Reservation drop decrements counter and notifies drain waiters only on 1 -> 0.
-        let r1 =
-            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 2)
-                .unwrap();
-        let r2 =
-            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 2)
-                .unwrap();
+        let r1 = ActiveAsyncSlotReservation::try_acquire(
+            &svc.engine.async_runs.active_async_runs,
+            &svc.engine.async_runs.drain_notify,
+            2,
+        )
+        .unwrap();
+        let r2 = ActiveAsyncSlotReservation::try_acquire(
+            &svc.engine.async_runs.active_async_runs,
+            &svc.engine.async_runs.drain_notify,
+            2,
+        )
+        .unwrap();
         assert_eq!(
-            svc.active_async_runs
+            svc.engine
+                .async_runs
+                .active_async_runs
                 .load(std::sync::atomic::Ordering::Acquire),
             2
         );
         {
-            let notified = svc.drain_notify.notified();
+            let notified = svc.engine.async_runs.drain_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             drop(r2);
             assert_eq!(
-                svc.active_async_runs
+                svc.engine
+                    .async_runs
+                    .active_async_runs
                     .load(std::sync::atomic::Ordering::Acquire),
                 1
             );
@@ -1869,7 +1596,9 @@ export default definePipeline({
             );
             drop(r1);
             assert_eq!(
-                svc.active_async_runs
+                svc.engine
+                    .async_runs
+                    .active_async_runs
                     .load(std::sync::atomic::Ordering::Acquire),
                 0
             );
@@ -1879,17 +1608,24 @@ export default definePipeline({
                     .is_ok()
             );
         }
-        let mut r_disarm =
-            ActiveAsyncSlotReservation::try_acquire(&svc.active_async_runs, &svc.drain_notify, 1)
-                .unwrap();
+        let mut r_disarm = ActiveAsyncSlotReservation::try_acquire(
+            &svc.engine.async_runs.active_async_runs,
+            &svc.engine.async_runs.drain_notify,
+            1,
+        )
+        .unwrap();
         r_disarm.disarm();
         drop(r_disarm);
         assert_eq!(
-            svc.active_async_runs
+            svc.engine
+                .async_runs
+                .active_async_runs
                 .load(std::sync::atomic::Ordering::Acquire),
             1
         );
-        svc.active_async_runs
+        svc.engine
+            .async_runs
+            .active_async_runs
             .store(0, std::sync::atomic::Ordering::Release);
     }
 
@@ -1909,9 +1645,9 @@ export default definePipeline({
         assert!((pb_eval.score - 0.92).abs() < f64::EPSILON);
         assert_eq!(pb_eval.reasoning, "looks good");
 
-        let pol = PolicyEvaluation {
+        let pol = sumex_policy::PolicyEvaluation {
             risk_level: sumex_policy::RiskLevel::Medium,
-            decision: PolicyDecision::HumanReviewRequired,
+            decision: sumex_policy::PolicyDecision::HumanReviewRequired,
             violations: vec!["V1".into()],
             blast_radius_score: 0.55,
             blast_radius_contributors: vec!["deploy/a.yaml (sensitive prefix 'deploy/')".into()],
@@ -1995,8 +1731,11 @@ export default definePipeline({
             vec!["deploy/a.yaml (sensitive prefix 'deploy/')"]
         );
 
+        use crate::engine::async_runs::AsyncRunState;
+        use std::collections::VecDeque;
+        use tokio::sync::Mutex;
         let (tx, _rx) = broadcast::channel(4);
-        svc.async_runs.write().unwrap().insert(
+        svc.engine.async_runs.runs.write().unwrap().insert(
             "run-async-d1".into(),
             Arc::new(Mutex::new(AsyncRunState {
                 state: "PASSED".into(),

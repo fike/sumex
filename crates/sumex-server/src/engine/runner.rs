@@ -582,10 +582,15 @@ impl SumexEngine {
             engine: &'a SumexEngine,
             run_id: String,
             queued_in_mq: bool,
+            cancel_fwd_task: Option<tokio::task::JoinHandle<()>>,
         }
 
         impl Drop for RunExecutionGuard<'_> {
             fn drop(&mut self) {
+                if let Some(handle) = self.cancel_fwd_task.take() {
+                    handle.abort();
+                }
+                self.engine.unregister_cancellation(&self.run_id);
                 self.engine.unregister_events(&self.run_id);
                 if self.queued_in_mq {
                     let lane_key = self
@@ -627,10 +632,41 @@ impl SumexEngine {
         let _active_run = self.cas.enter_active_run();
         let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
         let tx = self.register_events(&run_id);
+        let mut options = options;
+        let registered_cancel_rx = self.register_cancellation(&run_id);
+        let mut cancel_fwd_task = None;
+        options.cancel_rx = match options.cancel_rx {
+            None => Some(registered_cancel_rx),
+            Some(ext_rx) => {
+                if *ext_rx.borrow() || *registered_cancel_rx.borrow() {
+                    let (merged_tx, merged_rx) = tokio::sync::watch::channel(true);
+                    drop(merged_tx);
+                    Some(merged_rx)
+                } else {
+                    let (merged_tx, merged_rx) = tokio::sync::watch::channel(false);
+                    let mut ext_opt = Some(ext_rx);
+                    let mut reg_opt = Some(registered_cancel_rx);
+                    let handle = tokio::spawn(async move {
+                        tokio::select! {
+                            () = wait_for_shutdown(&mut ext_opt) => {
+                                let _ = merged_tx.send(true);
+                            }
+                            () = wait_for_shutdown(&mut reg_opt) => {
+                                let _ = merged_tx.send(true);
+                            }
+                            () = merged_tx.closed() => {}
+                        }
+                    });
+                    cancel_fwd_task = Some(handle);
+                    Some(merged_rx)
+                }
+            }
+        };
         let mut guard = RunExecutionGuard {
             engine: self,
             run_id: run_id.clone(),
             queued_in_mq: false,
+            cancel_fwd_task,
         };
 
         self.execute_patch_core(PatchCoreInput {

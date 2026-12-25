@@ -99,10 +99,15 @@ fn static_grpc_rpc_inventory_matches_auth_matrix() {
     let cp_rpcs = extract_proto_rpcs(include_str!("../../../proto/sumex/v1/control_plane.proto"));
     let wp_rpcs = extract_proto_rpcs(include_str!("../../../proto/sumex/v1/worker_plane.proto"));
 
-    let expected_cp: BTreeSet<String> = ["SubmitPatch", "StreamRunEvents", "GetRunStatus"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let expected_cp: BTreeSet<String> = [
+        "SubmitPatch",
+        "StreamRunEvents",
+        "GetRunStatus",
+        "CancelRun",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
     let expected_wp: BTreeSet<String> = [
         "RegisterWorker",
         "Heartbeat",
@@ -443,6 +448,35 @@ async fn grpc_services_default_deny_auth_matrix() {
     assert_ne!(
         cp_status_ok.expect_err("missing run -> NotFound").code(),
         tonic::Code::Unauthenticated
+    );
+
+    assert_unauthenticated("ControlPlane::CancelRun", |hdr| {
+        let mut c = cp_client.clone();
+        async move {
+            c.cancel_run(attach_auth_mode(
+                Request::new(pb::CancelRunRequest {
+                    run_id: "missing_run".into(),
+                }),
+                hdr,
+            ))
+            .await
+        }
+    })
+    .await;
+    let cp_cancel_ok = cp_client
+        .cancel_run(
+            with_bearer_auth(
+                pb::CancelRunRequest {
+                    run_id: "missing_run".into(),
+                },
+                Some(grpc_token),
+            )
+            .expect("bearer req"),
+        )
+        .await;
+    assert_eq!(
+        cp_cancel_ok.expect_err("missing run -> NotFound").code(),
+        tonic::Code::NotFound
     );
 
     assert_unauthenticated("ControlPlane::SubmitPatch", |hdr| {
