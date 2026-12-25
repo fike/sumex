@@ -10,6 +10,9 @@ TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 USE_LLD="${SUMEX_MUTANTS_USE_LLD:-auto}"
 SHARDING="${SUMEX_MUTANTS_SHARDING:-round-robin}"
 TWO_PHASE="${SUMEX_MUTANTS_TWO_PHASE:-auto}"
+TWO_PHASE_MIN_FILE_MUTANTS="${SUMEX_MUTANTS_TWO_PHASE_MIN_FILE_MUTANTS:-6}"
+TWO_PHASE_MAX_TEST_RATIO="${SUMEX_MUTANTS_TWO_PHASE_MAX_TEST_RATIO:-50}"
+TWO_PHASE_MIN_TOTAL_TESTS="${SUMEX_MUTANTS_TWO_PHASE_MIN_TOTAL_TESTS:-20}"
 MUTANT_CACHE_DIR="${SUMEX_MUTANT_CACHE_DIR:-}"
 MUTANT_CACHE_SEED="${SUMEX_MUTANT_CACHE_SEED:-}"
 MUTANT_CACHE_OUT="${SUMEX_MUTANT_CACHE_OUT:-}"
@@ -363,6 +366,18 @@ case "$TWO_PHASE" in
     exit 1
     ;;
 esac
+
+for _tp_var in \
+  "SUMEX_MUTANTS_TWO_PHASE_MIN_FILE_MUTANTS=${TWO_PHASE_MIN_FILE_MUTANTS}" \
+  "SUMEX_MUTANTS_TWO_PHASE_MAX_TEST_RATIO=${TWO_PHASE_MAX_TEST_RATIO}" \
+  "SUMEX_MUTANTS_TWO_PHASE_MIN_TOTAL_TESTS=${TWO_PHASE_MIN_TOTAL_TESTS}"; do
+  _tp_name="${_tp_var%%=*}"
+  _tp_val="${_tp_var#*=}"
+  if [[ ! "$_tp_val" =~ ^[0-9]+$ ]]; then
+    echo "error: invalid ${_tp_name} value '${_tp_val}' (expected non-negative integer)" >&2
+    exit 1
+  fi
+done
 
 command -v cargo-mutants >/dev/null 2>&1 || cargo mutants --version >/dev/null 2>&1 || {
   echo "error: cargo-mutants binary is not installed" >&2
@@ -920,24 +935,98 @@ derive_nextest_filter() {
   fi
 }
 
+is_library_source_file() {
+  local pkg_root="$1"
+  local mut_file="$2"
+  local rel=""
+  local src_prefix="${pkg_root}/src/"
+  if [[ "$pkg_root" == "." ]]; then
+    src_prefix="src/"
+  fi
+  if [[ "$mut_file" == "${src_prefix}"* ]]; then
+    rel="${mut_file#"${src_prefix}"}"
+  elif [[ "$mut_file" == */src/* ]]; then
+    rel="${mut_file#*/src/}"
+  else
+    return 1
+  fi
+  [[ "$rel" != "main.rs" && "$rel" != bin/* ]]
+}
+
 count_nextest_tests() {
-  local pkg="$1"
-  shift
+  local test_scope="$1"
+  local pkg="$2"
+  shift 2
   local mp_args=()
   if [[ -n "$MANIFEST_PATH_ARG" ]]; then
     mp_args=(--manifest-path "$MANIFEST_PATH_ARG")
   fi
+  local scope_args=()
+  if [[ "$test_scope" == "lib" ]]; then
+    scope_args=("${P1_LIB_ONLY_TEST_ARGS[@]+"${P1_LIB_ONLY_TEST_ARGS[@]}"}")
+  else
+    scope_args=("${CARGO_TEST_ARGS_LIST[@]+"${CARGO_TEST_ARGS_LIST[@]}"}")
+  fi
   PAGER=cat NEXTEST_NO_PAGER=1 cargo nextest list -p "$pkg" \
     "${mp_args[@]+"${mp_args[@]}"}" \
-    "${CARGO_TEST_ARGS_LIST[@]+"${CARGO_TEST_ARGS_LIST[@]}"}" \
+    "${scope_args[@]+"${scope_args[@]}"}" \
     "$@" --message-format oneline 2>/dev/null | awk 'NF { c++ } END { print c + 0 }'
 }
 
 # --- Phase 1: Targeted module pre-filtering (nextest only) ---
 if [[ "$TWO_PHASE_ACTIVE" -eq 1 ]]; then
+  if [[ "$TWO_PHASE" == "on" ]]; then
+    p1_min_file_mutants=1
+    p1_max_test_ratio=80
+    p1_min_total_tests=1
+  else
+    p1_min_file_mutants="$TWO_PHASE_MIN_FILE_MUTANTS"
+    p1_max_test_ratio="$TWO_PHASE_MAX_TEST_RATIO"
+    p1_min_total_tests="$TWO_PHASE_MIN_TOTAL_TESTS"
+  fi
+
+  HAS_LIB_TEST_ARG=0
+  HAS_BINS_TEST_ARG=0
+  P1_LIB_ONLY_TEST_ARGS=()
+  for a in "${CARGO_TEST_ARGS_LIST[@]+"${CARGO_TEST_ARGS_LIST[@]}"}"; do
+    if [[ "$a" == "--lib" ]]; then
+      HAS_LIB_TEST_ARG=1
+    elif [[ "$a" == "--bins" ]]; then
+      HAS_BINS_TEST_ARG=1
+      continue
+    fi
+    P1_LIB_ONLY_TEST_ARGS+=("$a")
+  done
+  HAS_BOTH_LIB_AND_BINS=0
+  P1_LIB_ONLY_EXEC_ARGS=()
+  if [[ "$HAS_LIB_TEST_ARG" -eq 1 && "$HAS_BINS_TEST_ARG" -eq 1 ]]; then
+    HAS_BOTH_LIB_AND_BINS=1
+    skip_next=0
+    for ((i = 0; i < ${#EXEC_ARGS[@]}; i++)); do
+      if [[ "$skip_next" -eq 1 ]]; then
+        skip_next=0
+        continue
+      fi
+      arg="${EXEC_ARGS[i]}"
+      if [[ "$arg" == "--cargo-test-arg=--bins" ]]; then
+        continue
+      fi
+      if [[ "$arg" == "--cargo-test-arg" && $((i + 1)) -lt ${#EXEC_ARGS[@]} && "${EXEC_ARGS[i + 1]}" == "--bins" ]]; then
+        skip_next=1
+        continue
+      fi
+      P1_LIB_ONLY_EXEC_ARGS+=("$arg")
+    done
+  fi
+
   awk -F: 'NF { print $1 }' "${WORK_DIR}/shard_uncached.txt" | LC_ALL=C sort -u > "${WORK_DIR}/shard_files.txt"
   while IFS= read -r mut_file; do
     [[ -n "$mut_file" ]] || continue
+    file_mut_count="$(awk -F: -v f="$mut_file" '$1 == f { c++ } END { print c + 0 }' "${WORK_DIR}/shard_uncached.txt")"
+    if (( file_mut_count < p1_min_file_mutants )); then
+      continue
+    fi
+
     pkg_meta="$(lookup_pkg_meta "$mut_file")"
     pkg_root="$(printf '%s' "$pkg_meta" | awk -F'\t' '{ print $1 }')"
     pkg_name="$(printf '%s' "$pkg_meta" | awk -F'\t' '{ print $2 }')"
@@ -946,25 +1035,34 @@ if [[ "$TWO_PHASE_ACTIVE" -eq 1 ]]; then
     expr="$(derive_nextest_filter "$pkg_root" "$mut_file" || true)"
     [[ -n "$expr" ]] || continue
 
-    pkg_total_cache="${WORK_DIR}/meta/nxt_total_$(sanitize_key_id "$pkg_name")"
+    p1_scope="full"
+    p1_cache_prefix="nxt"
+    p1_exec_args=("${EXEC_ARGS[@]+"${EXEC_ARGS[@]}"}")
+    if [[ "$HAS_BOTH_LIB_AND_BINS" -eq 1 ]] && is_library_source_file "$pkg_root" "$mut_file"; then
+      p1_scope="lib"
+      p1_cache_prefix="nxt_lib"
+      p1_exec_args=("${P1_LIB_ONLY_EXEC_ARGS[@]+"${P1_LIB_ONLY_EXEC_ARGS[@]}"}")
+    fi
+
+    pkg_total_cache="${WORK_DIR}/meta/${p1_cache_prefix}_total_$(sanitize_key_id "$pkg_name")"
     if [[ -f "$pkg_total_cache" ]]; then
       total_tests="$(cat "$pkg_total_cache")"
     else
-      total_tests="$(count_nextest_tests "$pkg_name")"
+      total_tests="$(count_nextest_tests "$p1_scope" "$pkg_name")"
       printf '%s\n' "$total_tests" > "$pkg_total_cache"
     fi
-    (( total_tests > 0 )) || continue
+    (( total_tests >= p1_min_total_tests )) || continue
 
-    expr_cache="${WORK_DIR}/meta/nxt_expr_$(sanitize_key_id "${pkg_name}_${expr}")"
+    expr_cache="${WORK_DIR}/meta/${p1_cache_prefix}_expr_$(sanitize_key_id "${pkg_name}_${expr}")"
     if [[ -f "$expr_cache" ]]; then
       matched_tests="$(cat "$expr_cache")"
     else
-      matched_tests="$(count_nextest_tests "$pkg_name" -E "$expr")"
+      matched_tests="$(count_nextest_tests "$p1_scope" "$pkg_name" -E "$expr")"
       printf '%s\n' "$matched_tests" > "$expr_cache"
     fi
 
-    # Only run Phase 1 when filter selects 1..(<80%) of the crate's tests.
-    if (( matched_tests < 1 || matched_tests * 100 >= total_tests * 80 )); then
+    # Only run Phase 1 when filter selects 1..(<p1_max_test_ratio%) of the crate's tests.
+    if (( matched_tests < 1 || matched_tests * 100 >= total_tests * p1_max_test_ratio )); then
       continue
     fi
 
@@ -973,13 +1071,17 @@ if [[ "$TWO_PHASE_ACTIVE" -eq 1 ]]; then
     cp "${WORK_DIR}/exec_out/mutants.out/caught.txt" "${p1_dir}/mutants.out/caught.txt"
     cp "${WORK_DIR}/exec_out/mutants.out/unviable.txt" "${p1_dir}/mutants.out/unviable.txt"
 
-    echo "[mutants] two-phase P1: pkg=${pkg_name} file=${mut_file} filter='${expr}' (${matched_tests}/${total_tests} tests)"
+    scope_note=""
+    if [[ "$p1_scope" == "lib" ]]; then
+      scope_note=" scope=lib-only"
+    fi
+    echo "[mutants] two-phase P1: pkg=${pkg_name} file=${mut_file} filter='${expr}' (${matched_tests}/${total_tests} tests)${scope_note}"
     p1_rc=0
     cargo mutants --test-tool nextest --iterate -o "$p1_dir" \
       -p "$pkg_name" -f "$mut_file" \
       "${IN_DIFF_ARGS[@]+"${IN_DIFF_ARGS[@]}"}" \
       "${COMMON_TARGET_ARGS[@]+"${COMMON_TARGET_ARGS[@]}"}" \
-      "${EXEC_ARGS[@]+"${EXEC_ARGS[@]}"}" \
+      "${p1_exec_args[@]+"${p1_exec_args[@]}"}" \
       -- -E "$expr" || p1_rc=$?
 
     # Harvest ONLY newly caught / unviable mutants (NEVER missed.txt or timeout.txt!).

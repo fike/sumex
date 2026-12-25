@@ -685,6 +685,31 @@ EOF
   grep -q "two-phase P1:" <<< "$tp_alpha"
   grep -q "remaining_for_phase2=0" <<< "$tp_alpha"
 
+  # Test D1b: --two-phase auto skips Phase 1 on tiny files/crates and falls through cleanly to Phase 2.
+  tp_auto="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase auto -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture -f src/alpha.rs)"
+  if grep -q "two-phase P1:" <<< "$tp_auto"; then
+    echo "error: expected --two-phase auto to skip Phase 1 on tiny fixture" >&2
+    echo "$tp_auto" >&2
+    exit 1
+  fi
+  grep -q "two-phase: phase1_caught=0" <<< "$tp_auto"
+
+  # Test D1c: --lib + --bins runs Phase 1 as lib-only for library files while preserving Phase 2 fallback soundness.
+  cat > "${TP_REPO}/src/main.rs" <<'EOF'
+fn main() {}
+EOF
+  tp_lib_only_alpha="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib --cargo-test-arg=--bins -p two-phase-fixture -f src/alpha.rs)"
+  grep -q "two-phase P1:.*scope=lib-only" <<< "$tp_lib_only_alpha"
+  grep -q "remaining_for_phase2=0" <<< "$tp_lib_only_alpha"
+  tp_lib_only_beta="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib --cargo-test-arg=--bins -p two-phase-fixture -f src/beta.rs)"
+  if grep -q "remaining_for_phase2=0" <<< "$tp_lib_only_beta"; then
+    echo "error: expected beta.rs to fall back to full --lib --bins Phase 2" >&2
+    echo "$tp_lib_only_beta" >&2
+    exit 1
+  fi
+  grep -q "two-phase: phase1_caught=0" <<< "$tp_lib_only_beta"
+  rm -f "${TP_REPO}/src/main.rs"
+
   tp_beta="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture -f src/beta.rs)"
   if grep -q "remaining_for_phase2=0" <<< "$tp_beta"; then
     echo "error: expected beta.rs cross-module mutant to fall back to Phase 2" >&2

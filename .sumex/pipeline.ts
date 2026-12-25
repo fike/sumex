@@ -855,7 +855,7 @@ export default definePipeline({
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE", "SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 2400000 },
     }),
     step("test-mutation-diff-1", {
       concurrency_group: "mutation",
@@ -894,7 +894,7 @@ export default definePipeline({
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE", "SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 2400000 },
     }),
     step("test-mutation-diff-2", {
       concurrency_group: "mutation",
@@ -933,7 +933,7 @@ export default definePipeline({
         "deploy/scripts/hydrate-cargo-target-seed.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE", "SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 2400000 },
     }),
     step("verify-mutants-diff", {
       command: ["./deploy/scripts/test-mutants-diff.sh"],
