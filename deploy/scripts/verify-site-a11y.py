@@ -473,7 +473,7 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
         assert (info["archRows"], info["archCols"]) == (2, 4), f"architecture grid not 2x4: {info}"
         for rt in info["rightTexts"]:
             assert rt["left"] > rt["boxLeft"] and rt["right"] < rt["boxRight"], f"SVG text overflow: {rt}"
-        assert len(info["pres"]) == 6, f"expected 6 <pre> blocks, got {len(info['pres'])}"
+        assert len(info["pres"]) == 7, f"expected 7 <pre> blocks, got {len(info['pres'])}"
         for pre in info["pres"]:
             assert pre["tabIndex"] == 0 and pre["role"] == "region" and pre["ariaLabel"], f"inaccessible <pre>: {pre}"
         for tab in info["tabs"]:
@@ -577,13 +577,18 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
         mob = eval_js(
             cdp,
             sid,
-            r"""(() => {
+            r"""(async () => {
               const menuBtn = document.querySelector(".menu-button");
               const menu = document.getElementById("site-menu");
+              const initialExpanded = menuBtn.getAttribute("aria-expanded");
               menuBtn.click();
+              await new Promise(r => setTimeout(r, 0));
               const opened = menu.matches(":popover-open");
+              const openExpanded = menuBtn.getAttribute("aria-expanded");
               menu.querySelector('a[href="#benchmarks"]').click();
+              await new Promise(r => setTimeout(r, 0));
               const closedAfterAnchor = !menu.matches(":popover-open");
+              const closedExpanded = menuBtn.getAttribute("aria-expanded");
               window.scrollTo(0, 0);
               const targets = [];
               for (const sel of ["#theme-toggle", ".menu-button", ".copy-button", ".chart-zoom-btn", ".tablist button"]) {
@@ -598,6 +603,9 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
                 overflowX: document.documentElement.scrollWidth - window.innerWidth,
                 opened,
                 closedAfterAnchor,
+                initialExpanded,
+                openExpanded,
+                closedExpanded,
                 hasMoreEnd: Boolean(document.querySelector(".tablist-wrap.has-more-end")),
                 smallTargets: targets.filter(t => t.w < 43.5 || t.h < 43.5)
               };
@@ -605,6 +613,7 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
         )
         assert mob["overflowX"] <= 1, f"mobile overflowX={mob['overflowX']}"
         assert mob["opened"] and mob["closedAfterAnchor"], f"popover anchor dismiss failed: {mob}"
+        assert mob["initialExpanded"] == "false" and mob["openExpanded"] == "true" and mob["closedExpanded"] == "false", f"popover aria-expanded sync failed: {mob}"
         assert mob["hasMoreEnd"], "mobile .tablist-wrap missing .has-more-end scroll affordance"
         assert not mob["smallTargets"], f"mobile tap targets < 44px: {mob['smallTargets']}"
         navigate_and_wait(cdp, sid, origin, 390, 844, mobile=True, dark=False)

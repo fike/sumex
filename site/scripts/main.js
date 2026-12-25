@@ -7,9 +7,16 @@ function initSiteNav() {
   const header = document.querySelector(".site-header");
   const inner = header?.querySelector(".header-inner");
   const menu = document.getElementById("site-menu");
+  const menuButton = header?.querySelector(".menu-button");
   if (!header || !inner || !menu) return;
 
   const supportsPopover = Object.hasOwn(HTMLElement.prototype, "popover");
+
+  function setMenuExpanded(expanded) {
+    if (menuButton) {
+      menuButton.setAttribute("aria-expanded", String(Boolean(expanded)));
+    }
+  }
 
   let lastMeasuredWidth = 0;
 
@@ -32,15 +39,19 @@ function initSiteNav() {
 
     if (fits) {
       menu.removeAttribute("popover");
+      setMenuExpanded(false);
     } else {
       header.classList.remove("is-wide");
       menu.setAttribute("popover", "auto");
       if (wasOpen && typeof menu.showPopover === "function") {
         try {
           menu.showPopover();
+          setMenuExpanded(true);
         } catch {
-          // Ignore if top-layer state transitioned concurrently.
+          setMenuExpanded(false);
         }
+      } else {
+        setMenuExpanded(false);
       }
     }
 
@@ -48,6 +59,10 @@ function initSiteNav() {
       header.classList.remove("is-measuring");
     });
   }
+
+  menu.addEventListener("toggle", (event) => {
+    setMenuExpanded(event.newState === "open");
+  });
 
   if (typeof ResizeObserver === "function") {
     const observer = new ResizeObserver(() => syncLayout());

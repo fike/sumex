@@ -45,6 +45,7 @@
             popovertarget="site-menu"
             popovertargetaction="toggle"
             aria-controls="site-menu"
+            aria-expanded="false"
           >
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" aria-hidden="true">
               <path d="M4 7h16M4 12h16M4 17h16"/>
@@ -192,7 +193,7 @@
             </li>
             <li class="channel-item">
               <span class="channel-name">CAS + Tree-sitter Early Cutoff</span>
-              <span class="channel-meta">SQLite WAL + SHA-256 blobs, Rust/TS AST pruning &amp; OCC queue state tracking</span>
+              <span class="channel-meta">SQLite WAL + SHA-256 blobs, 5-language <code>.scm</code> AST pruning &amp; stacked OCC queue</span>
               <span class="channel-badge">EXACT + AST</span>
             </li>
             <li class="channel-item">
@@ -243,7 +244,7 @@
               <span class="plate-status">v0.3.0-READY (#67)</span>
             </div>
             <p class="speculative-body">
-              Opt-in <code>speculative_queue: true</code> groups concurrent PRs on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. On <code>main</code> (ahead of <code>v0.3.0</code>), <code>SpeculativeMergeQueue</code> executes stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, supports out-of-order <code>PassedWaitingHead</code> promotions, automatically re-speculates after mid-queue ejection, and offers opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> or <code>github</code>) after combined policy re-evaluation (<a href="https://github.com/fike/sumex/issues/67">#67</a>).
+              Opt-in gRPC/MCP <code>speculative_queue: true</code> groups concurrent patches on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. On <code>main</code> (ahead of <code>v0.3.0</code>), <code>SpeculativeMergeQueue</code> executes stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, supports out-of-order <code>PassedWaitingHead</code> promotions, automatically re-speculates after mid-queue ejection, and offers opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> or <code>github</code>) after combined policy re-evaluation (<a href="https://github.com/fike/sumex/issues/67">#67</a>; GitHub Poller PR stacking is tracked in <a href="https://github.com/fike/sumex/issues/303">#303</a>).
             </p>
             <div class="plate-footer">
               <span>STACKED OCC EXECUTION</span>
@@ -286,7 +287,7 @@
           </article>
           <article class="crate-cell">
             <h3>0 ms Action &amp; AST Caching</h3>
-            <p>Skip unchanged jobs via <code>EXACT_CAS</code> and prune comment or private-body Rust/TS edits via <code>tree-sitter</code> <code>AST_EARLY_CUTOFF</code>.</p>
+            <p>Skip unchanged jobs via <code>EXACT_CAS</code> and prune comment or private-body edits across Rust, TypeScript/TSX, Python, Go, and Java via <code>tree-sitter</code> <code>.scm</code> <code>AST_EARLY_CUTOFF</code>.</p>
           </article>
           <article class="crate-cell">
             <h3>Risk-Tiered Isolation</h3>
@@ -320,9 +321,9 @@
               </div>
               <div class="panel-code">
                 <div class="panel-code-head">
-                  <span>TERMINAL · SPECULATIVE LOCAL LOOP</span>
+                  <span>TERMINAL 1 · CONTROL PLANE DAEMON</span>
                   <span class="copy">
-                    <button type="button" class="copy-button" command="--copy" commandfor="code-speculative" aria-label="Copy speculative CLI workflow commands">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-speculative-server" aria-label="Copy control plane daemon startup command">
                       <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                         <rect x="9" y="9" width="13" height="13" rx="1"/>
                         <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
@@ -335,10 +336,24 @@
                     <span class="tip" role="status"></span>
                   </span>
                 </div>
-                <pre tabindex="0" role="region" aria-label="Speculative local CLI workflow commands"><code id="code-speculative"><span class="code-comment"># Terminal 1 — Start control plane daemon (Copy-on-Write or auto fallback)</span>
-sumex-server --repo-root . --runner overlay --data-dir .sumex-data
-
-<span class="code-comment"># Terminal 2 — Create starter .sumex/pipeline.ts and validate uncommitted diffs</span>
+                <pre tabindex="0" role="region" aria-label="Control plane daemon startup command"><code id="code-speculative-server">sumex-server --repo-root . --runner overlay --data-dir .sumex-data</code></pre>
+                <div class="panel-code-head panel-code-head-next">
+                  <span>TERMINAL 2 · SPECULATIVE CLI LOOP</span>
+                  <span class="copy">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-speculative-cli" aria-label="Copy speculative CLI workflow commands">
+                      <svg class="icon-copy" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                        <rect x="9" y="9" width="13" height="13" rx="1"/>
+                        <path d="M5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/>
+                      </svg>
+                      <svg class="icon-check" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true">
+                        <path d="M20 6 9 17l-5-5"/>
+                      </svg>
+                      <span>Copy</span>
+                    </button>
+                    <span class="tip" role="status"></span>
+                  </span>
+                </div>
+                <pre tabindex="0" role="region" aria-label="Speculative local CLI workflow commands"><code id="code-speculative-cli"><span class="code-comment"># Create starter .sumex/pipeline.ts and validate uncommitted diffs</span>
 sumex init
 sumex run --tui
 <span class="code-comment"># Or re-run continuously on save: sumex watch</span>
@@ -438,7 +453,7 @@ sumex-server \
                 <p>In hybrid or cluster modes, Sumex keeps fast pre-PR steps on <strong>Pool A</strong> (persistent warm worker Pods syncing deltas into isolated <code>emptyDir</code> storage) and routes high-risk diffs or <code>release</code> builds into single-use Kata <strong>Pool B</strong> microVMs.</p>
                 <ul class="panel-facts">
                   <li><span>Container security</span><strong>Multi-stage non-root UID <code>10001</code></strong></li>
-                  <li><span>Pool A affinity</span><strong>Consistent Hash ring + singleflight coalescing</strong></li>
+                  <li><span>Pool A affinity</span><strong>Consistent Hash ring + per-worker <code>fetch_lock</code> coalescing</strong></li>
                   <li><span>Pool B isolation</span><strong><code>SandboxWarmPool</code> + <code>kata-clh-runtime-rs</code></strong></li>
                   <li><span>Elastic scaling</span><strong>HPA + KEDA via <code>GET /cluster/status</code></strong></li>
                 </ul>
@@ -501,7 +516,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Cold · 6 svcs (GHA)</span>
+                <span class="chart-row-label" title="PR #1 Cold · 6 svcs (GHA)">PR #1 Cold · 6 svcs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="68.97" height="18"/>
@@ -510,7 +525,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">80.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Cold · 6 svcs (Sumex)</span>
+                <span class="chart-row-label" title="PR #1 Cold · 6 svcs (Sumex)">PR #1 Cold · 6 svcs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="17.41" height="18"/>
@@ -519,7 +534,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">20.20 s (4.0x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Fix · 6 svcs (GHA)</span>
+                <span class="chart-row-label" title="PR #1 Fix · 6 svcs (GHA)">PR #1 Fix · 6 svcs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="89.66" height="18"/>
@@ -528,7 +543,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">104.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Fix · 6 svcs (Sumex)</span>
+                <span class="chart-row-label" title="PR #1 Fix · 6 svcs (Sumex)">PR #1 Fix · 6 svcs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.05" height="18"/>
@@ -537,7 +552,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">2.38 s (43.7x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Warm+AST · 6 svcs (GHA)</span>
+                <span class="chart-row-label" title="PR #1 Warm+AST · 6 svcs (GHA)">PR #1 Warm+AST · 6 svcs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="100" height="18"/>
@@ -546,7 +561,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">116.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #1 Warm+AST · 6 svcs (Sumex)</span>
+                <span class="chart-row-label" title="PR #1 Warm+AST · 6 svcs (Sumex)">PR #1 Warm+AST · 6 svcs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.2" height="18"/>
@@ -555,7 +570,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">1.16 s (100.3x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #2 Cold+SAST · 7j (GHA)</span>
+                <span class="chart-row-label" title="PR #2 Cold+SAST · 7j (GHA)">PR #2 Cold+SAST · 7j (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="73.28" height="18"/>
@@ -564,7 +579,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">85.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #2 Cold+SAST · 7j (Sumex)</span>
+                <span class="chart-row-label" title="PR #2 Cold+SAST · 7j (Sumex)">PR #2 Cold+SAST · 7j (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="16.11" height="18"/>
@@ -573,7 +588,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">18.69 s (4.5x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #2 Warm+AST · 7j (GHA)</span>
+                <span class="chart-row-label" title="PR #2 Warm+AST · 7j (GHA)">PR #2 Warm+AST · 7j (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="84.48" height="18"/>
@@ -582,7 +597,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val">98.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">PR #2 Warm+AST · 7j (Sumex)</span>
+                <span class="chart-row-label" title="PR #2 Warm+AST · 7j (Sumex)">PR #2 Warm+AST · 7j (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.54" height="18"/>
@@ -591,7 +606,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">1.79 s (54.7x)</span>
               </li>
               <li class="chart-row chart-row-total">
-                <span class="chart-row-label">5-Commit Total Wait (vs 483 s)</span>
+                <span class="chart-row-label" title="5-Commit Total Wait (vs 483 s)">5-Commit Total Wait (vs 483 s)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="9.16" height="18"/>
@@ -626,7 +641,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label">K8s Pool A · Warm L1 Sync</span>
+                <span class="chart-row-label" title="K8s Pool A · Warm L1 Sync">K8s Pool A · Warm L1 Sync</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.31" height="18"/>
@@ -635,7 +650,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">4.4 ms (0 ms boot)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">K8s Pool A · Cold (10 blobs)</span>
+                <span class="chart-row-label" title="K8s Pool A · Cold (10 blobs)">K8s Pool A · Cold (10 blobs)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.78" height="18"/>
@@ -644,7 +659,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">6.0 ms (delta)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">Local Overlay CoW Runner</span>
+                <span class="chart-row-label" title="Local Overlay CoW Runner">Local Overlay CoW Runner</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.49" height="18"/>
@@ -653,7 +668,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">8.4 ms (0 ms)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">Firecracker KVM Snapshot</span>
+                <span class="chart-row-label" title="Firecracker KVM Snapshot">Firecracker KVM Snapshot</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="15.60" height="18"/>
@@ -662,7 +677,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">52.6 ms (4.4 ms vm)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label">Pool B · Kata WarmPool</span>
+                <span class="chart-row-label" title="Pool B · Kata WarmPool">Pool B · Kata WarmPool</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="15.90" height="18"/>
@@ -671,7 +686,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
                 <span class="chart-row-val delta-good">53.6 ms (23.6 ms claim)</span>
               </li>
               <li class="chart-row chart-row-total">
-                <span class="chart-row-label">Legacy kubectl claim (opt)</span>
+                <span class="chart-row-label" title="Legacy kubectl claim (opt)">Legacy kubectl claim (opt)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-signal" fill="#92400e" x="0" y="0" width="100" height="18"/>
@@ -941,6 +956,7 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
         <li><a href="./docs/BENCHMARK-CHARLESCD.html">Benchmarks</a></li>
         <li><a href="./docs/RFC-001.html">RFC-001</a></li>
         <li><a href="./docs/RFC-002-DISTRIBUTED-K8S.html">RFC-002</a></li>
+        <li><a href="./docs/RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.html">RFC-003</a></li>
         <li><a href="https://github.com/fike/sumex/blob/main/CHANGELOG.md">Changelog</a></li>
         <li><a href="https://github.com/fike/sumex/blob/main/SECURITY.md">Security</a></li>
         <li><a href="https://github.com/fike/sumex">GitHub</a></li>

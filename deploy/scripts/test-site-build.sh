@@ -169,8 +169,8 @@ toggle_match = re.search(r'<button[^>]*id="theme-toggle"[^>]*>', idx_html)
 if not toggle_match or "aria-pressed" in toggle_match.group(0):
     raise SystemExit("index.html #theme-toggle missing or has forbidden aria-pressed")
 pre_tags = re.findall(r"<pre\b[^>]*>", idx_html)
-if len(pre_tags) != 6 or any('tabindex="0"' not in t or 'role="region"' not in t for t in pre_tags):
-    raise SystemExit(f"expected 6 keyboard-scrollable <pre> regions in index.html, got {pre_tags}")
+if len(pre_tags) != 7 or any('tabindex="0"' not in t or 'role="region"' not in t for t in pre_tags):
+    raise SystemExit(f"expected 7 keyboard-scrollable <pre> regions in index.html, got {pre_tags}")
 
 for rel_doc in ("index.html", os.path.join("tutorials", "quickstart.html")):
     with open(os.path.join(dist_dir, "docs", rel_doc), "r", encoding="utf-8") as fh:
