@@ -662,6 +662,60 @@ fn is_safe_http_url(raw: &str) -> bool {
             .any(|c| c.is_whitespace() || matches!(c, '(' | ')' | '<' | '>' | '"' | '\''))
 }
 
+pub(super) fn merge_queue_item_status_label(
+    run_id: &str,
+    active: &[sumex_core::QueuedPatch],
+    merged: &[String],
+    rejected: &[String],
+) -> Option<&'static str> {
+    if merged.iter().any(|id| id == run_id) {
+        return Some("MERGED");
+    }
+    if rejected.iter().any(|id| id == run_id) {
+        return Some("REJECTED");
+    }
+    active
+        .iter()
+        .find(|p| p.patch_id == run_id)
+        .map(|p| match p.status {
+            sumex_core::QueueItemStatus::Pending => "PENDING",
+            sumex_core::QueueItemStatus::Speculating => "SPECULATING",
+            sumex_core::QueueItemStatus::PassedWaitingHead => "PASSED_WAITING_HEAD",
+            sumex_core::QueueItemStatus::Merged => "MERGED",
+            sumex_core::QueueItemStatus::Rejected => "REJECTED",
+        })
+}
+
+pub(super) fn render_merge_queue_status_markdown(
+    run_id: &str,
+    lane_repo: &str,
+    lane_base: &str,
+    active: &[sumex_core::QueuedPatch],
+    merged: &[String],
+    rejected: &[String],
+) -> Option<String> {
+    let status = merge_queue_item_status_label(run_id, active, merged, rejected)?;
+    let lane_active: Vec<&sumex_core::QueuedPatch> = active
+        .iter()
+        .filter(|p| p.repo_id == lane_repo && p.base_commit == lane_base)
+        .collect();
+    let pos_suffix = lane_active
+        .iter()
+        .position(|p| p.patch_id == run_id)
+        .map(|idx| format!(" | **Position:** `#{}`", idx + 1))
+        .unwrap_or_default();
+    Some(format!(
+        "#### 🚦 Speculative Merge Queue\n\n- **Status:** `{}` | **Lane:** `{}@{}`{} | **Active lane depth:** `{}` | **Merged:** `{}` | **Rejected:** `{}`\n\n",
+        sanitize_code_cell(status),
+        sanitize_code_cell(lane_repo),
+        sanitize_code_cell(utf8_prefix(lane_base, 12)),
+        pos_suffix,
+        lane_active.len(),
+        merged.len(),
+        rejected.len(),
+    ))
+}
+
 impl GitHubPoller {
     #[cfg(test)]
     pub(super) async fn build_evidence_markdown(
@@ -793,6 +847,28 @@ impl GitHubPoller {
                 ));
             }
             md.push('\n');
+        }
+
+        let mq_section = {
+            let (active, merged, rejected) = {
+                let mq = self
+                    .engine
+                    .merge_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                mq.snapshot()
+            };
+            render_merge_queue_status_markdown(
+                &res.run_id,
+                &res.repo_id,
+                &res.base_commit,
+                &active,
+                &merged,
+                &rejected,
+            )
+        };
+        if let Some(section) = mq_section {
+            md.push_str(&section);
         }
 
         let redact = |s: &str| self.engine.redact_str(s);

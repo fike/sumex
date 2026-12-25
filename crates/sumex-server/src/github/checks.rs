@@ -2647,7 +2647,27 @@ impl GitHubPoller {
         &self,
         params: RunCheckCompletion<'_>,
     ) -> Result<Option<String>> {
-        let (conclusion, title, summary) = check_run_verdict_for_run(params.res);
+        let (conclusion, title, base_summary) = check_run_verdict_for_run(params.res);
+        let queue_status = {
+            let (active, merged, rejected) = {
+                let mq = self
+                    .engine
+                    .merge_queue
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                mq.snapshot()
+            };
+            super::sticky_comment::merge_queue_item_status_label(
+                &params.res.run_id,
+                &active,
+                &merged,
+                &rejected,
+            )
+        };
+        let summary = match queue_status {
+            Some(st) => format!("{base_summary} | Merge Queue: {st}"),
+            None => base_summary,
+        };
         let remaining_diags: Vec<_> = params
             .res
             .diagnostics

@@ -84,6 +84,8 @@ pub(in crate::github) struct PollerCursorState {
     #[serde(default)]
     pub(in crate::github) seen_pr_keys: BoundedCursorSet<(String, u64, String, String)>,
     #[serde(default)]
+    pub(in crate::github) queued_pr_keys: BoundedCursorSet<(String, u64, String, String)>,
+    #[serde(default)]
     pub(in crate::github) branch_heads: BoundedCursorMap<String, String>,
     #[serde(default)]
     pub(in crate::github) seen_tags: HashMap<String, BoundedCursorSet<String>>,
@@ -91,6 +93,8 @@ pub(in crate::github) struct PollerCursorState {
     pub(in crate::github) handled_check_suite_ms: HashMap<String, u64>,
     #[serde(default)]
     pub(in crate::github) handled_recheck_comment_id: HashMap<String, u64>,
+    #[serde(default)]
+    pub(in crate::github) handled_merge_comment_id: HashMap<String, u64>,
     #[serde(default)]
     pub(in crate::github) exhausted_pr_failures: Vec<((String, u64, String), PrFailureBackoff)>,
     #[serde(default)]
@@ -2429,6 +2433,7 @@ export default definePipeline({
             }),
             user: None,
             author_association: None,
+            labels: vec![],
         };
         assert_eq!(
             poller
@@ -2454,6 +2459,7 @@ export default definePipeline({
             }),
             user: None,
             author_association: None,
+            labels: vec![],
         };
         let diff = poller
             .compute_pr_diff("acme/hist", &orphan_pr, &mirror, None)
@@ -2482,6 +2488,7 @@ export default definePipeline({
             }),
             user: None,
             author_association: None,
+            labels: vec![],
         };
         let diff2 = poller
             .compute_pr_diff("acme/hist", &new_base_pr, &mirror, None)
@@ -2505,6 +2512,7 @@ export default definePipeline({
             }),
             user: None,
             author_association: None,
+            labels: vec![],
         };
         assert!(
             poller
@@ -2536,6 +2544,7 @@ export default definePipeline({
                 }),
                 user: None,
                 author_association: assoc.map(String::from),
+                labels: vec![],
             };
 
         // Missing head/base repo metadata now fails closed as untrusted.
@@ -8892,6 +8901,7 @@ export default definePipeline({
             }),
             user: None,
             author_association: Some("OWNER".into()),
+            labels: vec![],
         };
         let pr1 = mk_pr(&sha1);
         // Unit-test cancel_superseded_pr_run directly.
@@ -12422,6 +12432,7 @@ export default definePipeline({
             base: None,
             user: None,
             author_association: None,
+            labels: vec![],
         }];
         let mut etags = HashMap::new();
         etags.insert("pr-comments:acme/r:10".into(), "e1".into());
@@ -13220,7 +13231,7 @@ export default definePipeline({
             .insert("pr-comments:acme/mk:1".into(), "\"stale\"".into());
         assert!(
             poller
-                .check_pr_recheck_comment("acme/mk", 1, None)
+                .check_pr_comment_commands("acme/mk", 1, None)
                 .await
                 .is_none()
         );
@@ -13303,6 +13314,7 @@ export default definePipeline({
                     base: None,
                     user: None,
                     author_association: None,
+                    labels: vec![],
                 },
                 GhPullRequest {
                     number: 42,
@@ -13315,6 +13327,7 @@ export default definePipeline({
                     base: None,
                     user: None,
                     author_association: None,
+                    labels: vec![],
                 },
             ],
         );
@@ -14004,6 +14017,7 @@ export default definePipeline({
             }),
             user: None,
             author_association: Some("OWNER".into()),
+            labels: vec![],
         };
         let sp_task = {
             let p = sup_poller.clone();
@@ -18835,5 +18849,487 @@ export default definePipeline({
             ),
             "{log_ev}"
         );
+    }
+    #[test]
+    fn issue_303_queue_label_merge_command_and_status_renderers() {
+        let mk_pr = |label_names: &[&str]| GhPullRequest {
+            number: 1,
+            title: "t".into(),
+            head: GhPrHead {
+                sha: "a".repeat(40),
+                git_ref: "feat".into(),
+                repo: None,
+            },
+            base: Some(GhPrBase {
+                sha: "b".repeat(40),
+                git_ref: "main".into(),
+                repo: None,
+            }),
+            user: None,
+            author_association: None,
+            labels: label_names
+                .iter()
+                .map(|n| GhLabel {
+                    name: (*n).to_string(),
+                })
+                .collect(),
+        };
+        assert!(!pr_has_queue_label(&mk_pr(&[])));
+        assert!(!pr_has_queue_label(&mk_pr(&["enhancement"])));
+        assert!(pr_has_queue_label(&mk_pr(&["sumex:queue"])));
+        assert!(pr_has_queue_label(&mk_pr(&["  SUMEX:QUEUE  "])));
+
+        assert!(parse_merge_comment_command("/merge"));
+        assert!(parse_merge_comment_command("please queue\n/MERGE\n"));
+        assert!(parse_merge_comment_command("/sumex merge"));
+        assert!(parse_merge_comment_command("/sumex queue"));
+        assert!(!parse_merge_comment_command("```\n/merge\n```"));
+        assert!(!parse_merge_comment_command("~~~\n/sumex merge\n~~~"));
+        assert!(!parse_merge_comment_command("> /merge"));
+        assert!(!parse_merge_comment_command("/recheck"));
+        assert!(!parse_merge_comment_command(&format!(
+            "{}\n/merge",
+            super::sticky_comment::STICKY_EVIDENCE_MARKER
+        )));
+
+        let comments = vec![
+            GhIssueComment {
+                id: 10,
+                body: Some("/merge".into()),
+                author_association: Some("CONTRIBUTOR".into()),
+                user: Some(GhUser {
+                    login: "ext".into(),
+                    user_type: Some("User".into()),
+                }),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 20,
+                body: Some("/merge".into()),
+                author_association: Some("OWNER".into()),
+                user: Some(GhUser {
+                    login: "maintainer".into(),
+                    user_type: Some("User".into()),
+                }),
+                performed_via_github_app: None,
+            },
+            GhIssueComment {
+                id: 30,
+                body: Some("/sumex merge".into()),
+                author_association: Some("OWNER".into()),
+                user: Some(GhUser {
+                    login: "bot[bot]".into(),
+                    user_type: Some("Bot".into()),
+                }),
+                performed_via_github_app: None,
+            },
+        ];
+        assert_eq!(latest_trusted_merge_comment_id(&comments, 0), Some(20));
+        assert_eq!(latest_trusted_merge_comment_id(&comments, 20), None);
+
+        let base = "b".repeat(40);
+        let active = vec![
+            sumex_core::QueuedPatch {
+                patch_id: "r1".into(),
+                repo_id: "acme/app".into(),
+                base_commit: base.clone(),
+                touched_paths: vec![],
+                unified_diff: String::new(),
+                extra_files: vec![],
+                status: sumex_core::QueueItemStatus::Speculating,
+            },
+            sumex_core::QueuedPatch {
+                patch_id: "r2".into(),
+                repo_id: "acme/app".into(),
+                base_commit: base.clone(),
+                touched_paths: vec![],
+                unified_diff: String::new(),
+                extra_files: vec![],
+                status: sumex_core::QueueItemStatus::PassedWaitingHead,
+            },
+            sumex_core::QueuedPatch {
+                patch_id: "other".into(),
+                repo_id: "acme/other".into(),
+                base_commit: base.clone(),
+                touched_paths: vec![],
+                unified_diff: String::new(),
+                extra_files: vec![],
+                status: sumex_core::QueueItemStatus::Pending,
+            },
+        ];
+        let merged = vec!["rm".to_string()];
+        let rejected = vec!["rj".to_string()];
+        assert_eq!(
+            super::sticky_comment::merge_queue_item_status_label("r1", &active, &merged, &rejected),
+            Some("SPECULATING")
+        );
+        assert_eq!(
+            super::sticky_comment::merge_queue_item_status_label("r2", &active, &merged, &rejected),
+            Some("PASSED_WAITING_HEAD")
+        );
+        assert_eq!(
+            super::sticky_comment::merge_queue_item_status_label(
+                "other", &active, &merged, &rejected
+            ),
+            Some("PENDING")
+        );
+        assert_eq!(
+            super::sticky_comment::merge_queue_item_status_label("rm", &active, &merged, &rejected),
+            Some("MERGED")
+        );
+        assert_eq!(
+            super::sticky_comment::merge_queue_item_status_label("rj", &active, &merged, &rejected),
+            Some("REJECTED")
+        );
+        assert_eq!(
+            super::sticky_comment::merge_queue_item_status_label(
+                "missing", &active, &merged, &rejected
+            ),
+            None
+        );
+
+        let md_active = super::sticky_comment::render_merge_queue_status_markdown(
+            "r2", "acme/app", &base, &active, &merged, &rejected,
+        )
+        .unwrap();
+        assert!(md_active.contains("Speculative Merge Queue"), "{md_active}");
+        assert!(md_active.contains("`PASSED_WAITING_HEAD`"), "{md_active}");
+        assert!(md_active.contains("`#2`"), "{md_active}");
+        assert!(
+            md_active.contains("Active lane depth:** `2`"),
+            "{md_active}"
+        );
+
+        let md_merged = super::sticky_comment::render_merge_queue_status_markdown(
+            "rm", "acme/app", &base, &active, &merged, &rejected,
+        )
+        .unwrap();
+        assert!(md_merged.contains("`MERGED`"), "{md_merged}");
+        assert!(!md_merged.contains("Position:"), "{md_merged}");
+        assert!(
+            super::sticky_comment::render_merge_queue_status_markdown(
+                "missing", "acme/app", &base, &active, &merged, &rejected,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_303_poller_stacks_queued_prs_merges_with_app_and_honors_merge_comment() {
+        use axum::routing::{get, patch, post, put};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let key_out = Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success(), "openssl failed");
+        let pem = key_out.stdout;
+
+        let work_dir = tempfile::tempdir().unwrap();
+        let src_repo = work_dir.path().join("src");
+        let bare_root = work_dir.path().join("acme");
+        std::fs::create_dir_all(&src_repo).unwrap();
+        std::fs::create_dir_all(&bare_root).unwrap();
+        let run_git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&src_repo, &["init", "-b", "main"]);
+        run_git(&src_repo, &["config", "user.email", "t@example.com"]);
+        run_git(&src_repo, &["config", "user.name", "t"]);
+        std::fs::create_dir_all(src_repo.join(".sumex")).unwrap();
+        std::fs::write(
+            src_repo.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "gh-queue-303",
+  steps: [step("ok", { command: ["sh", "-c", "echo ok"] })]
+});"#,
+        )
+        .unwrap();
+        std::fs::write(src_repo.join("base.txt"), "init\n").unwrap();
+        run_git(&src_repo, &["add", "."]);
+        run_git(&src_repo, &["commit", "-m", "init"]);
+        let base_sha = run_git(&src_repo, &["rev-parse", "HEAD"]);
+
+        run_git(&src_repo, &["checkout", "-b", "pr1"]);
+        std::fs::write(src_repo.join("pr1.txt"), "one\n").unwrap();
+        run_git(&src_repo, &["add", "pr1.txt"]);
+        run_git(&src_repo, &["commit", "-m", "pr1"]);
+        let pr1_sha = run_git(&src_repo, &["rev-parse", "HEAD"]);
+
+        run_git(&src_repo, &["checkout", "-b", "pr2", &base_sha]);
+        std::fs::write(src_repo.join("pr2.txt"), "two\n").unwrap();
+        run_git(&src_repo, &["add", "pr2.txt"]);
+        run_git(&src_repo, &["commit", "-m", "pr2"]);
+        let pr2_sha = run_git(&src_repo, &["rev-parse", "HEAD"]);
+
+        let bare_repo = bare_root.join("app.git");
+        run_git(
+            bare_root.as_path(),
+            &[
+                "clone",
+                "--bare",
+                src_repo.to_str().unwrap(),
+                bare_repo.to_str().unwrap(),
+            ],
+        );
+
+        #[derive(Clone)]
+        struct GhMockState {
+            base_sha: String,
+            pr1_sha: String,
+            pr2_sha: String,
+            pr1_labeled: Arc<AtomicBool>,
+            pr1_comments: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+            merged_prs: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+            check_summaries: Arc<std::sync::Mutex<Vec<String>>>,
+            sticky_bodies: Arc<std::sync::Mutex<Vec<String>>>,
+            token_mints: Arc<AtomicUsize>,
+        }
+        let st = GhMockState {
+            base_sha: base_sha.clone(),
+            pr1_sha: pr1_sha.clone(),
+            pr2_sha: pr2_sha.clone(),
+            pr1_labeled: Arc::new(AtomicBool::new(true)),
+            pr1_comments: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            merged_prs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            check_summaries: Arc::new(std::sync::Mutex::new(Vec::new())),
+            sticky_bodies: Arc::new(std::sync::Mutex::new(Vec::new())),
+            token_mints: Arc::new(AtomicUsize::new(0)),
+        };
+        let app = Router::new()
+            .route(
+                "/repos/acme/app/installation",
+                get(|| async { (StatusCode::OK, Json(serde_json::json!({ "id": 5 }))) }),
+            )
+            .route(
+                "/app/installations/5/access_tokens",
+                post(|State(s): State<GhMockState>| async move {
+                    let n = s.token_mints.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({
+                            "token": format!("ghs_{}", format_args!("{:0>36}", n)),
+                            "expires_at": "2099-01-01T00:00:00Z"
+                        })),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls",
+                get(|State(s): State<GhMockState>| async move {
+                    let labels = if s.pr1_labeled.load(Ordering::SeqCst) {
+                        serde_json::json!([{ "name": "sumex:queue" }])
+                    } else {
+                        serde_json::json!([])
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!([
+                            {
+                                "number": 1,
+                                "title": "PR1",
+                                "head": { "sha": s.pr1_sha, "ref": "pr1", "repo": { "full_name": "acme/app" } },
+                                "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/app" } },
+                                "user": { "login": "alice", "type": "User" },
+                                "author_association": "OWNER",
+                                "labels": labels
+                            },
+                            {
+                                "number": 2,
+                                "title": "PR2",
+                                "head": { "sha": s.pr2_sha, "ref": "pr2", "repo": { "full_name": "acme/app" } },
+                                "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/app" } },
+                                "user": { "login": "bob", "type": "User" },
+                                "author_association": "OWNER",
+                                "labels": [{ "name": "sumex:queue" }]
+                            }
+                        ])),
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/app/check-runs",
+                post(|State(s): State<GhMockState>, Json(b): Json<serde_json::Value>| async move {
+                    if let Some(sum) = b["output"]["summary"].as_str() {
+                        s.check_summaries.lock().unwrap().push(sum.to_string());
+                    }
+                    (StatusCode::CREATED, Json(serde_json::json!({ "id": 100, "html_url": "https://example.test/check/100" })))
+                }),
+            )
+            .route(
+                "/repos/acme/app/check-runs/{id}",
+                patch(|State(s): State<GhMockState>, Json(b): Json<serde_json::Value>| async move {
+                    if let Some(sum) = b["output"]["summary"].as_str() {
+                        s.check_summaries.lock().unwrap().push(sum.to_string());
+                    }
+                    (StatusCode::OK, Json(serde_json::json!({ "id": 100, "html_url": "https://example.test/check/100" })))
+                }),
+            )
+            .route(
+                "/repos/acme/app/commits/{sha}/check-runs",
+                get(|| async { (StatusCode::OK, Json(serde_json::json!({ "check_runs": [] }))) }),
+            )
+            .route(
+                "/repos/acme/app/commits/{sha}/statuses",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/app/issues/{num}/comments",
+                get(
+                    |State(s): State<GhMockState>,
+                     axum::extract::Path(num): axum::extract::Path<u64>| async move {
+                        if num == 1 {
+                            (StatusCode::OK, Json(serde_json::Value::Array(s.pr1_comments.lock().await.clone())))
+                        } else {
+                            (StatusCode::OK, Json(serde_json::json!([])))
+                        }
+                    },
+                )
+                .post(|State(s): State<GhMockState>, Json(b): Json<serde_json::Value>| async move {
+                    if let Some(body) = b["body"].as_str() {
+                        s.sticky_bodies.lock().unwrap().push(body.to_string());
+                    }
+                    (StatusCode::CREATED, Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/comment/1" })))
+                }),
+            )
+            .route(
+                "/repos/acme/app/pulls/{num}/merge",
+                put(
+                    |State(s): State<GhMockState>,
+                     axum::extract::Path(num): axum::extract::Path<u64>,
+                     Json(b): Json<serde_json::Value>| async move {
+                        let sha = b["sha"].as_str().unwrap_or("").to_string();
+                        s.merged_prs.lock().unwrap().push((num, sha));
+                        (StatusCode::OK, Json(serde_json::json!({ "sha": "f".repeat(40), "merged": true, "message": "merged" })))
+                    },
+                ),
+            )
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let data_dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(data_dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(data_dir.path().join("audit.jsonl")).unwrap();
+        let app_auth = GitHubAppAuth {
+            app_id: "99".into(),
+            private_key_pem: pem,
+            installation_id: None,
+        };
+        let merge_exec = Arc::new(
+            crate::engine::GitHubApiMergeExecutor::with_github_app(
+                format!("http://{addr}"),
+                app_auth.clone(),
+                crate::engine::GitHubMergeMethod::Squash,
+            )
+            .unwrap(),
+        );
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_merge_queue_config(crate::engine::MergeQueueConfig {
+                auto_merge_mode: crate::engine::AutoMergeMode::GitHubApi,
+                ..Default::default()
+            })
+            .with_merge_executor(merge_exec),
+        );
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/app".into()],
+                token: None,
+                app_auth: Some(app_auth),
+                poll_interval_secs: 0,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: work_dir.path().to_string_lossy().into_owned(),
+                mirrors_dir: data_dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        )
+        .with_recheck_comments(true);
+
+        poller.poll_repo("acme/app").await.unwrap();
+        let merged = st.merged_prs.lock().unwrap().clone();
+        assert_eq!(
+            merged.len(),
+            2,
+            "expected both queued PRs to auto-merge: {merged:?}"
+        );
+        assert!(merged.contains(&(1, pr1_sha.clone())));
+        assert!(merged.contains(&(2, pr2_sha.clone())));
+        assert!(
+            st.check_summaries
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s.contains("Merge Queue:")),
+            "expected Merge Queue summary in check run: {:?}",
+            *st.check_summaries.lock().unwrap()
+        );
+        assert!(
+            st.sticky_bodies
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|b| b.contains("Speculative Merge Queue")),
+            "expected Speculative Merge Queue in sticky comment: {:?}",
+            *st.sticky_bodies.lock().unwrap()
+        );
+
+        // Already-seen PR with untrusted `/merge` is ignored; trusted `/merge` triggers once.
+        st.pr1_labeled.store(false, Ordering::SeqCst);
+        st.pr1_comments.lock().await.push(serde_json::json!({
+            "id": 100,
+            "body": "/merge",
+            "author_association": "CONTRIBUTOR",
+            "user": { "login": "outsider", "type": "User" }
+        }));
+        poller.poll_repo("acme/app").await.unwrap();
+        assert_eq!(st.merged_prs.lock().unwrap().len(), 2);
+
+        st.pr1_comments.lock().await.push(serde_json::json!({
+            "id": 101,
+            "body": "/merge",
+            "author_association": "OWNER",
+            "user": { "login": "alice", "type": "User" }
+        }));
+        poller.poll_repo("acme/app").await.unwrap();
+        assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
+        // Re-poll does not replay handled comment id 101.
+        poller.poll_repo("acme/app").await.unwrap();
+        assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
+
+        srv.abort();
     }
 }

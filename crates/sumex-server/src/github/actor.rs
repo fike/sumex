@@ -481,6 +481,73 @@ pub(super) fn insert_cursor_u64(map: &mut HashMap<String, u64>, key: String, val
     map.insert(key, val);
 }
 
+pub(super) fn pr_has_queue_label(pr: &GhPullRequest) -> bool {
+    pr.labels
+        .iter()
+        .any(|l| l.name.trim().eq_ignore_ascii_case("sumex:queue"))
+}
+
+pub(super) fn parse_merge_comment_command(body: &str) -> bool {
+    if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
+        return false;
+    }
+    let mut fence: Option<(char, usize)> = None;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if let Some((fc, flen)) = fence {
+            let count = trimmed.chars().take_while(|&c| c == fc).count();
+            if count >= flen && trimmed.chars().all(|c| c == fc) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(first) = trimmed.chars().next()
+            && (first == '`' || first == '~')
+        {
+            let count = trimmed.chars().take_while(|&c| c == first).count();
+            if count >= 3 {
+                fence = Some((first, count));
+                continue;
+            }
+        }
+        if trimmed.starts_with('>') {
+            continue;
+        }
+        let tokens: Vec<String> = trimmed
+            .split_ascii_whitespace()
+            .map(|tok| tok.to_ascii_lowercase())
+            .collect();
+        match tokens.as_slice() {
+            [cmd] if cmd == "/merge" => return true,
+            [cmd, arg] if cmd == "/sumex" && matches!(arg.as_str(), "merge" | "queue") => {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+pub(super) fn latest_trusted_merge_comment_id(
+    comments: &[GhIssueComment],
+    last_handled_id: u64,
+) -> Option<u64> {
+    comments
+        .iter()
+        .filter(|c| {
+            c.id > last_handled_id
+                && is_trusted_recheck_commenter(c)
+                && c.body.as_deref().is_some_and(parse_merge_comment_command)
+        })
+        .map(|c| c.id)
+        .max()
+}
+
+pub(super) enum PrCommentTrigger {
+    Recheck,
+    Merge,
+}
+
 pub(super) fn parse_recheck_comment_command(body: &str) -> bool {
     if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
         return false;
@@ -1286,12 +1353,34 @@ impl GitHubPoller {
         }
     }
 
-    pub(super) async fn check_pr_recheck_comment(
+    pub(super) async fn advance_handled_merge_comment_id(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+    ) {
+        let key = recheck_comment_cursor_key(repo, pr_number);
+        let updated = {
+            let mut cur = self.cursors.write().await;
+            let prev = cur.handled_merge_comment_id.get(&key).copied().unwrap_or(0);
+            if comment_id > prev {
+                insert_cursor_u64(&mut cur.handled_merge_comment_id, key, comment_id);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.persist_cursors().await;
+        }
+    }
+
+    pub(super) async fn check_pr_comment_commands(
         &self,
         repo: &str,
         pr_number: u64,
         token: Option<&str>,
-    ) -> Option<u64> {
+    ) -> Option<PrCommentTrigger> {
         if !self.recheck_comments {
             return None;
         }
@@ -1322,7 +1411,7 @@ impl GitHubPoller {
                     repo = %repo,
                     pr = pr_number,
                     error = %redacted,
-                    "failed polling PR comments for /recheck command"
+                    "failed polling PR comments for /recheck or /merge command"
                 );
                 return None;
             }
@@ -1344,18 +1433,31 @@ impl GitHubPoller {
             self.etags.write().await.remove(&etag_key);
         }
         let key = recheck_comment_cursor_key(repo, pr_number);
-        let last_handled_id = self
-            .cursors
-            .read()
-            .await
-            .handled_recheck_comment_id
-            .get(&key)
-            .copied()
-            .unwrap_or(0);
-        let comment_id = latest_trusted_recheck_comment_id(&comments, last_handled_id)?;
+        let (last_recheck_id, last_merge_id) = {
+            let cur = self.cursors.read().await;
+            (
+                cur.handled_recheck_comment_id
+                    .get(&key)
+                    .copied()
+                    .unwrap_or(0),
+                cur.handled_merge_comment_id.get(&key).copied().unwrap_or(0),
+            )
+        };
+        let merge_id = latest_trusted_merge_comment_id(&comments, last_merge_id);
+        let recheck_id = latest_trusted_recheck_comment_id(&comments, last_recheck_id);
+        if let Some(cid) = merge_id {
+            self.advance_handled_merge_comment_id(repo, pr_number, cid)
+                .await;
+            if recheck_id == Some(cid) {
+                self.advance_handled_recheck_comment_id(repo, pr_number, cid)
+                    .await;
+            }
+            return Some(PrCommentTrigger::Merge);
+        }
+        let comment_id = recheck_id?;
         self.advance_handled_recheck_comment_id(repo, pr_number, comment_id)
             .await;
-        Some(comment_id)
+        Some(PrCommentTrigger::Recheck)
     }
 
     /// Validates and queues a manual PR re-run, clearing circuit-breaker and seen state.
@@ -1725,6 +1827,14 @@ impl GitHubPoller {
                 }
             }
         };
+        let label_or_global_queue = self.speculative_queue || pr_has_queue_label(&pr);
+        let already_queued = self
+            .cursors
+            .read()
+            .await
+            .queued_pr_keys
+            .contains(&detailed_key);
+        let mut use_speculative_queue = label_or_global_queue;
         let circuit_breaker_open = self
             .pr_failures
             .read()
@@ -1732,20 +1842,26 @@ impl GitHubPoller {
             .get(&fail_key)
             .is_some_and(|backoff| backoff.attempts >= self.max_pr_failure_attempts);
         if manual_rerun_reason.is_none() && (already_seen || circuit_breaker_open) {
-            if self
+            if already_seen && !circuit_breaker_open && label_or_global_queue && !already_queued {
+                manual_rerun_reason = Some("label_queue");
+                use_speculative_queue = true;
+            } else if self
                 .check_suite_rerun_requested(repo, pr.number, &pr.head.sha, token)
                 .await
                 .is_some()
             {
                 manual_rerun_reason = Some("check_suite_rerequested");
-            } else if self
-                .check_pr_recheck_comment(repo, pr.number, token)
-                .await
-                .is_some()
-            {
-                manual_rerun_reason = Some("comment_recheck");
             } else {
-                return PrEvalOutcome::SkippedOrSucceeded;
+                match self.check_pr_comment_commands(repo, pr.number, token).await {
+                    Some(PrCommentTrigger::Merge) => {
+                        manual_rerun_reason = Some("comment_merge");
+                        use_speculative_queue = true;
+                    }
+                    Some(PrCommentTrigger::Recheck) => {
+                        manual_rerun_reason = Some("comment_recheck");
+                    }
+                    None => return PrEvalOutcome::SkippedOrSucceeded,
+                }
             }
         }
 
@@ -1802,13 +1918,19 @@ impl GitHubPoller {
 
         let next_attempt = prior_attempts.saturating_add(1);
         match self
-            .process_pr_inner(repo, &pr, next_attempt, pre_cancel)
+            .process_pr_inner(repo, &pr, next_attempt, pre_cancel, use_speculative_queue)
             .await
         {
             Ok(()) => {
                 self.pr_failures.write().await.remove(&fail_key);
                 insert_cursor_sha(&mut *self.seen_shas.write().await, key);
-                insert_cursor_pr_key(&mut self.cursors.write().await.seen_pr_keys, detailed_key);
+                {
+                    let mut cur = self.cursors.write().await;
+                    if use_speculative_queue {
+                        insert_cursor_pr_key(&mut cur.queued_pr_keys, detailed_key.clone());
+                    }
+                    insert_cursor_pr_key(&mut cur.seen_pr_keys, detailed_key);
+                }
                 self.persist_cursors().await;
                 PrEvalOutcome::SkippedOrSucceeded
             }
@@ -2425,7 +2547,14 @@ impl GitHubPoller {
         pr: &GhPullRequest,
         attempt: u32,
     ) -> Result<()> {
-        self.process_pr_inner(repo, pr, attempt, None).await
+        self.process_pr_inner(
+            repo,
+            pr,
+            attempt,
+            None,
+            self.speculative_queue || pr_has_queue_label(pr),
+        )
+        .await
     }
 
     pub(super) async fn process_pr_inner(
@@ -2437,6 +2566,7 @@ impl GitHubPoller {
             tokio::sync::watch::Sender<bool>,
             tokio::sync::watch::Receiver<bool>,
         )>,
+        use_speculative_queue: bool,
     ) -> Result<()> {
         struct ActivePrRunGuard {
             runs: Arc<std::sync::Mutex<HashMap<(String, u64), super::ActivePrRun>>>,
@@ -2533,6 +2663,27 @@ impl GitHubPoller {
                 return Err(e);
             }
         };
+        let queue_base_sha = if use_speculative_queue {
+            match pr
+                .base
+                .as_ref()
+                .map(|b| b.sha.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                Some(sha) => Some(sha),
+                None => {
+                    warn!(
+                        repo = %repo,
+                        pr = pr.number,
+                        "PR is missing base commit SHA; falling back to non-queued evaluation"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let prep_res: Result<(PathBuf, String, Option<String>)> = async {
             let mirror_path = self
                 .sync_repo_mirror(repo, pr.number, &pr.head.sha, token.as_deref())
@@ -2540,7 +2691,7 @@ impl GitHubPoller {
             let diff = self
                 .compute_pr_diff(repo, pr, &mirror_path, token.as_deref())
                 .await?;
-            let trusted_pipeline_ts = if untrusted_pr {
+            let trusted_pipeline_ts = if untrusted_pr || queue_base_sha.is_some() {
                 let base = pr
                     .base
                     .as_ref()
@@ -2559,7 +2710,11 @@ impl GitHubPoller {
                     token.as_deref(),
                 )
                 .await?;
-                read_pipeline_ts_from_commit(&mirror_path, &base.sha).await?
+                if untrusted_pr {
+                    read_pipeline_ts_from_commit(&mirror_path, &base.sha).await?
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -2600,6 +2755,10 @@ impl GitHubPoller {
             origin_ref: Some(format!("https://github.com/{repo}/pull/{}", pr.number)),
         };
 
+        let (base_commit, speculative_queue, preapplied_diff) = match queue_base_sha {
+            Some(base_sha) => (base_sha, true, false),
+            None => (pr.head.sha.clone(), false, true),
+        };
         let (run_res, step_checks_outcome) = {
             let mut exec_fut = std::pin::pin!(self.execute_with_live_step_checks(
                 repo,
@@ -2608,14 +2767,14 @@ impl GitHubPoller {
                 &mirror_path,
                 PatchSubmission {
                     repo_id: repo.to_string(),
-                    base_commit: pr.head.sha.clone(),
+                    base_commit,
                     unified_diff: unified_diff.clone(),
                     extra_files: vec![],
                     actor,
                     target_steps: vec![],
                     stages: vec![sumex_core::Stage::PrePr],
-                    speculative_queue: false,
-                    preapplied_diff: true,
+                    speculative_queue,
+                    preapplied_diff,
                 },
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),

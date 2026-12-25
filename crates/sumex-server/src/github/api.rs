@@ -38,6 +38,11 @@ pub(super) struct GhRepoRef {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhLabel {
+    pub(super) name: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub(super) struct GhPullRequest {
     pub(super) number: u64,
     pub(super) title: String,
@@ -47,6 +52,8 @@ pub(super) struct GhPullRequest {
     pub(super) user: Option<GhUser>,
     #[serde(default)]
     pub(super) author_association: Option<String>,
+    #[serde(default)]
+    pub(super) labels: Vec<GhLabel>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
