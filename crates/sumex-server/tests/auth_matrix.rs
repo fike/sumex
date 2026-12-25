@@ -17,6 +17,8 @@ use tonic::Request;
 use tonic::transport::Server;
 
 const PUBLIC_ALLOWLIST: &[&str] = &["/healthz"];
+const COMPILER_CACHE_HTTP_ROUTES: &[&str] =
+    &["/cache/sccache", "/cache/sccache/", "/cache/sccache/{*key}"];
 const PROTECTED_HTTP_ROUTES: &[&str] = &[
     "/audit/verify",
     "/queue",
@@ -42,8 +44,11 @@ fn extract_http_routes_from_router_src(src: &str) -> BTreeSet<String> {
     };
 
     let mut routes = BTreeSet::new();
-    for segment in router_body.split(".route(\"").skip(1) {
-        if let Some((route_path, _)) = segment.split_once('"') {
+    for segment in router_body.split(".route(").skip(1) {
+        let trimmed = segment.trim_start();
+        if let Some(after_quote) = trimmed.strip_prefix('"')
+            && let Some((route_path, _)) = after_quote.split_once('"')
+        {
             routes.insert(route_path.to_string());
         }
     }
@@ -69,7 +74,11 @@ fn static_http_route_inventory_matches_auth_matrix() {
     let discovered = extract_http_routes_from_router_src(mcp_src);
 
     let mut expected = BTreeSet::new();
-    for r in PUBLIC_ALLOWLIST.iter().chain(PROTECTED_HTTP_ROUTES.iter()) {
+    for r in PUBLIC_ALLOWLIST
+        .iter()
+        .chain(COMPILER_CACHE_HTTP_ROUTES.iter())
+        .chain(PROTECTED_HTTP_ROUTES.iter())
+    {
         expected.insert((*r).to_string());
     }
 
@@ -841,4 +850,370 @@ async fn issue_165_red_empty_and_whitespace_auth_tokens_fail_closed_across_http_
             "{bin_path} SUMEX_AUTH_TOKEN='   ' must fail at startup"
         );
     }
+}
+
+#[tokio::test]
+async fn compiler_cache_webdav_auth_and_rw_ro_isolation_matrix() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("data"))
+        .await
+        .expect("open cas")
+        .with_max_blob_bytes(64);
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+    let admin_tok = format!("adm_{}", "a".repeat(20));
+    let pool_a_tok = format!("pa_{}", "b".repeat(20));
+    let pool_b_tok = format!("pb_{}", "c".repeat(20));
+
+    let engine = Arc::new(
+        SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some(admin_tok.clone()),
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(Some(pool_a_tok.clone()), Some(pool_b_tok.clone())),
+    );
+    let app = build_http_router(engine, None, None);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind listener");
+    let addr = listener.local_addr().expect("local addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("client");
+
+    let mkcol = reqwest::Method::from_bytes(b"MKCOL").unwrap();
+    let propfind = reqwest::Method::from_bytes(b"PROPFIND").unwrap();
+
+    // 1. Missing, malformed, wrong, and admin tokens must all fail closed (401).
+    for (method, path) in [
+        (reqwest::Method::GET, "/cache/sccache/a/b/k1"),
+        (reqwest::Method::HEAD, "/cache/sccache/a/b/k1"),
+        (reqwest::Method::PUT, "/cache/sccache/a/b/k1"),
+        (mkcol.clone(), "/cache/sccache/a/b/"),
+        (propfind.clone(), "/cache/sccache/"),
+    ] {
+        for hdr in [
+            None,
+            Some("Bearer ".to_string()),
+            Some("Basic dXNlcjpwYXNz".to_string()),
+            Some("Bearer wrong_tok".to_string()),
+            Some(format!("Bearer {admin_tok}")),
+        ] {
+            let mut req = client.request(method.clone(), format!("{base_url}{path}"));
+            if let Some(h) = hdr {
+                req = req.header("authorization", h);
+            }
+            let resp = req.send().await.expect("send unauth");
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "expected 401 for {method} {path}"
+            );
+        }
+    }
+
+    // 2. Origin header must be rejected (403) even with a valid worker token.
+    let origin_resp = client
+        .get(format!("{base_url}/cache/sccache/a/b/k1"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .header("origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(origin_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // 3. Cross-plane isolation: worker tokens cannot access control/admin HTTP routes.
+    for path in ["/mcp", "/admin/gc", "/metrics", "/finops"] {
+        for tok in [&pool_a_tok, &pool_b_tok] {
+            let req = if path == "/mcp" || path == "/admin/gc" {
+                client.post(format!("{base_url}{path}"))
+            } else {
+                client.get(format!("{base_url}{path}"))
+            };
+            let resp = req
+                .header("authorization", format!("Bearer {tok}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::UNAUTHORIZED,
+                "worker token must not access {path}"
+            );
+        }
+    }
+
+    // 4. Pool A (RW) full WebDAV lifecycle + invalid path + oversize + unsupported method.
+    let mkcol_ok = client
+        .request(mkcol.clone(), format!("{base_url}/cache/sccache/a/b/"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol_ok.status(), reqwest::StatusCode::CREATED);
+
+    let prop_dir = client
+        .request(propfind.clone(), format!("{base_url}/cache/sccache/a/b/"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prop_dir.status(), reqwest::StatusCode::MULTI_STATUS);
+    let prop_dir_body = prop_dir.text().await.unwrap();
+    assert!(prop_dir_body.contains("<D:collection/>"));
+
+    let payload = b"cached-object-bytes";
+    let put_ok = client
+        .put(format!("{base_url}/cache/sccache/a/b/obj1"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .body(payload.to_vec())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_ok.status(), reqwest::StatusCode::CREATED);
+    let etag = put_ok
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with("\"sha256:") && etag.ends_with('"'));
+
+    let head_ok = client
+        .head(format!("{base_url}/cache/sccache/a/b/obj1"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head_ok.headers().get("content-length").unwrap(),
+        &payload.len().to_string()
+    );
+    assert_eq!(head_ok.headers().get("etag").unwrap(), &etag);
+
+    let get_ok = client
+        .get(format!("{base_url}/cache/sccache/a/b/obj1"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(get_ok.headers().get("etag").unwrap(), &etag);
+    assert_eq!(
+        get_ok.headers().get("cache-control").unwrap(),
+        "private, immutable"
+    );
+    assert_eq!(get_ok.bytes().await.unwrap().as_ref(), payload);
+
+    let get_miss = client
+        .get(format!("{base_url}/cache/sccache/a/b/missing"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_miss.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let prop_obj = client
+        .request(
+            propfind.clone(),
+            format!("{base_url}/cache/sccache/a/b/obj1"),
+        )
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prop_obj.status(), reqwest::StatusCode::MULTI_STATUS);
+    let prop_obj_body = prop_obj.text().await.unwrap();
+    assert!(prop_obj_body.contains(&format!(
+        "<D:getcontentlength>{}</D:getcontentlength>",
+        payload.len()
+    )));
+    assert!(prop_obj_body.contains("&quot;sha256:"));
+
+    let prop_miss = client
+        .request(
+            propfind.clone(),
+            format!("{base_url}/cache/sccache/a/b/missing"),
+        )
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prop_miss.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let del_a = client
+        .delete(format!("{base_url}/cache/sccache/a/b/obj1"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_a.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+
+    let bad_key = client
+        .get(format!("{base_url}/cache/sccache/a%2fb"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_key.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let too_big = client
+        .put(format!("{base_url}/cache/sccache/a/b/big"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .body(vec![b'x'; 65])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 5. Pool B (RO) can GET/HEAD/PROPFIND, and is hard-blocked (403) on PUT/MKCOL/DELETE.
+    let get_b = client
+        .get(format!("{base_url}/cache/sccache/a/b/obj1"))
+        .header("authorization", format!("Bearer {pool_b_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(get_b.status(), reqwest::StatusCode::OK);
+    assert_eq!(get_b.bytes().await.unwrap().as_ref(), payload);
+
+    let miss_b = client
+        .get(format!("{base_url}/cache/sccache/a/b/nope"))
+        .header("authorization", format!("Bearer {pool_b_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_b.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let head_b = client
+        .head(format!("{base_url}/cache/sccache/a/b/obj1"))
+        .header("authorization", format!("Bearer {pool_b_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(head_b.status(), reqwest::StatusCode::OK);
+
+    let prop_b = client
+        .request(
+            propfind.clone(),
+            format!("{base_url}/cache/sccache/a/b/obj1"),
+        )
+        .header("authorization", format!("Bearer {pool_b_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prop_b.status(), reqwest::StatusCode::MULTI_STATUS);
+
+    for (method, path) in [
+        (reqwest::Method::PUT, "/cache/sccache/a/b/evil"),
+        (mkcol.clone(), "/cache/sccache/evil/"),
+        (reqwest::Method::DELETE, "/cache/sccache/a/b/obj1"),
+    ] {
+        let resp = client
+            .request(method.clone(), format!("{base_url}{path}"))
+            .header("authorization", format!("Bearer {pool_b_tok}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            reqwest::StatusCode::FORBIDDEN,
+            "Pool B must be rejected with 403 for {method} {path}"
+        );
+    }
+
+    // 6. Verify /metrics and /finops expose exact remote compiler cache counters and ratios.
+    let metrics_text = client
+        .get(format!("{base_url}/metrics"))
+        .header("authorization", format!("Bearer {admin_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    for expected in [
+        r#"sumex_remote_compiler_cache_hits_total{pool="pool_a"} 1"#,
+        r#"sumex_remote_compiler_cache_hits_total{pool="pool_b"} 1"#,
+        r#"sumex_remote_compiler_cache_misses_total{pool="pool_a"} 1"#,
+        r#"sumex_remote_compiler_cache_misses_total{pool="pool_b"} 1"#,
+        r#"sumex_remote_compiler_cache_puts_total{pool="pool_a"} 1"#,
+        r#"sumex_remote_compiler_cache_bytes_served_total{pool="pool_a"} 19"#,
+        r#"sumex_remote_compiler_cache_bytes_served_total{pool="pool_b"} 19"#,
+        r#"sumex_remote_compiler_cache_bytes_stored_total{pool="pool_a"} 19"#,
+        "sumex_remote_compiler_cache_hit_ratio 0.5",
+        "sumex_remote_compiler_cache_entries 1",
+        "sumex_remote_compiler_cache_stored_bytes 19",
+    ] {
+        assert!(
+            metrics_text.contains(expected),
+            "missing {expected:?} in /metrics:\n{metrics_text}"
+        );
+    }
+
+    let finops_json: serde_json::Value = client
+        .get(format!("{base_url}/finops"))
+        .header("authorization", format!("Bearer {admin_tok}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cc = &finops_json["compiler_cache"];
+    assert_eq!(cc["entries"], 1);
+    assert_eq!(cc["stored_bytes"], 19);
+    assert_eq!(cc["remote_hits"], 2);
+    assert_eq!(cc["remote_misses"], 2);
+    assert_eq!(cc["remote_hit_ratio"], 0.5);
+    assert_eq!(cc["remote_puts"], 1);
+    assert_eq!(cc["remote_bytes_served"], 38);
+    assert_eq!(cc["remote_bytes_stored"], 19);
+    assert_eq!(cc["pool_a_hits"], 1);
+    assert_eq!(cc["pool_a_misses"], 1);
+    assert_eq!(cc["pool_b_hits"], 1);
+    assert_eq!(cc["pool_b_misses"], 1);
+
+    // 7. Equal worker & kata tokens fail closed to read-only (403 on PUT).
+    let dir2 = tempfile::tempdir().expect("tempdir2");
+    let cas2 = CasStore::open(dir2.path().join("data")).await.unwrap();
+    let audit2 = AuditLog::open(dir2.path().join("data/audit.jsonl")).unwrap();
+    let shared_tok = format!("sh_{}", "d".repeat(20));
+    let eq_engine = Arc::new(
+        SumexEngine::new(
+            cas2,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some(admin_tok),
+            audit2,
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(Some(shared_tok.clone()), Some(shared_tok.clone())),
+    );
+    let eq_app = build_http_router(eq_engine, None, None);
+    let eq_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let eq_addr = eq_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(eq_listener, eq_app).await;
+    });
+    let eq_put = client
+        .put(format!("http://{eq_addr}/cache/sccache/a/b/obj"))
+        .header("authorization", format!("Bearer {shared_tok}"))
+        .body("x")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(eq_put.status(), reqwest::StatusCode::FORBIDDEN);
 }

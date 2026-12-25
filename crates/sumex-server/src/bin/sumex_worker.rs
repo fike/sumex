@@ -11,9 +11,10 @@ use std::time::{Duration, SystemTime};
 use sumex_runner::{
     CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedPublishConfig, FirecrackerConfig,
     FirecrackerRunner, KernelIsolationMode, KernelSandboxConfig, LocalIsolatedRunner,
-    OverlayIsolatedRunner, SandboxRunner, SccacheConfig, ToolchainCacheLayout,
-    detect_local_rustc_toolchain_fingerprint, is_valid_sccache_max_size, probe_kernel_capabilities,
-    resolve_sccache_binary,
+    OverlayIsolatedRunner, SandboxRunner, SccacheConfig, SccacheRemoteConfig, ToolchainCacheLayout,
+    detect_local_rustc_toolchain_fingerprint, is_valid_sccache_bearer_token,
+    is_valid_sccache_max_size, probe_kernel_capabilities, resolve_sccache_binary,
+    validate_sccache_key_prefix, validate_sccache_remote_endpoint,
 };
 use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
 use sumex_server::engine::pb;
@@ -171,6 +172,22 @@ struct Args {
     /// Force sccache to run strictly in read-only mode (required for Pool B / untrusted workers)
     #[arg(long, env = "SUMEX_WORKER_SCCACHE_READ_ONLY", default_value_t = false)]
     sccache_read_only: bool,
+
+    /// Optional remote WebDAV sccache endpoint URL (e.g. http://sumex-control-plane:8080/cache/sccache/)
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_REMOTE_URL")]
+    sccache_remote_url: Option<String>,
+
+    /// Optional relative key prefix namespace for remote WebDAV sccache storage
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_REMOTE_KEY_PREFIX")]
+    sccache_remote_key_prefix: Option<String>,
+
+    /// Keep trust-scoped persistent sccache daemons (isolated RO/RW sockets) warm across steps
+    #[arg(
+        long,
+        env = "SUMEX_WORKER_SCCACHE_PERSISTENT_DAEMON",
+        default_value_t = false
+    )]
+    sccache_persistent_daemon: bool,
 
     /// Optional writable seed root directory for automatic post-merge CARGO_TARGET_DIR hydration
     #[arg(long, env = "SUMEX_WORKER_CARGO_TARGET_SEED_PUBLISH_DIR")]
@@ -1297,12 +1314,49 @@ fn resolve_cargo_target_seed_config(args: &Args) -> Result<Option<CargoTargetSee
 
 fn resolve_sccache_config_with(
     args: &Args,
+    bearer_token: Option<&str>,
     path_env: Option<&str>,
 ) -> Result<Option<SccacheConfig>> {
-    let Some(cache_dir) = args.sccache_dir.clone() else {
-        return Ok(None);
+    let remote = match &args.sccache_remote_url {
+        Some(raw_url) => {
+            let endpoint = validate_sccache_remote_endpoint(raw_url)
+                .map_err(|e| anyhow::anyhow!("invalid --sccache-remote-url '{raw_url}': {e}"))?;
+            let key_prefix = match &args.sccache_remote_key_prefix {
+                Some(raw_prefix) => Some(validate_sccache_key_prefix(raw_prefix).map_err(|e| {
+                    anyhow::anyhow!("invalid --sccache-remote-key-prefix '{raw_prefix}': {e}")
+                })?),
+                None => None,
+            };
+            let remote_token = match bearer_token {
+                Some(tok) if !is_valid_sccache_bearer_token(tok) => {
+                    anyhow::bail!("worker bearer token contains invalid characters for sccache");
+                }
+                Some(tok) => Some(tok.to_string()),
+                None => None,
+            };
+            Some(SccacheRemoteConfig {
+                endpoint,
+                bearer_token: remote_token,
+                key_prefix,
+            })
+        }
+        None => {
+            if args.sccache_remote_key_prefix.is_some() {
+                anyhow::bail!("--sccache-remote-key-prefix requires --sccache-remote-url");
+            }
+            None
+        }
     };
-    if !is_valid_sccache_max_size(&args.sccache_max_size) {
+    let cache_dir = args.sccache_dir.clone();
+    if cache_dir.is_none() && remote.is_none() {
+        if args.sccache_persistent_daemon {
+            warn!(
+                "--sccache-persistent-daemon ignored because neither --sccache-dir nor --sccache-remote-url is set"
+            );
+        }
+        return Ok(None);
+    }
+    if cache_dir.is_some() && !is_valid_sccache_max_size(&args.sccache_max_size) {
         anyhow::bail!(
             "invalid --sccache-max-size '{}': expected positive size such as 10G or 512MiB",
             args.sccache_max_size
@@ -1311,24 +1365,28 @@ fn resolve_sccache_config_with(
     let Some(binary) = resolve_sccache_binary(&args.sccache_bin, path_env) else {
         warn!(
             binary = %args.sccache_bin.display(),
-            cache_dir = %cache_dir.display(),
-            "--sccache-dir ignored because sccache binary could not be found"
+            cache_dir = ?cache_dir,
+            remote_enabled = remote.is_some(),
+            "sccache flags ignored because sccache binary could not be found"
         );
         return Ok(None);
     };
     Ok(Some(SccacheConfig {
         binary,
-        cache_dir: Some(cache_dir),
+        cache_dir,
         max_size: args.sccache_max_size.trim().to_string(),
         force_read_only: args.sccache_read_only,
-        remote: None,
-        persistent_daemon: false,
+        remote,
+        persistent_daemon: args.sccache_persistent_daemon,
     }))
 }
 
-fn resolve_sccache_config(args: &Args) -> Result<Option<SccacheConfig>> {
+fn resolve_sccache_config(
+    args: &Args,
+    bearer_token: Option<&str>,
+) -> Result<Option<SccacheConfig>> {
     let path_env = std::env::var("PATH").ok();
-    resolve_sccache_config_with(args, path_env.as_deref())
+    resolve_sccache_config_with(args, bearer_token, path_env.as_deref())
 }
 
 fn resolve_cargo_target_seed_publish_config_with_fp(
@@ -1431,7 +1489,7 @@ async fn run_worker_with_shutdown(
         .or_else(|| args.auth_token.clone());
     let gc_config = resolve_cargo_target_gc_config(&args);
     let cargo_seed_config = resolve_cargo_target_seed_config(&args)?;
-    let sccache_config = resolve_sccache_config(&args)?;
+    let sccache_config = resolve_sccache_config(&args, effective_auth_token.as_deref())?;
     let cargo_seed_publish_config = resolve_cargo_target_seed_publish_config(&args)?;
     let tls_opts = worker_grpc_tls_options(&args);
     let grpc_server_tls = tls_opts.build_server_tls_config()?;
@@ -1526,6 +1584,9 @@ async fn run_worker_with_shutdown(
             if let Some(sc_cfg) = sccache_config.clone() {
                 info!(
                     cache_dir = ?sc_cfg.cache_dir,
+                    remote_endpoint = ?sc_cfg.remote.as_ref().map(|r| &r.endpoint),
+                    remote_key_prefix = ?sc_cfg.remote.as_ref().and_then(|r| r.key_prefix.as_deref()),
+                    persistent_daemon = sc_cfg.persistent_daemon,
                     binary = %sc_cfg.binary.display(),
                     max_size = %sc_cfg.max_size,
                     force_read_only = sc_cfg.force_read_only,
@@ -1580,6 +1641,9 @@ async fn run_worker_with_shutdown(
             if let Some(sc_cfg) = sccache_config.clone() {
                 info!(
                     cache_dir = ?sc_cfg.cache_dir,
+                    remote_endpoint = ?sc_cfg.remote.as_ref().map(|r| &r.endpoint),
+                    remote_key_prefix = ?sc_cfg.remote.as_ref().and_then(|r| r.key_prefix.as_deref()),
+                    persistent_daemon = sc_cfg.persistent_daemon,
                     binary = %sc_cfg.binary.display(),
                     max_size = %sc_cfg.max_size,
                     force_read_only = sc_cfg.force_read_only,
@@ -3054,7 +3118,7 @@ mod tests {
         assert!(defaults.cargo_target_seed_publish_dir.is_none());
         assert_eq!(defaults.cargo_target_seed_publish_min_interval_secs, 300);
         assert!(
-            resolve_sccache_config_with(&defaults, None)
+            resolve_sccache_config_with(&defaults, None, None)
                 .unwrap()
                 .is_none()
         );
@@ -3073,7 +3137,7 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            resolve_sccache_config_with(&bad_size, None)
+            resolve_sccache_config_with(&bad_size, None, None)
                 .unwrap_err()
                 .to_string()
                 .contains("0G")
@@ -3089,7 +3153,7 @@ mod tests {
         ])
         .unwrap();
         assert!(
-            resolve_sccache_config_with(&missing_bin, Some(&tmp.path().to_string_lossy()))
+            resolve_sccache_config_with(&missing_bin, None, Some(&tmp.path().to_string_lossy()))
                 .unwrap()
                 .is_none()
         );
@@ -3107,7 +3171,7 @@ mod tests {
             "--sccache-read-only",
         ])
         .unwrap();
-        let sc_cfg = resolve_sccache_config_with(&valid_sc, None)
+        let sc_cfg = resolve_sccache_config_with(&valid_sc, None, None)
             .unwrap()
             .expect("sccache config expected");
         assert_eq!(sc_cfg.binary, fake_bin);
@@ -3115,7 +3179,7 @@ mod tests {
         assert_eq!(sc_cfg.max_size, "20GiB");
         assert!(sc_cfg.force_read_only);
 
-        let live_sc_cfg = resolve_sccache_config(&valid_sc)
+        let live_sc_cfg = resolve_sccache_config(&valid_sc, None)
             .unwrap()
             .expect("live sccache config expected");
         assert_eq!(live_sc_cfg.binary, fake_bin);
@@ -3123,6 +3187,68 @@ mod tests {
             live_sc_cfg.cache_dir,
             Some(PathBuf::from("/var/cache/sccache"))
         );
+
+        // Issue #309: zero-PVC remote WebDAV flags + persistent daemon validation.
+        let persistent_only =
+            Args::try_parse_from(["sumex-worker", "--sccache-persistent-daemon"]).unwrap();
+        assert!(
+            resolve_sccache_config_with(&persistent_only, None, None)
+                .unwrap()
+                .is_none()
+        );
+        let prefix_no_url =
+            Args::try_parse_from(["sumex-worker", "--sccache-remote-key-prefix", "rust/v1"])
+                .unwrap();
+        assert!(resolve_sccache_config_with(&prefix_no_url, None, None).is_err());
+
+        let bad_url =
+            Args::try_parse_from(["sumex-worker", "--sccache-remote-url", "ftp://bad/cache"])
+                .unwrap();
+        assert!(resolve_sccache_config_with(&bad_url, None, None).is_err());
+
+        let bad_prefix = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-remote-key-prefix",
+            "../bad",
+        ])
+        .unwrap();
+        assert!(resolve_sccache_config_with(&bad_prefix, None, None).is_err());
+
+        let bad_token_args = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(resolve_sccache_config_with(&bad_token_args, Some("tok\nnewline"), None).is_err());
+
+        let remote_ok = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-remote-key-prefix",
+            "pool-b/v1",
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+            "--sccache-persistent-daemon",
+            "--sccache-read-only",
+        ])
+        .unwrap();
+        let wk_tok = format!("wk_{}", "a".repeat(20));
+        let remote_cfg = resolve_sccache_config_with(&remote_ok, Some(&wk_tok), None)
+            .unwrap()
+            .expect("remote sccache config expected");
+        assert!(remote_cfg.cache_dir.is_none());
+        assert!(remote_cfg.persistent_daemon);
+        assert!(remote_cfg.force_read_only);
+        let remote = remote_cfg.remote.expect("remote config");
+        assert_eq!(remote.endpoint, "http://127.0.0.1:8080/cache/sccache/");
+        assert_eq!(remote.key_prefix.as_deref(), Some("pool-b/v1"));
+        assert_eq!(remote.bearer_token.as_deref(), Some(wk_tok.as_str()));
 
         let pub_no_share = Args::try_parse_from([
             "sumex-worker",

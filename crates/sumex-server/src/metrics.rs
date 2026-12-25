@@ -223,6 +223,16 @@ pub struct MetricsRegistry {
     pool_b_lease_reuses_total: AtomicU64,
     compiler_cache_hits_total: AtomicU64,
     compiler_cache_misses_total: AtomicU64,
+    remote_cc_pool_a_hits: AtomicU64,
+    remote_cc_pool_a_misses: AtomicU64,
+    remote_cc_pool_a_puts: AtomicU64,
+    remote_cc_pool_a_bytes_served: AtomicU64,
+    remote_cc_pool_a_bytes_stored: AtomicU64,
+    remote_cc_pool_b_hits: AtomicU64,
+    remote_cc_pool_b_misses: AtomicU64,
+    remote_cc_pool_b_puts: AtomicU64,
+    remote_cc_pool_b_bytes_served: AtomicU64,
+    remote_cc_pool_b_bytes_stored: AtomicU64,
     pool_b_compile_cache_seed: Mutex<BTreeMap<String, u64>>,
     cargo_target_seed_hydration: Mutex<BTreeMap<String, u64>>,
     pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
@@ -235,6 +245,11 @@ pub struct MetricsRegistry {
     otel_pool_b_lease_reuses_total: Counter<u64>,
     otel_compiler_cache_hits_total: Counter<u64>,
     otel_compiler_cache_misses_total: Counter<u64>,
+    otel_remote_cc_hits_total: Counter<u64>,
+    otel_remote_cc_misses_total: Counter<u64>,
+    otel_remote_cc_puts_total: Counter<u64>,
+    otel_remote_cc_bytes_served_total: Counter<u64>,
+    otel_remote_cc_bytes_stored_total: Counter<u64>,
     otel_pool_b_compile_cache_seed: Counter<u64>,
     otel_cargo_target_seed_hydration: Counter<u64>,
     otel_pool_b_claim_errors: Counter<u64>,
@@ -282,6 +297,30 @@ impl MetricsRegistry {
             .u64_counter("sumex.compiler_cache.misses_total")
             .with_description("Total sccache compiler cache misses across step executions")
             .build();
+        let otel_remote_cc_hits_total = meter
+            .u64_counter("sumex.remote_compiler_cache.hits_total")
+            .with_description("Total remote L2 CAS compiler cache GET hits partitioned by pool")
+            .build();
+        let otel_remote_cc_misses_total = meter
+            .u64_counter("sumex.remote_compiler_cache.misses_total")
+            .with_description("Total remote L2 CAS compiler cache GET misses partitioned by pool")
+            .build();
+        let otel_remote_cc_puts_total = meter
+            .u64_counter("sumex.remote_compiler_cache.puts_total")
+            .with_description("Total remote L2 CAS compiler cache PUT writes partitioned by pool")
+            .build();
+        let otel_remote_cc_bytes_served_total = meter
+            .u64_counter("sumex.remote_compiler_cache.bytes_served_total")
+            .with_description(
+                "Total bytes served by remote L2 CAS compiler cache partitioned by pool",
+            )
+            .build();
+        let otel_remote_cc_bytes_stored_total = meter
+            .u64_counter("sumex.remote_compiler_cache.bytes_stored_total")
+            .with_description(
+                "Total bytes stored into remote L2 CAS compiler cache partitioned by pool",
+            )
+            .build();
         let otel_pool_b_compile_cache_seed = meter
             .u64_counter("sumex.pool_b.compile_cache_seed_total")
             .with_description(
@@ -325,6 +364,16 @@ impl MetricsRegistry {
             pool_b_lease_reuses_total: AtomicU64::new(0),
             compiler_cache_hits_total: AtomicU64::new(0),
             compiler_cache_misses_total: AtomicU64::new(0),
+            remote_cc_pool_a_hits: AtomicU64::new(0),
+            remote_cc_pool_a_misses: AtomicU64::new(0),
+            remote_cc_pool_a_puts: AtomicU64::new(0),
+            remote_cc_pool_a_bytes_served: AtomicU64::new(0),
+            remote_cc_pool_a_bytes_stored: AtomicU64::new(0),
+            remote_cc_pool_b_hits: AtomicU64::new(0),
+            remote_cc_pool_b_misses: AtomicU64::new(0),
+            remote_cc_pool_b_puts: AtomicU64::new(0),
+            remote_cc_pool_b_bytes_served: AtomicU64::new(0),
+            remote_cc_pool_b_bytes_stored: AtomicU64::new(0),
             pool_b_compile_cache_seed: Mutex::new(BTreeMap::new()),
             cargo_target_seed_hydration: Mutex::new(BTreeMap::new()),
             pool_b_claim_errors: Mutex::new(BTreeMap::new()),
@@ -337,6 +386,11 @@ impl MetricsRegistry {
             otel_pool_b_lease_reuses_total,
             otel_compiler_cache_hits_total,
             otel_compiler_cache_misses_total,
+            otel_remote_cc_hits_total,
+            otel_remote_cc_misses_total,
+            otel_remote_cc_puts_total,
+            otel_remote_cc_bytes_served_total,
+            otel_remote_cc_bytes_stored_total,
             otel_pool_b_compile_cache_seed,
             otel_cargo_target_seed_hydration,
             otel_pool_b_claim_errors,
@@ -468,6 +522,105 @@ impl MetricsRegistry {
         self.compiler_cache_misses_total
             .fetch_add(misses, Ordering::Relaxed);
         self.otel_compiler_cache_misses_total.add(misses, &[]);
+    }
+
+    pub fn record_remote_compiler_cache_hit(&self, pool: &str, bytes_served: u64) {
+        let (hits, bytes) = if pool == "pool_b" {
+            (
+                &self.remote_cc_pool_b_hits,
+                &self.remote_cc_pool_b_bytes_served,
+            )
+        } else {
+            (
+                &self.remote_cc_pool_a_hits,
+                &self.remote_cc_pool_a_bytes_served,
+            )
+        };
+        hits.fetch_add(1, Ordering::Relaxed);
+        bytes.fetch_add(bytes_served, Ordering::Relaxed);
+        let attrs = [KeyValue::new("pool", pool.to_string())];
+        self.otel_remote_cc_hits_total.add(1, &attrs);
+        self.otel_remote_cc_bytes_served_total
+            .add(bytes_served, &attrs);
+    }
+
+    pub fn record_remote_compiler_cache_miss(&self, pool: &str) {
+        let misses = if pool == "pool_b" {
+            &self.remote_cc_pool_b_misses
+        } else {
+            &self.remote_cc_pool_a_misses
+        };
+        misses.fetch_add(1, Ordering::Relaxed);
+        self.otel_remote_cc_misses_total
+            .add(1, &[KeyValue::new("pool", pool.to_string())]);
+    }
+
+    pub fn record_remote_compiler_cache_put(&self, pool: &str, bytes_stored: u64) {
+        let (puts, bytes) = if pool == "pool_b" {
+            (
+                &self.remote_cc_pool_b_puts,
+                &self.remote_cc_pool_b_bytes_stored,
+            )
+        } else {
+            (
+                &self.remote_cc_pool_a_puts,
+                &self.remote_cc_pool_a_bytes_stored,
+            )
+        };
+        puts.fetch_add(1, Ordering::Relaxed);
+        bytes.fetch_add(bytes_stored, Ordering::Relaxed);
+        let attrs = [KeyValue::new("pool", pool.to_string())];
+        self.otel_remote_cc_puts_total.add(1, &attrs);
+        self.otel_remote_cc_bytes_stored_total
+            .add(bytes_stored, &attrs);
+    }
+
+    pub fn enrich_compiler_cache_finops(
+        &self,
+        summary: &mut sumex_core::CompilerCacheFinOpsSummary,
+    ) {
+        let step_hits = self.compiler_cache_hits_total.load(Ordering::Relaxed);
+        let step_misses = self.compiler_cache_misses_total.load(Ordering::Relaxed);
+        let step_total = step_hits.saturating_add(step_misses);
+
+        let pool_a_hits = self.remote_cc_pool_a_hits.load(Ordering::Relaxed);
+        let pool_a_misses = self.remote_cc_pool_a_misses.load(Ordering::Relaxed);
+        let pool_b_hits = self.remote_cc_pool_b_hits.load(Ordering::Relaxed);
+        let pool_b_misses = self.remote_cc_pool_b_misses.load(Ordering::Relaxed);
+        let remote_hits = pool_a_hits.saturating_add(pool_b_hits);
+        let remote_misses = pool_a_misses.saturating_add(pool_b_misses);
+        let remote_total = remote_hits.saturating_add(remote_misses);
+
+        summary.step_hits = step_hits;
+        summary.step_misses = step_misses;
+        summary.step_hit_ratio = if step_total == 0 {
+            0.0
+        } else {
+            step_hits as f64 / step_total as f64
+        };
+        summary.remote_hits = remote_hits;
+        summary.remote_misses = remote_misses;
+        summary.remote_hit_ratio = if remote_total == 0 {
+            0.0
+        } else {
+            remote_hits as f64 / remote_total as f64
+        };
+        summary.remote_puts = self
+            .remote_cc_pool_a_puts
+            .load(Ordering::Relaxed)
+            .saturating_add(self.remote_cc_pool_b_puts.load(Ordering::Relaxed));
+        summary.remote_bytes_served = self
+            .remote_cc_pool_a_bytes_served
+            .load(Ordering::Relaxed)
+            .saturating_add(self.remote_cc_pool_b_bytes_served.load(Ordering::Relaxed));
+        summary.remote_bytes_stored = self
+            .remote_cc_pool_a_bytes_stored
+            .load(Ordering::Relaxed)
+            .saturating_add(self.remote_cc_pool_b_bytes_stored.load(Ordering::Relaxed));
+        summary.pool_a_hits = pool_a_hits;
+        summary.pool_a_misses = pool_a_misses;
+        summary.pool_b_hits = pool_b_hits;
+        summary.pool_b_misses = pool_b_misses;
     }
 
     pub fn record_seed_hydration(&self, outcome: &str, duration_ms: u64) {
@@ -1120,6 +1273,137 @@ impl MetricsRegistry {
         .ok();
         writeln!(out, "# TYPE sumex_compiler_cache_hit_ratio gauge").ok();
         writeln!(out, "sumex_compiler_cache_hit_ratio {cc_ratio}").ok();
+
+        let r_a_hits = self.remote_cc_pool_a_hits.load(Ordering::Relaxed);
+        let r_b_hits = self.remote_cc_pool_b_hits.load(Ordering::Relaxed);
+        let r_a_misses = self.remote_cc_pool_a_misses.load(Ordering::Relaxed);
+        let r_b_misses = self.remote_cc_pool_b_misses.load(Ordering::Relaxed);
+        let r_a_puts = self.remote_cc_pool_a_puts.load(Ordering::Relaxed);
+        let r_b_puts = self.remote_cc_pool_b_puts.load(Ordering::Relaxed);
+        let r_a_served = self.remote_cc_pool_a_bytes_served.load(Ordering::Relaxed);
+        let r_b_served = self.remote_cc_pool_b_bytes_served.load(Ordering::Relaxed);
+        let r_a_stored = self.remote_cc_pool_a_bytes_stored.load(Ordering::Relaxed);
+        let r_b_stored = self.remote_cc_pool_b_bytes_stored.load(Ordering::Relaxed);
+        let r_total_hits = r_a_hits.saturating_add(r_b_hits);
+        let r_total_lookups = r_total_hits
+            .saturating_add(r_a_misses)
+            .saturating_add(r_b_misses);
+        let r_ratio = if r_total_lookups == 0 {
+            0.0
+        } else {
+            r_total_hits as f64 / r_total_lookups as f64
+        };
+        writeln!(
+            out,
+            "# HELP sumex_remote_compiler_cache_hits_total Total remote L2 CAS compiler cache GET hits partitioned by pool."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_remote_compiler_cache_hits_total counter").ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_hits_total{{pool=\"pool_a\"}} {r_a_hits}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_hits_total{{pool=\"pool_b\"}} {r_b_hits}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_remote_compiler_cache_misses_total Total remote L2 CAS compiler cache GET misses partitioned by pool."
+        )
+        .ok();
+        writeln!(
+            out,
+            "# TYPE sumex_remote_compiler_cache_misses_total counter"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_misses_total{{pool=\"pool_a\"}} {r_a_misses}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_misses_total{{pool=\"pool_b\"}} {r_b_misses}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_remote_compiler_cache_puts_total Total remote L2 CAS compiler cache PUT writes partitioned by pool."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_remote_compiler_cache_puts_total counter").ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_puts_total{{pool=\"pool_a\"}} {r_a_puts}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_puts_total{{pool=\"pool_b\"}} {r_b_puts}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_remote_compiler_cache_bytes_served_total Total bytes served by remote L2 CAS compiler cache partitioned by pool."
+        )
+        .ok();
+        writeln!(
+            out,
+            "# TYPE sumex_remote_compiler_cache_bytes_served_total counter"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_bytes_served_total{{pool=\"pool_a\"}} {r_a_served}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_bytes_served_total{{pool=\"pool_b\"}} {r_b_served}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_remote_compiler_cache_bytes_stored_total Total bytes stored into remote L2 CAS compiler cache partitioned by pool."
+        )
+        .ok();
+        writeln!(
+            out,
+            "# TYPE sumex_remote_compiler_cache_bytes_stored_total counter"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_bytes_stored_total{{pool=\"pool_a\"}} {r_a_stored}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_remote_compiler_cache_bytes_stored_total{{pool=\"pool_b\"}} {r_b_stored}"
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_remote_compiler_cache_hit_ratio Ratio of remote L2 CAS compiler cache GET hits to total GET lookups."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_remote_compiler_cache_hit_ratio gauge").ok();
+        writeln!(out, "sumex_remote_compiler_cache_hit_ratio {r_ratio}").ok();
+        render_scalar_gauge(
+            &mut out,
+            "sumex_remote_compiler_cache_entries",
+            "Total entries currently indexed in Control Plane L2 compiler_cache.",
+            finops.compiler_cache.entries,
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_remote_compiler_cache_stored_bytes",
+            "Total logical bytes indexed in Control Plane L2 compiler_cache.",
+            finops.compiler_cache.stored_bytes,
+        );
 
         let hydration_outcomes = self
             .cargo_target_seed_hydration
@@ -1936,5 +2220,60 @@ export default definePipeline({
         assert!(text.contains(r#"sumex_cargo_target_seed_hydration_total{outcome="skipped"} 1"#));
         assert!(text.contains("sumex_cargo_target_seed_hydration_ms_count 2"));
         assert!(text.contains("sumex_cargo_target_seed_hydration_ms_sum 45"));
+    }
+
+    #[test]
+    fn issue_309_exports_remote_compiler_cache_metrics_and_finops() {
+        let reg = MetricsRegistry::new();
+        let zero_text = reg.render_prometheus(&FinOpsSummary::default());
+        assert!(zero_text.contains("sumex_remote_compiler_cache_hit_ratio 0"));
+        assert!(zero_text.contains("sumex_remote_compiler_cache_entries 0"));
+        assert!(zero_text.contains("sumex_remote_compiler_cache_stored_bytes 0"));
+
+        reg.record_compiler_cache(3, 1);
+        reg.record_remote_compiler_cache_put("pool_a", 512);
+        reg.record_remote_compiler_cache_hit("pool_a", 256);
+        reg.record_remote_compiler_cache_miss("pool_a");
+        reg.record_remote_compiler_cache_hit("pool_b", 128);
+        reg.record_remote_compiler_cache_hit("pool_b", 128);
+        reg.record_remote_compiler_cache_put("pool_b", 64);
+        reg.record_remote_compiler_cache_miss("pool_b");
+
+        let mut finops = FinOpsSummary::default();
+        finops.compiler_cache.entries = 4;
+        finops.compiler_cache.stored_bytes = 576;
+        reg.enrich_compiler_cache_finops(&mut finops.compiler_cache);
+        assert_eq!(finops.compiler_cache.step_hits, 3);
+        assert_eq!(finops.compiler_cache.step_misses, 1);
+        assert_eq!(finops.compiler_cache.step_hit_ratio, 0.75);
+        assert_eq!(finops.compiler_cache.remote_hits, 3);
+        assert_eq!(finops.compiler_cache.remote_misses, 2);
+        assert_eq!(finops.compiler_cache.remote_hit_ratio, 0.6);
+        assert_eq!(finops.compiler_cache.remote_puts, 2);
+        assert_eq!(finops.compiler_cache.remote_bytes_served, 512);
+        assert_eq!(finops.compiler_cache.remote_bytes_stored, 576);
+        assert_eq!(finops.compiler_cache.pool_a_hits, 1);
+        assert_eq!(finops.compiler_cache.pool_a_misses, 1);
+        assert_eq!(finops.compiler_cache.pool_b_hits, 2);
+        assert_eq!(finops.compiler_cache.pool_b_misses, 1);
+
+        let text = reg.render_prometheus(&finops);
+        for expected in [
+            r#"sumex_remote_compiler_cache_hits_total{pool="pool_a"} 1"#,
+            r#"sumex_remote_compiler_cache_hits_total{pool="pool_b"} 2"#,
+            r#"sumex_remote_compiler_cache_misses_total{pool="pool_a"} 1"#,
+            r#"sumex_remote_compiler_cache_misses_total{pool="pool_b"} 1"#,
+            r#"sumex_remote_compiler_cache_puts_total{pool="pool_a"} 1"#,
+            r#"sumex_remote_compiler_cache_puts_total{pool="pool_b"} 1"#,
+            r#"sumex_remote_compiler_cache_bytes_served_total{pool="pool_a"} 256"#,
+            r#"sumex_remote_compiler_cache_bytes_served_total{pool="pool_b"} 256"#,
+            r#"sumex_remote_compiler_cache_bytes_stored_total{pool="pool_a"} 512"#,
+            r#"sumex_remote_compiler_cache_bytes_stored_total{pool="pool_b"} 64"#,
+            "sumex_remote_compiler_cache_hit_ratio 0.6",
+            "sumex_remote_compiler_cache_entries 4",
+            "sumex_remote_compiler_cache_stored_bytes 576",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
     }
 }
