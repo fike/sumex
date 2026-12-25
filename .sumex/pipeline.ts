@@ -579,7 +579,7 @@ export default definePipeline({
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
       distiller: "cargo",
-      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 300000 },
+      resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 480000 },
     }),
     step("fuzz-scheduled", {
       concurrency_group: "fuzz",
