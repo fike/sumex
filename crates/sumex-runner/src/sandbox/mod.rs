@@ -748,11 +748,8 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let blocker = dir.join("blocker");
             std::fs::write(&blocker, "x").unwrap();
-            let cg = cgroups::CgroupV2Guard::from_test_file_with_cleanup(
-                dir.clone(),
-                &procs_file,
-                true,
-            );
+            let cg =
+                cgroups::CgroupV2Guard::from_test_file_with_cleanup(dir.clone(), &procs_file, true);
             let bg = tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(15)).await;
                 std::fs::remove_file(blocker).unwrap();

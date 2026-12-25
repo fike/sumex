@@ -15,11 +15,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::time::Instant;
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{CasStore, StepSpec};
 use sumex_runner::RunnerError;
 use tokio::sync::Notify;
+use tokio::time::Instant;
 use tonic::{Request, Response, Status};
 use tracing::info;
 
