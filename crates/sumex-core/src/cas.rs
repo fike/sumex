@@ -204,26 +204,16 @@ const COMPILER_CACHE_TOUCH_INTERVAL_MS: i64 = 60_000;
 
 /// Validates a relative remote compiler cache key (safe URL path segments, no traversal).
 pub fn is_valid_compiler_cache_key(key: &str) -> bool {
-    if key.is_empty()
-        || key.len() > MAX_COMPILER_CACHE_KEY_BYTES
-        || key.starts_with('/')
-        || key.ends_with('/')
-        || key.contains("//")
-        || key.contains('\\')
-        || key
-            .bytes()
-            .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
-    {
-        return false;
-    }
-    key.split('/').all(|seg| {
-        !seg.is_empty()
-            && seg != "."
-            && seg != ".."
-            && seg
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    })
+    !key.is_empty()
+        && key.len() <= MAX_COMPILER_CACHE_KEY_BYTES
+        && key.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
