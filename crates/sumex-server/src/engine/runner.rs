@@ -2356,9 +2356,7 @@ impl SumexEngine {
                     hydrate_cargo_target_seed,
                     allow_warm_trunk_routing,
                 };
-                let wave_fail_rx_step = step
-                    .cancel_on_wave_failure
-                    .then(|| wave_fail_rx.clone());
+                let wave_fail_rx_step = step.cancel_on_wave_failure.then(|| wave_fail_rx.clone());
 
                 wave_join_set.spawn(async move {
                     let step_spawned_at = Instant::now();
@@ -2460,25 +2458,28 @@ impl SumexEngine {
                     let (exec, clean_stdout, clean_stderr) = if retry_enabled {
                         enum IsolatedAttemptOutcome {
                             Completed(
-                                sumex_runner::StepExecutionOutput,
+                                Box<sumex_runner::StepExecutionOutput>,
                                 Vec<sumex_core::patch::CollectedOutput>,
                             ),
                             WaveCancelled,
                         }
+                        struct IsolatedAttemptCtx<'a> {
+                            runner: &'a Arc<dyn SandboxRunner>,
+                            ws_root: &'a Path,
+                            step: &'a sumex_core::StepSpec,
+                            dispatch_ctx: &'a StepDispatchContext,
+                            cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+                            wave_fail_rx: Option<tokio::sync::watch::Receiver<bool>>,
+                            secrets: &'a sumex_policy::SecretVault,
+                            runtime_secrets: &'a std::sync::RwLock<sumex_policy::SecretVault>,
+                        }
                         async fn run_isolated_attempt(
-                            runner: &Arc<dyn SandboxRunner>,
-                            ws_root: &Path,
-                            step: &sumex_core::StepSpec,
-                            dispatch_ctx: &StepDispatchContext,
-                            mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
-                            mut wave_fail_rx: Option<tokio::sync::watch::Receiver<bool>>,
-                            secrets: &sumex_policy::SecretVault,
-                            runtime_secrets: &std::sync::RwLock<sumex_policy::SecretVault>,
+                            mut ctx: IsolatedAttemptCtx<'_>,
                         ) -> anyhow::Result<IsolatedAttemptOutcome> {
-                            let overlay = if runner.isolates_workspace() {
+                            let overlay = if ctx.runner.isolates_workspace() {
                                 None
                             } else {
-                                let ws_buf = ws_root.to_path_buf();
+                                let ws_buf = ctx.ws_root.to_path_buf();
                                 Some(
                                     tokio::task::spawn_blocking(move || {
                                         sumex_runner::OverlayMount::mount_or_copy(&ws_buf)
@@ -2490,59 +2491,61 @@ impl SumexEngine {
                             let exec_root = overlay
                                 .as_ref()
                                 .map(|o| o.merged_dir.as_path())
-                                .unwrap_or(ws_root);
+                                .unwrap_or(ctx.ws_root);
                             let out = tokio::select! {
                                 biased;
-                                () = wait_for_shutdown(&mut cancel_rx) => {
+                                () = wait_for_shutdown(&mut ctx.cancel_rx) => {
                                     return Err(anyhow::Error::new(RunCancelledError {
-                                        reason: format!("run cancelled during step '{}'", step.id),
+                                        reason: format!("run cancelled during step '{}'", ctx.step.id),
                                     }));
                                 }
-                                () = wait_for_shutdown(&mut wave_fail_rx) => {
+                                () = wait_for_shutdown(&mut ctx.wave_fail_rx) => {
                                     drop(overlay);
                                     return Ok(IsolatedAttemptOutcome::WaveCancelled);
                                 }
-                                res = runner.execute_step_with_context(exec_root, step, dispatch_ctx) => {
-                                    res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(secrets, runtime_secrets, &e.to_string())))?
+                                res = ctx.runner.execute_step_with_context(exec_root, ctx.step, ctx.dispatch_ctx) => {
+                                    res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(ctx.secrets, ctx.runtime_secrets, &e.to_string())))?
                                 }
                             };
-                            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
+                            let collected = if out.exit_code == 0 && !ctx.step.outputs.is_empty() {
                                 sumex_core::patch::collect_declared_output_files(
                                     exec_root,
-                                    &step.outputs,
+                                    &ctx.step.outputs,
                                 )?
                             } else {
                                 Vec::new()
                             };
                             drop(overlay);
-                            Ok(IsolatedAttemptOutcome::Completed(out, collected))
+                            Ok(IsolatedAttemptOutcome::Completed(Box::new(out), collected))
                         }
 
-                        let (first_exec, first_outputs) = match run_isolated_attempt(
-                            &runner,
-                            &ws_root,
-                            &step,
-                            &dispatch_ctx,
-                            cancel_rx_step.clone(),
-                            wave_fail_rx_step.clone(),
-                            &secrets,
-                            &runtime_secrets,
-                        )
-                        .await?
-                        {
-                            IsolatedAttemptOutcome::Completed(out, outputs) => (out, outputs),
-                            IsolatedAttemptOutcome::WaveCancelled => {
-                                return Ok(emit_wave_cancelled_step(WaveCancelNotice {
-                                    cas: &cas,
-                                    tx: &tx_c,
-                                    observer: observer_c.as_ref(),
-                                    run_id: &run_id_c,
-                                    step_id: &step.id,
-                                    runner_backend: runner.backend_name(),
-                                    duration_ms: step_spawned_at.elapsed().as_millis() as u64,
-                                }).await);
-                            }
-                        };
+                        let (first_exec, first_outputs) =
+                            match run_isolated_attempt(IsolatedAttemptCtx {
+                                runner: &runner,
+                                ws_root: &ws_root,
+                                step: &step,
+                                dispatch_ctx: &dispatch_ctx,
+                                cancel_rx: cancel_rx_step.clone(),
+                                wave_fail_rx: wave_fail_rx_step.clone(),
+                                secrets: &secrets,
+                                runtime_secrets: &runtime_secrets,
+                            })
+                            .await?
+                            {
+                                IsolatedAttemptOutcome::Completed(out, outputs) => (*out, outputs),
+                                IsolatedAttemptOutcome::WaveCancelled => {
+                                    return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                                        cas: &cas,
+                                        tx: &tx_c,
+                                        observer: observer_c.as_ref(),
+                                        run_id: &run_id_c,
+                                        step_id: &step.id,
+                                        runner_backend: runner.backend_name(),
+                                        duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                    })
+                                    .await);
+                                }
+                            };
                         record_step_cache_telemetry(&metrics_step, &first_exec);
                         let first_out =
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
@@ -2569,32 +2572,33 @@ impl SumexEngine {
                         if chosen_exec.exit_code != 0 {
                             for retry_idx in 1..=step.flakiness.max_retries {
                                 reexecutions = reexecutions.saturating_add(1);
-                                let (retry_exec, retry_outputs) = match run_isolated_attempt(
-                                    &runner,
-                                    &ws_root,
-                                    &step,
-                                    &dispatch_ctx,
-                                    cancel_rx_step.clone(),
-                                    wave_fail_rx_step.clone(),
-                                    &secrets,
-                                    &runtime_secrets,
-                                )
-                                .await?
-                                {
-                                    IsolatedAttemptOutcome::Completed(out, outputs) => {
-                                        (out, outputs)
-                                    }
-                                    IsolatedAttemptOutcome::WaveCancelled => {
-                                        return Ok(emit_wave_cancelled_step(WaveCancelNotice {
-                                            cas: &cas,
-                                            tx: &tx_c,
-                                            observer: observer_c.as_ref(),
-                                            run_id: &run_id_c,
-                                            step_id: &step.id,
-                                            runner_backend: runner.backend_name(),
-                                            duration_ms: step_spawned_at.elapsed().as_millis()
-                                                as u64,
-                                        })
+                                let (retry_exec, retry_outputs) =
+                                    match run_isolated_attempt(IsolatedAttemptCtx {
+                                        runner: &runner,
+                                        ws_root: &ws_root,
+                                        step: &step,
+                                        dispatch_ctx: &dispatch_ctx,
+                                        cancel_rx: cancel_rx_step.clone(),
+                                        wave_fail_rx: wave_fail_rx_step.clone(),
+                                        secrets: &secrets,
+                                        runtime_secrets: &runtime_secrets,
+                                    })
+                                    .await?
+                                    {
+                                        IsolatedAttemptOutcome::Completed(out, outputs) => {
+                                            (*out, outputs)
+                                        }
+                                        IsolatedAttemptOutcome::WaveCancelled => {
+                                            return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                                                cas: &cas,
+                                                tx: &tx_c,
+                                                observer: observer_c.as_ref(),
+                                                run_id: &run_id_c,
+                                                step_id: &step.id,
+                                                runner_backend: runner.backend_name(),
+                                                duration_ms: step_spawned_at.elapsed().as_millis()
+                                                    as u64,
+                                            })
                                         .await);
                                     }
                                 };
@@ -4414,7 +4418,8 @@ mod merge_queue_runner_tests {
                             *self.seen_seed.lock().unwrap() = seed.clone();
                         }
                         let mut guard = DropFlag(Arc::clone(&self.saw_drop), false);
-                        tokio::time::sleep(std::time::Duration::from_millis(self.mut_delay_ms)).await;
+                        tokio::time::sleep(std::time::Duration::from_millis(self.mut_delay_ms))
+                            .await;
                         guard.1 = true;
                         Ok(sumex_runner::StepExecutionOutput {
                             exit_code: 0,
@@ -4508,11 +4513,21 @@ mod merge_queue_runner_tests {
         assert_eq!(res_fail.state, "FAILED");
         assert!(mut_cancelled_early.load(Ordering::SeqCst));
         assert_eq!(
-            res_fail.steps.iter().find(|s| s.step_id == "mut").unwrap().state,
+            res_fail
+                .steps
+                .iter()
+                .find(|s| s.step_id == "mut")
+                .unwrap()
+                .state,
             "CANCELLED"
         );
         assert_eq!(
-            res_fail.steps.iter().find(|s| s.step_id == "clippy").unwrap().state,
+            res_fail
+                .steps
+                .iter()
+                .find(|s| s.step_id == "clippy")
+                .unwrap()
+                .state,
             "PASSED"
         );
         assert!(
@@ -4553,7 +4568,12 @@ mod merge_queue_runner_tests {
             .unwrap();
         assert_eq!(res_poison.state, "FAILED");
         assert_eq!(
-            res_poison.steps.iter().find(|s| s.step_id == "mut").unwrap().state,
+            res_poison
+                .steps
+                .iter()
+                .find(|s| s.step_id == "mut")
+                .unwrap()
+                .state,
             "PASSED"
         );
         assert!(

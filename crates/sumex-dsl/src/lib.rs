@@ -1917,7 +1917,10 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
                 "#
             );
             assert!(
-                matches!(evaluate_pipeline_ts(&invalid), Err(DslError::SandboxError(_))),
+                matches!(
+                    evaluate_pipeline_ts(&invalid),
+                    Err(DslError::SandboxError(_))
+                ),
                 "expected SandboxError for cancel_on_wave_failure={bad}"
             );
         }

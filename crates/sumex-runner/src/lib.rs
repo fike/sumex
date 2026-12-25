@@ -2383,7 +2383,8 @@ mod tests {
                 .unwrap();
             assert_eq!(out.exit_code, 0);
             assert!(
-                String::from_utf8_lossy(&out.stdout).contains(std::str::from_utf8(&seed_bytes).unwrap().trim()),
+                String::from_utf8_lossy(&out.stdout)
+                    .contains(std::str::from_utf8(&seed_bytes).unwrap().trim()),
                 "runner {} missing seed content",
                 r.backend_name()
             );

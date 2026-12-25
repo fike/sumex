@@ -1021,9 +1021,14 @@ impl CasStore {
             samples.sort_unstable();
             let mid = samples.len() / 2;
             let median = if samples.len() % 2 == 1 {
-                samples[mid]
+                samples.get(mid).copied().unwrap_or(0)
             } else {
-                samples[mid - 1].saturating_add(samples[mid]) / 2
+                let lo = mid.checked_sub(1).and_then(|i| samples.get(i)).copied();
+                let hi = samples.get(mid).copied();
+                match (lo, hi) {
+                    (Some(a), Some(b)) => a.saturating_add(b) / 2,
+                    _ => 0,
+                }
             };
             medians.insert(step_id, median);
         }

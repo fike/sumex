@@ -19472,7 +19472,8 @@ export default definePipeline({
             duration_ms: 42,
             exit_code: -1,
             flaky_detected: false,
-            raw_log_cas_hash: "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            raw_log_cas_hash:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
             runner_backend: "local_isolated".into(),
             vm_boot_ms: 0,
             worker_id: String::new(),
