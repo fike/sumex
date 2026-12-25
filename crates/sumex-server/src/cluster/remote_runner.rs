@@ -329,6 +329,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
 
         let (unified_diff, has_unified_diff) =
             super::manifest::encode_step_diff_for_rpc(step, ctx)?;
+        let (mutant_cache_seed, has_mutant_cache) =
+            super::manifest::encode_mutant_cache_seed_for_rpc(step, ctx)?;
         let req_run_id = ctx
             .run_id
             .as_deref()
@@ -348,6 +350,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             risk_level: ctx.risk_level.clone(),
             allow_compiler_cache_write: ctx.allow_compiler_cache_write,
             hydrate_cargo_target_seed: ctx.hydrate_cargo_target_seed,
+            mutant_cache_seed,
+            has_mutant_cache,
         };
 
         let allow_post_dispatch_retry = step_allows_automatic_retry(step);
@@ -486,6 +490,20 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             .then_some(resp.compile_cache_seed_outcome);
         let seed_hydration_outcome =
             (!resp.seed_hydration_outcome.is_empty()).then_some(resp.seed_hydration_outcome);
+        let mutant_cache_updates = if ctx.allow_compiler_cache_write {
+            let mut raw = resp.mutant_cache_updates;
+            if raw.len() > sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES {
+                raw.truncate(sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES);
+                if let Some(last_nl) = raw.iter().rposition(|b| *b == b'\n') {
+                    raw.truncate(last_nl + 1);
+                } else {
+                    raw.clear();
+                }
+            }
+            raw
+        } else {
+            Vec::new()
+        };
 
         Ok(StepExecutionOutput {
             exit_code: resp.exit_code,
@@ -503,6 +521,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             compiler_cache_misses: resp.compiler_cache_misses,
             seed_hydration_outcome,
             seed_hydration_ms: resp.seed_hydration_ms,
+            mutant_cache_updates,
         })
     }
 }

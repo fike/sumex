@@ -608,6 +608,7 @@ mod tests {
                 compiler_cache_misses: 0,
                 seed_hydration_outcome: None,
                 seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
             })
         }
     }
@@ -645,6 +646,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             concurrency_group: None,
             services: vec![],
+            cancel_on_wave_failure: false,
         };
 
         // Non-zero exit with declared outputs must NOT copy output to workspace_root.

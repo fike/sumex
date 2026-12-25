@@ -416,3 +416,29 @@ pub(super) fn encode_step_diff_for_rpc(
     }
     Ok((diff.as_bytes().to_vec(), true))
 }
+
+/// Encodes `ctx.mutant_cache_seed` for `ExecuteRemoteStepRequest` only when the step explicitly
+/// allowlists `SUMEX_MUTANT_CACHE_SEED`, enforcing `MAX_MUTANT_CACHE_SEED_BYTES`.
+pub(super) fn encode_mutant_cache_seed_for_rpc(
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+) -> Result<(Vec<u8>, bool), RunnerError> {
+    if !step
+        .env_allowlist
+        .iter()
+        .any(|k| k == sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR)
+    {
+        return Ok((Vec::new(), false));
+    }
+    let Some(seed) = ctx.mutant_cache_seed.as_deref() else {
+        return Ok((Vec::new(), false));
+    };
+    if seed.len() > sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES {
+        return Err(RunnerError::Remote(format!(
+            "mutant cache seed ({} bytes) exceeds {} byte limit",
+            seed.len(),
+            sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES
+        )));
+    }
+    Ok((seed.clone(), true))
+}

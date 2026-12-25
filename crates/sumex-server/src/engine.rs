@@ -2413,6 +2413,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
 
@@ -4303,6 +4304,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: String::new(),
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 }))
             }
         }

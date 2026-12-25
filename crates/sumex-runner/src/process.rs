@@ -785,6 +785,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             compiler_cache_misses: sccache_stats.misses,
             seed_hydration_outcome: None,
             seed_hydration_ms: 0,
+            mutant_cache_updates: Vec::new(),
         },
         report,
     ))

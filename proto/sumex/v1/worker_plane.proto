@@ -115,6 +115,8 @@ message ExecuteRemoteStepRequest {
   string risk_level = 9;
   bool allow_compiler_cache_write = 10;
   bool hydrate_cargo_target_seed = 11;
+  bytes mutant_cache_seed = 12;
+  bool has_mutant_cache = 13;
 }
 
 message ExecuteRemoteStepResponse {
@@ -135,4 +137,5 @@ message ExecuteRemoteStepResponse {
   uint64 compiler_cache_misses = 15;
   string seed_hydration_outcome = 16;
   uint64 seed_hydration_ms = 17;
+  bytes mutant_cache_updates = 18;
 }

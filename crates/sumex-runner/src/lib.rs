@@ -63,6 +63,14 @@ pub const MAX_STEP_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 pub const STEP_DIFF_ENV_VAR: &str = "SUMEX_DIFF_FILE";
 /// Maximum unified diff bytes materialized into a step workspace or transmitted over worker gRPC.
 pub const MAX_STEP_DIFF_BYTES: usize = 16 * 1024 * 1024;
+/// Environment variable pointing to the read-only pre-seeded per-mutant CAS outcome TSV file.
+pub const STEP_MUTANT_CACHE_SEED_ENV_VAR: &str = "SUMEX_MUTANT_CACHE_SEED";
+/// Environment variable pointing to the writable TSV file where a step appends new caught/unviable mutant outcomes.
+pub const STEP_MUTANT_CACHE_OUT_ENV_VAR: &str = "SUMEX_MUTANT_CACHE_OUT";
+/// Maximum bytes materialized for the per-mutant CAS seed file (4 MiB).
+pub const MAX_MUTANT_CACHE_SEED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes read back from `SUMEX_MUTANT_CACHE_OUT` after step completion (2 MiB).
+pub const MAX_MUTANT_CACHE_UPDATES_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum partial stdout/stderr tail bytes attached to `RunnerError::TimedOut` so
 /// percent-encoded gRPC `Status` messages stay well below HTTP/2's 16 KiB header limit.
 pub const MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES: usize = 2048;
@@ -156,6 +164,7 @@ pub struct StepDispatchContext {
     pub symlinks: BTreeMap<String, String>,
     pub upstream_inputs: Vec<String>,
     pub step_diff: Option<std::sync::Arc<String>>,
+    pub mutant_cache_seed: Option<std::sync::Arc<Vec<u8>>>,
     pub allow_compiler_cache_write: bool,
     pub hydrate_cargo_target_seed: bool,
     pub allow_warm_trunk_routing: bool,
@@ -178,6 +187,7 @@ pub struct StepExecutionOutput {
     pub compiler_cache_misses: u64,
     pub seed_hydration_outcome: Option<String>,
     pub seed_hydration_ms: u64,
+    pub mutant_cache_updates: Vec<u8>,
 }
 
 #[async_trait]
@@ -2308,5 +2318,126 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "rc=-1 errno=1");
+    }
+
+    #[tokio::test]
+    async fn issue_299_mutant_cache_env_bridge_and_bounds() {
+        assert!(is_protected_runner_env_var(STEP_MUTANT_CACHE_SEED_ENV_VAR));
+        assert!(is_protected_runner_env_var(STEP_MUTANT_CACHE_OUT_ENV_VAR));
+
+        let ws = tempfile::tempdir().unwrap();
+        let seed_bytes = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tcaught\tpkg\tsrc/lib.rs\tmut\n".to_vec();
+        let write_line = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tcaught\tpkg\tsrc/lib.rs\tmut2\n";
+        let mut step = mk_step(
+            vec![
+                "sh",
+                "-c",
+                "printf 'SEED=%s\\n' \"$(cat \"$SUMEX_MUTANT_CACHE_SEED\")\"; if [ -n \"${SUMEX_MUTANT_CACHE_OUT:-}\" ]; then printf '%s' \"$1\" > \"$SUMEX_MUTANT_CACHE_OUT\"; else printf 'NO_OUT\\n'; fi",
+                "sh",
+                write_line,
+            ],
+            5_000,
+        );
+        step.env_allowlist = vec![
+            STEP_MUTANT_CACHE_SEED_ENV_VAR.into(),
+            STEP_MUTANT_CACHE_OUT_ENV_VAR.into(),
+        ];
+        // Hostile static env overrides must be ignored.
+        step.env
+            .insert(STEP_MUTANT_CACHE_SEED_ENV_VAR.into(), "/etc/passwd".into());
+        step.env
+            .insert(STEP_MUTANT_CACHE_OUT_ENV_VAR.into(), "/tmp/evil".into());
+
+        // Read-only (allow_compiler_cache_write = false): seed provided, OUT omitted, updates empty.
+        let ro_ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(seed_bytes.clone())),
+            allow_compiler_cache_write: false,
+            ..Default::default()
+        };
+        let ro_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &step, &ro_ctx)
+            .await
+            .unwrap();
+        assert_eq!(ro_out.exit_code, 0);
+        assert!(String::from_utf8_lossy(&ro_out.stdout).contains("NO_OUT"));
+        assert!(ro_out.mutant_cache_updates.is_empty());
+
+        // Read-write across all 4 runner variants.
+        let rw_ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(seed_bytes.clone())),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let env_local = LocalIsolatedRunner::with_extra_env(BTreeMap::new());
+        let env_overlay = OverlayIsolatedRunner::with_extra_env(BTreeMap::new());
+        let runners: [&dyn SandboxRunner; 4] = [
+            &LocalIsolatedRunner,
+            &env_local,
+            &OverlayIsolatedRunner,
+            &env_overlay,
+        ];
+        for r in runners {
+            let out = r
+                .execute_step_with_context(ws.path(), &step, &rw_ctx)
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, 0);
+            assert!(
+                String::from_utf8_lossy(&out.stdout).contains(std::str::from_utf8(&seed_bytes).unwrap().trim()),
+                "runner {} missing seed content",
+                r.backend_name()
+            );
+            assert_eq!(
+                out.mutant_cache_updates,
+                write_line.as_bytes(),
+                "runner {} did not capture updates",
+                r.backend_name()
+            );
+        }
+
+        // Oversized seed rejected cleanly before spawning.
+        let huge_ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(vec![b'a'; MAX_MUTANT_CACHE_SEED_BYTES + 1])),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let huge_err = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &step, &huge_ctx)
+            .await
+            .unwrap_err();
+        assert!(huge_err.to_string().contains("exceeds"));
+
+        // Oversized updates file truncated cleanly at newline boundary.
+        let mut big_step = mk_step(
+            vec![
+                "sh",
+                "-c",
+                "head -c 2200000 /dev/zero | tr '\\0' 'x' > \"$SUMEX_MUTANT_CACHE_OUT\"; printf '\\n' >> \"$SUMEX_MUTANT_CACHE_OUT\"",
+            ],
+            5_000,
+        );
+        big_step.env_allowlist = vec![STEP_MUTANT_CACHE_OUT_ENV_VAR.into()];
+        let big_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &big_step, &rw_ctx)
+            .await
+            .unwrap();
+        assert!(big_out.mutant_cache_updates.is_empty());
+
+        let mut multi_line = mk_step(
+            vec![
+                "sh",
+                "-c",
+                "i=0; while [ $i -lt 30000 ]; do printf '%064d\\tcaught\\tp\\tf\\tn\\n' $i; i=$((i+1)); done > \"$SUMEX_MUTANT_CACHE_OUT\"",
+            ],
+            10_000,
+        );
+        multi_line.env_allowlist = vec![STEP_MUTANT_CACHE_OUT_ENV_VAR.into()];
+        let ml_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &multi_line, &rw_ctx)
+            .await
+            .unwrap();
+        assert!(ml_out.mutant_cache_updates.len() <= MAX_MUTANT_CACHE_UPDATES_BYTES);
+        assert!(ml_out.mutant_cache_updates.ends_with(b"\n"));
+        assert!(!ml_out.mutant_cache_updates.is_empty());
     }
 }

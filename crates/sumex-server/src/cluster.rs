@@ -281,6 +281,7 @@ mod tests {
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -1202,6 +1203,7 @@ mod tests {
                 compiler_cache_misses: 0,
                 seed_hydration_outcome: None,
                 seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
             })
         }
     }
@@ -4279,6 +4281,7 @@ mod tests {
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -6343,6 +6346,7 @@ mod issue_112_k8s_token_tests {
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -7497,6 +7501,7 @@ mod issue_112_k8s_token_tests {
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: String::new(),
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 }))
             }
         }
@@ -9225,6 +9230,7 @@ mod issue_112_k8s_token_tests {
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -9430,6 +9436,7 @@ mod issue_112_k8s_token_tests {
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: String::new(),
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 }))
             }
         }
@@ -10918,6 +10925,7 @@ mod issue_112_k8s_token_tests {
                         compiler_cache_misses: 0,
                         seed_hydration_outcome: String::new(),
                         seed_hydration_ms: 0,
+                        mutant_cache_updates: Vec::new(),
                     }))
                 }
             }
@@ -11132,6 +11140,7 @@ mod issue_112_k8s_token_tests {
                         compiler_cache_misses: 0,
                         seed_hydration_outcome: String::new(),
                         seed_hydration_ms: 0,
+                        mutant_cache_updates: Vec::new(),
                     }))
                 }
             }
@@ -12568,6 +12577,7 @@ mod issue_112_k8s_token_tests {
                     compiler_cache_misses: 3,
                     seed_hydration_outcome: "published".into(),
                     seed_hydration_ms: 42,
+                    mutant_cache_updates: Vec::new(),
                 }))
             }
         }
@@ -12763,6 +12773,7 @@ mod issue_112_k8s_token_tests {
                     compiler_cache_misses: 2,
                     seed_hydration_outcome: Some("skipped".into()),
                     seed_hydration_ms: 5,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -12785,6 +12796,8 @@ mod issue_112_k8s_token_tests {
                 risk_level: "HIGH".into(),
                 allow_compiler_cache_write: true,
                 hydrate_cargo_target_seed: true,
+                mutant_cache_seed: Vec::new(),
+                has_mutant_cache: false,
                 ..Default::default()
             }))
             .await
@@ -13992,5 +14005,141 @@ mod issue_112_k8s_token_tests {
         w_srv.abort();
         u_srv.abort();
         k_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_299_encode_mutant_cache_seed_and_worker_service_guards() {
+        let mut step = mk_step("mut", vec!["true"]);
+        let seed_bytes = b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\tcaught\tpkg\tsrc/lib.rs\tmut\n".to_vec();
+        let ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(seed_bytes.clone())),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+
+        // Not allowlisted -> empty/false.
+        let (raw, has) = manifest::encode_mutant_cache_seed_for_rpc(&step, &ctx).unwrap();
+        assert!(raw.is_empty());
+        assert!(!has);
+
+        // Allowlisted, missing seed -> empty/false.
+        step.env_allowlist = vec![
+            sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR.into(),
+            sumex_runner::STEP_MUTANT_CACHE_OUT_ENV_VAR.into(),
+        ];
+        let (raw, has) =
+            manifest::encode_mutant_cache_seed_for_rpc(&step, &StepDispatchContext::default())
+                .unwrap();
+        assert!(raw.is_empty());
+        assert!(!has);
+
+        // Oversized seed -> error.
+        let huge_ctx = StepDispatchContext {
+            mutant_cache_seed: Some(Arc::new(vec![
+                b'x';
+                sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES + 1
+            ])),
+            ..Default::default()
+        };
+        let err = manifest::encode_mutant_cache_seed_for_rpc(&step, &huge_ctx).unwrap_err();
+        assert!(err.to_string().contains("exceeds"));
+
+        // Valid -> bytes/true.
+        let (raw, has) = manifest::encode_mutant_cache_seed_for_rpc(&step, &ctx).unwrap();
+        assert!(has);
+        assert_eq!(raw, seed_bytes);
+
+        // WorkerNodeService rejects oversized seed and respects allow_compiler_cache_write.
+        use pb::worker_node_service_server::WorkerNodeService as _;
+        let dir = tempfile::tempdir().unwrap();
+        let l1 = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+        let worker_svc = WorkerNodeServiceImpl::new(
+            "worker-299".into(),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            l1,
+            2,
+        );
+
+        let bad_req = pb::ExecuteRemoteStepRequest {
+            run_id: "r1".into(),
+            workspace_token: "ws".into(),
+            control_plane_endpoint: "http://127.0.0.1:9".into(),
+            files: vec![],
+            step_spec_json: serde_json::to_string(&step).unwrap(),
+            unified_diff: vec![],
+            has_unified_diff: false,
+            repo_id: "acme/repo".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: false,
+            hydrate_cargo_target_seed: false,
+            mutant_cache_seed: vec![b'z'; sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES + 1],
+            has_mutant_cache: true,
+        };
+        let status = worker_svc
+            .execute_remote_step(Request::new(bad_req))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+
+        let write_line = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\tcaught\tpkg\tsrc/lib.rs\tmut2\n";
+        let mut emit_step = mk_step(
+            "mut",
+            vec![
+                "sh",
+                "-c",
+                "if [ -n \"${SUMEX_MUTANT_CACHE_OUT:-}\" ]; then printf '%s' \"$1\" > \"$SUMEX_MUTANT_CACHE_OUT\"; fi",
+                "sh",
+                write_line,
+            ],
+        );
+        emit_step.env_allowlist = vec![
+            sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR.into(),
+            sumex_runner::STEP_MUTANT_CACHE_OUT_ENV_VAR.into(),
+        ];
+        let step_json = serde_json::to_string(&emit_step).unwrap();
+
+        let ro_resp = worker_svc
+            .execute_remote_step(Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r2".into(),
+                workspace_token: "ws".into(),
+                control_plane_endpoint: "http://127.0.0.1:9".into(),
+                files: vec![],
+                step_spec_json: step_json.clone(),
+                unified_diff: vec![],
+                has_unified_diff: false,
+                repo_id: "acme/repo".into(),
+                risk_level: "LOW".into(),
+                allow_compiler_cache_write: false,
+                hydrate_cargo_target_seed: false,
+                mutant_cache_seed: seed_bytes.clone(),
+                has_mutant_cache: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ro_resp.exit_code, 0);
+        assert!(ro_resp.mutant_cache_updates.is_empty());
+
+        let rw_resp = worker_svc
+            .execute_remote_step(Request::new(pb::ExecuteRemoteStepRequest {
+                run_id: "r3".into(),
+                workspace_token: "ws".into(),
+                control_plane_endpoint: "http://127.0.0.1:9".into(),
+                files: vec![],
+                step_spec_json: step_json,
+                unified_diff: vec![],
+                has_unified_diff: false,
+                repo_id: "acme/repo".into(),
+                risk_level: "LOW".into(),
+                allow_compiler_cache_write: true,
+                hydrate_cargo_target_seed: false,
+                mutant_cache_seed: seed_bytes,
+                has_mutant_cache: true,
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(rw_resp.exit_code, 0);
+        assert_eq!(rw_resp.mutant_cache_updates, write_line.as_bytes());
     }
 }

@@ -307,6 +307,25 @@ pub fn build_landlock_policy_paths(
     {
         push_safe_derived_path(&mut ro_paths, PathBuf::from(diff_file));
     }
+    if let Some(seed_file) = step_env
+        .get(crate::STEP_MUTANT_CACHE_SEED_ENV_VAR)
+        .filter(|v| !v.trim().is_empty())
+    {
+        push_safe_derived_path(&mut ro_paths, PathBuf::from(seed_file));
+    }
+    if let Some(out_file) = step_env
+        .get(crate::STEP_MUTANT_CACHE_OUT_ENV_VAR)
+        .filter(|v| !v.trim().is_empty())
+    {
+        let out_path = PathBuf::from(out_file);
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_safe_derived_path(&mut rw_paths, parent.to_path_buf());
+        } else {
+            push_safe_derived_path(&mut rw_paths, out_path);
+        }
+    }
     if let Some(ref cargo_home) = resolved_cargo_home {
         let ch_canon = std::fs::canonicalize(cargo_home).unwrap_or_else(|_| cargo_home.clone());
         for rel in ["advisory-db", "registry/index", "registry/cache", "git/db"] {
@@ -913,6 +932,30 @@ mod tests {
         assert!(!p_sc_bad.rw_paths.contains(&PathBuf::from("/")));
         assert!(!p_sc_bad.ro_paths.contains(&PathBuf::from("/")));
         assert!(!p_sc_bad.rw_paths.contains(&PathBuf::from("/tmp/../etc")));
+
+        // Issue #299: SUMEX_MUTANT_CACHE_SEED is RO and SUMEX_MUTANT_CACHE_OUT parent dir is RW.
+        let mseed_dir = tmp.path().join("mutant-seed");
+        let mout_dir = tmp.path().join("mutant-out");
+        std::fs::create_dir_all(&mseed_dir).unwrap();
+        std::fs::create_dir_all(&mout_dir).unwrap();
+        let mseed_file = mseed_dir.join("seed.tsv");
+        let mout_file = mout_dir.join("updates.tsv");
+        std::fs::write(&mseed_file, b"").unwrap();
+        std::fs::write(&mout_file, b"").unwrap();
+        let mut mc_env = BTreeMap::new();
+        mc_env.insert(
+            crate::STEP_MUTANT_CACHE_SEED_ENV_VAR.into(),
+            mseed_file.to_string_lossy().into_owned(),
+        );
+        mc_env.insert(
+            crate::STEP_MUTANT_CACHE_OUT_ENV_VAR.into(),
+            mout_file.to_string_lossy().into_owned(),
+        );
+        let p_mc = build_landlock_policy_paths(&ws, None, &mc_env, &[], &[]);
+        assert!(p_mc.ro_paths.contains(&mseed_file));
+        assert!(!p_mc.rw_paths.contains(&mseed_file));
+        assert!(p_mc.rw_paths.contains(&mout_dir));
+        assert!(!p_mc.ro_paths.contains(&mout_dir));
 
         #[cfg(target_os = "linux")]
         {
