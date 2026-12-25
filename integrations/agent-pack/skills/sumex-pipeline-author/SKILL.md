@@ -14,7 +14,7 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
 
 1. Import only from `"@sumex/sdk"` (`import { definePipeline, step, parallel, evalStep } from "@sumex/sdk";`).
 2. Keep pipeline generation pure and declarative—never attempt `fs`, `process.env`, `fetch`, or Node/Bun built-ins inside `pipeline.ts`.
-3. Note that edits to `.sumex/` trigger `PolicyEngine` trust separation (`PIPELINE_MODIFIED_BY_AGENT` -> `HUMAN_REVIEW_REQUIRED`); always explain pipeline edits in the PR summary.
+3. Note that any edit to `.sumex/` triggers unconditional `PolicyEngine` trust separation (`PIPELINE_MODIFIED_BY_AGENT` for agents/bots or `PIPELINE_MODIFIED` for humans -> `HIGH / HUMAN_REVIEW_REQUIRED`); always explain pipeline edits in the PR summary.
 
 ## 2. Step Authoring & Security Best Practices
 
@@ -28,7 +28,7 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
    - Set `resources: { vcpus, memory_mb, timeout_ms }` on every step so cluster scheduling and watchdogs remain predictable.
    - Assign `concurrency_group: "mutation"` (and optional `concurrency_limits: { mutation: 2 }` on `definePipeline`) to heavy workload classes so simultaneous steps stay cleanly `queued` under DRR fairness instead of saturating worker CPUs. Server policy (`--concurrency-group-limit`) always caps pipeline limits via `min`.
    - Set `distiller` (`"cargo"`, `"tsc"`, `"jest"`/`"vitest"`, `"pytest"`, `"go"`, `"junit"`/`"maven"`/`"gradle"`/`"javac"`, `"sarif"`, `"generic"`, or `"auto"`) for token-compressed failure diagnostics.
-   - Use `isolation: "ephemeral_vm"` for untrusted code or kernel-boundary workloads (Firecracker / Pool B Kata microVMs) and `"warm"` / `"auto"` for trusted fast-path compilation.
+   - Use `isolation: "ephemeral_vm"` for untrusted code or kernel-boundary workloads (Firecracker / Pool B Kata microVMs; fails closed with `RunnerError::Remote` when Pool B is unconfigured, as do untrusted fork PRs) and `"warm"` / `"auto"` for trusted fast-path compilation.
 
 ## 3. Rust Mutation Testing, Coverage & Pool A/B Sizing
 

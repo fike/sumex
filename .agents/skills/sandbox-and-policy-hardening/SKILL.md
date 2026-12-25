@@ -16,9 +16,9 @@ Use this procedure when touching `crates/sumex-dsl`, `crates/sumex-policy`, `cra
    - Reject path traversal (`..`), absolute paths, and symlink escapes in `unified_diff` hunks, extra files, tar extraction, and `StepSpec` `workdir`/`inputs`/`outputs`.
    - Maintain single-pass `WorkspaceFileIndex` scanning so SHA-256 and `tree-sitter` AST digests are computed at most once per file per run.
 3. **`sumex-runner` (`local`, `overlay`, `firecracker`):**
-   - Execute steps via explicit `Command` argument vectors (`command` or `commands`, never `sh -c`), clear inherited environment variables, allow only minimal runner defaults + `ToolchainCacheLayout` + `env_allowlist` + non-denied static `step.env` (blocking `SUMEX_SECRET_*`, secrets, and `LD_*`/`DYLD_*` dynamic-linker vars), enforce `cap-std` workspace confinement, and enforce step `timeout_ms`. Note: `SecretVault` stays strictly redaction-only on the Control Plane and never injects secrets into step environments.
+   - Execute steps via explicit `Command` argument vectors (`command` or `commands`, never `sh -c`), clear inherited environment variables, allow only minimal runner defaults + `ToolchainCacheLayout` + `env_allowlist` + non-denied static `step.env` (blocking `SUMEX_SECRET_*`, secrets, and `LD_*`/`DYLD_*` dynamic-linker vars), enforce `cap-std` workspace confinement, Linux `--kernel-isolation` (`best-effort` default on `overlay`: cgroups v2, Landlock with RO `$CARGO_HOME` + ephemeral `advisory-dbs` staging, `seccomp-bpf` with x32 ABI block, namespaces), and step `timeout_ms`. Note: `SecretVault` stays strictly redaction-only on the Control Plane and never injects secrets into step environments.
 4. **`sumex-policy` (`PolicyEngine`, `SecretVault`, `AuditLog`, `SlsaStatement`):**
-   - Preserve Stage 1 hard-blocks (`PolicyDecision::Block` on leaked credentials), `.sumex/` trust separation (`PIPELINE_MODIFIED_BY_AGENT` -> `HumanReviewRequired`), and *Test Integrity Delta* detection.
+   - Preserve Stage 1 hard-blocks (`PolicyDecision::Block` on leaked credentials), unconditional `.sumex/` trust separation (`PIPELINE_MODIFIED_BY_AGENT` / `PIPELINE_MODIFIED` -> `HumanReviewRequired` regardless of `actor.kind`), sensitive-prefix Blast Radius `>= 0.50` floor, and *Test Integrity Delta* detection.
    - Redact every vaulted secret and Git token from logs, diagnostics, and GitHub comments/check-runs before persistence or transmission.
 
 ## 2. Verification & Mutation Killing
@@ -28,5 +28,5 @@ Use this procedure when touching `crates/sumex-dsl`, `crates/sumex-policy`, `cra
    `cargo test --workspace`
 3. Run mutation testing and inspect any surviving mutant until `0` survive:
    `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
-   `cargo mutants -p sumex-core --no-shuffle -j 4 --timeout 30`
+   `./deploy/scripts/run-mutants.sh -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30 --cargo-test-arg=--lib` *(run shards `0/6`..`5/6`)*
 4. Run `uirapia scan .` to confirm `0` SAST/secret findings.

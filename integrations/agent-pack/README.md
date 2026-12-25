@@ -26,7 +26,7 @@ sumex init --agents --mcp-url http://127.0.0.1:9090/mcp
 Re-running `sumex init --agents` is idempotent: existing `.sumex/pipeline.ts` and skill files are preserved, and existing MCP configuration files (`.agents/mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, `.vscode/mcp.json`) have the `sumex` server entry merged without clobbering other MCP servers.
 
 > [!NOTE]
-> **First Speculative Run After `sumex init --agents`:** The newly written untracked Agent Pack files paired with `.sumex/pipeline.ts` raise `PolicyEngine` Blast Radius to `>= 0.5` (`MEDIUM / HUMAN_REVIEW_REQUIRED`) until those setup files are committed to Git.
+> **First Speculative Run After `sumex init --agents`:** The newly written untracked Agent Pack files paired with `.sumex/pipeline.ts` unconditionally trigger `PolicyEngine` `HIGH / HUMAN_REVIEW_REQUIRED` (`PIPELINE_MODIFIED`, Blast Radius `>= 0.50`) until those setup files are committed to Git.
 
 > [!WARNING]
 > **Using `--force`:** Running `sumex init --agents --force` overwrites **both** installed Agent Pack files **and `.sumex/pipeline.ts`** back to the detected starter template. Commit or back up customized `.sumex/pipeline.ts` pipelines before passing `--force`.
