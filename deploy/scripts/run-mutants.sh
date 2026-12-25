@@ -20,6 +20,7 @@ export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 FORWARD_ARGS=()
 TARGET_ARGS=()
 COMMON_TARGET_ARGS=()
+IN_DIFF_ARGS=()
 EXEC_ARGS=()
 CARGO_TEST_ARGS_LIST=()
 EXTRA_TEST_ARGS=()
@@ -221,6 +222,8 @@ while [[ $# -gt 0 ]]; do
       TARGET_ARGS+=("$1" "$2")
       if [[ "$1" == "--features" || "$1" == "-F" ]]; then
         COMMON_TARGET_ARGS+=("$1" "$2")
+      elif [[ "$1" == "--in-diff" ]]; then
+        IN_DIFF_ARGS+=("$1" "$2")
       fi
       shift 2
       ;;
@@ -229,6 +232,8 @@ while [[ $# -gt 0 ]]; do
       TARGET_ARGS+=("$1")
       if [[ "$1" == --features=* ]]; then
         COMMON_TARGET_ARGS+=("$1")
+      elif [[ "$1" == --in-diff=* ]]; then
+        IN_DIFF_ARGS+=("$1")
       fi
       shift
       ;;
@@ -972,6 +977,7 @@ if [[ "$TWO_PHASE_ACTIVE" -eq 1 ]]; then
     p1_rc=0
     cargo mutants --test-tool nextest --iterate -o "$p1_dir" \
       -p "$pkg_name" -f "$mut_file" \
+      "${IN_DIFF_ARGS[@]+"${IN_DIFF_ARGS[@]}"}" \
       "${COMMON_TARGET_ARGS[@]+"${COMMON_TARGET_ARGS[@]}"}" \
       "${EXEC_ARGS[@]+"${EXEC_ARGS[@]}"}" \
       -- -E "$expr" || p1_rc=$?

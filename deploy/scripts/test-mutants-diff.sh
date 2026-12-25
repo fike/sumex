@@ -692,6 +692,30 @@ EOF
     exit 1
   fi
   grep -q "two-phase: phase1_caught=0" <<< "$tp_beta"
+
+  # Test D2: --in-diff + --two-phase on must forward --in-diff to Phase 1 so untouched functions in the same file are never tested.
+  cat >> "${TP_REPO}/src/alpha.rs" <<'EOF'
+
+pub fn untouched_legacy(x: i32) -> i32 {
+    x + 99
+}
+EOF
+  (
+    cd "$TP_REPO"
+    GIT_CONFIG_GLOBAL=/dev/null git init -q -b main
+    GIT_CONFIG_GLOBAL=/dev/null git config user.email "ci@sumex.local"
+    GIT_CONFIG_GLOBAL=/dev/null git config user.name "Sumex CI"
+    GIT_CONFIG_GLOBAL=/dev/null git add .
+    GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "base with untested legacy fn"
+  )
+  sed -i 's/x + x/x * 2/' "${TP_REPO}/src/alpha.rs"
+  tp_diff_out="$(cd "$TP_REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --base main --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture)"
+  if grep -q "untouched_legacy" <<< "$tp_diff_out"; then
+    echo "error: Phase 1 leaked untouched_legacy mutant outside --in-diff!" >&2
+    echo "$tp_diff_out" >&2
+    exit 1
+  fi
+  grep -q "remaining_for_phase2=0" <<< "$tp_diff_out"
 fi
 
 bash -n "$WRAPPER"
