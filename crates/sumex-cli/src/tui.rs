@@ -362,10 +362,40 @@ fn classify_run_status(resp: &pb::SubmitPatchResponse) -> (StatusTone, String) {
     }
 }
 
-fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: StatusTone) -> String {
-    if !resp.distilled_diagnostics_json.is_empty() {
-        return resp.distilled_diagnostics_json.join("\n---\n");
+fn format_eval_verdicts_section(verdicts: &[pb::EvalVerdictSummary]) -> String {
+    let passed = verdicts.iter().filter(|v| v.passed).count();
+    let mut out = format!("Evals: {passed}/{} passed", verdicts.len());
+    for v in verdicts.iter().filter(|v| !v.passed) {
+        out.push_str(&format!(
+            "\n  FAIL {} (model={} score={:.2}): {}",
+            v.eval_id, v.model, v.score, v.reasoning
+        ));
     }
+    out
+}
+
+fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: StatusTone) -> String {
+    let eval_section = (!resp.eval_verdicts.is_empty())
+        .then(|| format_eval_verdicts_section(&resp.eval_verdicts));
+    if !resp.distilled_diagnostics_json.is_empty() {
+        let mut out = resp.distilled_diagnostics_json.join("\n---\n");
+        if let Some(evals) = eval_section {
+            out.push_str("\n\n");
+            out.push_str(&evals);
+        }
+        return out;
+    }
+    if let Some(evals) = eval_section {
+        if resp.eval_verdicts.iter().any(|v| !v.passed) {
+            return evals;
+        }
+        let base = format_empty_diagnostics_notice(resp, tone);
+        return format!("{base}\n\n{evals}");
+    }
+    format_empty_diagnostics_notice(resp, tone)
+}
+
+fn format_empty_diagnostics_notice(resp: &pb::SubmitPatchResponse, tone: StatusTone) -> String {
     match tone {
         StatusTone::Danger if resp.state == pb::RunState::BlockedByPolicy as i32 => {
             "Run BLOCKED_BY_POLICY — resolve policy violations above.".into()
@@ -652,7 +682,20 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
                 pol.blast_radius_contributors.join(", ")
             )));
         }
+        if !resp.provenance_bundle_cas_hash.is_empty() {
+            let label = if compact { "Bundle" } else { "Cosign Bundle" };
+            lines.push(Line::from(format!(
+                "{label}: {}",
+                resp.provenance_bundle_cas_hash
+            )));
+        }
         lines
+    } else if !resp.provenance_bundle_cas_hash.is_empty() {
+        let label = if compact { "Bundle" } else { "Cosign Bundle" };
+        vec![
+            Line::from("Policy: (none)"),
+            Line::from(format!("{label}: {}", resp.provenance_bundle_cas_hash)),
+        ]
     } else {
         vec![Line::from("Policy: (none)")]
     };
@@ -664,7 +707,7 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
             count_wrapped_lines(&s, inner_width)
         })
         .fold(0u16, u16::saturating_add);
-    let max_policy_h = if short { 5 } else { 6 };
+    let max_policy_h = if short { 5 } else { 7 };
     let policy_height = policy_text_lines.saturating_add(2).clamp(3, max_policy_h);
     let header_height = if compact { 4 } else { 3 };
     let min_table_h = if short { 4 } else { 6 };
@@ -692,6 +735,10 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     };
     let status_style = state.theme.tone_style(status_tone);
     let header_lines = if compact {
+        let run_line = match &state.status_note {
+            Some(note) => format!("Run: {} | {note}", resp.run_id),
+            None => format!("Run: {}", resp.run_id),
+        };
         vec![
             Line::from(vec![
                 Span::styled(badge, state.theme.badge_style()),
@@ -699,7 +746,7 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
                 Span::styled(header_status, status_style),
                 Span::raw(format!(" ({} ms)", resp.patch_to_feedback_ms)),
             ]),
-            Line::from(format!("Run: {}", resp.run_id)),
+            Line::from(run_line),
         ]
     } else {
         let mut spans = vec![
@@ -1902,5 +1949,92 @@ mod tests {
         assert_eq!(resp.provenance_cas_hash, "sha256:p1");
         assert_eq!(resp.provenance_bundle_cas_hash, "sha256:b1");
         assert_eq!(resp.eval_verdicts.len(), 1);
+    }
+
+    #[test]
+    fn issue_308_tui_renders_compact_status_note_bundle_and_eval_verdicts() {
+        let mut resp = pb::SubmitPatchResponse {
+            run_id: "r308".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: pb::RunState::Failed as i32,
+            policy: Some(pb::PolicySummary {
+                risk_level: "MEDIUM".into(),
+                decision: "HUMAN_REVIEW_REQUIRED".into(),
+                violations: vec![],
+                blast_radius_score: 0.55,
+                blast_radius_contributors: vec!["deploy/x.yaml".into()],
+            }),
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 12,
+            steps: vec![],
+            distilled_diagnostics_json: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: "sha256:bundle308".into(),
+            eval_verdicts: vec![
+                pb::EvalVerdictSummary {
+                    eval_id: "ok-eval".into(),
+                    model: "m1".into(),
+                    passed: true,
+                    score: 0.95,
+                    reasoning: "all good".into(),
+                },
+                pb::EvalVerdictSummary {
+                    eval_id: "bad-eval".into(),
+                    model: "m2".into(),
+                    passed: false,
+                    score: 0.2,
+                    reasoning: "missed auth check".into(),
+                },
+            ],
+        };
+        let mut state = TuiState {
+            status_note: Some("polling retry".into()),
+            ..TuiState::default()
+        };
+
+        // Compact (<80 cols) shows status_note, Bundle hash, and failed eval details without fallback noise.
+        let mut compact_term = Terminal::new(TestBackend::new(70, 24)).unwrap();
+        compact_term
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut state))
+            .unwrap();
+        let compact_txt = buffer_text(&compact_term);
+        assert!(compact_txt.contains("polling retry"), "{compact_txt}");
+        assert!(compact_txt.contains("Bundle: sha256:bundle308"), "{compact_txt}");
+        assert!(compact_txt.contains("Evals: 1/2 passed"), "{compact_txt}");
+        assert!(
+            compact_txt.contains("FAIL bad-eval (model=m2 score=0.20): missed auth check"),
+            "{compact_txt}"
+        );
+        assert!(!compact_txt.contains("FAIL ok-eval"), "{compact_txt}");
+        assert!(
+            !compact_txt.contains("no distilled diagnostics emitted"),
+            "{compact_txt}"
+        );
+
+        // Wide layout labels Cosign Bundle explicitly.
+        let mut wide_term = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        wide_term
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut state))
+            .unwrap();
+        let wide_txt = buffer_text(&wide_term);
+        assert!(
+            wide_txt.contains("Cosign Bundle: sha256:bundle308"),
+            "{wide_txt}"
+        );
+
+        // Diagnostics + evals renders both sections.
+        resp.distilled_diagnostics_json = vec!["diag line".into()];
+        let both = format_diagnostics_fallback(&resp, StatusTone::Danger);
+        assert!(both.contains("diag line"), "{both}");
+        assert!(both.contains("Evals: 1/2 passed"), "{both}");
+        assert!(both.contains("FAIL bad-eval"), "{both}");
+
+        // Passed-only evals with no diagnostics keeps fallback notice plus eval summary.
+        resp.distilled_diagnostics_json.clear();
+        resp.state = pb::RunState::Passed as i32;
+        resp.eval_verdicts.retain(|v| v.passed);
+        let ok_only = format_diagnostics_fallback(&resp, StatusTone::Ok);
+        assert!(ok_only.contains("No errors — all steps passed!"), "{ok_only}");
+        assert!(ok_only.contains("Evals: 1/1 passed"), "{ok_only}");
     }
 }

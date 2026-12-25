@@ -189,7 +189,7 @@ pub(super) async fn dispatch_tool(
                     }
                 })?;
 
-            Ok(json!({
+            let mut payload = json!({
                 "run_id": res.run_id,
                 "state": res.state,
                 "virtual_tree_hash": res.virtual_tree_hash,
@@ -197,11 +197,15 @@ pub(super) async fn dispatch_tool(
                 "policy": res.policy,
                 "steps": res.steps,
                 "provenance_cas_hash": res.provenance_cas_hash,
-                "provenance_bundle_cas_hash": res.provenance_bundle_cas_hash,
-                "eval_verdicts": res.eval_verdicts,
                 "diagnostics_available": !res.diagnostics.is_empty(),
                 "inline_diagnostics": res.diagnostics,
-            }))
+            });
+            insert_optional_provenance_and_evals(
+                &mut payload,
+                res.provenance_bundle_cas_hash.as_deref(),
+                &res.eval_verdicts,
+            );
+            Ok(payload)
         }
         "get_run_status" => {
             let run_id = args_obj
@@ -215,17 +219,21 @@ pub(super) async fn dispatch_tool(
                 .await
                 .map_err(|e| ToolDispatchError::Execution(engine.redact_str(&e.to_string())))?
                 .ok_or_else(|| ToolDispatchError::Execution(format!("run '{run_id}' not found")))?;
-            Ok(json!({
+            let mut payload = json!({
                 "run_id": run.run_id,
                 "state": run.state,
                 "patch_to_feedback_ms": run.patch_to_feedback_ms,
                 "policy": run.policy,
                 "steps": run.steps,
                 "provenance_cas_hash": run.provenance_cas_hash,
-                "provenance_bundle_cas_hash": run.provenance_bundle_cas_hash,
-                "eval_verdicts": run.eval_verdicts,
                 "diagnostics_available": !run.diagnostics.is_empty(),
-            }))
+            });
+            insert_optional_provenance_and_evals(
+                &mut payload,
+                run.provenance_bundle_cas_hash.as_deref(),
+                &run.eval_verdicts,
+            );
+            Ok(payload)
         }
         "get_distilled_diagnostics" => {
             let run_id = args_obj
@@ -407,4 +415,24 @@ pub(super) fn mcp_tool_definitions() -> Value {
             }
         }
     ])
+}
+
+fn insert_optional_provenance_and_evals(
+    payload: &mut Value,
+    provenance_bundle_cas_hash: Option<&str>,
+    eval_verdicts: &[sumex_distill::EvalVerdict],
+) {
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(bundle_hash) = provenance_bundle_cas_hash {
+            obj.insert(
+                "provenance_bundle_cas_hash".to_string(),
+                Value::String(bundle_hash.to_string()),
+            );
+        }
+        if !eval_verdicts.is_empty()
+            && let Ok(verdicts) = serde_json::to_value(eval_verdicts)
+        {
+            obj.insert("eval_verdicts".to_string(), verdicts);
+        }
+    }
 }

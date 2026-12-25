@@ -226,6 +226,13 @@ fn write_provenance_and_evals(
     if !eval_verdicts.is_empty() {
         let passed = eval_verdicts.iter().filter(|v| v.passed).count();
         let _ = writeln!(out, "Evals: {passed}/{} passed", eval_verdicts.len());
+        for v in eval_verdicts.iter().filter(|v| !v.passed) {
+            let _ = writeln!(
+                out,
+                "  FAIL {} (model={} score={:.2}): {}",
+                v.eval_id, v.model, v.score, v.reasoning
+            );
+        }
     }
 }
 
@@ -677,6 +684,11 @@ mod tests {
             "{run_txt}"
         );
         assert!(run_txt.contains("Evals: 1/2 passed"), "{run_txt}");
+        assert!(
+            run_txt.contains("FAIL eval-b (model=m2 score=0.20): nope"),
+            "{run_txt}"
+        );
+        assert!(!run_txt.contains("FAIL eval-a"), "{run_txt}");
 
         let st_resp = pb::GetRunStatusResponse {
             run_id: "r-d1".into(),
@@ -695,6 +707,11 @@ mod tests {
         let st_txt = format_status_summary(&st_resp);
         assert!(st_txt.contains("Cosign Bundle: sha256:bundle"), "{st_txt}");
         assert!(st_txt.contains("Evals: 1/2 passed"), "{st_txt}");
+        assert!(
+            st_txt.contains("FAIL eval-b (model=m2 score=0.20): nope"),
+            "{st_txt}"
+        );
+        assert!(!st_txt.contains("FAIL eval-a"), "{st_txt}");
 
         let empty_resp = pb::SubmitPatchResponse {
             run_id: "r-empty".into(),
