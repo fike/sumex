@@ -1,21 +1,41 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Wrapper around `cargo mutants` that auto-enables `cargo-nextest` (fail-fast) and
-# `lld` linking on Linux when available, without requiring them on developer hosts.
+# Wrapper around `cargo mutants` that auto-enables `cargo-nextest` (fail-fast),
+# `lld` linking on Linux, per-mutant CAS outcome caching (pure bash/awk/sha256sum),
+# disjoint shard resolution before `--iterate`, and two-phase nextest pre-filtering.
 set -euo pipefail
 
 SUMEX_MUTANTS_HELPER_VERSION="0.3.0"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 USE_LLD="${SUMEX_MUTANTS_USE_LLD:-auto}"
 SHARDING="${SUMEX_MUTANTS_SHARDING:-round-robin}"
+TWO_PHASE="${SUMEX_MUTANTS_TWO_PHASE:-auto}"
+MUTANT_CACHE_DIR="${SUMEX_MUTANT_CACHE_DIR:-}"
+MUTANT_CACHE_SEED="${SUMEX_MUTANT_CACHE_SEED:-}"
+MUTANT_CACHE_OUT="${SUMEX_MUTANT_CACHE_OUT:-}"
 ALLOW_SHARED_TARGET_JOBS="${SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+
 FORWARD_ARGS=()
+TARGET_ARGS=()
+COMMON_TARGET_ARGS=()
+EXEC_ARGS=()
+CARGO_TEST_ARGS_LIST=()
+EXTRA_TEST_ARGS=()
+
 HAS_EXPLICIT_TEST_TOOL=0
 HAS_SHARD=0
+SHARD_ARG=""
 HAS_EXPLICIT_SHARDING=0
 HAS_FORWARDED_SHARDING=0
+HAS_EXPLICIT_LIST=0
+HAS_EXPLICIT_ITERATE=0
+HAS_EXPLICIT_OUTPUT=0
+LIST_UNCACHED=0
+BASELINE_MODE=""
+MANIFEST_PATH_ARG=""
+
 EFFECTIVE_JOBS="1"
 if [[ "${CARGO_MUTANTS_JOBS:-}" =~ ^[0-9]+$ && "${CARGO_MUTANTS_JOBS}" -gt 0 ]]; then
   EFFECTIVE_JOBS="${CARGO_MUTANTS_JOBS}"
@@ -31,7 +51,9 @@ require_arg() {
 clamp_jobs_arg() {
   local raw="$1"
   if [[ -n "${CARGO_TARGET_DIR:-}" && "$ALLOW_SHARED_TARGET_JOBS" != "1" && "$raw" =~ ^[0-9]+$ && "$raw" -gt 1 ]]; then
-    echo "[mutants] clamping jobs (${raw} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
+    if [[ "$LIST_UNCACHED" -eq 0 ]]; then
+      echo "[mutants] clamping jobs (${raw} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
+    fi
     CLAMPED_JOBS="1"
     EFFECTIVE_JOBS="1"
     return
@@ -68,14 +90,38 @@ while [[ $# -gt 0 ]]; do
       HAS_EXPLICIT_SHARDING=1
       shift
       ;;
+    --two-phase)
+      require_arg "$1" "$#"
+      TWO_PHASE="$2"
+      shift 2
+      ;;
+    --two-phase=*)
+      TWO_PHASE="${1#--two-phase=}"
+      shift
+      ;;
+    --mutant-cache-dir)
+      require_arg "$1" "$#"
+      MUTANT_CACHE_DIR="$2"
+      shift 2
+      ;;
+    --mutant-cache-dir=*)
+      MUTANT_CACHE_DIR="${1#--mutant-cache-dir=}"
+      shift
+      ;;
+    --list-uncached)
+      LIST_UNCACHED=1
+      shift
+      ;;
     --shard)
       require_arg "$1" "$#"
       HAS_SHARD=1
+      SHARD_ARG="$2"
       FORWARD_ARGS+=("$1" "$2")
       shift 2
       ;;
     --shard=*)
       HAS_SHARD=1
+      SHARD_ARG="${1#--shard=}"
       FORWARD_ARGS+=("$1")
       shift
       ;;
@@ -83,55 +129,153 @@ while [[ $# -gt 0 ]]; do
       require_arg "$1" "$#"
       clamp_jobs_arg "$2"
       FORWARD_ARGS+=("$1" "$CLAMPED_JOBS")
+      EXEC_ARGS+=("$1" "$CLAMPED_JOBS")
       shift 2
       ;;
     --jobs=*)
       clamp_jobs_arg "${1#--jobs=}"
       FORWARD_ARGS+=("--jobs=${CLAMPED_JOBS}")
+      EXEC_ARGS+=("--jobs=${CLAMPED_JOBS}")
       shift
       ;;
     -j[0-9]*)
       clamp_jobs_arg "${1#-j}"
       FORWARD_ARGS+=("-j${CLAMPED_JOBS}")
+      EXEC_ARGS+=("-j${CLAMPED_JOBS}")
+      shift
+      ;;
+    --list|--list-files)
+      HAS_EXPLICIT_LIST=1
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
+    --iterate)
+      HAS_EXPLICIT_ITERATE=1
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
+    -o|--output)
+      require_arg "$1" "$#"
+      HAS_EXPLICIT_OUTPUT=1
+      FORWARD_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --output=*)
+      HAS_EXPLICIT_OUTPUT=1
+      FORWARD_ARGS+=("$1")
+      shift
+      ;;
+    --baseline)
+      require_arg "$1" "$#"
+      BASELINE_MODE="$2"
+      FORWARD_ARGS+=("$1" "$2")
+      EXEC_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --baseline=*)
+      BASELINE_MODE="${1#--baseline=}"
+      FORWARD_ARGS+=("$1")
+      EXEC_ARGS+=("$1")
+      shift
+      ;;
+    --manifest-path)
+      require_arg "$1" "$#"
+      MANIFEST_PATH_ARG="$2"
+      FORWARD_ARGS+=("$1" "$2")
+      TARGET_ARGS+=("$1" "$2")
+      COMMON_TARGET_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --manifest-path=*)
+      MANIFEST_PATH_ARG="${1#--manifest-path=}"
+      FORWARD_ARGS+=("$1")
+      TARGET_ARGS+=("$1")
+      COMMON_TARGET_ARGS+=("$1")
+      shift
+      ;;
+    --workspace|--in-place|--all-features|--no-default-features)
+      FORWARD_ARGS+=("$1")
+      TARGET_ARGS+=("$1")
+      if [[ "$1" != "--workspace" ]]; then
+        COMMON_TARGET_ARGS+=("$1")
+      fi
+      shift
+      ;;
+    -p|--package|-f|--file|--in-diff|-E|--examine-re|--exclude|--exclude-re|--features|-F)
+      require_arg "$1" "$#"
+      FORWARD_ARGS+=("$1" "$2")
+      TARGET_ARGS+=("$1" "$2")
+      if [[ "$1" == "--features" || "$1" == "-F" ]]; then
+        COMMON_TARGET_ARGS+=("$1" "$2")
+      fi
+      shift 2
+      ;;
+    --package=*|--file=*|--in-diff=*|--examine-re=*|--exclude=*|--exclude-re=*|--features=*)
+      FORWARD_ARGS+=("$1")
+      TARGET_ARGS+=("$1")
+      if [[ "$1" == --features=* ]]; then
+        COMMON_TARGET_ARGS+=("$1")
+      fi
+      shift
+      ;;
+    --cargo-test-arg)
+      require_arg "$1" "$#"
+      FORWARD_ARGS+=("$1" "$2")
+      EXEC_ARGS+=("$1" "$2")
+      CARGO_TEST_ARGS_LIST+=("$2")
+      shift 2
+      ;;
+    --cargo-test-arg=*)
+      FORWARD_ARGS+=("$1")
+      EXEC_ARGS+=("$1")
+      CARGO_TEST_ARGS_LIST+=("${1#--cargo-test-arg=}")
       shift
       ;;
     --)
       shift
+      FORWARD_ARGS+=(--)
       while [[ $# -gt 0 ]]; do
         case "$1" in
           --test-tool|--test-tool=*)
             HAS_EXPLICIT_TEST_TOOL=1
             FORWARD_ARGS+=("$1")
+            EXTRA_TEST_ARGS+=("$1")
             shift
             ;;
           --shard|--shard=*)
             HAS_SHARD=1
             FORWARD_ARGS+=("$1")
+            EXTRA_TEST_ARGS+=("$1")
             shift
             ;;
           --sharding|--sharding=*)
             HAS_FORWARDED_SHARDING=1
             FORWARD_ARGS+=("$1")
+            EXTRA_TEST_ARGS+=("$1")
             shift
             ;;
           -j|--jobs)
             require_arg "$1" "$#"
             clamp_jobs_arg "$2"
             FORWARD_ARGS+=("$1" "$CLAMPED_JOBS")
+            EXTRA_TEST_ARGS+=("$1" "$CLAMPED_JOBS")
             shift 2
             ;;
           --jobs=*)
             clamp_jobs_arg "${1#--jobs=}"
             FORWARD_ARGS+=("--jobs=${CLAMPED_JOBS}")
+            EXTRA_TEST_ARGS+=("--jobs=${CLAMPED_JOBS}")
             shift
             ;;
           -j[0-9]*)
             clamp_jobs_arg "${1#-j}"
             FORWARD_ARGS+=("-j${CLAMPED_JOBS}")
+            EXTRA_TEST_ARGS+=("-j${CLAMPED_JOBS}")
             shift
             ;;
           *)
             FORWARD_ARGS+=("$1")
+            EXTRA_TEST_ARGS+=("$1")
             shift
             ;;
         esac
@@ -139,13 +283,16 @@ while [[ $# -gt 0 ]]; do
       ;;
     *)
       FORWARD_ARGS+=("$1")
+      EXEC_ARGS+=("$1")
       shift
       ;;
   esac
 done
 
 if [[ -n "${CARGO_TARGET_DIR:-}" && "$ALLOW_SHARED_TARGET_JOBS" != "1" && "${CARGO_MUTANTS_JOBS:-}" =~ ^[0-9]+$ && "${CARGO_MUTANTS_JOBS}" -gt 1 ]]; then
-  echo "[mutants] clamping jobs (${CARGO_MUTANTS_JOBS} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
+  if [[ "$LIST_UNCACHED" -eq 0 ]]; then
+    echo "[mutants] clamping jobs (${CARGO_MUTANTS_JOBS} -> 1) because CARGO_TARGET_DIR is set (use --shard across steps for multi-worker parallelism)"
+  fi
   export CARGO_MUTANTS_JOBS=1
   EFFECTIVE_JOBS="1"
 fi
@@ -185,6 +332,15 @@ case "$SHARDING" in
     ;;
   *)
     echo "error: invalid --sharding / SUMEX_MUTANTS_SHARDING value '${SHARDING}' (expected round-robin or slice)" >&2
+    exit 1
+    ;;
+esac
+
+case "$TWO_PHASE" in
+  auto|on|off)
+    ;;
+  *)
+    echo "error: invalid --two-phase / SUMEX_MUTANTS_TWO_PHASE value '${TWO_PHASE}' (expected auto, on, or off)" >&2
     exit 1
     ;;
 esac
@@ -263,5 +419,640 @@ if [[ "$HAS_FORWARDED_SHARDING" -eq 0 && ( "$HAS_SHARD" -eq 1 || "$HAS_EXPLICIT_
 fi
 CMD_ARGS+=("${FORWARD_ARGS[@]+"${FORWARD_ARGS[@]}"}")
 
+HAS_CACHE=0
+if [[ -n "$MUTANT_CACHE_DIR" || -n "$MUTANT_CACHE_SEED" || -n "$MUTANT_CACHE_OUT" ]]; then
+  HAS_CACHE=1
+fi
+
+TWO_PHASE_ACTIVE=0
+if [[ "$TWO_PHASE" != "off" && "$EFFECTIVE_TOOL" == "nextest" && "${#EXTRA_TEST_ARGS[@]}" -eq 0 ]]; then
+  TWO_PHASE_ACTIVE=1
+fi
+
+# Preserve exact fast-path behavior when caller requests explicit --list/--iterate/-o,
+# or when neither per-mutant caching nor two-phase nextest pre-filtering is active.
+if [[ "$LIST_UNCACHED" -eq 0 ]]; then
+  if [[ "$HAS_EXPLICIT_LIST" -eq 1 || "$HAS_EXPLICIT_ITERATE" -eq 1 || "$HAS_EXPLICIT_OUTPUT" -eq 1 ]]; then
+    echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
+    exec cargo mutants "${CMD_ARGS[@]}"
+  fi
+  if [[ "$HAS_CACHE" -eq 0 && "$TWO_PHASE_ACTIVE" -eq 0 ]]; then
+    echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
+    exec cargo mutants "${CMD_ARGS[@]}"
+  fi
+fi
+
+# --- Pure POSIX/bash + awk + sha256sum/shasum helpers (zero python3 / jq) ---
+
+sha256_stdin() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 | awk '{ print $1 }'
+  else
+    echo "error: sha256sum or shasum is required for per-mutant caching" >&2
+    exit 1
+  fi
+}
+
+sha256_file() {
+  local f="$1"
+  if [[ ! -f "$f" ]]; then
+    printf 'missing\n'
+    return 0
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$f" | awk '{ print $1 }'
+  fi
+}
+
+sanitize_key_id() {
+  printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'
+}
+
+extract_package_name() {
+  local toml="$1"
+  awk '
+    /^[[:space:]]*\[package\][[:space:]]*($|#)/ { in_pkg=1; next }
+    /^[[:space:]]*\[/ { in_pkg=0 }
+    in_pkg && /^[[:space:]]*name[[:space:]]*=/ {
+      val = $0
+      sub(/^[^=]*=[[:space:]]*"/, "", val)
+      sub(/".*$/, "", val)
+      print val
+      exit
+    }
+  ' "$toml"
+}
+
+has_package_section() {
+  awk '/^[[:space:]]*\[package\][[:space:]]*($|#)/ { found=1; exit } END { exit !found }' "$1"
+}
+
+normalize_rel_dir() {
+  local raw="$1"
+  if [[ -d "$raw" ]]; then
+    (cd "$raw" && pwd)
+  fi
+}
+
+# Print local dependency crate root directories referenced by pkg_toml (direct path= and workspace=true).
+collect_local_dep_roots() {
+  local pkg_root="$1"
+  local ws_root="$2"
+  local pkg_toml="${pkg_root}/Cargo.toml"
+  local ws_toml="${ws_root}/Cargo.toml"
+  [[ -f "$pkg_toml" ]] || return 0
+
+  local raw_path abs_dep dep_name ws_path
+  # 1. Direct path = "..." entries in pkg_root/Cargo.toml (outside comments).
+  while IFS= read -r raw_path; do
+    [[ -n "$raw_path" ]] || continue
+    abs_dep="$(normalize_rel_dir "${pkg_root}/${raw_path}")"
+    if [[ -n "$abs_dep" && -f "${abs_dep}/Cargo.toml" ]]; then
+      printf '%s\n' "$abs_dep"
+    fi
+  done < <(awk '
+    {
+      line = $0
+      sub(/#.*/, "", line)
+      if (match(line, /path[[:space:]]*=[[:space:]]*"[^"]+"/)) {
+        m = substr(line, RSTART, RLENGTH)
+        sub(/^[^"]*"/, "", m)
+        sub(/".*$/, "", m)
+        print m
+      }
+    }
+  ' "$pkg_toml")
+
+  # 2. Workspace-inherited deps (<dep>.workspace = true) resolved via root [workspace.dependencies].
+  if [[ -f "$ws_toml" ]]; then
+    local ws_deps_file="${WORK_DIR}/meta/ws_deps.tsv"
+    if [[ ! -f "$ws_deps_file" ]]; then
+      awk '
+        /^[[:space:]]*\[workspace\.dependencies\][[:space:]]*($|#)/ { in_wd=1; next }
+        /^[[:space:]]*\[/ { in_wd=0 }
+        in_wd {
+          line = $0
+          sub(/#.*/, "", line)
+          if (match(line, /^[[:space:]]*[A-Za-z0-9_-]+[[:space:]]*=/) && match(line, /path[[:space:]]*=[[:space:]]*"[^"]+"/)) {
+            name = line
+            sub(/^[[:space:]]*/, "", name)
+            sub(/[[:space:]]*=.*$/, "", name)
+            p = substr(line, RSTART, RLENGTH)
+            sub(/^[^"]*"/, "", p)
+            sub(/".*$/, "", p)
+            print name "\t" p
+          }
+        }
+      ' "$ws_toml" > "$ws_deps_file"
+    fi
+    if [[ -s "$ws_deps_file" ]]; then
+      while IFS= read -r dep_name; do
+        [[ -n "$dep_name" ]] || continue
+        ws_path="$(awk -F'\t' -v k="$dep_name" '$1 == k { print $2; exit }' "$ws_deps_file")"
+        if [[ -n "$ws_path" ]]; then
+          abs_dep="$(normalize_rel_dir "${ws_root}/${ws_path}")"
+          if [[ -n "$abs_dep" && -f "${abs_dep}/Cargo.toml" ]]; then
+            printf '%s\n' "$abs_dep"
+          fi
+        fi
+      done < <(awk '
+        /^[[:space:]]*\[([A-Za-z0-9_-]+\.)?(dev-|build-)?dependencies\][[:space:]]*($|#)/ { in_d=1; next }
+        /^[[:space:]]*\[/ { in_d=0 }
+        in_d {
+          line = $0
+          sub(/#.*/, "", line)
+          if (line ~ /\.workspace[[:space:]]*=[[:space:]]*true/ || line ~ /workspace[[:space:]]*=[[:space:]]*true/) {
+            name = line
+            sub(/^[[:space:]]*/, "", name)
+            sub(/(\.workspace|[[:space:]]*=).*$/, "", name)
+            if (name ~ /^[A-Za-z0-9_-]+$/) print name
+          }
+        }
+      ' "$pkg_toml")
+    fi
+  fi
+}
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sumex-mutants-XXXXXX")"
+trap 'rm -rf "${WORK_DIR:-}"' EXIT INT TERM
+
+append_unique_lines() {
+  local dst="$1"
+  local src="$2"
+  local tmp="${dst}.merge.$$"
+  awk 'FILENAME == ARGV[1] { seen[$0]=1; next } NF && !($0 in seen)' "$dst" "$src" > "$tmp"
+  cat "$tmp" >> "$dst"
+  rm -f "$tmp"
+}
+
+mkdir -p "${WORK_DIR}/meta" "${WORK_DIR}/seed_out/mutants.out" "${WORK_DIR}/exec_out/mutants.out"
+: > "${WORK_DIR}/seed_out/mutants.out/caught.txt"
+: > "${WORK_DIR}/seed_out/mutants.out/unviable.txt"
+: > "${WORK_DIR}/exec_out/mutants.out/caught.txt"
+: > "${WORK_DIR}/exec_out/mutants.out/unviable.txt"
+: > "${WORK_DIR}/new_caught.txt"
+: > "${WORK_DIR}/new_unviable.txt"
+: > "${WORK_DIR}/mutant_index.tsv"
+: > "${WORK_DIR}/uncached.txt"
+
+if [[ -n "$MANIFEST_PATH_ARG" ]]; then
+  WS_ROOT="$(dirname "$MANIFEST_PATH_ARG")"
+else
+  WS_ROOT="."
+fi
+WS_ROOT_ABS="$(normalize_rel_dir "$WS_ROOT" || printf '.')"
+
+lookup_pkg_meta() {
+  local rel_file="$1"
+  local file_path="$rel_file"
+  if [[ ! -f "$file_path" && -f "${WS_ROOT_ABS}/${rel_file}" ]]; then
+    file_path="${WS_ROOT_ABS}/${rel_file}"
+  fi
+  local start_dir
+  start_dir="$(dirname "$file_path")"
+  local cache_key
+  cache_key="$(sanitize_key_id "$start_dir")"
+  local cache_file="${WORK_DIR}/meta/pkg_${cache_key}"
+  if [[ -f "$cache_file" ]]; then
+    cat "$cache_file"
+    return 0
+  fi
+
+  local cur="$start_dir"
+  local found_root=""
+  local found_name=""
+  while [[ -n "$cur" && "$cur" != "/" ]]; do
+    if [[ -f "${cur}/Cargo.toml" ]] && has_package_section "${cur}/Cargo.toml"; then
+      found_root="$cur"
+      found_name="$(extract_package_name "${cur}/Cargo.toml")"
+      break
+    fi
+    local parent
+    parent="$(dirname "$cur")"
+    if [[ "$parent" == "$cur" ]]; then
+      break
+    fi
+    cur="$parent"
+  done
+  if [[ -z "$found_root" ]]; then
+    found_root="."
+    found_name=""
+  fi
+  printf '%s\t%s\n' "$found_root" "$found_name" > "$cache_file"
+  cat "$cache_file"
+}
+
+get_pkg_hashes() {
+  local pkg_root="$1"
+  local cache_key
+  cache_key="$(sanitize_key_id "$pkg_root")"
+  local cache_file="${WORK_DIR}/meta/hashes_${cache_key}"
+  if [[ -f "$cache_file" ]]; then
+    cat "$cache_file"
+    return 0
+  fi
+
+  local roots=("$pkg_root")
+  local seen_roots=()
+  local pkg_root_abs
+  pkg_root_abs="$(normalize_rel_dir "$pkg_root" || printf '%s' "$pkg_root")"
+  seen_roots+=("$pkg_root_abs")
+  local idx=0
+  while (( idx < ${#roots[@]} )); do
+    local cur_root="${roots[$idx]}"
+    local cur_abs
+    cur_abs="$(normalize_rel_dir "$cur_root" || printf '%s' "$cur_root")"
+    local dep_abs
+    while IFS= read -r dep_abs; do
+      [[ -n "$dep_abs" ]] || continue
+      local already=0
+      local existing
+      for existing in "${seen_roots[@]}"; do
+        if [[ "$existing" == "$dep_abs" ]]; then
+          already=1
+          break
+        fi
+      done
+      if [[ "$already" -eq 0 ]]; then
+        seen_roots+=("$dep_abs")
+        roots+=("$dep_abs")
+      fi
+    done < <(collect_local_dep_roots "$cur_abs" "$WS_ROOT_ABS" | LC_ALL=C sort -u)
+    idx=$((idx + 1))
+  done
+
+  local manifest_sha
+  manifest_sha="$({
+    for m in "${WS_ROOT_ABS}/Cargo.toml" "${WS_ROOT_ABS}/Cargo.lock"; do
+      if [[ -f "$m" ]]; then
+        printf '%s\t%s\n' "$m" "$(sha256_file "$m")"
+      fi
+    done
+    local r
+    for r in "${roots[@]}"; do
+      if [[ -f "${r}/Cargo.toml" ]]; then
+        printf '%s\t%s\n' "${r}/Cargo.toml" "$(sha256_file "${r}/Cargo.toml")"
+      fi
+    done
+  } | sha256_stdin)"
+
+  local inputs_sha
+  inputs_sha="$({
+    local r f
+    for r in "${roots[@]}"; do
+      [[ -d "$r" ]] || continue
+      find "$r" \
+        \( -name target -o -name .git -o -name 'mutants.out*' -o -name node_modules \) -prune \
+        -o -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -print
+    done | LC_ALL=C sort -u | while IFS= read -r f; do
+      printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
+    done
+  } | sha256_stdin)"
+
+  printf '%s\t%s\n' "$manifest_sha" "$inputs_sha" > "$cache_file"
+  cat "$cache_file"
+}
+
+get_file_sha() {
+  local rel_file="$1"
+  local cache_key
+  cache_key="$(sanitize_key_id "$rel_file")"
+  local cache_file="${WORK_DIR}/meta/fsha_${cache_key}"
+  if [[ -f "$cache_file" ]]; then
+    cat "$cache_file"
+    return 0
+  fi
+  local file_path="$rel_file"
+  if [[ ! -f "$file_path" && -f "${WS_ROOT_ABS}/${rel_file}" ]]; then
+    file_path="${WS_ROOT_ABS}/${rel_file}"
+  fi
+  local h
+  h="$(sha256_file "$file_path")"
+  printf '%s\n' "$h" > "$cache_file"
+  printf '%s\n' "$h"
+}
+
+# List all mutants matched by target selection args (without --shard).
+cargo mutants --no-shuffle --list "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}" > "${WORK_DIR}/all_mutants.txt"
+TOTAL_COUNT="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/all_mutants.txt")"
+if (( TOTAL_COUNT == 0 )); then
+  if [[ "$LIST_UNCACHED" -eq 0 ]]; then
+    echo "[mutants] 0 mutants matched; skipping."
+  fi
+  exit 0
+fi
+
+# Build normalized seed lookup table from SUMEX_MUTANT_CACHE_SEED (strictly caught|unviable).
+SEED_MAP="${WORK_DIR}/seed_outcomes.tsv"
+: > "$SEED_MAP"
+if [[ -n "$MUTANT_CACHE_SEED" && -f "$MUTANT_CACHE_SEED" ]]; then
+  awk -F'\t' '
+    NF >= 2 && $1 ~ /^[0-9a-f]{64}$/ && ($2 == "caught" || $2 == "unviable") {
+      print $1 "\t" $2
+    }
+  ' "$MUTANT_CACHE_SEED" > "$SEED_MAP"
+fi
+
+TEST_ARGS_SIG="$({
+  printf 'test_args:\n'
+  for a in "${CARGO_TEST_ARGS_LIST[@]+"${CARGO_TEST_ARGS_LIST[@]}"}"; do
+    printf '%s\n' "$a"
+  done
+  printf -- '--\n'
+  for a in "${EXTRA_TEST_ARGS[@]+"${EXTRA_TEST_ARGS[@]}"}"; do
+    printf '%s\n' "$a"
+  done
+} | sha256_stdin)"
+CARGO_MUTANTS_VER="$(cargo mutants --version | head -n 1)"
+
+HIT_COUNT=0
+UNCACHED_COUNT=0
+while IFS= read -r spec; do
+  [[ -n "$spec" ]] || continue
+  if [[ "$HAS_CACHE" -eq 1 ]]; then
+    mut_file="$(printf '%s\n' "$spec" | awk -F: '{ print $1 }')"
+    pkg_meta="$(lookup_pkg_meta "$mut_file")"
+    pkg_root="$(printf '%s' "$pkg_meta" | awk -F'\t' '{ print $1 }')"
+    pkg_name="$(printf '%s' "$pkg_meta" | awk -F'\t' '{ print $2 }')"
+    pkg_hashes="$(get_pkg_hashes "$pkg_root")"
+    pkg_manifest_sha="$(printf '%s' "$pkg_hashes" | awk -F'\t' '{ print $1 }')"
+    crate_inputs_sha="$(printf '%s' "$pkg_hashes" | awk -F'\t' '{ print $2 }')"
+    file_sha="$(get_file_sha "$mut_file")"
+    mut_key="$(printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+      "$pkg_manifest_sha" "$file_sha" "$spec" "$crate_inputs_sha" "$TEST_ARGS_SIG" "$CARGO_MUTANTS_VER" \
+      | sha256_stdin)"
+    san_spec="$(printf '%s' "$spec" | tr '\t\r\n' '   ')"
+    printf '%s\t%s\t%s\t%s\n' "$mut_key" "$pkg_name" "$mut_file" "$san_spec" >> "${WORK_DIR}/mutant_index.tsv"
+
+    cached_outcome=""
+    if [[ -s "$SEED_MAP" ]]; then
+      cached_outcome="$(awk -F'\t' -v k="$mut_key" '$1 == k { out=$2 } END { print out }' "$SEED_MAP")"
+    fi
+    if [[ -z "$cached_outcome" && -n "$MUTANT_CACHE_DIR" ]]; then
+      prefix="${mut_key:0:2}"
+      entry_path="${MUTANT_CACHE_DIR}/${prefix}/${mut_key}.outcome"
+      if [[ -f "$entry_path" ]]; then
+        val="$(tr -d '\r\n' < "$entry_path")"
+        if [[ "$val" == "caught" || "$val" == "unviable" ]]; then
+          cached_outcome="$val"
+        fi
+      fi
+    fi
+
+    if [[ "$cached_outcome" == "caught" ]]; then
+      printf '%s\n' "$spec" >> "${WORK_DIR}/seed_out/mutants.out/caught.txt"
+      HIT_COUNT=$((HIT_COUNT + 1))
+    elif [[ "$cached_outcome" == "unviable" ]]; then
+      printf '%s\n' "$spec" >> "${WORK_DIR}/seed_out/mutants.out/unviable.txt"
+      HIT_COUNT=$((HIT_COUNT + 1))
+    else
+      printf '%s\n' "$spec" >> "${WORK_DIR}/uncached.txt"
+      UNCACHED_COUNT=$((UNCACHED_COUNT + 1))
+    fi
+  else
+    printf '%s\n' "$spec" >> "${WORK_DIR}/uncached.txt"
+    UNCACHED_COUNT=$((UNCACHED_COUNT + 1))
+  fi
+done < "${WORK_DIR}/all_mutants.txt"
+
+if [[ "$LIST_UNCACHED" -eq 1 ]]; then
+  cat "${WORK_DIR}/uncached.txt"
+  exit 0
+fi
+
 echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
-exec cargo mutants "${CMD_ARGS[@]}"
+if [[ "$HAS_CACHE" -eq 1 ]]; then
+  echo "[mutants] cache: total=${TOTAL_COUNT} hit=${HIT_COUNT} uncached=${UNCACHED_COUNT}"
+fi
+
+if (( UNCACHED_COUNT == 0 )); then
+  echo "[mutants] All ${TOTAL_COUNT} mutant(s) hit per-mutant CAS cache; skipping cargo mutants."
+  exit 0
+fi
+
+# Resolve disjoint shard assignment ONCE before Phase 1 / Phase 2.
+# Never mutate caught.txt and pass --shard afterwards!
+if [[ "$HAS_SHARD" -eq 1 ]]; then
+  cargo mutants --no-shuffle --list --iterate -o "${WORK_DIR}/seed_out" \
+    --sharding "$SHARDING" --shard "$SHARD_ARG" \
+    "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}" > "${WORK_DIR}/shard_uncached.txt"
+  SHARD_COUNT="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/shard_uncached.txt")"
+  if (( SHARD_COUNT == 0 )); then
+    echo "[mutants] Shard ${SHARD_ARG} has 0 uncached mutant(s); skipping."
+    exit 0
+  fi
+else
+  cp "${WORK_DIR}/uncached.txt" "${WORK_DIR}/shard_uncached.txt"
+fi
+
+# Pre-seed exec_out/mutants.out/caught.txt with ALL_MUTANTS \ shard_uncached.txt (exact match).
+awk 'FILENAME == ARGV[1] { keep[$0]=1; next } NF && !($0 in keep)' \
+  "${WORK_DIR}/shard_uncached.txt" "${WORK_DIR}/all_mutants.txt" \
+  > "${WORK_DIR}/exec_out/mutants.out/caught.txt"
+
+# Helper: derive nextest filterset expression for a mutated file inside <pkg_root>/src/.
+derive_nextest_filter() {
+  local pkg_root="$1"
+  local mut_file="$2"
+  local rel=""
+  local src_prefix="${pkg_root}/src/"
+  if [[ "$pkg_root" == "." ]]; then
+    src_prefix="src/"
+  fi
+  if [[ "$mut_file" == "${src_prefix}"* ]]; then
+    rel="${mut_file#"${src_prefix}"}"
+  elif [[ "$mut_file" == */src/* ]]; then
+    rel="${mut_file#*/src/}"
+  else
+    return 1
+  fi
+  if [[ "$rel" == "lib.rs" || "$rel" == "main.rs" || "$rel" != *.rs ]]; then
+    return 1
+  fi
+  rel="${rel%.rs}"
+  if [[ "$rel" == */mod ]]; then
+    rel="${rel%/mod}"
+  fi
+  local top="${rel%%/*}"
+  local leaf="${rel##*/}"
+  if [[ ! "$top" =~ ^[A-Za-z0-9_]+$ || ! "$leaf" =~ ^[A-Za-z0-9_]+$ ]]; then
+    return 1
+  fi
+  if [[ "$top" == "$leaf" || "$top" == "bin" ]]; then
+    printf 'test(%s)\n' "$leaf"
+  else
+    printf 'test(%s) | test(%s)\n' "$top" "$leaf"
+  fi
+}
+
+count_nextest_tests() {
+  local pkg="$1"
+  shift
+  local mp_args=()
+  if [[ -n "$MANIFEST_PATH_ARG" ]]; then
+    mp_args=(--manifest-path "$MANIFEST_PATH_ARG")
+  fi
+  PAGER=cat NEXTEST_NO_PAGER=1 cargo nextest list -p "$pkg" \
+    "${mp_args[@]+"${mp_args[@]}"}" \
+    "${CARGO_TEST_ARGS_LIST[@]+"${CARGO_TEST_ARGS_LIST[@]}"}" \
+    "$@" --message-format oneline 2>/dev/null | awk 'NF { c++ } END { print c + 0 }'
+}
+
+# --- Phase 1: Targeted module pre-filtering (nextest only) ---
+if [[ "$TWO_PHASE_ACTIVE" -eq 1 ]]; then
+  awk -F: 'NF { print $1 }' "${WORK_DIR}/shard_uncached.txt" | LC_ALL=C sort -u > "${WORK_DIR}/shard_files.txt"
+  while IFS= read -r mut_file; do
+    [[ -n "$mut_file" ]] || continue
+    pkg_meta="$(lookup_pkg_meta "$mut_file")"
+    pkg_root="$(printf '%s' "$pkg_meta" | awk -F'\t' '{ print $1 }')"
+    pkg_name="$(printf '%s' "$pkg_meta" | awk -F'\t' '{ print $2 }')"
+    [[ -n "$pkg_name" ]] || continue
+
+    expr="$(derive_nextest_filter "$pkg_root" "$mut_file" || true)"
+    [[ -n "$expr" ]] || continue
+
+    pkg_total_cache="${WORK_DIR}/meta/nxt_total_$(sanitize_key_id "$pkg_name")"
+    if [[ -f "$pkg_total_cache" ]]; then
+      total_tests="$(cat "$pkg_total_cache")"
+    else
+      total_tests="$(count_nextest_tests "$pkg_name")"
+      printf '%s\n' "$total_tests" > "$pkg_total_cache"
+    fi
+    (( total_tests > 0 )) || continue
+
+    expr_cache="${WORK_DIR}/meta/nxt_expr_$(sanitize_key_id "${pkg_name}_${expr}")"
+    if [[ -f "$expr_cache" ]]; then
+      matched_tests="$(cat "$expr_cache")"
+    else
+      matched_tests="$(count_nextest_tests "$pkg_name" -E "$expr")"
+      printf '%s\n' "$matched_tests" > "$expr_cache"
+    fi
+
+    # Only run Phase 1 when filter selects 1..(<80%) of the crate's tests.
+    if (( matched_tests < 1 || matched_tests * 100 >= total_tests * 80 )); then
+      continue
+    fi
+
+    p1_dir="$(mktemp -d "${WORK_DIR}/p1-XXXXXX")"
+    mkdir -p "${p1_dir}/mutants.out"
+    cp "${WORK_DIR}/exec_out/mutants.out/caught.txt" "${p1_dir}/mutants.out/caught.txt"
+    cp "${WORK_DIR}/exec_out/mutants.out/unviable.txt" "${p1_dir}/mutants.out/unviable.txt"
+
+    echo "[mutants] two-phase P1: pkg=${pkg_name} file=${mut_file} filter='${expr}' (${matched_tests}/${total_tests} tests)"
+    p1_rc=0
+    cargo mutants --test-tool nextest --iterate -o "$p1_dir" \
+      -p "$pkg_name" -f "$mut_file" \
+      "${COMMON_TARGET_ARGS[@]+"${COMMON_TARGET_ARGS[@]}"}" \
+      "${EXEC_ARGS[@]+"${EXEC_ARGS[@]}"}" \
+      -- -E "$expr" || p1_rc=$?
+
+    # Harvest ONLY newly caught / unviable mutants (NEVER missed.txt or timeout.txt!).
+    if [[ "$p1_rc" -eq 0 || "$p1_rc" -eq 2 || "$p1_rc" -eq 3 ]]; then
+      if [[ -s "${p1_dir}/mutants.out/caught.txt" ]]; then
+        awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
+          "${WORK_DIR}/shard_uncached.txt" "${p1_dir}/mutants.out/caught.txt" \
+          > "${WORK_DIR}/p1_new_c.txt"
+        append_unique_lines "${WORK_DIR}/new_caught.txt" "${WORK_DIR}/p1_new_c.txt"
+        append_unique_lines "${WORK_DIR}/exec_out/mutants.out/caught.txt" "${WORK_DIR}/p1_new_c.txt"
+      fi
+      if [[ -s "${p1_dir}/mutants.out/unviable.txt" ]]; then
+        awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
+          "${WORK_DIR}/shard_uncached.txt" "${p1_dir}/mutants.out/unviable.txt" \
+          > "${WORK_DIR}/p1_new_u.txt"
+        append_unique_lines "${WORK_DIR}/new_unviable.txt" "${WORK_DIR}/p1_new_u.txt"
+        append_unique_lines "${WORK_DIR}/exec_out/mutants.out/unviable.txt" "${WORK_DIR}/p1_new_u.txt"
+      fi
+    fi
+    rm -rf "$p1_dir"
+  done < "${WORK_DIR}/shard_files.txt"
+
+  cat "${WORK_DIR}/new_caught.txt" "${WORK_DIR}/new_unviable.txt" > "${WORK_DIR}/p1_done.txt"
+  awk 'FILENAME == ARGV[1] { done_set[$0]=1; next } NF && !($0 in done_set)' \
+    "${WORK_DIR}/p1_done.txt" "${WORK_DIR}/shard_uncached.txt" > "${WORK_DIR}/remaining.txt"
+  P1_C="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/new_caught.txt")"
+  P1_U="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/new_unviable.txt")"
+  REM_COUNT="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/remaining.txt")"
+  echo "[mutants] two-phase: phase1_caught=${P1_C} phase1_unviable=${P1_U} remaining_for_phase2=${REM_COUNT}"
+else
+  cp "${WORK_DIR}/shard_uncached.txt" "${WORK_DIR}/remaining.txt"
+  REM_COUNT="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/remaining.txt")"
+fi
+
+# --- Phase 2: Full crate suite fallback on remaining survivors ---
+FINAL_RC=0
+if (( REM_COUNT > 0 )); then
+  PHASE2_CMD=(
+    cargo mutants
+    --test-tool "$EFFECTIVE_TOOL"
+    --iterate
+    -o "${WORK_DIR}/exec_out"
+    "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}"
+    "${EXEC_ARGS[@]+"${EXEC_ARGS[@]}"}"
+  )
+  if [[ "${#EXTRA_TEST_ARGS[@]}" -gt 0 ]]; then
+    PHASE2_CMD+=(-- "${EXTRA_TEST_ARGS[@]+"${EXTRA_TEST_ARGS[@]}"}")
+  fi
+  "${PHASE2_CMD[@]}" || FINAL_RC=$?
+
+  if [[ -s "${WORK_DIR}/exec_out/mutants.out/caught.txt" ]]; then
+    awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
+      "${WORK_DIR}/remaining.txt" "${WORK_DIR}/exec_out/mutants.out/caught.txt" \
+      > "${WORK_DIR}/p2_new_c.txt"
+    append_unique_lines "${WORK_DIR}/new_caught.txt" "${WORK_DIR}/p2_new_c.txt"
+  fi
+  if [[ -s "${WORK_DIR}/exec_out/mutants.out/unviable.txt" ]]; then
+    awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
+      "${WORK_DIR}/remaining.txt" "${WORK_DIR}/exec_out/mutants.out/unviable.txt" \
+      > "${WORK_DIR}/p2_new_u.txt"
+    append_unique_lines "${WORK_DIR}/new_unviable.txt" "${WORK_DIR}/p2_new_u.txt"
+  fi
+fi
+
+# --- Emit newly caught / unviable outcomes (never missed / timeout) ---
+emit_outcomes() {
+  local outcome="$1"
+  local list_file="$2"
+  [[ -s "$list_file" ]] || return 0
+  awk -F'\t' -v outcome="$outcome" '
+    FILENAME == ARGV[1] {
+      spec = $4
+      key[spec] = $1
+      pkg[spec] = $2
+      file[spec] = $3
+      next
+    }
+    NF && ($0 in key) {
+      print key[$0] "\t" outcome "\t" pkg[$0] "\t" file[$0] "\t" $0
+    }
+  ' "${WORK_DIR}/mutant_index.tsv" "$list_file"
+}
+
+if [[ "$HAS_CACHE" -eq 1 ]]; then
+  {
+    emit_outcomes "caught" "${WORK_DIR}/new_caught.txt"
+    emit_outcomes "unviable" "${WORK_DIR}/new_unviable.txt"
+  } > "${WORK_DIR}/emit.tsv"
+
+  if [[ -n "$MUTANT_CACHE_OUT" && -s "${WORK_DIR}/emit.tsv" ]]; then
+    cat "${WORK_DIR}/emit.tsv" >> "$MUTANT_CACHE_OUT"
+  fi
+
+  if [[ -n "$MUTANT_CACHE_DIR" && -s "${WORK_DIR}/emit.tsv" ]]; then
+    if [[ "$BASELINE_MODE" != "skip" || "$FINAL_RC" -eq 0 ]]; then
+      while IFS=$'\t' read -r e_key e_out _rest; do
+        [[ "$e_key" =~ ^[0-9a-f]{64}$ && ( "$e_out" == "caught" || "$e_out" == "unviable" ) ]] || continue
+        subdir="${MUTANT_CACHE_DIR}/${e_key:0:2}"
+        mkdir -p "$subdir"
+        tmp_entry="$(mktemp "${subdir}/.tmp.XXXXXX")"
+        printf '%s\n' "$e_out" > "$tmp_entry"
+        mv -f "$tmp_entry" "${subdir}/${e_key}.outcome"
+      done < "${WORK_DIR}/emit.tsv"
+    fi
+  fi
+fi
+
+exit "$FINAL_RC"
