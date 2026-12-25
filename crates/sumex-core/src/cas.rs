@@ -1793,6 +1793,10 @@ pub fn unix_now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+pub fn unix_now_secs() -> u64 {
+    unix_now_ms() / 1000
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3843,5 +3847,14 @@ mod tests {
             0,
             "checkpoint_wal_truncate must truncate sumex.db-wal to 0 bytes"
         );
+    }
+
+    #[test]
+    fn issue_304_unix_now_secs_matches_unix_now_ms() {
+        let secs = unix_now_secs();
+        let ms = unix_now_ms();
+        assert!(secs > 1_700_000_000);
+        assert!(secs <= (ms / 1000) + 2);
+        assert!(secs >= (ms / 1000).saturating_sub(1));
     }
 }

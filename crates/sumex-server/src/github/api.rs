@@ -389,6 +389,10 @@ pub(super) fn resolve_same_origin_url(base_url: &reqwest::Url, candidate: &str) 
     }
 }
 
+pub(super) fn is_default_branch_cache_fresh(now_ms: u64, cached_at: u64) -> bool {
+    now_ms.saturating_sub(cached_at) < DEFAULT_BRANCH_CACHE_TTL_MS
+}
+
 impl GitHubPoller {
     /// Returns remaining GitHub API rate-limit backoff duration in milliseconds (`0` when clear).
     pub async fn rate_limit_remaining_ms(&self) -> u64 {
@@ -581,26 +585,45 @@ impl GitHubPoller {
         }
     }
 
-    pub(super) async fn resolve_default_branch(&self, repo: &str, token: Option<&str>) -> String {
-        if validate_repo_slug(repo).is_err() {
-            return "main".to_string();
-        }
+    pub(super) async fn resolve_default_branch(
+        &self,
+        repo: &str,
+        token: Option<&str>,
+    ) -> Result<String> {
+        validate_repo_slug(repo)?;
         let now_ms = unix_now_ms();
-        if let Some((b, cached_at)) = self.default_branches.read().await.get(repo)
-            && now_ms.saturating_sub(*cached_at) < DEFAULT_BRANCH_CACHE_TTL_MS
-        {
-            return b.clone();
-        }
+        let stale_cached = match self.default_branches.read().await.get(repo) {
+            Some((b, cached_at)) if is_default_branch_cache_fresh(now_ms, *cached_at) => {
+                return Ok(b.clone());
+            }
+            Some((b, _)) => Some(b.clone()),
+            None => None,
+        };
+        let fallback_or_err = |reason: String| -> Result<String> {
+            if let Some(ref stale) = stale_cached {
+                warn!(
+                    repo = %repo,
+                    branch = %stale,
+                    reason = %reason,
+                    "failed refreshing default branch; reusing previously cached branch"
+                );
+                return Ok(stale.clone());
+            }
+            Err(anyhow::anyhow!(
+                "unable to resolve default branch for {repo}: {reason}"
+            ))
+        };
         if self.rate_limit_remaining_ms().await > 0 {
-            return "main".to_string();
+            return fallback_or_err("GitHub rate limit active".to_string());
         }
         let url = format!(
             "{}/repos/{}",
             self.config.api_base_url.trim_end_matches('/'),
             repo
         );
-        let Ok(http) = self.http_client() else {
-            return "main".to_string();
+        let http = match self.http_client() {
+            Ok(client) => client,
+            Err(e) => return fallback_or_err(e.to_string()),
         };
         let mut active_token = token.map(String::from);
         let mut retried_401 = false;
@@ -612,8 +635,12 @@ impl GitHubPoller {
             if let Some(ref tok) = active_token {
                 req = req.bearer_auth(tok);
             }
-            let Ok(r) = req.send().await else {
-                return "main".to_string();
+            let r = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = self.sanitize_error(&e.to_string(), active_token.as_deref());
+                    return fallback_or_err(msg);
+                }
             };
             if r.status() == StatusCode::UNAUTHORIZED
                 && self.config.app_auth.is_some()
@@ -623,7 +650,7 @@ impl GitHubPoller {
                 self.invalidate_auth_token(repo).await;
                 active_token = match self.resolve_auth_token(repo).await {
                     Ok(t) => t,
-                    Err(_) => return "main".to_string(),
+                    Err(e) => return fallback_or_err(format!("401 token refresh failed: {e}")),
                 };
                 continue;
             }
@@ -632,7 +659,7 @@ impl GitHubPoller {
         let status = resp.status();
         self.record_rate_limit(status, resp.headers()).await;
         if status != StatusCode::OK {
-            return "main".to_string();
+            return fallback_or_err(format!("HTTP {status}"));
         }
         let Some(branch) = crate::http_util::read_capped_json::<serde_json::Value>(
             resp,
@@ -647,13 +674,13 @@ impl GitHubPoller {
                 .filter(|b| !b.is_empty() && is_safe_git_rev(b))
                 .map(String::from)
         }) else {
-            return "main".to_string();
+            return fallback_or_err("missing or invalid default_branch in response".to_string());
         };
         self.default_branches
             .write()
             .await
             .insert(repo.to_string(), (branch.clone(), unix_now_ms()));
-        branch
+        Ok(branch)
     }
 
     pub(super) async fn fetch_commit_check_suites(

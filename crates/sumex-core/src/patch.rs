@@ -8,8 +8,9 @@ mod outputs;
 mod virtual_ws;
 
 pub use cache::{
-    BaseTreeCacheStats, CachedWorkspaceProvider, DEFAULT_BASE_TREE_CACHE_CAPACITY,
-    MaterializedBaseTree, WorkspaceProvider, global_workspace_provider,
+    BASE_TREE_TEMPDIR_PREFIX, BaseTreeCacheStats, CachedWorkspaceProvider,
+    DEFAULT_BASE_TREE_CACHE_CAPACITY, MaterializedBaseTree, WorkspaceProvider,
+    global_workspace_provider, sweep_stale_tempdirs,
 };
 pub use diff_parse::{contains_git_binary_patch, extract_touched_paths_from_diff};
 pub use git::{
@@ -3899,5 +3900,81 @@ mod tests {
         ] {
             assert!(!is_safe_repo_slug(bad), "expected slug '{bad}' rejected");
         }
+    }
+
+    #[test]
+    fn issue_304_sweep_stale_tempdirs_and_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_dir = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}old"));
+        let old_file = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}file"));
+        let fresh_dir = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}fresh"));
+        let unrelated_dir = dir.path().join("other-old");
+        let target_dir = dir.path().join("real-target");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::write(old_dir.join("file.txt"), b"old").unwrap();
+        std::fs::write(&old_file, b"regular-file").unwrap();
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+        std::fs::create_dir_all(&unrelated_dir).unwrap();
+        std::fs::create_dir_all(&target_dir).unwrap();
+        #[cfg(unix)]
+        let sym_path = dir.path().join(format!("{BASE_TREE_TEMPDIR_PREFIX}sym"));
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_dir, &sym_path).unwrap();
+
+        // Wait briefly so old_dir exceeds a 50ms max_age while fresh_dir is recreated right before sweep.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        let _ = std::fs::remove_dir_all(&fresh_dir);
+        std::fs::create_dir_all(&fresh_dir).unwrap();
+
+        // Also verify CachedWorkspaceProvider uses BASE_TREE_TEMPDIR_PREFIX.
+        let repo = dir.path().join("repo");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("a.txt"), b"hello").unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["config", "user.email", "ci@sumex.dev"],
+            vec!["config", "user.name", "Sumex"],
+            vec!["add", "."],
+            vec!["commit", "-q", "-m", "init"],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(&args)
+                    .current_dir(&repo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let provider = CachedWorkspaceProvider::new(1);
+        let _ = provider.materialize_base(&repo, "HEAD", &dst).unwrap();
+        let cached_root = provider.cached_roots().into_iter().next().unwrap();
+        assert!(
+            cached_root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(BASE_TREE_TEMPDIR_PREFIX)),
+            "expected cached root to start with {BASE_TREE_TEMPDIR_PREFIX}, got {}",
+            cached_root.display()
+        );
+
+        let removed = sweep_stale_tempdirs(dir.path(), std::time::Duration::from_millis(50));
+        assert_eq!(removed, 1);
+        assert!(!old_dir.exists());
+        assert!(old_file.exists());
+        assert!(fresh_dir.exists());
+        assert!(unrelated_dir.exists());
+        assert!(target_dir.exists());
+        #[cfg(unix)]
+        assert!(sym_path.symlink_metadata().is_ok());
+
+        // Non-existent root returns 0 cleanly.
+        assert_eq!(
+            sweep_stale_tempdirs(&dir.path().join("missing"), std::time::Duration::ZERO),
+            0
+        );
     }
 }

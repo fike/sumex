@@ -256,13 +256,111 @@ impl Drop for InFlightGuard {
     }
 }
 
+pub(crate) type SharedMirrorLocks =
+    Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct SchedulerPersistedState {
+    #[serde(default)]
+    last_tick_unix_secs: Option<u64>,
+    #[serde(default)]
+    last_cron_minute: HashMap<String, u64>,
+    #[serde(default)]
+    last_interval_secs: HashMap<String, u64>,
+}
+
+fn decode_mirror_repo_id(dir_name: &str) -> Option<String> {
+    let stem = dir_name.strip_suffix(".git")?;
+    let (owner, repo) = stem.split_once("__")?;
+    let slug = format!("{owner}/{repo}");
+    sumex_core::patch::is_safe_repo_slug(&slug).then_some(slug)
+}
+
+fn get_or_create_mirror_lock(
+    locks: &SharedMirrorLocks,
+    repo_id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = locks.lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(repo_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+fn resolve_state_parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+async fn persist_scheduler_state(
+    path: PathBuf,
+    persist_lock: Arc<Mutex<()>>,
+    last_tick_unix_secs: Arc<Mutex<Option<u64>>>,
+    last_cron_minute: Arc<Mutex<HashMap<String, u64>>>,
+    last_interval_secs: Arc<Mutex<HashMap<String, u64>>>,
+) {
+    let _guard = persist_lock.lock().await;
+    let snapshot = SchedulerPersistedState {
+        last_tick_unix_secs: *last_tick_unix_secs.lock().await,
+        last_cron_minute: last_cron_minute.lock().await.clone(),
+        last_interval_secs: last_interval_secs.lock().await.clone(),
+    };
+    let json = match serde_json::to_vec_pretty(&snapshot) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            warn!(path = %path.display(), error = %err, "failed serializing scheduler state");
+            return;
+        }
+    };
+    let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+        use std::io::Write as _;
+        let parent = resolve_state_parent(&path);
+        if let Some(dir) = parent {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_file_name(format!(
+            "{}.{}.tmp",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+            ulid::Ulid::generate()
+        ));
+        let mut file = std::fs::File::create(&tmp)?;
+        if let Err(err) = file.write_all(&json).and_then(|()| file.sync_all()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        drop(file);
+        if let Err(err) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err.into());
+        }
+        #[cfg(unix)]
+        if let Some(dir) = parent
+            && let Ok(df) = std::fs::File::open(dir)
+        {
+            let _ = df.sync_all();
+        }
+        Ok(())
+    })
+    .await;
+    match write_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            warn!(error = %err, "failed atomically persisting scheduler state");
+        }
+        Err(err) => {
+            warn!(error = %err, "scheduler state persist task panicked or cancelled");
+        }
+    }
+}
+
 /// Background scheduler executing `.sumex/pipeline.ts` pipelines with `schedule` blocks.
 pub struct PipelineScheduler {
     engine: Arc<SumexEngine>,
     repo_root: Option<PathBuf>,
     mirrors_dir: Option<PathBuf>,
-    last_tick_unix_secs: Mutex<Option<u64>>,
-    last_cron_minute: Mutex<HashMap<String, u64>>,
+    mirror_locks: Option<SharedMirrorLocks>,
+    state_path: Option<PathBuf>,
+    state_persist_lock: Arc<Mutex<()>>,
+    last_tick_unix_secs: Arc<Mutex<Option<u64>>>,
+    last_cron_minute: Arc<Mutex<HashMap<String, u64>>>,
     last_interval_secs: Arc<Mutex<HashMap<String, u64>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     idle_notify: Arc<Notify>,
@@ -279,12 +377,72 @@ impl PipelineScheduler {
             engine,
             repo_root,
             mirrors_dir,
-            last_tick_unix_secs: Mutex::new(None),
-            last_cron_minute: Mutex::new(HashMap::new()),
+            mirror_locks: None,
+            state_path: None,
+            state_persist_lock: Arc::new(Mutex::new(())),
+            last_tick_unix_secs: Arc::new(Mutex::new(None)),
+            last_cron_minute: Arc::new(Mutex::new(HashMap::new())),
             last_interval_secs: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             idle_notify: Arc::new(Notify::new()),
             telemetry: Arc::new(RwLock::new(SchedulerTelemetry::default())),
+        }
+    }
+
+    /// Shares per-repository mirror locks with `GitHubPoller` so mirror reads never race with fetches.
+    pub fn with_mirror_locks(mut self, mirror_locks: SharedMirrorLocks) -> Self {
+        self.mirror_locks = Some(mirror_locks);
+        self
+    }
+
+    /// Configures atomic persistence of scheduler watermarks (`last_tick_unix_secs`, cron, interval).
+    pub fn with_state_path(mut self, path: PathBuf) -> Self {
+        if path.exists() {
+            match std::fs::read(&path) {
+                Ok(bytes) => match serde_json::from_slice::<SchedulerPersistedState>(&bytes) {
+                    Ok(state) => {
+                        self.last_tick_unix_secs = Arc::new(Mutex::new(state.last_tick_unix_secs));
+                        self.last_cron_minute = Arc::new(Mutex::new(state.last_cron_minute));
+                        self.last_interval_secs = Arc::new(Mutex::new(state.last_interval_secs));
+                    }
+                    Err(err) => {
+                        let quarantined = path.with_file_name(format!(
+                            "{}.corrupt.{}",
+                            path.file_name().and_then(|n| n.to_str()).unwrap_or("state"),
+                            unix_now_ms()
+                        ));
+                        warn!(
+                            path = %path.display(),
+                            backup = %quarantined.display(),
+                            error = %err,
+                            "corrupt scheduler state JSON; quarantining and starting fresh"
+                        );
+                        let _ = std::fs::rename(&path, &quarantined);
+                    }
+                },
+                Err(err) => {
+                    warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "failed reading scheduler state; starting fresh"
+                    );
+                }
+            }
+        }
+        self.state_path = Some(path);
+        self
+    }
+
+    async fn persist_state_if_configured(&self) {
+        if let Some(ref path) = self.state_path {
+            persist_scheduler_state(
+                path.clone(),
+                Arc::clone(&self.state_persist_lock),
+                Arc::clone(&self.last_tick_unix_secs),
+                Arc::clone(&self.last_cron_minute),
+                Arc::clone(&self.last_interval_secs),
+            )
+            .await;
         }
     }
 
@@ -336,6 +494,12 @@ impl PipelineScheduler {
                     () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => break,
                 }
             }
+            if tokio::time::timeout(Duration::from_secs(12), self.wait_for_idle())
+                .await
+                .is_err()
+            {
+                warn!("timed out waiting for in-flight scheduled pipeline runs during shutdown");
+            }
         }))
     }
 
@@ -367,11 +531,71 @@ impl PipelineScheduler {
 
         let repo_root = self.repo_root.clone();
         let mirrors_dir = self.mirrors_dir.clone();
-        let targets = tokio::task::spawn_blocking(move || {
-            discover_targets_blocking(repo_root.as_deref(), mirrors_dir.as_deref())
-        })
-        .await
-        .context("discover_targets task failed")?;
+        let targets = if let Some(ref mirror_locks) = self.mirror_locks {
+            let mut targets = tokio::task::spawn_blocking(move || {
+                discover_targets_blocking(repo_root.as_deref(), None)
+            })
+            .await
+            .context("discover_targets task failed")?;
+            let mut seen_paths: HashSet<PathBuf> = targets
+                .iter()
+                .map(|t| {
+                    std::fs::canonicalize(&t.repo_path).unwrap_or_else(|_| t.repo_path.clone())
+                })
+                .collect();
+            if let Some(mirrors) = mirrors_dir {
+                let candidates = tokio::task::spawn_blocking(move || sorted_dir_paths(&mirrors))
+                    .await
+                    .context("list mirror directories task failed")?;
+                for path in candidates {
+                    if !path.is_dir() {
+                        continue;
+                    }
+                    let Some(dir_name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if !dir_name.ends_with(".git") {
+                        continue;
+                    }
+                    let decoded_slug = decode_mirror_repo_id(dir_name);
+                    let lock = decoded_slug
+                        .as_deref()
+                        .map(|slug| get_or_create_mirror_lock(mirror_locks, slug));
+                    let _mirror_guard = match lock.as_ref() {
+                        Some(m) => Some(m.lock().await),
+                        None => None,
+                    };
+                    let path_clone = path.clone();
+                    let found = tokio::task::spawn_blocking(move || {
+                        let head_sha = git_rev_parse_head_opt(&path_clone)?;
+                        let ts = git_show_pipeline_at(&path_clone, &head_sha)?;
+                        let (canon, key) = canonical_target_key(&path_clone);
+                        Some((canon, key, head_sha, ts))
+                    })
+                    .await
+                    .context("inspect mirror pipeline task failed")?;
+                    if let Some((canon, key, base_commit, pipeline_ts)) = found
+                        && seen_paths.insert(canon)
+                    {
+                        targets.push(ScheduledTarget {
+                            key,
+                            repo_id: decoded_slug
+                                .unwrap_or_else(|| path.to_string_lossy().to_string()),
+                            repo_path: path,
+                            base_commit,
+                            pipeline_ts,
+                        });
+                    }
+                }
+            }
+            targets
+        } else {
+            tokio::task::spawn_blocking(move || {
+                discover_targets_blocking(repo_root.as_deref(), mirrors_dir.as_deref())
+            })
+            .await
+            .context("discover_targets task failed")?
+        };
 
         {
             let active_keys: HashSet<String> = targets.iter().map(|t| t.key.clone()).collect();
@@ -463,6 +687,7 @@ impl PipelineScheduler {
                     .lock()
                     .await
                     .insert(target.key.clone(), m);
+                self.persist_state_if_configured().await;
             }
 
             let stages = if dag.steps.iter().any(|s| s.stage == Stage::Scheduled) {
@@ -482,6 +707,10 @@ impl PipelineScheduler {
 
             let engine = Arc::clone(&self.engine);
             let telemetry = Arc::clone(&self.telemetry);
+            let state_path = self.state_path.clone();
+            let state_persist_lock = Arc::clone(&self.state_persist_lock);
+            let last_tick_unix_secs = Arc::clone(&self.last_tick_unix_secs);
+            let last_cron_minute = Arc::clone(&self.last_cron_minute);
             let last_interval_secs = Arc::clone(&self.last_interval_secs);
             let in_flight = Arc::clone(&self.in_flight);
             let idle_notify = Arc::clone(&self.idle_notify);
@@ -532,6 +761,16 @@ impl PipelineScheduler {
                         .lock()
                         .await
                         .insert(target.key.clone(), completed_secs);
+                    if let Some(path) = state_path {
+                        persist_scheduler_state(
+                            path,
+                            state_persist_lock,
+                            last_tick_unix_secs,
+                            last_cron_minute,
+                            last_interval_secs,
+                        )
+                        .await;
+                    }
                 }
 
                 match exec_res {
@@ -641,7 +880,8 @@ fn discover_targets_blocking(
                 seen_paths.insert(canon);
                 targets.push(ScheduledTarget {
                     key,
-                    repo_id: path.to_string_lossy().to_string(),
+                    repo_id: decode_mirror_repo_id(dir_name)
+                        .unwrap_or_else(|| path.to_string_lossy().to_string()),
                     repo_path: path.clone(),
                     base_commit: head_sha,
                     pipeline_ts: ts,
@@ -1366,5 +1606,207 @@ export default definePipeline({
         run_git(&["commit", "-q", "-m", "oversized"]);
         let big_sha = git_rev_parse_head(&git_repo);
         assert_eq!(git_show_pipeline_at(&git_repo, &big_sha), None);
+    }
+
+    #[tokio::test]
+    async fn issue_304_scheduler_spawn_drains_in_flight_run_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo_dir = dir.path().join("repo");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "drain-sched",
+  schedule: { interval_secs: 60 },
+  steps: [step("slow", { cache_policy: "disabled", command: ["sleep", "0.35"] })]
+});"#,
+        )
+        .unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            Some(repo_dir.clone()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let scheduler = Arc::new(PipelineScheduler::new(engine, Some(repo_dir), None));
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let handle = scheduler
+            .clone()
+            .spawn_with_shutdown(1, Some(shut_rx))
+            .unwrap();
+
+        // Wait until the scheduled run is launched and in-flight.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while scheduler.in_flight.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scheduled run must start");
+        assert_eq!(scheduler.telemetry.read().await.triggered_runs, 0);
+
+        shut_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .expect("scheduler must drain and exit cleanly")
+            .unwrap();
+        assert_eq!(
+            scheduler.telemetry.read().await.triggered_runs,
+            1,
+            "spawn_with_shutdown must await wait_for_idle() so in-flight run completes"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_304_scheduler_mirror_slug_decode_shared_lock_and_state_persistence() {
+        // 1. decode_mirror_repo_id validation
+        assert_eq!(
+            decode_mirror_repo_id("acme__api.git").as_deref(),
+            Some("acme/api")
+        );
+        assert_eq!(
+            decode_mirror_repo_id("org-1__repo.rs_2.git").as_deref(),
+            Some("org-1/repo.rs_2")
+        );
+        assert_eq!(
+            decode_mirror_repo_id("acme__my__repo.git").as_deref(),
+            Some("acme/my__repo")
+        );
+        assert_eq!(decode_mirror_repo_id("acme__api"), None);
+        assert_eq!(decode_mirror_repo_id("noslash.git"), None);
+        assert_eq!(decode_mirror_repo_id("..__bad.git"), None);
+        assert_eq!(decode_mirror_repo_id("acme__-bad.git"), None);
+
+        // 2. Shared mirror_locks blocks discovery while GitHubPoller holds the repo mirror lock.
+        let dir = tempfile::tempdir().unwrap();
+        let mirrors_dir = dir.path().join("mirrors");
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join(".sumex")).unwrap();
+        std::fs::write(
+            src.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mirror-cron",
+  schedule: { cron: "15 5 * * *" },
+  steps: [step("ok", { cache_policy: "disabled", command: ["true"] })]
+});"#,
+        )
+        .unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let o = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(o.status.success(), "git {args:?} failed");
+        };
+        git(&src, &["init", "-q"]);
+        git(&src, &["config", "user.email", "s@example.com"]);
+        git(&src, &["config", "user.name", "Sched"]);
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-q", "-m", "init"]);
+        std::fs::create_dir_all(&mirrors_dir).unwrap();
+        let mirror = mirrors_dir.join("acme__api.git");
+        git(
+            dir.path(),
+            &[
+                "clone",
+                "--quiet",
+                "--no-checkout",
+                src.to_str().unwrap(),
+                mirror.to_str().unwrap(),
+            ],
+        );
+
+        let targets = discover_targets_blocking(None, Some(&mirrors_dir));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].repo_id, "acme/api");
+
+        let state_path = dir.path().join("scheduler_state.json");
+        let mirror_locks: SharedMirrorLocks = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let scheduler = Arc::new(
+            PipelineScheduler::new(engine.clone(), None, Some(mirrors_dir.clone()))
+                .with_mirror_locks(Arc::clone(&mirror_locks))
+                .with_state_path(state_path.clone()),
+        );
+        let ts_0515 = 20_527 * 86_400 + 5 * 3600 + 15 * 60 + 5;
+        let held_lock = get_or_create_mirror_lock(&mirror_locks, "acme/api");
+        let guard = held_lock.lock_owned().await;
+        let sched_c = Arc::clone(&scheduler);
+        let tick_task = tokio::spawn(async move { sched_c.tick_at(ts_0515).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !tick_task.is_finished(),
+            "scheduler tick must wait for shared mirror lock before reading mirror"
+        );
+        drop(guard);
+        assert_eq!(tick_task.await.unwrap().unwrap(), 1);
+        scheduler.wait_for_idle().await;
+        assert_eq!(
+            scheduler.telemetry.read().await.recent_runs[0].repo_id,
+            "acme/api"
+        );
+
+        // 3. Restarting with persisted state must NOT re-fire already-completed cron minute.
+        let restarted = PipelineScheduler::new(engine.clone(), None, Some(mirrors_dir.clone()))
+            .with_state_path(state_path.clone());
+        assert_eq!(restarted.tick_at(ts_0515).await.unwrap(), 0);
+
+        // 4. Interval watermark persists across restart.
+        let iv_root = dir.path().join("iv");
+        std::fs::create_dir_all(iv_root.join(".sumex")).unwrap();
+        std::fs::write(
+            iv_root.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "iv-persist",
+  schedule: { interval_secs: 3600 },
+  steps: [step("ok", { cache_policy: "disabled", command: ["true"] })]
+});"#,
+        )
+        .unwrap();
+        let iv_state = dir.path().join("iv_state.json");
+        let s_iv1 = PipelineScheduler::new(engine.clone(), Some(iv_root.clone()), None)
+            .with_state_path(iv_state.clone());
+        let now_secs = unix_now_ms() / 1000;
+        assert_eq!(s_iv1.tick_at(now_secs).await.unwrap(), 1);
+        s_iv1.wait_for_idle().await;
+        let s_iv2 =
+            PipelineScheduler::new(engine.clone(), Some(iv_root), None).with_state_path(iv_state);
+        assert_eq!(s_iv2.tick_at(now_secs + 10).await.unwrap(), 0);
+
+        // 5. Corrupt state JSON is quarantined and recovered cleanly.
+        let corrupt_path = dir.path().join("corrupt_sched.json");
+        std::fs::write(&corrupt_path, b"{not json").unwrap();
+        let _s_corrupt =
+            PipelineScheduler::new(engine, None, None).with_state_path(corrupt_path.clone());
+        assert!(!corrupt_path.exists());
+
+        // 6. Bare relative filenames have no parent dir to create/sync.
+        assert_eq!(resolve_state_parent(Path::new("state.json")), None);
+        assert_eq!(
+            resolve_state_parent(Path::new("/tmp/x/state.json")),
+            Some(Path::new("/tmp/x"))
+        );
     }
 }

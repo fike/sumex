@@ -411,7 +411,12 @@ pub(super) async fn get_run_http(
 #[derive(Debug, Deserialize)]
 pub(super) struct AdminGitHubRerunRequest {
     pub(super) repo: String,
-    pub(super) pr_number: u64,
+    #[serde(default)]
+    pub(super) pr_number: Option<u64>,
+    #[serde(default)]
+    pub(super) branch: Option<String>,
+    #[serde(default)]
+    pub(super) tag: Option<String>,
     #[serde(default)]
     pub(super) head_sha: Option<String>,
 }
@@ -437,28 +442,13 @@ pub(super) async fn admin_github_rerun(
         )
             .into_response();
     };
-    match poller
-        .request_pr_rerun(&req.repo, req.pr_number, req.head_sha.as_deref())
-        .await
-    {
-        Ok(res) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "status": "accepted",
-                "repo": res.repo,
-                "pr_number": res.pr_number,
-                "head_sha": res.head_sha,
-                "cleared_failures": res.cleared_failures,
-                "cleared_seen_keys": res.cleared_seen_keys,
-            })),
-        )
-            .into_response(),
-        Err(crate::github::AdminRerunError::InvalidInput(msg)) => (
+    let map_err = |err: crate::github::AdminRerunError| match err {
+        crate::github::AdminRerunError::InvalidInput(msg) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "status": "error", "error": msg })),
         )
             .into_response(),
-        Err(crate::github::AdminRerunError::RepoNotMonitored(repo)) => (
+        crate::github::AdminRerunError::RepoNotMonitored(repo) => (
             StatusCode::NOT_FOUND,
             Json(json!({
                 "status": "error",
@@ -466,6 +456,69 @@ pub(super) async fn admin_github_rerun(
             })),
         )
             .into_response(),
+    };
+    let branch = req
+        .branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let tag = req.tag.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let target_count = usize::from(req.pr_number.is_some())
+        + usize::from(branch.is_some())
+        + usize::from(tag.is_some());
+    if target_count != 1 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "status": "error",
+                "error": "specify exactly one of pr_number, branch, or tag"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(pr_number) = req.pr_number {
+        return match poller
+            .request_pr_rerun(&req.repo, pr_number, req.head_sha.as_deref())
+            .await
+        {
+            Ok(res) => (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "status": "accepted",
+                    "repo": res.repo,
+                    "pr_number": res.pr_number,
+                    "head_sha": res.head_sha,
+                    "cleared_failures": res.cleared_failures,
+                    "cleared_seen_keys": res.cleared_seen_keys,
+                })),
+            )
+                .into_response(),
+            Err(err) => map_err(err),
+        };
+    }
+    let ref_target = if let Some(b) = branch {
+        crate::github::AdminRefTarget::Branch(b)
+    } else {
+        crate::github::AdminRefTarget::Tag(tag.unwrap_or_default())
+    };
+    match poller
+        .request_ref_rerun(&req.repo, ref_target, req.head_sha.as_deref())
+        .await
+    {
+        Ok(res) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "status": "accepted",
+                "repo": res.repo,
+                "kind": res.kind,
+                "reference": res.reference,
+                "head_sha": res.head_sha,
+                "cleared_failures": res.cleared_failures,
+                "cleared_seen_keys": res.cleared_seen_keys,
+            })),
+        )
+            .into_response(),
+        Err(err) => map_err(err),
     }
 }
 
@@ -3033,5 +3086,205 @@ export default definePipeline({
         assert_eq!(val["eval_verdicts"][0]["model"], "judge-2");
         assert_eq!(val["eval_verdicts"][0]["passed"], false);
         assert_eq!(val["eval_verdicts"][0]["reasoning"], "missing note");
+    }
+
+    #[tokio::test]
+    async fn issue_304_admin_github_rerun_branch_and_tag_and_validation() {
+        use axum::routing::get;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo_dir = repos_root.join("acme/ref");
+        std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+        std::fs::write(
+            repo_dir.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ref-rerun",
+  steps: [
+    step("pm", { stage: "post_merge", command: ["true"], cache_policy: "disabled" }),
+    step("rel", { stage: "release", command: ["true"], cache_policy: "disabled" })
+  ]
+});"#,
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&repo_dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.email", "ci@sumex.dev"]);
+        git(&["config", "user.name", "Sumex"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["tag", "v1.0.0"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let s_br = sha.clone();
+        let s_tg = sha.clone();
+
+        let gh_app = Router::new()
+            .route(
+                "/repos/acme/ref",
+                get(|| async { Json(json!({ "default_branch": "main" })) }),
+            )
+            .route("/repos/acme/ref/pulls", get(|| async { Json(json!([])) }))
+            .route(
+                "/repos/acme/ref/branches/main",
+                get(move || {
+                    let s = s_br.clone();
+                    async move { Json(json!({ "commit": { "sha": s } })) }
+                }),
+            )
+            .route(
+                "/repos/acme/ref/tags",
+                get(move || {
+                    let s = s_tg.clone();
+                    async move {
+                        Json(json!([
+                            { "name": "v1.0.0", "commit": { "sha": s } },
+                            { "name": "v0.9.0", "commit": { "sha": s } }
+                        ]))
+                    }
+                }),
+            )
+            .route(
+                "/repos/acme/ref/check-runs",
+                post(|| async { (StatusCode::CREATED, Json(json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/ref/check-runs/{id}",
+                axum::routing::patch(|| async { (StatusCode::OK, Json(json!({ "id": 1 }))) }),
+            )
+            .route(
+                "/repos/acme/ref/statuses/{sha}",
+                post(|| async { (StatusCode::CREATED, Json(json!({}))) }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, gh_app).await;
+        });
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm-tok".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = Arc::new(GitHubPoller::new(
+            crate::github::GitHubConfig {
+                repos: vec!["acme/ref".into()],
+                token: Some(format!("pat_{}", "r".repeat(20))),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: Some(dir.path().join("state.json")),
+                seed_initial_refs: true,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        ));
+        let app = build_http_router(engine, Some(poller.clone()), None);
+        let send = |body: &str| {
+            let app = app.clone();
+            let req = Request::post("/admin/github/rerun")
+                .header("host", "127.0.0.1:8080")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer adm-tok")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move { app.oneshot(req).await.unwrap() }
+        };
+
+        // Missing or ambiguous targets -> 400.
+        for bad in [
+            r#"{"repo":"acme/ref"}"#,
+            r#"{"repo":"acme/ref","pr_number":1,"branch":"main"}"#,
+            r#"{"repo":"acme/ref","branch":"main","tag":"v1.0.0"}"#,
+            r#"{"repo":"acme/ref","branch":"--bad"}"#,
+            r#"{"repo":"acme/ref","tag":"../bad"}"#,
+            r#"{"repo":"acme/ref","branch":"main","head_sha":"--bad"}"#,
+        ] {
+            assert_eq!(
+                send(bad).await.status(),
+                StatusCode::BAD_REQUEST,
+                "body={bad}"
+            );
+        }
+        assert_eq!(
+            send(r#"{"repo":"acme/unknown","branch":"main"}"#)
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Initial poll seeds main and both tags (0 evaluated events).
+        poller.poll_repo("acme/ref").await.unwrap();
+        assert!(poller.telemetry.read().await.evaluated_events.is_empty());
+
+        // Branch rerun clears cursor/failure and forces execution despite seed_initial_refs: true.
+        let br_resp = send(r#"{"repo":"ACME/REF","branch":"main"}"#).await;
+        assert_eq!(br_resp.status(), StatusCode::ACCEPTED);
+        let br_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(br_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(br_json["kind"], "branch");
+        assert_eq!(br_json["reference"], "main");
+        assert_eq!(br_json["cleared_seen_keys"], 1);
+        poller.poll_repo("acme/ref").await.unwrap();
+        assert!(
+            poller
+                .telemetry
+                .read()
+                .await
+                .evaluated_events
+                .iter()
+                .any(|e| e.kind == "branch_push" && e.reference == "main")
+        );
+
+        // Tag rerun removes only v1.0.0 while keeping v0.9.0 seeded (so only v1.0.0 runs).
+        let tg_resp = send(r#"{"repo":"acme/ref","tag":"v1.0.0"}"#).await;
+        assert_eq!(tg_resp.status(), StatusCode::ACCEPTED);
+        let tg_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(tg_resp.into_body(), 16 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(tg_json["kind"], "tag");
+        assert_eq!(tg_json["reference"], "v1.0.0");
+        assert_eq!(tg_json["cleared_seen_keys"], 1);
+        poller.poll_repo("acme/ref").await.unwrap();
+        let events = poller.telemetry.read().await.evaluated_events.clone();
+        assert!(
+            events
+                .iter()
+                .any(|e| e.kind == "release_tag" && e.reference == "v1.0.0")
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| e.kind == "release_tag" && e.reference == "v0.9.0")
+        );
+
+        srv.abort();
     }
 }

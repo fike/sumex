@@ -42,8 +42,9 @@ pub use merge_queue::{
     SpeculativeMergeQueue,
 };
 pub use patch::{
-    ActionKeyInputs, BaseTreeCacheStats, CachedWorkspaceProvider, DEFAULT_MAX_OUTPUT_FILE_BYTES,
-    DEFAULT_MAX_TOTAL_OUTPUT_BYTES, FileDelta, FileDeltaOp, MaterializedBaseTree, PatchError,
-    StackPatch, VirtualWorkspace, WorkspaceFileIndex, WorkspaceProvider,
-    collect_declared_output_files_with_limits, default_action_platform, global_workspace_provider,
+    ActionKeyInputs, BASE_TREE_TEMPDIR_PREFIX, BaseTreeCacheStats, CachedWorkspaceProvider,
+    DEFAULT_MAX_OUTPUT_FILE_BYTES, DEFAULT_MAX_TOTAL_OUTPUT_BYTES, FileDelta, FileDeltaOp,
+    MaterializedBaseTree, PatchError, StackPatch, VirtualWorkspace, WorkspaceFileIndex,
+    WorkspaceProvider, collect_declared_output_files_with_limits, default_action_platform,
+    global_workspace_provider, sweep_stale_tempdirs,
 };

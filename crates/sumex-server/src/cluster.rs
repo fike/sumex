@@ -32,9 +32,9 @@ pub use l1_cas::{
     validate_workspace_symlink_graph,
 };
 pub use registry::{
-    ClusterStatusSnapshot, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot, WorkerRegistry,
-    WorkerRegistryGrpcService, WorkerSlotLease, WorkerStatusDto, WorkspaceGuard,
-    compute_effective_slots,
+    ClusterStatusSnapshot, PressureTier, StepResourceDemand, WorkerInfo, WorkerPressureSnapshot,
+    WorkerRegistry, WorkerRegistryGrpcService, WorkerSlotLease, WorkerStatusDto, WorkspaceGuard,
+    compute_effective_slots, compute_effective_slots_with_hysteresis,
 };
 pub use remote_runner::RemoteWorkerPoolRunner;
 pub use worker_service::{MaterializeStrategy, WorkerNodeServiceImpl, materialize_blob_file};
@@ -7799,6 +7799,17 @@ mod issue_112_k8s_token_tests {
                     ..Default::default()
                 })
             ),
+            0
+        );
+        assert_eq!(
+            compute_effective_slots(
+                1,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 50.0,
+                    ..Default::default()
+                })
+            ),
             1
         );
 
@@ -7864,6 +7875,7 @@ mod issue_112_k8s_token_tests {
                 used_memory_mb: 0,
                 l1_cached_blobs: 0,
                 pressure: None,
+                pressure_tier: PressureTier::Normal,
                 last_seen_unix_ms: 0,
             }),
             512
@@ -7975,6 +7987,416 @@ mod issue_112_k8s_token_tests {
                 1,
                 "expected severe throttle on {severe:?}"
             );
+        }
+
+        // Critical shed-to-zero thresholds (exact) and hysteresis hold vs recover.
+        for critical in [
+            WorkerPressureSnapshot {
+                psi_cpu_some_avg10: 75.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_io_some_avg10: 60.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                psi_memory_some_avg10: 50.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                load_avg_1m: 10.0,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                mem_available_bytes: 50,
+                mem_total_bytes: 1000,
+                ..base.clone()
+            },
+            WorkerPressureSnapshot {
+                disk_available_bytes: 50,
+                disk_total_bytes: 1000,
+                disk_used_ratio: 0.95,
+                ..base.clone()
+            },
+        ] {
+            assert_eq!(
+                compute_effective_slots_with_hysteresis(
+                    6,
+                    4,
+                    Some(&critical),
+                    PressureTier::Normal
+                ),
+                (0, PressureTier::Critical),
+                "expected critical shed-to-zero on {critical:?}"
+            );
+        }
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 65.0,
+                    ..base.clone()
+                }),
+                PressureTier::Critical
+            ),
+            (0, PressureTier::Critical)
+        );
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 63.0,
+                    ..base.clone()
+                }),
+                PressureTier::Critical
+            ),
+            (1, PressureTier::Severe)
+        );
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 1.0,
+                    ..base.clone()
+                }),
+                PressureTier::Critical
+            ),
+            (6, PressureTier::Normal)
+        );
+        // Hysteresis hold & recover across all 6 metrics and all 3 tiers.
+        let hold_recover_cases = [
+            // Critical (enter -> hold between hold/enter -> recover below hold)
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 65.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 63.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 52.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 50.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 43.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 42.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    load_avg_1m: 8.6,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    load_avg_1m: 8.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 80,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 81,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Critical,
+                (0, PressureTier::Critical),
+                (1, PressureTier::Severe),
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.93,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.929,
+                    ..base.clone()
+                },
+            ),
+            // Severe
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 35.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 33.9,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 26.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 25.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 22.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 21.2,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    load_avg_1m: 5.2,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    load_avg_1m: 5.0,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 130,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 131,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Severe,
+                (1, PressureTier::Severe),
+                (3, PressureTier::Moderate),
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.88,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.879,
+                    ..base.clone()
+                },
+            ),
+            // Moderate
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 18.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_cpu_some_avg10: 16.9,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 13.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_io_some_avg10: 12.7,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 9.0,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    psi_memory_some_avg10: 8.4,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    load_avg_1m: 3.5,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    load_avg_1m: 3.3,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 230,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    mem_available_bytes: 231,
+                    mem_total_bytes: 1000,
+                    ..base.clone()
+                },
+            ),
+            (
+                PressureTier::Moderate,
+                (3, PressureTier::Moderate),
+                (6, PressureTier::Normal),
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.82,
+                    ..base.clone()
+                },
+                WorkerPressureSnapshot {
+                    disk_total_bytes: 1000,
+                    disk_used_ratio: 0.819,
+                    ..base.clone()
+                },
+            ),
+        ];
+        for (prev, expected_hold, expected_recover, hold_snap, recover_snap) in hold_recover_cases {
+            assert_eq!(
+                compute_effective_slots_with_hysteresis(6, 4, Some(&hold_snap), prev),
+                expected_hold,
+                "expected hold on prev={prev:?} snap={hold_snap:?}"
+            );
+            assert_eq!(
+                compute_effective_slots_with_hysteresis(6, 4, Some(&recover_snap), prev),
+                expected_recover,
+                "expected recover on prev={prev:?} snap={recover_snap:?}"
+            );
+        }
+        // disk_total_bytes == 0 must ignore disk_used_ratio even at 1.0.
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(
+                6,
+                4,
+                Some(&WorkerPressureSnapshot {
+                    disk_total_bytes: 0,
+                    disk_used_ratio: 1.0,
+                    ..base.clone()
+                }),
+                PressureTier::Normal
+            ),
+            (6, PressureTier::Normal)
+        );
+        // None pressure returns full capacity and Normal tier.
+        assert_eq!(
+            compute_effective_slots_with_hysteresis(6, 4, None, PressureTier::Critical),
+            (6, PressureTier::Normal)
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_304_registry_skips_critically_pressured_zero_slot_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        for (id, port) in [("w-crit", 55301), ("w-ok", 55302)] {
+            registry.register_worker(&pb::RegisterWorkerRequest {
+                worker_id: id.into(),
+                endpoint: format!("http://127.0.0.1:{port}"),
+                pool: "warm".into(),
+                backend: "local".into(),
+                max_slots: 4,
+                capacity_vcpus: 4,
+                capacity_memory_mb: 8192,
+                boot_nonce: "n1".into(),
+            });
+        }
+        assert!(registry.heartbeat(&pb::HeartbeatRequest {
+            worker_id: "w-crit".into(),
+            active_slots: 0,
+            l1_cached_blobs: 0,
+            pressure: Some(pb::WorkerPressureTelemetry {
+                psi_cpu_some_avg10: 85.0,
+                psi_io_some_avg10: 0.0,
+                psi_memory_some_avg10: 0.0,
+                load_avg_1m: 1.0,
+                mem_available_bytes: 4096,
+                mem_total_bytes: 8192,
+                disk_available_bytes: 500,
+                disk_total_bytes: 1000,
+                cargo_target_bytes: 0,
+            }),
+        }));
+        let snap = registry.snapshot();
+        let crit = snap
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "w-crit")
+            .unwrap();
+        assert_eq!(crit.effective_slots, 0);
+        for repo in ["org/a", "org/b", "org/c", "org/d"] {
+            let lease = registry
+                .acquire_worker_slot("warm", repo, Duration::from_millis(100))
+                .await
+                .unwrap();
+            assert_eq!(lease.worker_id, "w-ok");
         }
     }
 
@@ -11424,6 +11846,7 @@ mod issue_112_k8s_token_tests {
                 client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch),
                 dispatch_slots: Some(dispatch_slots_for_worker(max_slots)),
                 in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
+                draining_for_yield: AtomicBool::new(false),
                 _in_flight_guard: ClaimsInFlightGuard::enter(counter),
                 guard,
             })
@@ -12680,10 +13103,12 @@ mod issue_112_k8s_token_tests {
                     client: pb::worker_node_service_client::WorkerNodeServiceClient::new(dummy_ch),
                     dispatch_slots: Some(dispatch_slots_for_worker(1)),
                     in_flight_steps: Arc::new(AtomicUsize::new(0)),
+                    draining_for_yield: AtomicBool::new(false),
                     _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
                     guard: active_guard,
                 })],
                 pending_claims: 0,
+                ..Default::default()
             }),
             notify: tokio::sync::Notify::new(),
         });
@@ -13052,6 +13477,7 @@ mod issue_112_k8s_token_tests {
                 released: false,
                 active: Vec::new(),
                 pending_claims: 1,
+                ..Default::default()
             }),
             notify: tokio::sync::Notify::new(),
         });
@@ -13085,5 +13511,415 @@ mod issue_112_k8s_token_tests {
                 .is_err(),
             "disarmed PendingClaimGuard::drop must not notify waiters"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
+        let lease = Arc::new(RunSandboxLease::default());
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 0);
+
+        // PendingClaimGuard::drop must NOT bump progress_epoch.
+        lease.state.lock().unwrap().pending_claims = 1;
+        drop(PendingClaimGuard::enter(Arc::clone(&lease)));
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 0);
+
+        // LeaseSlotGuard::drop MUST bump progress_epoch when notify_on_drop is true.
+        let step_counter = Arc::new(AtomicUsize::new(0));
+        let slot = LeaseSlotGuard::new(
+            None,
+            InFlightStepGuard::enter(Arc::clone(&step_counter)),
+            Arc::clone(&lease),
+        );
+        drop(slot);
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 1);
+
+        // Suppressed LeaseSlotGuard::drop does NOT bump progress_epoch.
+        let mut slot_suppressed = LeaseSlotGuard::new(
+            None,
+            InFlightStepGuard::enter(step_counter),
+            Arc::clone(&lease),
+        );
+        slot_suppressed.suppress_notify();
+        drop(slot_suppressed);
+        assert_eq!(lease.state.lock().unwrap().progress_epoch, 1);
+
+        // should_drain_surplus_claim requires other_non_draining > 0, in_flight > 1, waiters > 0.
+        assert!(should_drain_surplus_claim(1, 2, 1));
+        assert!(!should_drain_surplus_claim(0, 2, 1));
+        assert!(!should_drain_surplus_claim(1, 1, 1));
+        assert!(!should_drain_surplus_claim(1, 2, 0));
+
+        // select_claim_with_free_slot skips claims marked draining_for_yield.
+        let ep = tonic::transport::Endpoint::from_static("http://127.0.0.1:1");
+        let ch = ep.connect_lazy();
+        let mk_claim = |name: &str, draining: bool| {
+            let mut guard = SandboxClaimGuard::new(
+                reqwest::Client::new(),
+                format!("http://127.0.0.1:1/{name}"),
+                Arc::new(K8sTokenProvider::new("t".into(), None, Duration::from_secs(60)).unwrap()),
+                name.into(),
+            );
+            guard.disarm();
+            Arc::new(ActiveRunClaim {
+                sandbox_name: name.into(),
+                client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch.clone()),
+                dispatch_slots: Some(dispatch_slots_for_worker(2)),
+                in_flight_steps: Arc::new(AtomicUsize::new(0)),
+                draining_for_yield: AtomicBool::new(draining),
+                _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
+                guard,
+            })
+        };
+        let draining = mk_claim("sb-drain", true);
+        let healthy = mk_claim("sb-ok", false);
+        assert!(select_claim_with_free_slot(&[Arc::clone(&draining)]).is_none());
+        let (picked, _) = select_claim_with_free_slot(&[draining, healthy]).unwrap();
+        assert_eq!(picked.sandbox_name, "sb-ok");
+
+        // LeaseWaiterTicketGuard::clear removes only its own ticket; Drop removes remaining ticket.
+        {
+            let mut inner = lease.state.lock().unwrap();
+            inner.waiter_queue.push_back(1);
+            inner.waiter_queue.push_back(2);
+        }
+        let mut g1 = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
+        g1.ticket = Some(1);
+        let mut g2 = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
+        g2.ticket = Some(2);
+        {
+            let mut inner = lease.state.lock().unwrap();
+            g1.clear(&mut inner);
+            assert_eq!(
+                inner.waiter_queue.iter().copied().collect::<Vec<_>>(),
+                vec![2]
+            );
+        }
+        drop(g1);
+        drop(g2);
+        assert!(lease.state.lock().unwrap().waiter_queue.is_empty());
+
+        // push_cleanup_task_pruned drops finished handles while retaining pending and new ones.
+        let finished = tokio::spawn(async {});
+        while !finished.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let pending = tokio::spawn(std::future::pending::<()>());
+        let new_task = tokio::spawn(std::future::pending::<()>());
+        let mut list = vec![finished, pending];
+        push_cleanup_task_pruned(&mut list, new_task);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|h| !h.is_finished()));
+        for h in list {
+            h.abort();
+            let _ = h.await;
+        }
+
+        // update_surplus_claim_drain_state covers all 4 drain/undrain transitions.
+        let c1 = mk_claim("sb-c1", false);
+        let c2 = mk_claim("sb-c2", false);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1), Arc::clone(&c2)], &c1, 2, 1);
+        assert!(c1.draining_for_yield.load(Ordering::Acquire));
+
+        c1.draining_for_yield.store(false, Ordering::Release);
+        c2.draining_for_yield.store(true, Ordering::Release);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1), Arc::clone(&c2)], &c1, 2, 1);
+        assert!(!c1.draining_for_yield.load(Ordering::Acquire));
+
+        c1.draining_for_yield.store(true, Ordering::Release);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1)], &c1, 2, 0);
+        assert!(!c1.draining_for_yield.load(Ordering::Acquire));
+
+        c1.draining_for_yield.store(true, Ordering::Release);
+        update_surplus_claim_drain_state(&[Arc::clone(&c1)], &c1, 2, 1);
+        assert!(c1.draining_for_yield.load(Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn issue_304_reaper_spares_live_claims_and_reaps_stale_owner_on_startup() {
+        use axum::Router;
+        use axum::extract::Path as AxumPath;
+        use axum::routing::{delete, get};
+
+        let deleted = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let del_c = Arc::clone(&deleted);
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "items": [
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-live",
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "sumex-server",
+                                        "sumex.dev/control-plane": "cp-old",
+                                        "sumex.dev/warm-pool": "warm-pool"
+                                    },
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "100",
+                                        "sumex.dev/ttl-secs": "10"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-foreign",
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "sumex-server",
+                                        "sumex.dev/control-plane": "cp-old",
+                                        "sumex.dev/warm-pool": "warm-pool"
+                                    },
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "1990",
+                                        "sumex.dev/ttl-secs": "3600"
+                                    }
+                                }
+                            },
+                            {
+                                "metadata": {
+                                    "name": "sumex-claim-own-fresh",
+                                    "labels": {
+                                        "app.kubernetes.io/managed-by": "sumex-server",
+                                        "sumex.dev/control-plane": "cp-cur",
+                                        "sumex.dev/warm-pool": "warm-pool"
+                                    },
+                                    "annotations": {
+                                        "sumex.dev/created-at-unix-secs": "1990",
+                                        "sumex.dev/ttl-secs": "3600"
+                                    }
+                                }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims/{name}",
+                delete(move |AxumPath(name): AxumPath<String>| {
+                    let d = Arc::clone(&del_c);
+                    async move {
+                        d.lock().await.push(name);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: 50052,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_owner_id("cp-cur")
+        .unwrap();
+
+        let mut live_guard = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("sumex-claim-live"),
+            runner.tokens.clone(),
+            "sumex-claim-live".into(),
+        )
+        .with_live_claims(Arc::clone(&runner.live_claim_names));
+
+        // Regular reap spares live_claim_names and non-expired foreign claims.
+        assert_eq!(runner.reap_orphaned_claims(2000).await.unwrap(), 0);
+        // Startup reap deletes non-expired foreign-owner claim while sparing live and own-fresh.
+        assert_eq!(
+            runner.reap_orphaned_claims_on_startup(2000).await.unwrap(),
+            1
+        );
+        assert_eq!(*deleted.lock().await, vec!["sumex-claim-foreign"]);
+
+        live_guard.disarm();
+        assert!(
+            !runner
+                .live_claim_names
+                .lock()
+                .unwrap()
+                .contains("sumex-claim-live")
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_304_unready_ping_trips_circuit_breaker_and_existing_ping_retries_when_busy() {
+        use axum::Router;
+        use axum::routing::{get, post};
+        use std::sync::atomic::AtomicU32;
+        use tonic::transport::Server;
+
+        struct FlakyPingWorker {
+            ping_calls: Arc<AtomicU32>,
+            ready_from_call: u32,
+        }
+        #[tonic::async_trait]
+        impl pb::worker_node_service_server::WorkerNodeService for FlakyPingWorker {
+            async fn ping(
+                &self,
+                _req: tonic::Request<pb::WorkerPingRequest>,
+            ) -> std::result::Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status>
+            {
+                let n = self.ping_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(tonic::Response::new(pb::WorkerPingResponse {
+                    worker_id: "w-flaky".into(),
+                    backend: "kata".into(),
+                    ready: n >= self.ready_from_call,
+                    kernel_release: "6.8".into(),
+                    max_slots: 2,
+                }))
+            }
+            async fn execute_remote_step(
+                &self,
+                _req: tonic::Request<pb::ExecuteRemoteStepRequest>,
+            ) -> std::result::Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let ping_calls = Arc::new(AtomicU32::new(0));
+        let w_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_addr = w_listener.local_addr().unwrap();
+        let w_incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+        let w_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(FlakyPingWorker {
+                        ping_calls: Arc::clone(&ping_calls),
+                        ready_from_call: 2,
+                    }),
+                )
+                .serve_with_incoming(w_incoming)
+                .await;
+        });
+
+        let w_ep =
+            tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{}", w_addr.port()))
+                .unwrap();
+        let w_ch = w_ep.connect().await.unwrap();
+
+        // K8s mock that returns pod ready with worker port pointing to an unready gRPC server.
+        let unready_calls = Arc::new(AtomicU32::new(0));
+        let u_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let u_port = u_listener.local_addr().unwrap().port();
+        let u_incoming = tokio_stream::wrappers::TcpListenerStream::new(u_listener);
+        let u_srv = tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(FlakyPingWorker {
+                        ping_calls: Arc::clone(&unready_calls),
+                        ready_from_call: u32::MAX,
+                    }),
+                )
+                .serve_with_incoming(u_incoming)
+                .await;
+        });
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims",
+                post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sumex-system/sandboxclaims/{name}",
+                get(|axum::extract::Path(name): axum::extract::Path<String>| async move {
+                    Json(serde_json::json!({
+                        "metadata": { "name": name },
+                        "status": {
+                            "sandbox": { "name": "sb-unready", "podIPs": ["127.0.0.1"] },
+                            "conditions": [{ "type": "Ready", "status": "True" }]
+                        }
+                    }))
+                })
+                .delete(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/api/v1/namespaces/sumex-system/pods/sb-unready",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "status": { "podIP": "127.0.0.1" }
+                    }))
+                }),
+            );
+        let k_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k_addr = k_listener.local_addr().unwrap();
+        let k_srv = tokio::spawn(async move {
+            let _ = axum::serve(k_listener, k8s_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k_addr}"),
+                namespace: "sumex-system".into(),
+                warm_pool: "warm-pool".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: u_port,
+                control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                claim_timeout: Duration::from_secs(2),
+                worker_auth_token: None,
+            },
+            registry,
+        )
+        .unwrap()
+        .with_probe_retry_delay(Duration::from_millis(10));
+
+        // Failed readiness ping increments circuit breaker failure count instead of resetting it.
+        let err = match runner.acquire_new_active_claim(true).await {
+            Ok(_) => panic!("expected readiness ping failure"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("failed readiness ping"),
+            "got: {err}"
+        );
+        let (_, failures) = runner.circuit_breaker.snapshot(Instant::now());
+        assert_eq!(failures, 1);
+
+        // probe_existing_claim_ping retries once when in_flight_steps > 1 (surviving transient unready ping).
+        let mut g = SandboxClaimGuard::new(
+            runner.client.clone(),
+            runner.claim_item_url("sumex-claim-busy"),
+            runner.tokens.clone(),
+            "sumex-claim-busy".into(),
+        );
+        g.disarm();
+        let busy_claim = ActiveRunClaim {
+            sandbox_name: "sb-busy".into(),
+            client: pb::worker_node_service_client::WorkerNodeServiceClient::new(w_ch),
+            dispatch_slots: Some(dispatch_slots_for_worker(2)),
+            in_flight_steps: Arc::new(AtomicUsize::new(2)),
+            draining_for_yield: AtomicBool::new(false),
+            _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
+            guard: g,
+        };
+        assert!(runner.probe_existing_claim_ping(&busy_claim).await);
+
+        runner.drain_claim_cleanups(Duration::from_secs(1)).await;
+        w_srv.abort();
+        u_srv.abort();
+        k_srv.abort();
     }
 }
