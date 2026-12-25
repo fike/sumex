@@ -14,7 +14,7 @@ npm install -D @sumex/sdk
 
 | Helper | Purpose |
 | :--- | :--- |
-| `definePipeline(config)` | Returns a schema `1.0` pipeline DAG (`name`, `steps`, optional `evals` & `schedule`) |
+| `definePipeline(config)` | Returns a schema `1.0` pipeline DAG (`name`, `steps`, optional `evals`, `schedule`, and `concurrency_limits` integers `1..=64`) |
 | `step(id, config)` | Defines a DAG node (`command` or multi-step `commands`, static `env`, `inputs`, `interface_inputs`, `concurrency_group`, `services`, polyglot `distiller`: `auto`/`cargo`/`tsc`/`jest`/`pytest`/`go`/`junit`/`sarif`/`generic`) |
 | `parallel(steps)` | Marks independent steps to run concurrently in the same topological wave |
 | `evalStep(id, config)` | Defines an optional post-DAG LLM-as-a-Judge gate (executes when `sumex-server --eval-endpoint` is set) |
@@ -26,6 +26,8 @@ import { definePipeline, evalStep, parallel, step } from "@sumex/sdk";
 
 export default definePipeline({
   name: "web-service-ci",
+  // Optional per-group concurrency caps (server policy enforces the minimum)
+  concurrency_limits: { integration: 2 },
   steps: [
     ...parallel([
       step("typecheck", {
@@ -42,6 +44,7 @@ export default definePipeline({
         env: { NODE_ENV: "test" },
         inputs: ["package.json", "packages/core/**/*.ts"],
         outputs: ["packages/core/dist/**"],
+        concurrency_group: "integration",
         distiller: "tsc",
       }),
     ]),

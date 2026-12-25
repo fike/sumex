@@ -88,14 +88,10 @@ export interface ResourceLimits {
   timeout_ms?: number;
 }
 
-/** Configuration accepted by {@link step}. */
-export interface StepInput {
+/** Shared configuration accepted by {@link step}, excluding mutually exclusive command fields. */
+export interface StepBaseInput {
   name?: string;
   stage?: Stage;
-  /** Single executable and argument array (mutually exclusive with `commands`). */
-  command?: string[];
-  /** Ordered multi-command argv arrays executed sequentially without shell interpolation. */
-  commands?: string[][];
   workdir?: string;
   depends_on?: string[];
   /** Self-step input globs (always hashed by exact file bytes). */
@@ -118,10 +114,26 @@ export interface StepInput {
   services?: ServiceSpec[];
 }
 
+/** Mutually exclusive command specification for a step (either `command` or `commands`). */
+export type StepCommandInput =
+  | {
+      /** Single executable and argument array (mutually exclusive with `commands`). */
+      command: string[];
+      commands?: never;
+    }
+  | {
+      command?: never;
+      /** Ordered multi-command argv arrays executed sequentially without shell interpolation. */
+      commands: string[][];
+    };
+
+/** Configuration accepted by {@link step}. */
+export type StepInput = StepBaseInput & StepCommandInput;
+
 /** Fully identified pipeline step specification. */
-export interface StepSpec extends StepInput {
+export type StepSpec = StepInput & {
   id: string;
-}
+};
 
 /** Configuration accepted by {@link evalStep}. */
 export interface EvalInput {
@@ -410,14 +422,15 @@ function validateStepConfig(stepId: string, config: StepInput): void {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${stepId}' config must be an object`);
   }
-  if (config.command !== undefined && !Array.isArray(config.command)) {
+  const raw = config as StepBaseInput & { command?: unknown; commands?: unknown };
+  if (raw.command !== undefined && !Array.isArray(raw.command)) {
     throw new Error(`step '${stepId}' command must be an array of strings`);
   }
-  if (config.commands !== undefined && !Array.isArray(config.commands)) {
+  if (raw.commands !== undefined && !Array.isArray(raw.commands)) {
     throw new Error(`step '${stepId}' commands must be an array of string arrays`);
   }
-  const hasCommand = Array.isArray(config.command) && config.command.length > 0;
-  const hasCommands = Array.isArray(config.commands) && config.commands.length > 0;
+  const hasCommand = Array.isArray(raw.command) && raw.command.length > 0;
+  const hasCommands = Array.isArray(raw.commands) && raw.commands.length > 0;
   if (hasCommand && hasCommands) {
     throw new Error(`step '${stepId}' cannot specify both 'command' and 'commands'`);
   }
@@ -425,18 +438,18 @@ function validateStepConfig(stepId: string, config: StepInput): void {
     throw new Error(`step '${stepId}' must specify either 'command' or 'commands'`);
   }
   if (hasCommand) {
-    validateArgv(stepId, config.command, "command");
+    validateArgv(stepId, raw.command, "command");
   }
   if (hasCommands) {
-    for (const subcmd of config.commands ?? []) {
+    for (const subcmd of raw.commands as unknown[]) {
       validateArgv(stepId, subcmd, "commands entry");
     }
   }
-  validateStaticEnv(stepId, config.env);
-  if (config.concurrency_group !== undefined) {
-    validateConcurrencyGroupName(`step '${stepId}' concurrency_group`, config.concurrency_group);
+  validateStaticEnv(stepId, raw.env);
+  if (raw.concurrency_group !== undefined) {
+    validateConcurrencyGroupName(`step '${stepId}' concurrency_group`, raw.concurrency_group);
   }
-  validateServices(stepId, config.services);
+  validateServices(stepId, raw.services);
 }
 
 /** Defines an individual DAG execution step. */
