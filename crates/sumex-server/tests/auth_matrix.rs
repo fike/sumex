@@ -954,6 +954,33 @@ async fn compiler_cache_webdav_auth_and_rw_ro_isolation_matrix() {
     }
 
     // 4. Pool A (RW) full WebDAV lifecycle + invalid path + oversize + unsupported method.
+    let prop_root = client
+        .request(propfind.clone(), format!("{base_url}/cache/sccache/"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(prop_root.status(), reqwest::StatusCode::MULTI_STATUS);
+    let prop_root_body = prop_root.text().await.unwrap();
+    assert!(prop_root_body.contains("<D:href>/cache/sccache/</D:href>"));
+    assert!(prop_root_body.contains("<D:collection/>"));
+
+    let mkcol_root_a = client
+        .request(mkcol.clone(), format!("{base_url}/cache/sccache/"))
+        .header("authorization", format!("Bearer {pool_a_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol_root_a.status(), reqwest::StatusCode::CREATED);
+
+    let mkcol_root_b = client
+        .request(mkcol.clone(), format!("{base_url}/cache/sccache/"))
+        .header("authorization", format!("Bearer {pool_b_tok}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mkcol_root_b.status(), reqwest::StatusCode::FORBIDDEN);
+
     let mkcol_ok = client
         .request(mkcol.clone(), format!("{base_url}/cache/sccache/a/b/"))
         .header("authorization", format!("Bearer {pool_a_tok}"))

@@ -2238,6 +2238,7 @@ export default definePipeline({
         reg.record_remote_compiler_cache_hit("pool_b", 128);
         reg.record_remote_compiler_cache_put("pool_b", 64);
         reg.record_remote_compiler_cache_miss("pool_b");
+        reg.record_remote_compiler_cache_miss("pool_b");
 
         let mut finops = FinOpsSummary::default();
         finops.compiler_cache.entries = 4;
@@ -2247,29 +2248,29 @@ export default definePipeline({
         assert_eq!(finops.compiler_cache.step_misses, 1);
         assert_eq!(finops.compiler_cache.step_hit_ratio, 0.75);
         assert_eq!(finops.compiler_cache.remote_hits, 3);
-        assert_eq!(finops.compiler_cache.remote_misses, 2);
-        assert_eq!(finops.compiler_cache.remote_hit_ratio, 0.6);
+        assert_eq!(finops.compiler_cache.remote_misses, 3);
+        assert_eq!(finops.compiler_cache.remote_hit_ratio, 0.5);
         assert_eq!(finops.compiler_cache.remote_puts, 2);
         assert_eq!(finops.compiler_cache.remote_bytes_served, 512);
         assert_eq!(finops.compiler_cache.remote_bytes_stored, 576);
         assert_eq!(finops.compiler_cache.pool_a_hits, 1);
         assert_eq!(finops.compiler_cache.pool_a_misses, 1);
         assert_eq!(finops.compiler_cache.pool_b_hits, 2);
-        assert_eq!(finops.compiler_cache.pool_b_misses, 1);
+        assert_eq!(finops.compiler_cache.pool_b_misses, 2);
 
         let text = reg.render_prometheus(&finops);
         for expected in [
             r#"sumex_remote_compiler_cache_hits_total{pool="pool_a"} 1"#,
             r#"sumex_remote_compiler_cache_hits_total{pool="pool_b"} 2"#,
             r#"sumex_remote_compiler_cache_misses_total{pool="pool_a"} 1"#,
-            r#"sumex_remote_compiler_cache_misses_total{pool="pool_b"} 1"#,
+            r#"sumex_remote_compiler_cache_misses_total{pool="pool_b"} 2"#,
             r#"sumex_remote_compiler_cache_puts_total{pool="pool_a"} 1"#,
             r#"sumex_remote_compiler_cache_puts_total{pool="pool_b"} 1"#,
             r#"sumex_remote_compiler_cache_bytes_served_total{pool="pool_a"} 256"#,
             r#"sumex_remote_compiler_cache_bytes_served_total{pool="pool_b"} 256"#,
             r#"sumex_remote_compiler_cache_bytes_stored_total{pool="pool_a"} 512"#,
             r#"sumex_remote_compiler_cache_bytes_stored_total{pool="pool_b"} 64"#,
-            "sumex_remote_compiler_cache_hit_ratio 0.6",
+            "sumex_remote_compiler_cache_hit_ratio 0.5",
             "sumex_remote_compiler_cache_entries 4",
             "sumex_remote_compiler_cache_stored_bytes 576",
         ] {

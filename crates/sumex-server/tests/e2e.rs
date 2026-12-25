@@ -89,10 +89,21 @@ fn read_stderr_tail(path: &Path) -> String {
     lines.get(start..).unwrap_or_default().join("\n")
 }
 
-async fn wait_for_healthz(client: &reqwest::Client, base_url: &str, stderr_path: &Path) {
+async fn wait_for_healthz(
+    client: &reqwest::Client,
+    base_url: &str,
+    child: &mut Child,
+    stderr_path: &Path,
+) {
     let deadline = Instant::now() + Duration::from_secs(30);
     let url = format!("{base_url}/healthz");
     loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!(
+                "sumex-server exited prematurely ({status}) before becoming healthy at {url}; stderr:\n{}",
+                read_stderr_tail(stderr_path)
+            );
+        }
         if let Ok(resp) = client.get(&url).send().await
             && resp.status().is_success()
         {
@@ -167,12 +178,12 @@ async fn server_mcp_and_control_plane_e2e() {
         .stderr(Stdio::from(srv_stderr))
         .spawn()
         .expect("spawn sumex-server binary");
-    let _guard = ChildGuard { child };
+    let mut _guard = ChildGuard { child };
 
     let client = reqwest::Client::new();
     let base_url = format!("http://{http_addr}");
     let mcp_url = format!("{base_url}/mcp");
-    wait_for_healthz(&client, &base_url, &srv_stderr_path).await;
+    wait_for_healthz(&client, &base_url, &mut _guard.child, &srv_stderr_path).await;
 
     // 1. Auth enforcement: missing Bearer token returns 401 Unauthorized.
     let unauth_resp = client
@@ -587,11 +598,11 @@ export default definePipeline({
         .stderr(Stdio::from(srv_stderr))
         .spawn()
         .expect("spawn sumex-server in cluster mode");
-    let _srv_guard = ChildGuard { child: srv_child };
+    let mut _srv_guard = ChildGuard { child: srv_child };
 
     let client = reqwest::Client::new();
     let base_url = format!("http://{http_addr}");
-    wait_for_healthz(&client, &base_url, &srv_stderr_path).await;
+    wait_for_healthz(&client, &base_url, &mut _srv_guard.child, &srv_stderr_path).await;
 
     let worker_bin = Path::new(env!("CARGO_BIN_EXE_sumex-server")).with_file_name("sumex-worker");
     let mut _worker_guards = Vec::new();
@@ -648,6 +659,15 @@ export default definePipeline({
     // Wait until all 3 workers appear in GET /cluster/status
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
+        for (idx, g) in _worker_guards.iter_mut().enumerate() {
+            if let Ok(Some(status)) = g.child.try_wait() {
+                let (w_id, w_err) = &worker_stderr_paths[idx];
+                panic!(
+                    "worker {w_id} exited prematurely ({status}) before registering; stderr:\n{}",
+                    read_stderr_tail(w_err)
+                );
+            }
+        }
         if let Ok(resp) = client
             .get(format!("{base_url}/cluster/status"))
             .bearer_auth(token)

@@ -5201,4 +5201,62 @@ export default definePipeline({
             "{prom}"
         );
     }
+
+    #[tokio::test]
+    async fn issue_309_verify_compiler_cache_bearer_requires_auth_when_any_token_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let all_none = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        );
+        assert_eq!(
+            all_none.verify_compiler_cache_bearer(None),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            })
+        );
+
+        let admin_only = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm".into()),
+            AuditLog::open(dir.path().join("a1.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        );
+        assert_eq!(admin_only.verify_compiler_cache_bearer(None), None);
+
+        let pool_a_only = SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            AuditLog::open(dir.path().join("a2.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(Some("pa".into()), None);
+        assert_eq!(pool_a_only.verify_compiler_cache_bearer(None), None);
+
+        let pool_b_only = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            AuditLog::open(dir.path().join("a3.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(None, Some("pb".into()));
+        assert_eq!(pool_b_only.verify_compiler_cache_bearer(None), None);
+    }
 }

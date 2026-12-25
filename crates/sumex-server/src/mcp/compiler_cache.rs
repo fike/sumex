@@ -27,9 +27,6 @@ pub(super) fn parse_compiler_cache_path(raw_path: &str) -> Result<(String, bool)
     let Some(rest) = after_prefix.strip_prefix('/') else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    if rest.contains('%') || rest.contains('\\') {
-        return Err(StatusCode::BAD_REQUEST);
-    }
     if let Some(dir_key) = rest.strip_suffix('/') {
         if dir_key.is_empty() || !is_valid_compiler_cache_key(dir_key) {
             return Err(StatusCode::BAD_REQUEST);

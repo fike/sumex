@@ -63,8 +63,8 @@ pub fn validate_sccache_remote_endpoint(raw: &str) -> Result<String, String> {
         return Err("remote sccache endpoint must not contain control characters".into());
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err("remote sccache endpoint must be non-empty without whitespace".into());
+    if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err("remote sccache endpoint must not contain whitespace".into());
     }
     let (scheme, rest) = if let Some(r) = trimmed
         .get(..7)
@@ -81,11 +81,6 @@ pub fn validate_sccache_remote_endpoint(raw: &str) -> Result<String, String> {
     } else {
         return Err("remote sccache endpoint must use http:// or https://".into());
     };
-    if rest.contains('?') || rest.contains('#') || rest.contains('\\') {
-        return Err(
-            "remote sccache endpoint must not contain query, fragment, or backslash".into(),
-        );
-    }
     let (authority, path) = match rest.find('/') {
         Some(idx) => (
             rest.get(..idx).unwrap_or(""),
@@ -93,11 +88,6 @@ pub fn validate_sccache_remote_endpoint(raw: &str) -> Result<String, String> {
         ),
         None => (rest, "/"),
     };
-    if authority.is_empty() || authority.contains('@') {
-        return Err(
-            "remote sccache endpoint must have a host and must not contain userinfo".into(),
-        );
-    }
     let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
         let Some((ipv6, tail)) = after_open.split_once(']') else {
             return Err("remote sccache endpoint has unclosed IPv6 host bracket".into());
@@ -1375,6 +1365,7 @@ exit 0
             "   ",
             "ftp://cache/path",
             "http://",
+            "http://:8080/path",
             "http://user:pass@cache/path",
             "http://cache/path?q=1",
             "http://cache/path#frag",
@@ -1423,6 +1414,7 @@ exit 0
         let dbg = format!("{remote:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains(&secret_val));
+        assert!(format!("{:?}", SccacheDaemonPool::default()).contains("SccacheDaemonPool"));
     }
 
     #[cfg(unix)]
