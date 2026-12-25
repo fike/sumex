@@ -302,4 +302,465 @@ mod tests {
         );
         assert_eq!(format_etag("sha256:abc"), "\"sha256:abc\"");
     }
+
+    #[tokio::test]
+    async fn issue_309_propfind_xml_and_object_headers() {
+        let root_xml = build_propfind_collection_xml("");
+        assert!(root_xml.contains("<D:href>/cache/sccache/</D:href>"));
+        assert!(root_xml.contains("<D:collection/>"));
+        assert!(root_xml.contains(r#"xmlns:D="DAV:""#));
+        assert!(root_xml.contains("HTTP/1.1 200 OK"));
+
+        let sub_xml = build_propfind_collection_xml("a/b");
+        assert!(sub_xml.contains("<D:href>/cache/sccache/a/b/</D:href>"));
+
+        let obj_xml = build_propfind_object_xml("a/b/obj", 42, "sha256:abc");
+        assert!(obj_xml.contains("<D:href>/cache/sccache/a/b/obj</D:href>"));
+        assert!(obj_xml.contains("<D:getcontentlength>42</D:getcontentlength>"));
+        assert!(obj_xml.contains("<D:getetag>&quot;sha256:abc&quot;</D:getetag>"));
+        assert!(obj_xml.contains("<D:resourcetype/>"));
+
+        let xml_resp = xml_multistatus_response("<ok/>".to_string());
+        assert_eq!(xml_resp.status(), StatusCode::MULTI_STATUS);
+        assert_eq!(
+            xml_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/xml; charset=utf-8")
+        );
+        let xml_bytes = axum::body::to_bytes(xml_resp.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(xml_bytes.as_ref(), b"<ok/>");
+
+        let imm_resp =
+            attach_object_headers(StatusCode::OK.into_response(), 19, "sha256:deadbeef", true);
+        assert_eq!(
+            imm_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            imm_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        assert_eq!(
+            imm_resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some("\"sha256:deadbeef\"")
+        );
+        assert_eq!(
+            imm_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, immutable")
+        );
+
+        let head_resp =
+            attach_object_headers(StatusCode::OK.into_response(), 19, "sha256:deadbeef", false);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("19")
+        );
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some("\"sha256:deadbeef\"")
+        );
+        assert!(head_resp.headers().get(header::CACHE_CONTROL).is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_309_webdav_router_auth_methods_and_isolation() {
+        use axum::body::Body;
+        use axum::http::Method;
+        use std::sync::Arc;
+        use sumex_core::CasStore;
+        use sumex_policy::{AuditLog, SecretVault};
+        use sumex_runner::LocalIsolatedRunner;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            crate::engine::SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some("admin-tok".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_worker_auth_tokens(Some("pool-a-tok".into()), Some("pool-b-tok".into())),
+        );
+        let app = super::super::build_http_router(engine, None, None);
+
+        let propfind = Method::from_bytes(b"PROPFIND").unwrap();
+        let mkcol = Method::from_bytes(b"MKCOL").unwrap();
+        let payload = b"compiled-artifact";
+
+        // Middleware auth checks (kills require_compiler_cache_auth_middleware mutant)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/a/b/obj")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer admin-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .header(header::ORIGIN, "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Root route checks (kills handle_compiler_cache_root mutant)
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(propfind.clone())
+                    .uri("/cache/sccache")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body_str = std::str::from_utf8(&body).unwrap();
+        assert!(body_str.contains("<D:href>/cache/sccache/</D:href>"));
+        assert!(body_str.contains("<D:collection/>"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(propfind.clone())
+                    .uri("/cache/sccache/")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(
+            std::str::from_utf8(&body)
+                .unwrap()
+                .contains("<D:collection/>")
+        );
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Key route miss paths (kills handle_compiler_cache_key & handle_compiler_cache mutants)
+        for method in [Method::GET, Method::HEAD, propfind.clone()] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/cache/sccache/a/b/obj")
+                        .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        }
+
+        // MKCOL arm & != guard
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(mkcol.clone())
+                    .uri("/cache/sccache/a/b/")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(mkcol)
+                    .uri("/cache/sccache/a/b/")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        // PUT arm & != guard
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::from(payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/a/b/")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from(&b"x"[..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from(payload.as_slice()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let put_etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .to_string();
+
+        // GET arm hit
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("17")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, immutable")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(put_etag.as_str())
+        );
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert_eq!(body.as_ref(), payload);
+
+        // HEAD arm hit & collection
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("17")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::ETAG)
+                .and_then(|v| v.to_str().ok()),
+            Some(put_etag.as_str())
+        );
+        assert!(resp.headers().get(header::CACHE_CONTROL).is_none());
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        assert!(body.is_empty());
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri("/cache/sccache/a/b/")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // PROPFIND arm hit & sub-collection
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(propfind.clone())
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body_str = std::str::from_utf8(&body).unwrap();
+        assert!(body_str.contains("<D:href>/cache/sccache/a/b/obj</D:href>"));
+        assert!(body_str.contains("<D:getcontentlength>17</D:getcontentlength>"));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(propfind)
+                    .uri("/cache/sccache/a/b/")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body_str = std::str::from_utf8(&body).unwrap();
+        assert!(body_str.contains("<D:href>/cache/sccache/a/b/</D:href>"));
+        assert!(body_str.contains("<D:collection/>"));
+
+        // Fallback _ arm & != guard
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri("/cache/sccache/a/b/obj")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
 }

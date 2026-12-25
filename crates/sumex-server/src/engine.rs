@@ -5234,6 +5234,10 @@ export default definePipeline({
             SecretVault::new(),
         );
         assert_eq!(admin_only.verify_compiler_cache_bearer(None), None);
+        assert_eq!(
+            admin_only.verify_compiler_cache_bearer(Some("Bearer adm")),
+            None
+        );
 
         let pool_a_only = SumexEngine::new(
             cas.clone(),
@@ -5246,9 +5250,28 @@ export default definePipeline({
         )
         .with_worker_auth_tokens(Some("pa".into()), None);
         assert_eq!(pool_a_only.verify_compiler_cache_bearer(None), None);
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Bearer pa")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            })
+        );
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Bearer wrong")),
+            None
+        );
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Bearer   ")),
+            None
+        );
+        assert_eq!(
+            pool_a_only.verify_compiler_cache_bearer(Some("Basic pa")),
+            None
+        );
 
         let pool_b_only = SumexEngine::new(
-            cas,
+            cas.clone(),
             Arc::new(LocalIsolatedRunner),
             None,
             None,
@@ -5258,5 +5281,45 @@ export default definePipeline({
         )
         .with_worker_auth_tokens(None, Some("pb".into()));
         assert_eq!(pool_b_only.verify_compiler_cache_bearer(None), None);
+        assert_eq!(
+            pool_b_only.verify_compiler_cache_bearer(Some("Bearer pb")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadOnly,
+                pool: "pool_b",
+            })
+        );
+        assert_eq!(
+            pool_b_only.verify_compiler_cache_bearer(Some("Bearer wrong")),
+            None
+        );
+
+        let combined = SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("adm".into()),
+            AuditLog::open(dir.path().join("a4.jsonl")).unwrap(),
+            None,
+            SecretVault::new(),
+        )
+        .with_worker_auth_tokens(Some("pa".into()), Some("pb".into()));
+        assert_eq!(
+            combined.verify_compiler_cache_bearer(Some("Bearer pa")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadWrite,
+                pool: "pool_a",
+            })
+        );
+        assert_eq!(
+            combined.verify_compiler_cache_bearer(Some("Bearer pb")),
+            Some(CompilerCacheAuthContext {
+                access: CompilerCacheAccess::ReadOnly,
+                pool: "pool_b",
+            })
+        );
+        assert_eq!(
+            combined.verify_compiler_cache_bearer(Some("Bearer adm")),
+            None
+        );
     }
 }
