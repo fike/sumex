@@ -194,7 +194,7 @@ kataPool:
       keyPrefix: rust/v1
 ```
 
-When `remote.enabled: true`, Helm skips PVC/`imageVolume` mounts and `Recreate` strategies, defaults `--sccache-remote-url` to `http://<control-plane>:8080/cache/sccache/`, keeps `--sccache-read-only` unconditional on Pool B, keeps `SCCACHE_WEBDAV_TOKEN` strictly inside the worker-owned `sccache` daemon (never injected into step environments), and automatically adds `httpPort` egress/ingress rules to the `NetworkPolicy` and Kata `SandboxTemplate`.
+When `remote.enabled: true`, Helm skips PVC/`imageVolume` mounts and `Recreate` strategies, defaults `--sccache-remote-url` to `http://<control-plane>:8080/cache/sccache`, keeps `--sccache-read-only` unconditional on Pool B, keeps `SCCACHE_WEBDAV_TOKEN` strictly inside the worker-owned `sccache` daemon (never injected into step environments), and automatically adds `httpPort` egress/ingress rules to the `NetworkPolicy` and Kata `SandboxTemplate`.
 
 For Go (`GOMODCACHE`), Maven, or npm offline caches in Pool B Pods, attach additional init staging or read-only volumes with `kataPool.extraInitContainers`, `kataPool.extraVolumes`, and `kataPool.extraVolumeMounts`:
 

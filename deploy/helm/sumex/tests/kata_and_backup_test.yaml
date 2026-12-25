@@ -506,7 +506,7 @@ tests:
       - documentIndex: 0
         contains:
           path: spec.podTemplate.spec.containers[0].args
-          content: "--sccache-remote-url=http://sumex-control-plane.sumex-system.svc.cluster.local:8080/cache/sccache/"
+          content: "--sccache-remote-url=http://sumex-control-plane.sumex-system.svc.cluster.local:8080/cache/sccache"
       - documentIndex: 0
         contains:
           path: spec.podTemplate.spec.containers[0].args

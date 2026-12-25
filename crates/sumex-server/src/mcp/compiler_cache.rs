@@ -21,10 +21,13 @@ pub(super) fn parse_compiler_cache_path(raw_path: &str) -> Result<(String, bool)
     let Some(after_prefix) = raw_path.strip_prefix("/cache/sccache") else {
         return Err(StatusCode::BAD_REQUEST);
     };
-    if after_prefix.is_empty() || after_prefix == "/" {
+    if after_prefix.is_empty() || after_prefix == "/" || after_prefix == "//" {
         return Ok((String::new(), true));
     }
-    let Some(rest) = after_prefix.strip_prefix('/') else {
+    let Some(rest) = after_prefix
+        .strip_prefix("//")
+        .or_else(|| after_prefix.strip_prefix('/'))
+    else {
         return Err(StatusCode::BAD_REQUEST);
     };
     if let Some(dir_key) = rest.strip_suffix('/') {
@@ -274,6 +277,18 @@ mod tests {
             (String::new(), true)
         );
         assert_eq!(
+            parse_compiler_cache_path("/cache/sccache//").unwrap(),
+            (String::new(), true)
+        );
+        assert_eq!(
+            parse_compiler_cache_path("/cache/sccache//.sccache_check").unwrap(),
+            (".sccache_check".to_string(), false)
+        );
+        assert_eq!(
+            parse_compiler_cache_path("/cache/sccache//a/b/").unwrap(),
+            ("a/b".to_string(), true)
+        );
+        assert_eq!(
             parse_compiler_cache_path("/cache/sccache/a/b/").unwrap(),
             ("a/b".to_string(), true)
         );
@@ -284,6 +299,8 @@ mod tests {
         for bad in [
             "/other/path",
             "/cache/sccachefoo",
+            "/cache/sccache///",
+            "/cache/sccache///a",
             "/cache/sccache/a//",
             "/cache/sccache/a//b",
             "/cache/sccache/../secret",
@@ -749,6 +766,64 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache//.sccache_check")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from(&b"ok"[..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache//.sccache_check")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"ok");
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::from_bytes(b"PROPFIND").unwrap())
+                    .uri("/cache/sccache//")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::MULTI_STATUS);
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache///a")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let resp = app
             .oneshot(

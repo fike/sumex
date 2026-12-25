@@ -127,9 +127,9 @@ pub fn validate_sccache_remote_endpoint(raw: &str) -> Result<String, String> {
         return Err("remote sccache endpoint path contains invalid segments".into());
     }
     let normalized_path = if trimmed_path.is_empty() {
-        "/".to_string()
+        String::new()
     } else {
-        format!("/{trimmed_path}/")
+        format!("/{trimmed_path}")
     };
     Ok(format!("{scheme}://{authority}{normalized_path}"))
 }
@@ -1346,19 +1346,31 @@ exit 0
     fn issue_309_validates_remote_endpoint_prefix_token_and_redacts_debug() {
         assert_eq!(
             validate_sccache_remote_endpoint("http://sumex-cp:8080/cache/sccache").unwrap(),
-            "http://sumex-cp:8080/cache/sccache/"
+            "http://sumex-cp:8080/cache/sccache"
+        );
+        assert_eq!(
+            validate_sccache_remote_endpoint("http://sumex-cp:8080/cache/sccache/").unwrap(),
+            "http://sumex-cp:8080/cache/sccache"
+        );
+        assert_eq!(
+            validate_sccache_remote_endpoint("http://sumex-cp:8080/").unwrap(),
+            "http://sumex-cp:8080"
+        );
+        assert_eq!(
+            validate_sccache_remote_endpoint("http://sumex-cp:8080").unwrap(),
+            "http://sumex-cp:8080"
         );
         assert_eq!(
             validate_sccache_remote_endpoint("HTTPS://cache.internal/").unwrap(),
-            "https://cache.internal/"
+            "https://cache.internal"
         );
         assert_eq!(
             validate_sccache_remote_endpoint("http://[::1]:8080/cache/sccache/").unwrap(),
-            "http://[::1]:8080/cache/sccache/"
+            "http://[::1]:8080/cache/sccache"
         );
         assert_eq!(
             validate_sccache_remote_endpoint("http://[::1]/cache").unwrap(),
-            "http://[::1]/cache/"
+            "http://[::1]/cache"
         );
         for bad in [
             "",
@@ -1535,7 +1547,7 @@ exit 0
         assert!(!stdout_ps.contains(&token));
         let rw_log_ps = std::fs::read_to_string(state_dir.join("started-READ_WRITE.log")).unwrap();
         assert!(rw_log_ps.contains(&format!(
-            "|http://127.0.0.1:8080/cache/sccache/|{token}|rust/v1|true"
+            "|http://127.0.0.1:8080/cache/sccache|{token}|rust/v1|true"
         )));
 
         // Reset log before testing persistent daemon pool.

@@ -96,7 +96,7 @@ spec:
             {{- end }}
             {{- if .Values.workerPool.compilerCache.enabled }}
             {{- if .Values.workerPool.compilerCache.remote.enabled }}
-            - "--sccache-remote-url={{ default (printf "%s/cache/sccache/" (include "sumex.controlPlaneHttpUrl" .)) .Values.workerPool.compilerCache.remote.endpoint }}"
+            - "--sccache-remote-url={{ default (printf "%s/cache/sccache" (include "sumex.controlPlaneHttpUrl" .)) .Values.workerPool.compilerCache.remote.endpoint }}"
             {{- if .Values.workerPool.compilerCache.remote.keyPrefix }}
             - "--sccache-remote-key-prefix={{ .Values.workerPool.compilerCache.remote.keyPrefix }}"
             {{- end }}

@@ -173,7 +173,7 @@ struct Args {
     #[arg(long, env = "SUMEX_WORKER_SCCACHE_READ_ONLY", default_value_t = false)]
     sccache_read_only: bool,
 
-    /// Optional remote WebDAV sccache endpoint URL (e.g. http://sumex-control-plane:8080/cache/sccache/)
+    /// Optional remote WebDAV sccache endpoint URL (e.g. http://sumex-control-plane:8080/cache/sccache)
     #[arg(long, env = "SUMEX_WORKER_SCCACHE_REMOTE_URL")]
     sccache_remote_url: Option<String>,
 
@@ -3246,7 +3246,7 @@ mod tests {
         assert!(remote_cfg.persistent_daemon);
         assert!(remote_cfg.force_read_only);
         let remote = remote_cfg.remote.expect("remote config");
-        assert_eq!(remote.endpoint, "http://127.0.0.1:8080/cache/sccache/");
+        assert_eq!(remote.endpoint, "http://127.0.0.1:8080/cache/sccache");
         assert_eq!(remote.key_prefix.as_deref(), Some("pool-b/v1"));
         assert_eq!(remote.bearer_token.as_deref(), Some(wk_tok.as_str()));
 
