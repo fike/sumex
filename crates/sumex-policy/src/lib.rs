@@ -3466,4 +3466,66 @@ mod tests {
         let serialized = serde_json::to_string(&parsed).unwrap();
         assert!(!serialized.contains("blast_radius_contributors"));
     }
+
+    #[test]
+    fn issue_326_ordinary_comments_in_new_js_py_go_files_do_not_flag_suppression() {
+        let engine = PolicyEngine::default();
+        let clean_diff = concat!(
+            "diff --git a/ui/app.js b/ui/app.js\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/ui/app.js\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+// Stored strictly in memory.\n",
+            "+const state = {};\n",
+            "diff --git a/web/util.ts b/web/util.ts\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/web/util.ts\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+// Ordinary helper comment.\n",
+            "+export const answer = 42;\n",
+            "diff --git a/scripts/tool.py b/scripts/tool.py\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/scripts/tool.py\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+# Normal module comment.\n",
+            "+x = 1\n",
+            "diff --git a/pkg/lib.go b/pkg/lib.go\n",
+            "new file mode 100644\n",
+            "--- /dev/null\n",
+            "+++ b/pkg/lib.go\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+package pkg\n",
+            "+// Normal package comment.\n",
+            "+func Foo() {}\n",
+        );
+        let ev_clean = engine.evaluate_patch(true, &[], clean_diff, &[]);
+        assert!(
+            !ev_clean
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+            "unexpected suppression violation on ordinary comments: {:?}",
+            ev_clean.violations
+        );
+
+        for (path, comment_line) in [
+            ("ui/app.js", "// eslint-disable-next-line"),
+            ("scripts/tool.py", "# noqa"),
+            ("pkg/lib.go", "// nolint"),
+        ] {
+            let sup_diff = format!(
+                "diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+{comment_line}\n"
+            );
+            let ev_sup = engine.evaluate_patch(true, &[], &sup_diff, &[]);
+            assert!(
+                ev_sup
+                    .violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {path} ({comment_line}), got {:?}",
+                ev_sup.violations
+            );
+        }
+    }
 }

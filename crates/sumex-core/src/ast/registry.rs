@@ -1892,4 +1892,80 @@ describe.todo("later");
         assert_eq!(cm.test_fns, 2, "{cm:?}");
         assert_eq!(cm.suppressions, 2, "{cm:?}");
     }
+
+    #[test]
+    fn issue_326_normal_comments_do_not_match_suppression_or_go_exact() {
+        // Ordinary comments must produce 0 suppressions across TS, TSX, Python, and Go.
+        assert_eq!(
+            count_test_integrity(AstLanguage::TypeScript, "// normal comment\nconst x = 1;\n",)
+                .unwrap()
+                .suppressions,
+            0
+        );
+        assert_eq!(
+            count_test_integrity(
+                AstLanguage::Tsx,
+                "// normal comment\nexport const C = () => <div/>;\n",
+            )
+            .unwrap()
+            .suppressions,
+            0
+        );
+        assert_eq!(
+            count_test_integrity(AstLanguage::Python, "# normal comment\nx = 1\n")
+                .unwrap()
+                .suppressions,
+            0
+        );
+        assert_eq!(
+            count_test_integrity(
+                AstLanguage::Go,
+                "package p\n// normal comment\nfunc Foo() {}\n",
+            )
+            .unwrap()
+            .suppressions,
+            0
+        );
+
+        // Real suppression comments must still match.
+        for (lang, src) in [
+            (AstLanguage::TypeScript, "// @ts-ignore\nconst x = 1;\n"),
+            (
+                AstLanguage::TypeScript,
+                "// eslint-disable-next-line\nconst x = 1;\n",
+            ),
+            (AstLanguage::Python, "# noqa\nx = 1\n"),
+            (AstLanguage::Python, "# ruff: noqa\nx = 1\n"),
+            (AstLanguage::Python, "# type: ignore\nx = 1\n"),
+            (AstLanguage::Python, "# pylint: disable=foo\nx = 1\n"),
+            (AstLanguage::Go, "package p\nfunc Foo() {} //nolint\n"),
+            (AstLanguage::Go, "package p\nfunc Foo() {} // nolint\n"),
+        ] {
+            let counts = count_test_integrity(lang, src).unwrap();
+            assert!(
+                counts.suppressions >= 1,
+                "expected suppression match for {lang:?}: {src:?}, got {counts:?}"
+            );
+        }
+
+        // Ordinary Go comments must not force exact: hashing and must preserve AST hash on edit.
+        let go_doc_v1 = "package p\n// doc v1\nfunc Foo() int { return 1 }\n";
+        let go_doc_v2 = "package p\n// doc v2 updated\nfunc Foo() int { return 1 }\n";
+        let h1 = public_api_hash(AstLanguage::Go, go_doc_v1);
+        let h2 = public_api_hash(AstLanguage::Go, go_doc_v2);
+        assert!(!h1.starts_with("exact:"), "unexpected exact hash: {h1}");
+        assert_eq!(h1, h2);
+
+        // Compiler/cgo directives in Go comments must still force exact: hashing.
+        for directive in [
+            "package p\n//go:linkname a b\nfunc a()\n",
+            "package p\n//go:embed data.txt\nvar data string\n",
+            "package p\n//export Foo\nfunc Foo() {}\n",
+        ] {
+            assert!(
+                public_api_hash(AstLanguage::Go, directive).starts_with("exact:"),
+                "expected exact hash for directive: {directive:?}"
+            );
+        }
+    }
 }
