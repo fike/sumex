@@ -2450,6 +2450,12 @@ mod tests {
             joined.contains("... (+2 additional diagnostic(s) truncated)"),
             "{joined}"
         );
+        // Only cargo-test (3) and trunc-only (2) emit truncated counts; 0-count bundles must not.
+        assert_eq!(
+            joined.matches("additional diagnostic(s) truncated").count(),
+            2,
+            "{joined}"
+        );
         // trunc_only_bundle has diagnostics=[] and truncated_count=2: must NOT emit "(no diagnostic items)" twice.
         assert_eq!(
             joined.matches("(no diagnostic items)").count(),
