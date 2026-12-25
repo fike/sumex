@@ -371,7 +371,7 @@ sumex run --tui
                 <p>Autonomous agents call <code>submit_patch</code> over Streamable HTTP/SSE (<code>/mcp</code>) without polluting Git branches. <code>sumex-distill</code> compresses noisy build output by &gt;80&ndash;98% while <code>PolicyEngine</code> enforces trust separation and SLSA provenance.</p>
                 <ul class="panel-facts">
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
-                  <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code></strong></li>
+                  <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code>, <code>cancel_run</code>, <code>get_step_logs</code></strong></li>
                   <li><span>Built-in distillers</span><strong><code>auto</code>, <code>cargo</code>, <code>tsc</code>, <code>jest</code>, <code>pytest</code>, <code>go</code>, <code>junit</code>, <code>sarif</code>, <code>generic</code></strong></li>
                   <li><span>Attestation</span><strong>SLSA v1.0 / DSSE (optional Cosign/TSA signing) + hash-chained <code>audit.jsonl</code></strong></li>
                   <li><span>Secret scrubbing</span><strong><code>SecretVault</code> before CAS storage</strong></li>

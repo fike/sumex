@@ -149,6 +149,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Request cooperative cancellation of an active speculative or asynchronous run
+    Cancel {
+        /// Run identifier returned by `sumex run` or MCP `submit_patch`
+        run_id: String,
+        /// Emit structured JSON output matching the MCP `cancel_run` schema
+        #[arg(long)]
+        json: bool,
+    },
     /// Verify local prerequisites, Git workspace, auth/TLS, runner backends, and server connectivity
     Doctor {
         /// Control plane HTTP/MCP base URL for `/healthz` checks (defaults to gRPC host on port 8080)
@@ -499,6 +507,21 @@ async fn main() -> Result<()> {
                 print!("{}", output::format_status_json(&resp)?);
             } else {
                 print!("{}", output::format_status_summary(&resp));
+            }
+        }
+        Commands::Cancel { run_id, json } => {
+            let mut client = connect_control_plane(&server_url, &tls_opts).await?;
+            let mut req = Request::new(pb::CancelRunRequest { run_id });
+            attach_auth(&mut req, auth_token.as_deref())?;
+            let resp = client
+                .cancel_run(req)
+                .await
+                .map_err(|status| output::format_rpc_error("cancel_run", &server_url, status))?
+                .into_inner();
+            if json {
+                print!("{}", output::format_cancel_json(&resp)?);
+            } else {
+                print!("{}", output::format_cancel_summary(&resp));
             }
         }
         Commands::Doctor { http_url, json } => {
@@ -2104,6 +2127,24 @@ mod tests {
         match c_validate.command {
             Commands::Validate { file, json } => {
                 assert_eq!(file, PathBuf::from(".sumex/custom.ts"));
+                assert!(json);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_cancel_txt = Cli::try_parse_from(["sumex", "cancel", "run_123"]).unwrap();
+        match c_cancel_txt.command {
+            Commands::Cancel { run_id, json } => {
+                assert_eq!(run_id, "run_123");
+                assert!(!json);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_cancel_json = Cli::try_parse_from(["sumex", "cancel", "run_123", "--json"]).unwrap();
+        match c_cancel_json.command {
+            Commands::Cancel { run_id, json } => {
+                assert_eq!(run_id, "run_123");
                 assert!(json);
             }
             other => panic!("unexpected command {other:?}"),

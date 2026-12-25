@@ -153,8 +153,8 @@ Log-compression pipeline (`DiagnosticParserRegistry`) stripping ANSI escapes and
 ### `evalStep` (LLM-as-a-Judge)
 Optional post-DAG semantic evaluation gate (`evals: [evalStep(...)]`) calling an OpenAI-compatible `--eval-endpoint` (`/chat/completions`, `temperature: 0.0`, `https://` required for non-loopback hosts with `--eval-api-key`) with randomized anti-injection delimiters, `--eval-allowed-model` enforcement, rubric redaction, `step_summary_json` (`16 KiB` cap), and `unified_diff` (`8000` B cap with explicit `[TRUNCATED: ...]` notice; `extra_files` omitted). Fails closed with `SKIPPED (unconfigured)` for `blocking: true` when `--eval-endpoint` is unset.
 
-### MCP (`submit_patch`, `get_run_status`, `get_distilled_diagnostics`, `get_finops`)
-Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`, protocol `2025-03-26`) letting AI coding agents validate diffs, poll run status, read compact failure diagnostics, and query convergence FinOps speculatively without host shell access or Git branch commits.
+### MCP (`submit_patch`, `get_run_status`, `get_distilled_diagnostics`, `get_finops`, `cancel_run`, `get_step_logs`)
+Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`, protocol `2025-03-26`) letting AI coding agents validate diffs synchronously, asynchronously (`wait_for_completion: false`), or with `notifications/progress` SSE streaming, cancel active runs, inspect secret-redacted raw step logs, poll run status, read compact failure diagnostics, and query convergence FinOps without host shell access or Git branch commits.
 
 ### Sumex Agent Pack
 Distributable Apache-2.0 bundle of 5 CI/CD skills (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`), the `sumex-ci-architect` subagent, and MCP client configs installed by `sumex init --agents`.
