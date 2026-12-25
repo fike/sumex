@@ -827,13 +827,13 @@ fn slot_dir_sizes_and_mtimes(slot_path: &Path) -> (u64, SystemTime, Option<(u64,
         .and_then(|m| m.modified())
         .unwrap_or(SystemTime::UNIX_EPOCH);
     let mut cov_total = 0u64;
-    let mut cov_newest = has_cov_dir
-        .then(|| {
-            std::fs::symlink_metadata(&cov_path)
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH)
-        })
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let mut cov_newest = if has_cov_dir {
+        std::fs::symlink_metadata(&cov_path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    } else {
+        SystemTime::UNIX_EPOCH
+    };
 
     for entry in walkdir::WalkDir::new(slot_path)
         .follow_links(false)

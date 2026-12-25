@@ -17865,11 +17865,8 @@ export default definePipeline({
                 _ws: &Path,
                 _step: &sumex_core::StepSpec,
             ) -> std::result::Result<StepExecutionOutput, RunnerError> {
-                if self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                    self.entered.notify_waiters();
-                } else {
-                    self.entered.notify_waiters();
-                }
+                self.count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.entered.notify_waiters();
                 let _ = tokio::time::timeout(Duration::from_secs(10), self.gate.notified()).await;
                 Ok(StepExecutionOutput {
                     exit_code: 0,
