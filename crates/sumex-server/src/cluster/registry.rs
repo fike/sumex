@@ -101,6 +101,8 @@ pub struct WorkerPressureSnapshot {
     pub disk_total_bytes: u64,
     pub disk_used_ratio: f64,
     pub cargo_target_bytes: u64,
+    #[serde(default)]
+    pub host_vcpus: u32,
 }
 
 impl WorkerPressureSnapshot {
@@ -124,6 +126,7 @@ impl WorkerPressureSnapshot {
             disk_total_bytes: raw.disk_total_bytes,
             disk_used_ratio,
             cargo_target_bytes: raw.cargo_target_bytes,
+            host_vcpus: raw.host_vcpus,
         }
     }
 }
@@ -205,8 +208,9 @@ pub fn compute_effective_slots_with_hysteresis(
         return (cap, PressureTier::Normal);
     };
 
-    let load_ratio = if capacity_vcpus != 0 {
-        p.load_avg_1m / f64::from(capacity_vcpus)
+    let load_denom = p.host_vcpus.max(capacity_vcpus);
+    let load_ratio = if load_denom != 0 {
+        p.load_avg_1m / f64::from(load_denom)
     } else {
         0.0
     };
