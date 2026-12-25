@@ -2042,5 +2042,32 @@ mod tests {
             "{ok_only}"
         );
         assert!(ok_only.contains("Evals: 1/1 passed"), "{ok_only}");
+
+        // Absent policy still displays bundle hash when present and omits it when empty.
+        resp.policy = None;
+        let mut no_pol_bundle = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        no_pol_bundle
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut state))
+            .unwrap();
+        let no_pol_bundle_txt = buffer_text(&no_pol_bundle);
+        assert!(
+            no_pol_bundle_txt.contains("Policy: (none)"),
+            "{no_pol_bundle_txt}"
+        );
+        assert!(
+            no_pol_bundle_txt.contains("Cosign Bundle: sha256:bundle308"),
+            "{no_pol_bundle_txt}"
+        );
+        resp.provenance_bundle_cas_hash.clear();
+        let mut no_pol_empty = Terminal::new(TestBackend::new(110, 28)).unwrap();
+        no_pol_empty
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut state))
+            .unwrap();
+        let no_pol_empty_txt = buffer_text(&no_pol_empty);
+        assert!(
+            no_pol_empty_txt.contains("Policy: (none)"),
+            "{no_pol_empty_txt}"
+        );
+        assert!(!no_pol_empty_txt.contains("Bundle:"), "{no_pol_empty_txt}");
     }
 }

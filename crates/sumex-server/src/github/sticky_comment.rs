@@ -299,7 +299,6 @@ pub(super) fn escape_table_cell(raw: &str) -> String {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '\r' | '\n' => out.push(' '),
             _ => out.push(ch),
         }
     }
