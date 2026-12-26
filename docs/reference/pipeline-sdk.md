@@ -69,6 +69,7 @@ export default definePipeline({
 | `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B Kata microVMs (`cluster` / `hybrid` modes; falls back to Pool A when Pool B is not configured) |
 | `concurrency_group` | `string` | `undefined` | Optional scheduling group (`[A-Za-z0-9._-]`, `1..=64` chars, excluding `.`/`..`) enforcing bounded DRR-fair admission across concurrent runs and repos via `StepConcurrencyQueue` (separate from `resources.timeout_ms`; not hashed into `EXACT_CAS` keys) |
 | `cancel_on_wave_failure` | `boolean` | `false` | Optional scheduling hint: cancel this step immediately if a sibling step in the same DAG wave fails, releasing its `StepConcurrencyQueue` slot while letting normal siblings finish reporting diagnostics (not hashed into `EXACT_CAS` keys; cancelled steps render neutrally as `CANCELLED` in GitHub checks and sticky comments) |
+| `schedule` | `ScheduleSpec` | `undefined` | Optional per-step cadence override (allowed only when `stage: "scheduled"`; inherits top-level `schedule` when omitted) |
 | `services` | `ServiceSpec[]` | `[]` | Optional ephemeral sidecar services (`molock`, `postgres`, `redis`) started before the step, verified on exit `0` when requested, and torn down unconditionally (hashed into `EXACT_CAS` keys only when non-empty) |
 
 > [!WARNING]
@@ -128,17 +129,27 @@ Evaluation gates defined via `evalStep(id, config)` execute after all DAG waves 
 
 ## `ScheduleSpec` Reference
 
-Attach a `schedule` block to `definePipeline` to trigger `stage: "scheduled"` steps on a recurring cadence:
+Attach a top-level `schedule` block to `definePipeline` as the default cadence for `stage: "scheduled"` steps, and optionally override `schedule` on individual `stage: "scheduled"` steps for multi-cadence pipelines (for example, nightly mutation sweeps alongside weekly fuzzing and Scorecard checks). Per-step `schedule` fields attached to non-`scheduled` stages fail closed at DSL/DAG validation time.
 
 | Field | Type | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `cron` | `string` | `undefined` | Standard 5-field UTC cron expression (e.g. `"20 14 * * 0"`) |
-| `interval_secs` | `number` | `undefined` | Fixed polling/execution interval in seconds when `cron` is omitted |
+| `interval_secs` | `number` | `undefined` | Fixed polling/execution interval in seconds (`1..=31536000`) when `cron` is omitted |
 
 ```ts
-schedule: {
-  cron: "20 14 * * 0", // 5-field UTC cron, or interval_secs: 3600
-}
+definePipeline({
+  name: "multi-cadence",
+  schedule: { cron: "35 14 * * 0" }, // Default weekly cadence for scheduled steps
+  steps: [
+    step("fuzz-scheduled", { stage: "scheduled", command: ["./deploy/scripts/run-fuzz.sh", "--scheduled"] }),
+    step("mutants-nightly", {
+      stage: "scheduled",
+      schedule: { cron: "0 3 * * *" }, // Independent nightly cadence (tracks its own scheduler watermark)
+      depends_on: ["test-unit"],
+      command: ["./deploy/scripts/run-mutants.sh", "-p", "sumex-core", "--no-shuffle", "-j", "1"],
+    }),
+  ],
+});
 ```
 
 ## Declarative Step Services (`ServiceSpec`)
@@ -239,7 +250,7 @@ Always size `resources.timeout_ms` for cold 4-vCPU **Pool B** Kata microVMs—no
 | `cargo test` (`--lib`/`--bins`/`--test`) | `20–90s` | `600000` (`10m`) | — |
 | `cargo llvm-cov` | `60–180s` | `600000` (`10m`) | `"coverage"` (`concurrency_limits.coverage = 1`) |
 | `sumex-mutants-diff` (`pre_pr` shard) | `60–600s` | `1200000–1800000` (`20–30m`) | `"mutation"` (`concurrency_limits.mutation = 2–3`) |
-| `sumex-mutants` (`post_merge` full crate) | `180–1200s` | `1800000` (`30m`) | `"mutation"` (`concurrency_limits.mutation = 2–3`) |
+| `sumex-mutants` (nightly `scheduled` / `post_merge` full crate) | `180–1200s` | `1800000` (`30m`) | `"mutation"` (`concurrency_limits.mutation = 2–3`) |
 
 ### Copy-Pasteable Rust Pipeline Pattern (`pre_pr` + `post_merge` + Coverage)
 

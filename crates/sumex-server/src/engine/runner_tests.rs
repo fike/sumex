@@ -198,6 +198,7 @@ fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     };
 
     assert!(compute_allow_compiler_cache_write(false, "LOW", &step));
@@ -478,6 +479,7 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     };
     assert!(!compute_allow_compiler_cache_write(
         false,
@@ -601,6 +603,7 @@ fn issue_302_compute_hydrate_skips_cargo_metadata_only_steps() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     };
     let stages = [sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge];
     for cmd in [
@@ -751,6 +754,7 @@ fn issue_299_mutant_tsv_codec_and_lpt_wave_ordering() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     };
     let dag = sumex_core::DagSpec {
         schema_version: "1.0".into(),

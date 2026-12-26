@@ -266,6 +266,33 @@ function validateServices(stepId, services) {
   }
 }
 
+function validateScheduleSpec(label, sched) {
+  if (sched === null || typeof sched !== "object" || Array.isArray(sched)) {
+    throw new Error(label + " must be an object");
+  }
+  if (sched.cron === undefined && sched.interval_secs === undefined) {
+    throw new Error(label + " must specify 'cron' or 'interval_secs'");
+  }
+  if (sched.cron !== undefined) {
+    if (typeof sched.cron !== "string" || sched.cron.trim().length === 0) {
+      throw new Error(label + " cron expression must be a non-empty string");
+    }
+    if (sched.cron.trim().split(/\\s+/).length !== 5) {
+      throw new Error(label + " cron expression must have 5 fields");
+    }
+  }
+  if (sched.interval_secs !== undefined) {
+    if (
+      typeof sched.interval_secs !== "number" ||
+      !Number.isInteger(sched.interval_secs) ||
+      sched.interval_secs < 1 ||
+      sched.interval_secs > 31536000
+    ) {
+      throw new Error(label + " interval_secs must be an integer between 1 and 31536000");
+    }
+  }
+}
+
 function validateStepConfig(stepId, config) {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error("step '" + stepId + "' config must be an object");
@@ -299,6 +326,12 @@ function validateStepConfig(stepId, config) {
   if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
     throw new Error("step '" + stepId + "' cancel_on_wave_failure must be a boolean");
   }
+  if (config.schedule !== undefined) {
+    if (config.stage !== "scheduled") {
+      throw new Error("step '" + stepId + "' schedule is only allowed when stage is 'scheduled'");
+    }
+    validateScheduleSpec("step '" + stepId + "' schedule", config.schedule);
+  }
   validateServices(stepId, config.services);
 }
 `;
@@ -321,6 +354,9 @@ export function evalStep(id, config) {
 export function definePipeline(config) {
   if (config !== null && typeof config === "object" && !Array.isArray(config)) {
     validateConcurrencyLimits(config.concurrency_limits);
+    if (config.schedule !== undefined) {
+      validateScheduleSpec("pipeline schedule", config.schedule);
+    }
   }
   return {
     ...config,
@@ -349,6 +385,9 @@ function evalStep(id, config) {
 function definePipeline(config) {
   if (config !== null && typeof config === "object" && !Array.isArray(config)) {
     validateConcurrencyLimits(config.concurrency_limits);
+    if (config.schedule !== undefined) {
+      validateScheduleSpec("pipeline schedule", config.schedule);
+    }
   }
   return Object.assign({}, config, { schema_version: "1.0" });
 }
@@ -460,6 +499,10 @@ export interface StepBaseInput {
   isolation?: IsolationTier;
   /** Optional scheduling concurrency group limiting parallel execution of heavy steps. */
   concurrency_group?: string;
+  /** Optional scheduling hint: cancel this step immediately if a sibling step in the same wave fails. */
+  cancel_on_wave_failure?: boolean;
+  /** Optional per-step schedule override (allowed only when \`stage\` is \`"scheduled"\`). */
+  schedule?: ScheduleSpec;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
   services?: ServiceSpec[];
 }

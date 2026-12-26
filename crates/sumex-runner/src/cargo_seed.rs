@@ -1351,6 +1351,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         }
     }
 

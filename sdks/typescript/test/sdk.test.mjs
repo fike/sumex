@@ -348,3 +348,45 @@ test("step() supports and validates cancel_on_wave_failure across ESM and CJS", 
     }
   }
 });
+
+test("step() and definePipeline() validate multi-cadence schedules across ESM and CJS", () => {
+  for (const sdk of [{ step, definePipeline }, cjsSdk]) {
+    const nightly = sdk.step("mut-nightly", {
+      stage: "scheduled",
+      schedule: { cron: "0 3 * * *" },
+      command: ["true"],
+    });
+    assert.deepEqual(nightly.schedule, { cron: "0 3 * * *" });
+    const p = sdk.definePipeline({
+      name: "multi-cadence",
+      schedule: { cron: "35 14 * * 0" },
+      steps: [nightly],
+    });
+    assert.deepEqual(p.schedule, { cron: "35 14 * * 0" });
+
+    assert.throws(
+      () => sdk.step("bad-stage", { command: ["true"], schedule: { cron: "0 3 * * *" } }),
+      /only allowed when stage is 'scheduled'/,
+    );
+    assert.throws(
+      () => sdk.step("bad-stage-pm", { stage: "post_merge", command: ["true"], schedule: { interval_secs: 60 } }),
+      /only allowed when stage is 'scheduled'/,
+    );
+    for (const badSched of [
+      null,
+      {},
+      { cron: "" },
+      { cron: "0 3 *" },
+      { interval_secs: 0 },
+      { interval_secs: 31536001 },
+      { interval_secs: 1.5 },
+    ]) {
+      assert.throws(() =>
+        sdk.step("bad-sched", { stage: "scheduled", command: ["true"], schedule: badSched }),
+      );
+      assert.throws(() =>
+        sdk.definePipeline({ name: "bad-top", schedule: badSched, steps: [nightly] }),
+      );
+    }
+  }
+});

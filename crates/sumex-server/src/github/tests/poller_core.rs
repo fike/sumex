@@ -3313,6 +3313,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     };
     let summary = crate::engine::pb::StepSummary {
         step_id: spec.id.clone(),

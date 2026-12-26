@@ -1956,6 +1956,7 @@ export default definePipeline({
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     };
     let drop_ctx = sumex_runner::StepDispatchContext {
         run_id: Some("run_drop_guard".into()),

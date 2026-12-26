@@ -56,6 +56,7 @@ fn bare_step(id: &str, cmd: Vec<String>, timeout_ms: u64, services: Vec<ServiceS
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services,
+        schedule: None,
     }
 }
 

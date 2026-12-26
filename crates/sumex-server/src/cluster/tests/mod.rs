@@ -57,6 +57,7 @@ pub(super) fn mk_test_step(id: &str, cmd: Vec<&str>) -> StepSpec {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         services: vec![],
+        schedule: None,
     }
 }
 

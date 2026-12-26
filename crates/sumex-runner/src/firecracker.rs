@@ -633,6 +633,7 @@ mod tests {
                 concurrency_group: None,
                 cancel_on_wave_failure: false,
                 services: vec![],
+                schedule: None,
             };
             let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
             assert!(
@@ -667,6 +668,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
         assert!(s_empty.contains("cd -- '.' || exit 1"));
@@ -707,6 +709,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
         assert!(!script.contains("__SUMEX_OUT__\n"));
@@ -1141,6 +1144,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         let markers = FramingMarkers::random();
         let script_no_outs = build_guest_script("", &step, &markers).unwrap();
@@ -1278,6 +1282,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         step.env.insert("SAFE_VAR".into(), "it's ok".into());
         step.env.insert("custom-key".into(), "v1".into());
@@ -1509,6 +1514,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         step.env.insert("PATH".into(), "/tmp/ws/bin".into());
         step.env.insert("HOME".into(), "/evil".into());
@@ -1744,6 +1750,7 @@ mod tests {
                 verify_requests: false,
                 branch_hook: None,
             }],
+            schedule: None,
         };
         let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
         assert!(matches!(

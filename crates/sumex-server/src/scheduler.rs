@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+pub use sumex_core::CronSchedule;
 use sumex_core::Stage;
-use sumex_core::cas::unix_now_ms;
+use sumex_core::cas::{unix_now_ms, unix_now_secs};
 use sumex_policy::AuditActor;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::time::MissedTickBehavior;
@@ -31,176 +32,6 @@ pub struct SchedulerTelemetry {
     pub triggered_runs: u64,
     pub last_tick_unix_ms: u64,
     pub recent_runs: Vec<ScheduledRunRecord>,
-}
-
-#[derive(Debug, Clone)]
-struct CronField {
-    allowed: Vec<bool>,
-    offset: u8,
-    is_wildcard: bool,
-}
-
-impl CronField {
-    fn parse(expr: &str, min: u8, max: u8, wrap_seven_to_zero: bool) -> Result<Self> {
-        let trimmed = expr.trim();
-        if trimmed.is_empty() {
-            anyhow::bail!("empty cron field");
-        }
-        let size = (max - min + 1) as usize;
-        let mut allowed = vec![false; size];
-        let max_input = if wrap_seven_to_zero { 7 } else { max };
-
-        for part in trimmed.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                anyhow::bail!("empty list item in cron field '{expr}'");
-            }
-            let (range_part, step) = if let Some((lhs, rhs)) = part.split_once('/') {
-                let s: u8 = rhs
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("invalid cron step '{rhs}'"))?;
-                if s == 0 {
-                    anyhow::bail!("cron step must be > 0 in '{expr}'");
-                }
-                (lhs.trim(), s)
-            } else {
-                (part, 1u8)
-            };
-
-            let (start, end) = if range_part == "*" {
-                (min, max)
-            } else if let Some((s_str, e_str)) = range_part.split_once('-') {
-                let s: u8 = s_str
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("invalid range start '{s_str}'"))?;
-                let e: u8 = e_str
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("invalid range end '{e_str}'"))?;
-                if s > e {
-                    anyhow::bail!("cron range start > end in '{expr}'");
-                }
-                (s, e)
-            } else {
-                let v: u8 = range_part
-                    .parse()
-                    .with_context(|| format!("invalid cron value '{range_part}'"))?;
-                let end = if part.contains('/') {
-                    if wrap_seven_to_zero && v == 7 { 7 } else { max }
-                } else {
-                    v
-                };
-                (v, end)
-            };
-
-            if start < min || end > max_input {
-                anyhow::bail!("cron value out of range {min}..={max_input} in '{expr}'");
-            }
-
-            let mut v = start;
-            while v <= end {
-                let normalized = if wrap_seven_to_zero && v == 7 { 0 } else { v };
-                if let Some(slot) = normalized.checked_sub(min).map(usize::from)
-                    && let Some(entry) = allowed.get_mut(slot)
-                {
-                    *entry = true;
-                }
-                match v.checked_add(step) {
-                    Some(next) if next > v => v = next,
-                    _ => break,
-                }
-            }
-        }
-
-        let is_wildcard = allowed.iter().all(|&b| b);
-
-        Ok(Self {
-            allowed,
-            offset: min,
-            is_wildcard,
-        })
-    }
-
-    fn contains(&self, value: u8) -> bool {
-        if value < self.offset {
-            return false;
-        }
-        self.allowed
-            .get((value - self.offset) as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-}
-
-/// Standard 5-field UTC cron schedule (`minute hour dom month dow`).
-#[derive(Debug, Clone)]
-pub struct CronSchedule {
-    minute: CronField,
-    hour: CronField,
-    day_of_month: CronField,
-    month: CronField,
-    day_of_week: CronField,
-}
-
-impl CronSchedule {
-    /// Parses a 5-field UTC cron expression (e.g. `*/15 3 * * 1-5`).
-    pub fn parse(expr: &str) -> Result<Self> {
-        let fields: Vec<&str> = expr.split_whitespace().collect();
-        let [minute_raw, hour_raw, dom_raw, month_raw, dow_raw] = fields.as_slice() else {
-            anyhow::bail!(
-                "expected 5-field cron expression ('min hour dom month dow'), got {}",
-                fields.len()
-            );
-        };
-        Ok(Self {
-            minute: CronField::parse(minute_raw, 0, 59, false)?,
-            hour: CronField::parse(hour_raw, 0, 23, false)?,
-            day_of_month: CronField::parse(dom_raw, 1, 31, false)?,
-            month: CronField::parse(month_raw, 1, 12, false)?,
-            day_of_week: CronField::parse(dow_raw, 0, 6, true)?,
-        })
-    }
-
-    /// Returns `true` when `unix_secs` falls within a UTC minute matching this schedule.
-    pub fn matches_unix_secs(&self, unix_secs: u64) -> bool {
-        let total_mins = unix_secs / 60;
-        let minute = (total_mins % 60) as u8;
-        let total_hours = total_mins / 60;
-        let hour = (total_hours % 24) as u8;
-        let days = (total_hours / 24) as i64;
-        // Unix epoch 1970-01-01 was a Thursday (4 where 0 = Sunday)
-        let weekday = (days + 4).rem_euclid(7) as u8;
-        let (_, month, day) = civil_from_days(days);
-
-        if !self.minute.contains(minute) || !self.hour.contains(hour) || !self.month.contains(month)
-        {
-            return false;
-        }
-
-        let dom_match = self.day_of_month.contains(day);
-        let dow_match = self.day_of_week.contains(weekday);
-        if !self.day_of_month.is_wildcard && !self.day_of_week.is_wildcard {
-            dom_match || dow_match
-        } else {
-            dom_match && dow_match
-        }
-    }
-}
-
-/// Converts days since 1970-01-01 to proleptic Gregorian `(year, month, day)`.
-fn civil_from_days(z: i64) -> (i64, u8, u8) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    (y + if m <= 2 { 1 } else { 0 }, m as u8, d as u8)
 }
 
 #[derive(Debug, Clone)]
@@ -288,6 +119,46 @@ fn get_or_create_mirror_lock(
 
 fn resolve_state_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
+}
+
+fn compute_interval_completed_secs(
+    now_unix_secs: u64,
+    wall_start_secs: u64,
+    wall_now_secs: u64,
+    elapsed_secs: u64,
+) -> u64 {
+    if now_unix_secs.abs_diff(wall_start_secs) <= 60 {
+        wall_now_secs
+    } else {
+        now_unix_secs.saturating_add(elapsed_secs)
+    }
+}
+
+fn push_recent_run(recent_runs: &mut Vec<ScheduledRunRecord>, rec: ScheduledRunRecord) {
+    recent_runs.push(rec);
+    while recent_runs.len() > MAX_RECENT_RUNS {
+        recent_runs.remove(0);
+    }
+}
+
+pub(crate) fn schedule_state_key(target_key: &str, group_id: &str) -> String {
+    if group_id == "default" {
+        target_key.to_string()
+    } else {
+        format!("{target_key}::{group_id}")
+    }
+}
+
+pub(crate) fn is_schedule_key_active(
+    state_key: &str,
+    active_target_keys: &HashSet<String>,
+    in_flight: &HashSet<String>,
+) -> bool {
+    if in_flight.contains(state_key) {
+        return true;
+    }
+    let base_key = state_key.split_once("::").map_or(state_key, |(k, _)| k);
+    active_target_keys.contains(base_key)
 }
 
 async fn persist_scheduler_state(
@@ -603,11 +474,11 @@ impl PipelineScheduler {
             self.last_cron_minute
                 .lock()
                 .await
-                .retain(|k, _| active_keys.contains(k) || in_flight_snapshot.contains(k));
+                .retain(|k, _| is_schedule_key_active(k, &active_keys, &in_flight_snapshot));
             self.last_interval_secs
                 .lock()
                 .await
-                .retain(|k, _| active_keys.contains(k) || in_flight_snapshot.contains(k));
+                .retain(|k, _| is_schedule_key_active(k, &active_keys, &in_flight_snapshot));
         }
 
         let mut launched = 0usize;
@@ -625,179 +496,199 @@ impl PipelineScheduler {
                     continue;
                 }
             };
-            let Some(sched) = &dag.schedule else {
-                continue;
-            };
-
-            if self.in_flight.lock().await.contains(&target.key) {
+            let groups = dag.resolved_schedule_groups();
+            if groups.is_empty() {
                 continue;
             }
 
-            let mut is_interval_run = false;
-            let mut matched_cron_min: Option<u64> = None;
-
-            let due = if let Some(cron_expr) = &sched.cron {
-                match CronSchedule::parse(cron_expr) {
-                    Ok(cron) => {
-                        let seen = self.last_cron_minute.lock().await;
-                        let last_seen = seen.get(&target.key).copied();
-                        for m in (start_min..=now_min).rev() {
-                            if last_seen.is_some_and(|s| m <= s) {
-                                break;
-                            }
-                            if cron.matches_unix_secs(m * 60) {
-                                matched_cron_min = Some(m);
-                                break;
-                            }
-                        }
-                        matched_cron_min.is_some()
-                    }
-                    Err(e) => {
-                        let redacted_err = self.engine.redact_str(&format!("{e:#}"));
-                        warn!(repo = %target.repo_id, cron = %cron_expr, error = %redacted_err, "invalid cron schedule in pipeline.ts");
-                        false
-                    }
-                }
-            } else if let Some(interval) = sched.interval_secs.filter(|&i| i > 0) {
-                let seen = self.last_interval_secs.lock().await;
-                let is_due = seen
-                    .get(&target.key)
-                    .map(|prev| now_unix_secs.saturating_sub(*prev) >= interval)
-                    .unwrap_or(true);
-                if is_due {
-                    is_interval_run = true;
-                }
-                is_due
-            } else {
-                false
-            };
-
-            if !due {
-                continue;
-            }
-
-            {
-                let mut inflight = self.in_flight.lock().await;
-                if !inflight.insert(target.key.clone()) {
+            for group in groups {
+                let state_key = schedule_state_key(&target.key, &group.group_id);
+                if self.in_flight.lock().await.contains(&state_key) {
                     continue;
                 }
-            }
-            if let Some(m) = matched_cron_min {
-                self.last_cron_minute
-                    .lock()
-                    .await
-                    .insert(target.key.clone(), m);
-                self.persist_state_if_configured().await;
-            }
 
-            let stages = if dag.steps.iter().any(|s| s.stage == Stage::Scheduled) {
-                vec![Stage::Scheduled]
-            } else {
-                vec![Stage::PrePr]
-            };
+                let sched = &group.schedule;
+                let mut is_interval_run = false;
+                let mut matched_cron_min: Option<u64> = None;
 
-            info!(
-                repo = %target.repo_id,
-                pipeline = %dag.name,
-                ?stages,
-                "triggering scheduled pipeline run"
-            );
-
-            launched += 1;
-
-            let engine = Arc::clone(&self.engine);
-            let telemetry = Arc::clone(&self.telemetry);
-            let state_path = self.state_path.clone();
-            let state_persist_lock = Arc::clone(&self.state_persist_lock);
-            let last_tick_unix_secs = Arc::clone(&self.last_tick_unix_secs);
-            let last_cron_minute = Arc::clone(&self.last_cron_minute);
-            let last_interval_secs = Arc::clone(&self.last_interval_secs);
-            let in_flight = Arc::clone(&self.in_flight);
-            let idle_notify = Arc::clone(&self.idle_notify);
-            let pipeline_name = dag.name;
-
-            tokio::spawn(async move {
-                let guard = InFlightGuard::new(
-                    target.key.clone(),
-                    Arc::clone(&in_flight),
-                    Arc::clone(&idle_notify),
-                );
-                let wall_start_secs = unix_now_ms() / 1000;
-                let exec_start = Instant::now();
-
-                let exec_res = engine
-                    .execute_patch_in_dir(
-                        PatchSubmission {
-                            repo_id: target.repo_id.clone(),
-                            base_commit: target.base_commit,
-                            unified_diff: String::new(),
-                            extra_files: vec![],
-                            actor: AuditActor {
-                                kind: "SYSTEM".into(),
-                                identity: "sumex-scheduler".into(),
-                                model_name: None,
-                                model_version: None,
-                                session_id: Some(format!("cron-{}-{now_unix_secs}", target.key)),
-                                origin_ref: Some("schedule".into()),
-                            },
-                            target_steps: vec![],
-                            stages,
-                            speculative_queue: false,
-                            preapplied_diff: false,
-                        },
-                        target.repo_path,
-                    )
-                    .await;
-
-                let wall_now_secs = unix_now_ms() / 1000;
-                let elapsed_secs = exec_start.elapsed().as_secs();
-                let completed_secs = if now_unix_secs.abs_diff(wall_start_secs) <= 60 {
-                    wall_now_secs
-                } else {
-                    now_unix_secs.saturating_add(elapsed_secs)
-                };
-                if is_interval_run {
-                    last_interval_secs
-                        .lock()
-                        .await
-                        .insert(target.key.clone(), completed_secs);
-                    if let Some(path) = state_path {
-                        persist_scheduler_state(
-                            path,
-                            state_persist_lock,
-                            last_tick_unix_secs,
-                            last_cron_minute,
-                            last_interval_secs,
-                        )
-                        .await;
-                    }
-                }
-
-                match exec_res {
-                    Ok(res) => {
-                        let mut t = telemetry.write().await;
-                        t.triggered_runs += 1;
-                        t.recent_runs.push(ScheduledRunRecord {
-                            repo_id: target.repo_id,
-                            pipeline_name,
-                            run_id: res.run_id,
-                            state: res.state,
-                            triggered_at_unix_ms: now_unix_secs * 1000,
-                            latency_ms: res.patch_to_feedback_ms,
-                        });
-                        if t.recent_runs.len() > MAX_RECENT_RUNS {
-                            let excess = t.recent_runs.len() - MAX_RECENT_RUNS;
-                            t.recent_runs.drain(..excess);
+                let due = if let Some(cron_expr) = &sched.cron {
+                    match CronSchedule::parse(cron_expr) {
+                        Ok(cron) => {
+                            let seen = self.last_cron_minute.lock().await;
+                            let last_seen = seen.get(&state_key).copied();
+                            for m in (start_min..=now_min).rev() {
+                                if last_seen.is_some_and(|s| m <= s) {
+                                    break;
+                                }
+                                if cron.matches_unix_secs(m * 60) {
+                                    matched_cron_min = Some(m);
+                                    break;
+                                }
+                            }
+                            matched_cron_min.is_some()
+                        }
+                        Err(e) => {
+                            let redacted_err = self.engine.redact_str(&format!("{e:#}"));
+                            warn!(repo = %target.repo_id, cron = %cron_expr, error = %redacted_err, "invalid cron schedule in pipeline.ts");
+                            false
                         }
                     }
-                    Err(e) => {
-                        let redacted_err = engine.redact_str(&format!("{e:#}"));
-                        warn!(repo = %target.repo_id, error = %redacted_err, "scheduled run execution failed");
+                } else if let Some(interval) = sched.interval_secs {
+                    let seen = self.last_interval_secs.lock().await;
+                    let is_due = seen
+                        .get(&state_key)
+                        .map(|prev| now_unix_secs.saturating_sub(*prev) >= interval)
+                        .unwrap_or(true);
+                    if is_due {
+                        is_interval_run = true;
                     }
+                    is_due
+                } else {
+                    false
+                };
+
+                if !due {
+                    continue;
                 }
 
-                guard.release().await;
-            });
+                let (stages, target_steps) = if group.step_ids.is_empty() {
+                    (vec![Stage::PrePr], vec![])
+                } else {
+                    match dag.plan_for_step_ids(&group.step_ids) {
+                        Ok(waves) => {
+                            let steps: Vec<String> = waves.into_iter().flatten().collect();
+                            (vec![Stage::Scheduled], steps)
+                        }
+                        Err(e) => {
+                            let redacted_err = self.engine.redact_str(&format!("{e:#}"));
+                            warn!(repo = %target.repo_id, schedule_group = %group.group_id, error = %redacted_err, "failed planning scheduled step subset");
+                            continue;
+                        }
+                    }
+                };
+
+                {
+                    let mut inflight = self.in_flight.lock().await;
+                    if !inflight.insert(state_key.clone()) {
+                        continue;
+                    }
+                }
+                if let Some(m) = matched_cron_min {
+                    self.last_cron_minute
+                        .lock()
+                        .await
+                        .insert(state_key.clone(), m);
+                    self.persist_state_if_configured().await;
+                }
+
+                info!(
+                    repo = %target.repo_id,
+                    pipeline = %dag.name,
+                    schedule_group = %group.group_id,
+                    ?stages,
+                    step_count = target_steps.len(),
+                    "triggering scheduled pipeline run"
+                );
+
+                launched += 1;
+
+                let engine = Arc::clone(&self.engine);
+                let telemetry = Arc::clone(&self.telemetry);
+                let state_path = self.state_path.clone();
+                let state_persist_lock = Arc::clone(&self.state_persist_lock);
+                let last_tick_unix_secs = Arc::clone(&self.last_tick_unix_secs);
+                let last_cron_minute = Arc::clone(&self.last_cron_minute);
+                let last_interval_secs = Arc::clone(&self.last_interval_secs);
+                let in_flight = Arc::clone(&self.in_flight);
+                let idle_notify = Arc::clone(&self.idle_notify);
+                let pipeline_name = dag.name.clone();
+                let repo_id = target.repo_id.clone();
+                let base_commit = target.base_commit.clone();
+                let repo_path = target.repo_path.clone();
+
+                tokio::spawn(async move {
+                    let guard = InFlightGuard::new(
+                        state_key.clone(),
+                        Arc::clone(&in_flight),
+                        Arc::clone(&idle_notify),
+                    );
+                    let wall_start_secs = unix_now_secs();
+                    let exec_start = Instant::now();
+
+                    let exec_res = engine
+                        .execute_patch_in_dir(
+                            PatchSubmission {
+                                repo_id: repo_id.clone(),
+                                base_commit,
+                                unified_diff: String::new(),
+                                extra_files: vec![],
+                                actor: AuditActor {
+                                    kind: "SYSTEM".into(),
+                                    identity: "sumex-scheduler".into(),
+                                    model_name: None,
+                                    model_version: None,
+                                    session_id: Some(format!("cron-{state_key}-{now_unix_secs}")),
+                                    origin_ref: Some("schedule".into()),
+                                },
+                                target_steps,
+                                stages,
+                                speculative_queue: false,
+                                preapplied_diff: false,
+                            },
+                            repo_path,
+                        )
+                        .await;
+
+                    let wall_now_secs = unix_now_secs();
+                    let elapsed_secs = exec_start.elapsed().as_secs();
+                    let completed_secs = compute_interval_completed_secs(
+                        now_unix_secs,
+                        wall_start_secs,
+                        wall_now_secs,
+                        elapsed_secs,
+                    );
+                    if is_interval_run {
+                        last_interval_secs
+                            .lock()
+                            .await
+                            .insert(state_key.clone(), completed_secs);
+                        if let Some(path) = state_path {
+                            persist_scheduler_state(
+                                path,
+                                state_persist_lock,
+                                last_tick_unix_secs,
+                                last_cron_minute,
+                                last_interval_secs,
+                            )
+                            .await;
+                        }
+                    }
+
+                    match exec_res {
+                        Ok(res) => {
+                            let mut t = telemetry.write().await;
+                            t.triggered_runs += 1;
+                            push_recent_run(
+                                &mut t.recent_runs,
+                                ScheduledRunRecord {
+                                    repo_id,
+                                    pipeline_name,
+                                    run_id: res.run_id,
+                                    state: res.state,
+                                    triggered_at_unix_ms: now_unix_secs * 1000,
+                                    latency_ms: res.patch_to_feedback_ms,
+                                },
+                            );
+                        }
+                        Err(e) => {
+                            let redacted_err = engine.redact_str(&format!("{e:#}"));
+                            warn!(repo = %repo_id, schedule_group = %group.group_id, error = %redacted_err, "scheduled run execution failed");
+                        }
+                    }
+
+                    guard.release().await;
+                });
+            }
         }
 
         Ok(launched)
@@ -1017,8 +908,6 @@ mod tests {
         // 2026-03-15 04:30:00 UTC is Sunday (dow 0)
         // Days from 1970-01-01 to 2026-03-15: 20527 days
         let ts_sun = 20_527 * 86_400 + 4 * 3600 + 30 * 60;
-        let (_, m, d) = civil_from_days(20_527);
-        assert_eq!((m, d), (3, 15));
 
         let c1 = CronSchedule::parse("30 4 15 3 *").unwrap();
         assert!(c1.matches_unix_secs(ts_sun));
@@ -1807,6 +1696,209 @@ export default definePipeline({
         assert_eq!(
             resolve_state_parent(Path::new("/tmp/x/state.json")),
             Some(Path::new("/tmp/x"))
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_333_multi_cadence_scheduler_isolation_persistence_and_concurrency() {
+        // Pure helper checks.
+        assert_eq!(schedule_state_key("/repo/a", "default"), "/repo/a");
+        assert_eq!(
+            schedule_state_key("/repo/a", "cron:0 3 * * *"),
+            "/repo/a::cron:0 3 * * *"
+        );
+        let active = HashSet::from(["/repo/a".to_string()]);
+        let inflight = HashSet::from(["/repo/b::interval:60".to_string()]);
+        assert!(is_schedule_key_active("/repo/a", &active, &inflight));
+        assert!(is_schedule_key_active(
+            "/repo/a::cron:0 3 * * *",
+            &active,
+            &inflight
+        ));
+        assert!(is_schedule_key_active(
+            "/repo/b::interval:60",
+            &active,
+            &inflight
+        ));
+        assert!(!is_schedule_key_active(
+            "/repo/deleted::cron:0 3 * * *",
+            &active,
+            &inflight
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let repos_root = dir.path().join("repos");
+        let repo = repos_root.join("multi");
+        std::fs::create_dir_all(repo.join(".sumex")).unwrap();
+        std::fs::write(
+            repo.join(".sumex/pipeline.ts"),
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "multi-cadence",
+  schedule: { cron: "35 14 * * 0" },
+  concurrency_limits: { sweep: 1 },
+  steps: [
+    step("prep", { cache_policy: "disabled", command: ["echo", "prep"] }),
+    step("nightly-sweep", {
+      stage: "scheduled",
+      schedule: { cron: "0 3 * * *" },
+      concurrency_group: "sweep",
+      cache_policy: "disabled",
+      depends_on: ["prep"],
+      command: ["echo", "nightly-ran"],
+    }),
+    step("weekly-sweep", {
+      stage: "scheduled",
+      concurrency_group: "sweep",
+      cache_policy: "disabled",
+      depends_on: ["prep"],
+      command: ["echo", "weekly-ran"],
+    }),
+    step("iv-smoke", {
+      stage: "scheduled",
+      schedule: { interval_secs: 600 },
+      concurrency_group: "sweep",
+      cache_policy: "disabled",
+      command: ["echo", "iv-ran"],
+    }),
+  ],
+});"#,
+        )
+        .unwrap();
+
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            Some(repos_root.clone()),
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let state_path = dir.path().join("sched_state.json");
+        let sched = PipelineScheduler::new(engine.clone(), Some(repos_root.clone()), None)
+            .with_state_path(state_path.clone());
+
+        // 2026-03-16 03:00:10 UTC (Monday): triggers nightly (0 3 * * *) AND initial interval (600s),
+        // NOT weekly (35 14 * * 0).
+        let ts_mon_0300 = 20_528 * 86_400 + 3 * 3600 + 10;
+        assert_eq!(sched.tick_at(ts_mon_0300).await.unwrap(), 2);
+        sched.wait_for_idle().await;
+        let runs = sched.telemetry.read().await.recent_runs.clone();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(sched.telemetry.read().await.triggered_runs, 2);
+        assert!(runs.iter().all(|r| r.state == "PASSED"));
+        assert!(
+            runs.iter()
+                .all(|r| r.triggered_at_unix_ms == ts_mon_0300 * 1000)
+        );
+        assert_eq!(
+            compute_interval_completed_secs(1_060, 1_000, 1_065, 5),
+            1_065
+        );
+        assert_eq!(
+            compute_interval_completed_secs(1_000, 1_060, 1_065, 5),
+            1_065
+        );
+        assert_eq!(
+            compute_interval_completed_secs(1_061, 1_000, 1_065, 5),
+            1_066
+        );
+
+        // push_recent_run retains exactly MAX_RECENT_RUNS newest entries.
+        let mut ring = Vec::new();
+        for i in 0..MAX_RECENT_RUNS {
+            push_recent_run(
+                &mut ring,
+                ScheduledRunRecord {
+                    repo_id: "r".into(),
+                    pipeline_name: "p".into(),
+                    run_id: format!("r-{i}"),
+                    state: "PASSED".into(),
+                    triggered_at_unix_ms: i as u64,
+                    latency_ms: 0,
+                },
+            );
+        }
+        assert_eq!(ring.len(), MAX_RECENT_RUNS);
+        assert_eq!(ring[0].run_id, "r-0");
+        push_recent_run(
+            &mut ring,
+            ScheduledRunRecord {
+                repo_id: "r".into(),
+                pipeline_name: "p".into(),
+                run_id: format!("r-{MAX_RECENT_RUNS}"),
+                state: "PASSED".into(),
+                triggered_at_unix_ms: MAX_RECENT_RUNS as u64,
+                latency_ms: 0,
+            },
+        );
+        assert_eq!(ring.len(), MAX_RECENT_RUNS);
+        assert_eq!(ring[0].run_id, "r-1");
+        assert_eq!(
+            ring[MAX_RECENT_RUNS - 1].run_id,
+            format!("r-{MAX_RECENT_RUNS}")
+        );
+
+        let mut executed_steps: Vec<Vec<String>> = Vec::new();
+        for r in &runs {
+            let stored = cas.get_run(&r.run_id).await.unwrap().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&stored.steps_json).unwrap();
+            let mut ids: Vec<String> = parsed
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["step_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            executed_steps.push(ids);
+        }
+        executed_steps.sort();
+        assert_eq!(
+            executed_steps,
+            vec![vec!["iv-smoke"], vec!["nightly-sweep", "prep"]]
+        );
+
+        // Restarting scheduler must NOT re-fire nightly or interval at +10s, and MUST retain custom keys.
+        let restarted = PipelineScheduler::new(engine.clone(), Some(repos_root.clone()), None)
+            .with_state_path(state_path.clone());
+        assert_eq!(restarted.tick_at(ts_mon_0300 + 10).await.unwrap(), 0);
+        let cron_keys: Vec<String> = restarted
+            .last_cron_minute
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        assert!(cron_keys.iter().any(|k| k.ends_with("::cron:0 3 * * *")));
+
+        // 2026-03-15 14:35:10 UTC (Sunday) on a fresh scheduler: fires ONLY weekly + prep (plus initial interval).
+        let fresh_sched = PipelineScheduler::new(engine, Some(repos_root), None);
+        let ts_sun_1435 = 20_527 * 86_400 + 14 * 3600 + 35 * 60 + 10;
+        assert_eq!(fresh_sched.tick_at(ts_sun_1435).await.unwrap(), 2);
+        fresh_sched.wait_for_idle().await;
+        let sun_runs = fresh_sched.telemetry.read().await.recent_runs.clone();
+        assert_eq!(sun_runs.len(), 2);
+        let mut sun_steps: Vec<Vec<String>> = Vec::new();
+        for r in &sun_runs {
+            assert_eq!(r.state, "PASSED");
+            let stored = cas.get_run(&r.run_id).await.unwrap().unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&stored.steps_json).unwrap();
+            let mut ids: Vec<String> = parsed
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["step_id"].as_str().unwrap().to_string())
+                .collect();
+            ids.sort();
+            sun_steps.push(ids);
+        }
+        sun_steps.sort();
+        assert_eq!(
+            sun_steps,
+            vec![vec!["iv-smoke"], vec!["prep", "weekly-sweep"]]
         );
     }
 }

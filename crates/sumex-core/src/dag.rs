@@ -112,6 +112,14 @@ pub enum DagError {
         service: String,
         reason: &'static str,
     },
+    #[error("invalid pipeline schedule: {reason}")]
+    InvalidPipelineSchedule { reason: String },
+    #[error("step '{step}' has invalid schedule: {reason}")]
+    InvalidStepSchedule { step: String, reason: String },
+    #[error("step '{step}' specifies schedule but stage is '{stage}' (expected 'scheduled')")]
+    ScheduleOnNonScheduledStep { step: String, stage: &'static str },
+    #[error("unknown step id '{0}'")]
+    UnknownStepId(String),
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -151,12 +159,63 @@ impl Stage {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
 pub struct ScheduleSpec {
     #[serde(default)]
     pub cron: Option<String>,
     #[serde(default)]
     pub interval_secs: Option<u64>,
+}
+
+impl ScheduleSpec {
+    /// Validates `cron` (5-field UTC cron) and `interval_secs` (`1..=31_536_000`).
+    /// At least one of `cron` or `interval_secs` must be provided.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.cron.is_none() && self.interval_secs.is_none() {
+            return Err("must specify 'cron' or 'interval_secs'".to_string());
+        }
+        if let Some(ref raw) = self.cron {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err("cron expression must not be empty".to_string());
+            }
+            crate::schedule::CronSchedule::parse(trimmed).map_err(|e| e.to_string())?;
+        }
+        if let Some(secs) = self.interval_secs
+            && !(crate::schedule::MIN_SCHEDULE_INTERVAL_SECS
+                ..=crate::schedule::MAX_SCHEDULE_INTERVAL_SECS)
+                .contains(&secs)
+        {
+            return Err(format!(
+                "interval_secs={secs} is outside allowed range {}..={}",
+                crate::schedule::MIN_SCHEDULE_INTERVAL_SECS,
+                crate::schedule::MAX_SCHEDULE_INTERVAL_SECS
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns a deterministic grouping key for this schedule, or `None` when empty/zero.
+    pub fn canonical_key(&self) -> Option<String> {
+        if let Some(ref raw) = self.cron {
+            let normalized: Vec<&str> = raw.split_whitespace().collect();
+            if !normalized.is_empty() {
+                return Some(format!("cron:{}", normalized.join(" ")));
+            }
+        }
+        if let Some(secs) = self.interval_secs.filter(|&s| s > 0) {
+            return Some(format!("interval:{secs}"));
+        }
+        None
+    }
+}
+
+/// A resolved group of `Stage::Scheduled` steps sharing one cadence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedScheduleGroup {
+    pub group_id: String,
+    pub schedule: ScheduleSpec,
+    pub step_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -400,6 +459,8 @@ pub struct StepSpec {
     pub cancel_on_wave_failure: bool,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
+    #[serde(default)]
+    pub schedule: Option<ScheduleSpec>,
 }
 
 fn default_workdir() -> String {
@@ -503,6 +564,12 @@ impl DagSpec {
             }
         }
 
+        if let Some(ref sched) = self.schedule {
+            sched
+                .validate()
+                .map_err(|reason| DagError::InvalidPipelineSchedule { reason })?;
+        }
+
         let mut step_ids = HashSet::new();
         for step in &self.steps {
             if step.id.trim().is_empty() {
@@ -516,6 +583,20 @@ impl DagSpec {
             }
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
+            }
+            if let Some(ref sched) = step.schedule {
+                if step.stage != Stage::Scheduled {
+                    return Err(DagError::ScheduleOnNonScheduledStep {
+                        step: step.id.clone(),
+                        stage: step.stage.as_str(),
+                    });
+                }
+                sched
+                    .validate()
+                    .map_err(|reason| DagError::InvalidStepSchedule {
+                        step: step.id.clone(),
+                        reason,
+                    })?;
             }
             if let Some(ref group) = step.concurrency_group
                 && let Err(reason) = validate_concurrency_group_name(group)
@@ -720,6 +801,126 @@ impl DagSpec {
                 (!filtered.is_empty()).then_some(filtered)
             })
             .collect())
+    }
+
+    /// Groups `Stage::Scheduled` steps by canonical schedule cadence (`"default"` first when present).
+    /// When no `Stage::Scheduled` steps exist, preserves legacy top-level `schedule` with empty `step_ids`.
+    pub fn resolved_schedule_groups(&self) -> Vec<ResolvedScheduleGroup> {
+        let scheduled_steps: Vec<&StepSpec> = self
+            .steps
+            .iter()
+            .filter(|s| s.stage == Stage::Scheduled)
+            .collect();
+        let top_key = self.schedule.as_ref().and_then(ScheduleSpec::canonical_key);
+
+        if scheduled_steps.is_empty() {
+            if let Some(ref top) = self.schedule
+                && top_key.is_some()
+            {
+                return vec![ResolvedScheduleGroup {
+                    group_id: "default".to_string(),
+                    schedule: top.clone(),
+                    step_ids: Vec::new(),
+                }];
+            }
+            return Vec::new();
+        }
+
+        let mut default_steps: Vec<String> = Vec::new();
+        let mut custom: BTreeMap<String, (ScheduleSpec, Vec<String>)> = BTreeMap::new();
+        for step in scheduled_steps {
+            if let Some(ref step_sched) = step.schedule {
+                let Some(key) = step_sched.canonical_key() else {
+                    continue;
+                };
+                if top_key.as_deref() == Some(key.as_str()) {
+                    default_steps.push(step.id.clone());
+                } else {
+                    custom
+                        .entry(key)
+                        .or_insert_with(|| (step_sched.clone(), Vec::new()))
+                        .1
+                        .push(step.id.clone());
+                }
+            } else if top_key.is_some() {
+                default_steps.push(step.id.clone());
+            }
+        }
+
+        let mut groups = Vec::new();
+        if !default_steps.is_empty()
+            && let Some(ref top) = self.schedule
+        {
+            groups.push(ResolvedScheduleGroup {
+                group_id: "default".to_string(),
+                schedule: top.clone(),
+                step_ids: default_steps,
+            });
+        }
+        for (group_id, (schedule, step_ids)) in custom {
+            groups.push(ResolvedScheduleGroup {
+                group_id,
+                schedule,
+                step_ids,
+            });
+        }
+        groups
+    }
+
+    /// Plans parallel execution waves restricted to `step_ids` and their transitive `depends_on`.
+    pub fn plan_for_step_ids(&self, step_ids: &[String]) -> Result<Vec<Vec<String>>, DagError> {
+        let waves = self.validate_and_plan()?;
+        if step_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut needed: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::new();
+        for id in step_ids {
+            if self.step_by_id(id).is_none() {
+                return Err(DagError::UnknownStepId(id.clone()));
+            }
+            queue.push_back(id.clone());
+        }
+        while let Some(id) = queue.pop_front() {
+            if needed.insert(id.clone())
+                && let Some(step) = self.step_by_id(&id)
+            {
+                for dep in &step.depends_on {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+        Ok(waves
+            .into_iter()
+            .filter_map(|wave| {
+                let filtered: Vec<String> =
+                    wave.into_iter().filter(|id| needed.contains(id)).collect();
+                (!filtered.is_empty()).then_some(filtered)
+            })
+            .collect())
+    }
+
+    /// Plans parallel execution waves matching `schedule` plus transitive `depends_on`.
+    pub fn plan_for_schedule(&self, schedule: &ScheduleSpec) -> Result<Vec<Vec<String>>, DagError> {
+        self.validate_and_plan()?;
+        schedule
+            .validate()
+            .map_err(|reason| DagError::InvalidPipelineSchedule { reason })?;
+        let Some(target_key) = schedule.canonical_key() else {
+            return Ok(Vec::new());
+        };
+        let Some(group) = self
+            .resolved_schedule_groups()
+            .into_iter()
+            .find(|g| g.schedule.canonical_key().as_deref() == Some(target_key.as_str()))
+        else {
+            return Ok(Vec::new());
+        };
+        if group.step_ids.is_empty() {
+            self.plan_for_stages(&[Stage::PrePr])
+        } else {
+            self.plan_for_step_ids(&group.step_ids)
+        }
     }
 
     pub fn step_by_id(&self, id: &str) -> Option<&StepSpec> {
@@ -1167,6 +1368,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         }
     }
 
@@ -2731,5 +2933,285 @@ mod tests {
         assert!(is_valid_k8s_storage_size("1024"));
         assert!(!is_valid_rfc1123_label(&"a".repeat(64)));
         assert!(is_valid_rfc1123_label(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn issue_333_validates_and_plans_multi_cadence_schedules() {
+        // ScheduleSpec::validate boundaries.
+        assert!(ScheduleSpec::default().validate().is_err());
+        assert!(
+            ScheduleSpec {
+                cron: Some("   ".into()),
+                interval_secs: None
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ScheduleSpec {
+                cron: Some("0 25 * * *".into()),
+                interval_secs: None
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ScheduleSpec {
+                cron: None,
+                interval_secs: Some(0)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ScheduleSpec {
+                cron: None,
+                interval_secs: Some(crate::schedule::MAX_SCHEDULE_INTERVAL_SECS + 1)
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            ScheduleSpec {
+                cron: None,
+                interval_secs: Some(1)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            ScheduleSpec {
+                cron: None,
+                interval_secs: Some(crate::schedule::MAX_SCHEDULE_INTERVAL_SECS)
+            }
+            .validate()
+            .is_ok()
+        );
+        assert_eq!(
+            ScheduleSpec {
+                cron: Some("  0   3 * * * ".into()),
+                interval_secs: None
+            }
+            .canonical_key()
+            .as_deref(),
+            Some("cron:0 3 * * *")
+        );
+        assert_eq!(
+            ScheduleSpec {
+                cron: None,
+                interval_secs: Some(600)
+            }
+            .canonical_key()
+            .as_deref(),
+            Some("interval:600")
+        );
+        assert_eq!(ScheduleSpec::default().canonical_key(), None);
+        assert_eq!(
+            ScheduleSpec {
+                cron: None,
+                interval_secs: Some(0)
+            }
+            .canonical_key(),
+            None
+        );
+
+        // Invalid pipeline-level schedule fails closed.
+        let bad_top = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-top".into(),
+            steps: vec![mk_step("a", &[])],
+            evals: vec![],
+            schedule: Some(ScheduleSpec {
+                cron: Some("bad".into()),
+                interval_secs: None,
+            }),
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(matches!(
+            bad_top.validate_and_plan(),
+            Err(DagError::InvalidPipelineSchedule { .. })
+        ));
+
+        // Per-step schedule on non-scheduled stages fails closed.
+        for stage in [Stage::PrePr, Stage::PostMerge, Stage::Release, Stage::Eval] {
+            let mut s = mk_step("s", &[]);
+            s.stage = stage;
+            s.schedule = Some(ScheduleSpec {
+                cron: Some("0 3 * * *".into()),
+                interval_secs: None,
+            });
+            let dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "bad-stage".into(),
+                steps: vec![s],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            };
+            assert!(matches!(
+                dag.validate_and_plan(),
+                Err(DagError::ScheduleOnNonScheduledStep { .. })
+            ));
+        }
+
+        // Invalid per-step schedule on scheduled stage fails closed.
+        let mut bad_step = mk_step("bad", &[]);
+        bad_step.stage = Stage::Scheduled;
+        bad_step.schedule = Some(ScheduleSpec {
+            cron: None,
+            interval_secs: Some(0),
+        });
+        let bad_step_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-step-sched".into(),
+            steps: vec![bad_step],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(matches!(
+            bad_step_dag.validate_and_plan(),
+            Err(DagError::InvalidStepSchedule { .. })
+        ));
+
+        // Legacy pipeline with top-level schedule and no scheduled steps plans PrePr.
+        let legacy_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "legacy".into(),
+            steps: vec![mk_step("lint", &[])],
+            evals: vec![],
+            schedule: Some(ScheduleSpec {
+                cron: None,
+                interval_secs: Some(300),
+            }),
+            concurrency_limits: BTreeMap::new(),
+        };
+        let legacy_groups = legacy_dag.resolved_schedule_groups();
+        assert_eq!(legacy_groups.len(), 1);
+        assert_eq!(legacy_groups[0].group_id, "default");
+        assert!(legacy_groups[0].step_ids.is_empty());
+        assert_eq!(
+            legacy_dag
+                .plan_for_schedule(&ScheduleSpec {
+                    cron: None,
+                    interval_secs: Some(300),
+                })
+                .unwrap(),
+            vec![vec!["lint"]]
+        );
+        assert!(
+            legacy_dag
+                .plan_for_schedule(&ScheduleSpec {
+                    cron: None,
+                    interval_secs: Some(900),
+                })
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            legacy_dag.plan_for_schedule(&ScheduleSpec::default()),
+            Err(DagError::InvalidPipelineSchedule { .. })
+        ));
+
+        // Multi-cadence grouping coalesces matching step schedule into "default", isolates nightly/interval,
+        // pulls transitive depends_on, and rejects unknown step IDs.
+        let prep = mk_step("prep", &[]);
+        let mut weekly_default = mk_step("fuzz-weekly", &["prep"]);
+        weekly_default.stage = Stage::Scheduled;
+        let mut weekly_explicit = mk_step("scorecard-weekly", &[]);
+        weekly_explicit.stage = Stage::Scheduled;
+        weekly_explicit.schedule = Some(ScheduleSpec {
+            cron: Some("  35  14 * * 0 ".into()),
+            interval_secs: None,
+        });
+        let mut nightly_a = mk_step("mut-core", &["prep"]);
+        nightly_a.stage = Stage::Scheduled;
+        nightly_a.schedule = Some(ScheduleSpec {
+            cron: Some("0 3 * * *".into()),
+            interval_secs: None,
+        });
+        let mut nightly_b = mk_step("mut-policy", &["mut-core"]);
+        nightly_b.stage = Stage::Scheduled;
+        nightly_b.schedule = Some(ScheduleSpec {
+            cron: Some("0 3 * * *".into()),
+            interval_secs: None,
+        });
+        let mut hourly = mk_step("smoke-hourly", &[]);
+        hourly.stage = Stage::Scheduled;
+        hourly.schedule = Some(ScheduleSpec {
+            cron: None,
+            interval_secs: Some(3600),
+        });
+        let multi = DagSpec {
+            schema_version: "1.0".into(),
+            name: "multi".into(),
+            steps: vec![
+                prep,
+                weekly_default,
+                weekly_explicit,
+                nightly_a,
+                nightly_b,
+                hourly,
+            ],
+            evals: vec![],
+            schedule: Some(ScheduleSpec {
+                cron: Some("35 14 * * 0".into()),
+                interval_secs: None,
+            }),
+            concurrency_limits: BTreeMap::new(),
+        };
+        let groups = multi.resolved_schedule_groups();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].group_id, "default");
+        assert_eq!(groups[0].step_ids, vec!["fuzz-weekly", "scorecard-weekly"]);
+        assert_eq!(groups[1].group_id, "cron:0 3 * * *");
+        assert_eq!(groups[1].step_ids, vec!["mut-core", "mut-policy"]);
+        assert_eq!(groups[2].group_id, "interval:3600");
+        assert_eq!(groups[2].step_ids, vec!["smoke-hourly"]);
+
+        assert_eq!(
+            multi
+                .plan_for_schedule(&ScheduleSpec {
+                    cron: Some("0 3 * * *".into()),
+                    interval_secs: None,
+                })
+                .unwrap(),
+            vec![vec!["prep"], vec!["mut-core"], vec!["mut-policy"]]
+        );
+        assert_eq!(
+            multi
+                .plan_for_schedule(&ScheduleSpec {
+                    cron: Some("35 14 * * 0".into()),
+                    interval_secs: None,
+                })
+                .unwrap(),
+            vec![vec!["prep", "scorecard-weekly"], vec!["fuzz-weekly"]]
+        );
+        assert!(multi.plan_for_step_ids(&[]).unwrap().is_empty());
+        assert!(matches!(
+            multi.plan_for_step_ids(&["missing".into()]),
+            Err(DagError::UnknownStepId(_))
+        ));
+
+        // Pipeline with NO top-level schedule still emits per-step schedule groups.
+        let mut only_step = mk_step("daily", &[]);
+        only_step.stage = Stage::Scheduled;
+        only_step.schedule = Some(ScheduleSpec {
+            cron: Some("0 2 * * *".into()),
+            interval_secs: None,
+        });
+        let no_top = DagSpec {
+            schema_version: "1.0".into(),
+            name: "no-top".into(),
+            steps: vec![only_step],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert_eq!(no_top.resolved_schedule_groups().len(), 1);
+        assert_eq!(
+            no_top.resolved_schedule_groups()[0].group_id,
+            "cron:0 2 * * *"
+        );
     }
 }

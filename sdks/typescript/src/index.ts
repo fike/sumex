@@ -112,6 +112,8 @@ export interface StepBaseInput {
   concurrency_group?: string;
   /** Optional scheduling hint: cancel this step immediately if a sibling step in the same wave fails. */
   cancel_on_wave_failure?: boolean;
+  /** Optional per-step schedule override (allowed only when `stage` is `"scheduled"`). */
+  schedule?: ScheduleSpec;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
   services?: ServiceSpec[];
 }
@@ -420,6 +422,34 @@ function validateServices(stepId: string, services: unknown): void {
   }
 }
 
+function validateScheduleSpec(label: string, sched: unknown): void {
+  if (sched === null || typeof sched !== "object" || Array.isArray(sched)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const s = sched as Record<string, unknown>;
+  if (s.cron === undefined && s.interval_secs === undefined) {
+    throw new Error(`${label} must specify 'cron' or 'interval_secs'`);
+  }
+  if (s.cron !== undefined) {
+    if (typeof s.cron !== "string" || s.cron.trim().length === 0) {
+      throw new Error(`${label} cron expression must be a non-empty string`);
+    }
+    if (s.cron.trim().split(/\s+/).length !== 5) {
+      throw new Error(`${label} cron expression must have 5 fields`);
+    }
+  }
+  if (s.interval_secs !== undefined) {
+    if (
+      typeof s.interval_secs !== "number" ||
+      !Number.isInteger(s.interval_secs) ||
+      s.interval_secs < 1 ||
+      s.interval_secs > 31_536_000
+    ) {
+      throw new Error(`${label} interval_secs must be an integer between 1 and 31536000`);
+    }
+  }
+}
+
 function validateStepConfig(stepId: string, config: StepInput): void {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${stepId}' config must be an object`);
@@ -457,6 +487,12 @@ function validateStepConfig(stepId: string, config: StepInput): void {
   ) {
     throw new Error(`step '${stepId}' cancel_on_wave_failure must be a boolean`);
   }
+  if (raw.schedule !== undefined) {
+    if (raw.stage !== "scheduled") {
+      throw new Error(`step '${stepId}' schedule is only allowed when stage is 'scheduled'`);
+    }
+    validateScheduleSpec(`step '${stepId}' schedule`, raw.schedule);
+  }
   validateServices(stepId, raw.services);
 }
 
@@ -479,6 +515,9 @@ export function evalStep(id: string, config: EvalInput): EvalSpec {
 /** Defines a versioned Sumex pipeline configuration. */
 export function definePipeline(config: PipelineInput): PipelineSpec {
   validateConcurrencyLimits(config.concurrency_limits);
+  if (config.schedule !== undefined) {
+    validateScheduleSpec("pipeline schedule", config.schedule);
+  }
   return {
     ...config,
     schema_version: "1.0",

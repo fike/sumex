@@ -142,6 +142,7 @@ mod tests {
             },
             isolation: IsolationTier::Warm,
             concurrency_group: None,
+            schedule: None,
             services: vec![],
             cancel_on_wave_failure: false,
         }
