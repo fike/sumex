@@ -712,4 +712,121 @@ mod tests {
             _ => panic!("expected Execution error"),
         }
     }
+
+    #[tokio::test]
+    async fn issue_301_handle_streaming_submit_patch_streams_progress_and_returns_persisted_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let mk_state = |sse_permits: usize| HttpState {
+            engine: Arc::clone(&engine),
+            github_poller: None,
+            scheduler: None,
+            rate_limiter: super::super::HttpRateLimiter::new(100, 100),
+            http_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
+            compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(sse_permits)),
+            sse_idle_timeout: std::time::Duration::from_secs(5),
+        };
+
+        // 1. Invalid args -> JSON-RPC InvalidParams error.
+        let bad_resp = handle_streaming_submit_patch(
+            mk_state(4),
+            json!(10),
+            json!("tok-bad"),
+            serde_json::Map::new(),
+        )
+        .await;
+        assert_eq!(bad_resp.status(), StatusCode::OK);
+        let bad_body = axum::body::to_bytes(bad_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let bad_json: Value = serde_json::from_slice(&bad_body).unwrap();
+        assert_eq!(bad_json["error"]["code"], -32602);
+
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "stream-301",
+  steps: [step("ok", { command: ["echo", "hi"] })]
+});"#;
+        let args = json!({
+            "repo_id": "org/stream-301",
+            "base_commit": "HEAD",
+            "wait_for_completion": true,
+            "extra_files": [{
+                "path": ".sumex/pipeline.ts",
+                "op": "upsert",
+                "content_utf8": pipeline,
+                "mode": 0o100644
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        // 2. Exhausted SSE semaphore -> 429 TOO_MANY_REQUESTS.
+        let full_resp =
+            handle_streaming_submit_patch(mk_state(0), json!(11), json!("tok-429"), args.clone())
+                .await;
+        assert_eq!(full_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 3. Passing streaming run -> SSE progress + persisted run payload (non-empty virtual_tree_hash).
+        let resp =
+            handle_streaming_submit_patch(mk_state(4), json!(42), json!("tok-301"), args).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let ct = resp
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("text/event-stream"), "unexpected ct={ct}");
+
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        let frames: Vec<Value> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:").map(str::trim))
+            .filter(|data| !data.is_empty())
+            .map(|data| serde_json::from_str::<Value>(data).unwrap())
+            .collect();
+        assert!(
+            frames.iter().any(|f| {
+                f["method"] == "notifications/progress" && f["params"]["progressToken"] == "tok-301"
+            }),
+            "expected progress notification in {frames:?}"
+        );
+        let final_frame = frames
+            .iter()
+            .find(|f| f["id"] == 42)
+            .unwrap_or_else(|| panic!("expected final response frame in {frames:?}"));
+        assert_eq!(final_frame["result"]["isError"], false);
+        let payload_text = final_frame["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        let payload: Value = serde_json::from_str(payload_text).unwrap();
+        assert_eq!(payload["state"], "PASSED");
+        let vth = payload["virtual_tree_hash"].as_str().unwrap_or("");
+        assert!(
+            vth.starts_with("sha256:"),
+            "expected persisted virtual_tree_hash from run_result_to_tool_payload, got {payload}"
+        );
+        assert!(
+            !payload["provenance_cas_hash"]
+                .as_str()
+                .unwrap_or("")
+                .is_empty()
+        );
+        assert!(!payload["run_id"].as_str().unwrap_or("").is_empty());
+    }
 }
