@@ -757,6 +757,436 @@ EOF
   grep -q "remaining_for_phase2=0" <<< "$tp_diff_out"
 fi
 
+echo "[10/11] Verifying coverage-guided diff mutant pre-filtering (LCOV, llvm-cov JSON, mawk, fail-closed)..."
+COV_REPO="${TMP_DIR}/cov-crate"
+mkdir -p "${COV_REPO}/src"
+cat > "${COV_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "cov-diff-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "${COV_REPO}/src/lib.rs" <<'EOF'
+pub fn base_fn(x: i32) -> i32 {
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_base() {
+        assert_eq!(base_fn(1), 1);
+    }
+}
+EOF
+(
+  cd "$COV_REPO"
+  GIT_CONFIG_GLOBAL=/dev/null git init -q -b main
+  GIT_CONFIG_GLOBAL=/dev/null git config user.email "ci@sumex.local"
+  GIT_CONFIG_GLOBAL=/dev/null git config user.name "Sumex CI"
+  GIT_CONFIG_GLOBAL=/dev/null git add .
+  GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "initial"
+)
+cat > "${COV_REPO}/src/lib.rs" <<'EOF'
+pub fn base_fn(x: i32) -> i32 {
+    x
+}
+
+pub fn covered_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn covered_multi(x: i32) -> i32 {
+    let base = x + 1;
+    base + 2
+}
+
+pub fn uncovered_sub(a: i32, b: i32) -> i32 {
+    a - b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_covered_only() {
+        assert_eq!(base_fn(1), 1);
+        assert_eq!(covered_add(3, 5), 8);
+        assert_eq!(covered_add(0, 5), 5);
+        assert_eq!(covered_multi(4), 7);
+        assert_eq!(covered_multi(0), 3);
+    }
+}
+EOF
+COV_DIFF="${TMP_DIR}/cov.diff"
+(cd "$COV_REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$COV_DIFF")
+
+# Default mode (no --coverage) fails on uncovered_sub surviving mutants.
+if (cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --test-tool cargo -j 1 --timeout 30 --package cov-diff-fixture >/dev/null 2>&1); then
+  echo "error: expected default mode without --coverage to fail on uncovered_sub survivors" >&2
+  exit 1
+fi
+
+COV_LCOV="${TMP_DIR}/cov.lcov"
+cat > "$COV_LCOV" <<EOF
+SF:${COV_REPO}/src/lib.rs
+DA:1,1
+DA:2,1
+DA:5,2
+DA:6,2
+DA:9,2
+DA:10,2
+DA:11,2
+DA:14,0
+DA:15,0
+end_of_record
+EOF
+
+COV_LCOV_REMOTE="${TMP_DIR}/cov-remote.lcov"
+cat > "$COV_LCOV_REMOTE" <<'EOF'
+SF:/remote/work/src/lib.rs
+DA:6,2
+DA:10,2
+DA:11,2
+DA:15,0
+end_of_record
+EOF
+
+COV_JSON="${TMP_DIR}/cov.json"
+cat > "$COV_JSON" <<EOF
+{"data":[{"files":[{"filename":"${COV_REPO}/src/lib.rs","segments":[[5,1,2,true,true,false],[6,5,2,true,true,false],[7,2,0,false,false,false],[9,1,2,true,true,false],[12,2,0,false,false,false],[14,1,0,true,true,false],[16,2,0,false,false,false]]}]}]}
+EOF
+
+COV_JSON_REMOTE="${TMP_DIR}/cov-remote.json"
+cat > "$COV_JSON_REMOTE" <<'EOF'
+{"data":[{"files":[{"segments":[[5,1,2,true,true,false],[6,5,2,true,true,false],[7,2,0,false,false,false],[9,1,2,true,true,false],[12,2,0,false,false,false],[14,1,0,true,true,false],[16,2,0,false,false,false]],"filename":"/remote/work/src/lib.rs"}]}]}
+EOF
+
+for cov_in in "$COV_LCOV" "$COV_LCOV_REMOTE" "$COV_JSON" "$COV_JSON_REMOTE"; do
+  cov_list="$(cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$cov_in" --list-only --package cov-diff-fixture)"
+  grep -q "coverage-filter" <<< "$cov_list"
+  grep -q "skipped_uncovered=" <<< "$cov_list"
+  grep -q "skipped_lines=" <<< "$cov_list"
+  grep -q "covered_add" <<< "$cov_list"
+  grep -q "covered_multi" <<< "$cov_list"
+  if grep -q "uncovered_sub" <<< "$cov_list"; then
+    echo "error: expected uncovered_sub to be excluded by --coverage ${cov_in}" >&2
+    echo "$cov_list" >&2
+    exit 1
+  fi
+done
+
+# Process substitution + full run + verify cache output never records uncovered_sub.
+COV_CACHE_TSV="${TMP_DIR}/cov-cache.tsv"
+cov_run="$(cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" SUMEX_MUTANT_CACHE_OUT="$COV_CACHE_TSV" "$RUNNER" --allow-no-git --coverage <(cat "$COV_LCOV") --test-tool cargo -j 1 --timeout 30 --package cov-diff-fixture)"
+grep -q "coverage-filter (format=lcov)" <<< "$cov_run"
+grep -q "skipped uncovered lines:" <<< "$cov_run"
+if grep -q "uncovered_sub" "$COV_CACHE_TSV"; then
+  echo "error: uncovered_sub must never be written to SUMEX_MUTANT_CACHE_OUT" >&2
+  cat "$COV_CACHE_TSV" >&2
+  exit 1
+fi
+[[ -s "$COV_CACHE_TSV" ]] || {
+  echo "error: expected covered mutants in SUMEX_MUTANT_CACHE_OUT" >&2
+  exit 1
+}
+
+# Full run with llvm-cov JSON (including segments-before-filename key order & multi-line expansion).
+cov_json_run="$(cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$COV_JSON_REMOTE" --test-tool cargo -j 1 --timeout 30 --package cov-diff-fixture)"
+grep -q "coverage-filter (format=llvm-cov-json)" <<< "$cov_json_run"
+grep -q "skipped uncovered lines:" <<< "$cov_json_run"
+
+# Test against real cargo llvm-cov output when installed locally.
+if cargo llvm-cov --version >/dev/null 2>&1; then
+  REAL_LCOV="${TMP_DIR}/real.lcov"
+  REAL_JSON="${TMP_DIR}/real.json"
+  (cd "$COV_REPO" && cargo llvm-cov --lcov --output-path "$REAL_LCOV" >/dev/null 2>&1)
+  (cd "$COV_REPO" && cargo llvm-cov --json --output-path "$REAL_JSON" >/dev/null 2>&1)
+  for real_cov in "$REAL_LCOV" "$REAL_JSON"; do
+    real_list="$(cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$real_cov" --list-only --package cov-diff-fixture)"
+    grep -q "covered_add" <<< "$real_list"
+    if grep -q "uncovered_sub" <<< "$real_list"; then
+      echo "error: real cargo llvm-cov report (${real_cov}) failed to exclude uncovered_sub" >&2
+      echo "$real_list" >&2
+      exit 1
+    fi
+  done
+fi
+
+# Diff touching only uncovered lines exits 0 cleanly without running cargo mutants.
+ONLY_UNCOV_LCOV="${TMP_DIR}/only-uncov.lcov"
+cat > "$ONLY_UNCOV_LCOV" <<EOF
+SF:${COV_REPO}/src/lib.rs
+DA:1,1
+DA:2,1
+DA:6,0
+DA:10,0
+DA:11,0
+DA:15,0
+end_of_record
+EOF
+only_uncov_out="$(cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$ONLY_UNCOV_LCOV" --package cov-diff-fixture)"
+grep -q "are on uncovered lines" <<< "$only_uncov_out"
+
+# Standalone packaged sumex-mutants-diff + sumex-mutants with --coverage.
+pkg_cov_out="$(cd "$COV_REPO" && PATH="${PKG_BIN}:${PATH}" SUMEX_DIFF_FILE="$COV_DIFF" sumex-mutants-diff --allow-no-git --coverage "$COV_LCOV" --list-only --package cov-diff-fixture)"
+grep -q "covered_add" <<< "$pkg_cov_out"
+if grep -q "uncovered_sub" <<< "$pkg_cov_out"; then
+  echo "error: packaged sumex-mutants-diff failed to exclude uncovered_sub" >&2
+  exit 1
+fi
+
+# Malformed coverage inputs must fail closed.
+EMPTY_COV="${TMP_DIR}/empty.lcov"
+: > "$EMPTY_COV"
+BAD_TEXT_COV="${TMP_DIR}/bad.txt"
+printf 'not a coverage report\n' > "$BAD_TEXT_COV"
+BAD_DA_COV="${TMP_DIR}/bad-da.lcov"
+printf 'SF:src/lib.rs\nDA:x,y\nend_of_record\n' > "$BAD_DA_COV"
+NEG_DA_COV="${TMP_DIR}/neg-da.lcov"
+printf 'SF:src/lib.rs\nDA:6,-1\nend_of_record\n' > "$NEG_DA_COV"
+BAD_JSON_COV="${TMP_DIR}/bad.json"
+printf '{"data":[' > "$BAD_JSON_COV"
+EMPTY_DATA_JSON_COV="${TMP_DIR}/empty-data.json"
+printf '{}\n' > "$EMPTY_DATA_JSON_COV"
+for bad_cov in "${TMP_DIR}/missing.lcov" "$TMP_DIR" "$EMPTY_COV" "$BAD_TEXT_COV" "$BAD_DA_COV" "$NEG_DA_COV" "$BAD_JSON_COV" "$EMPTY_DATA_JSON_COV"; do
+  if (cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$bad_cov" --list-only --package cov-diff-fixture >/dev/null 2>&1); then
+    echo "error: expected malformed coverage input to fail closed: ${bad_cov}" >&2
+    exit 1
+  fi
+done
+
+echo "[11/11] Verifying baseline mutation ratchet (within, loosening, tightening, bootstrap, mawk)..."
+RAT_REPO="${TMP_DIR}/ratchet-crate"
+mkdir -p "${RAT_REPO}/src"
+cat > "${RAT_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "ratchet-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "${RAT_REPO}/src/lib.rs" <<'EOF'
+pub fn stable(x: i32) -> i32 {
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_stable() {
+        assert_eq!(stable(1), 1);
+    }
+}
+EOF
+(
+  cd "$RAT_REPO"
+  GIT_CONFIG_GLOBAL=/dev/null git init -q -b main
+  GIT_CONFIG_GLOBAL=/dev/null git config user.email "ci@sumex.local"
+  GIT_CONFIG_GLOBAL=/dev/null git config user.name "Sumex CI"
+  GIT_CONFIG_GLOBAL=/dev/null git add .
+  GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "initial"
+)
+cat > "${RAT_REPO}/src/lib.rs" <<'EOF'
+pub fn stable(x: i32) -> i32 {
+    x
+}
+
+pub fn covered_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn legacy_weak(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_covered_only() {
+        assert_eq!(stable(1), 1);
+        assert_eq!(covered_add(3, 5), 8);
+        assert_eq!(covered_add(0, 5), 5);
+        let _ = legacy_weak(1, 2);
+    }
+}
+EOF
+RAT_DIFF="${TMP_DIR}/ratchet.diff"
+(cd "$RAT_REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$RAT_DIFF")
+
+# Default mode (no --baseline-file) fails on legacy_weak surviving mutants.
+if (cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture >/dev/null 2>&1); then
+  echo "error: expected default mode without --baseline-file to fail on legacy_weak survivors" >&2
+  exit 1
+fi
+
+# Fail-closed CLI/JSON validation.
+for bad_rat_cmd in \
+  "--baseline-file ${TMP_DIR}/nonexistent.json" \
+  "--baseline-file ${TMP_DIR}" \
+  "--update-baseline" \
+  "--baseline-file ${TMP_DIR}/b.json --update-baseline --shard 0/2"
+do
+  # shellcheck disable=SC2086
+  if (cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git $bad_rat_cmd --package ratchet-fixture >/dev/null 2>&1); then
+    echo "error: expected ratchet validation failure for: ${bad_rat_cmd}" >&2
+    exit 1
+  fi
+done
+
+for bad_json in \
+  '{' \
+  '{"version": 2, "packages": {}, "files": {}}' \
+  '{"version": 1, "files": {"src/lib.rs": {"max_missed": -1}}}' \
+  '{"version": 1, "files": {"src/lib.rs": {"min_score": 101}}}' \
+  '{"version": 1, "files": {"src/lib.rs": {"max_mised": 1}}}'
+do
+  BAD_BASE="${TMP_DIR}/bad-baseline.json"
+  printf '%s\n' "$bad_json" > "$BAD_BASE"
+  if (cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$BAD_BASE" --package ratchet-fixture >/dev/null 2>&1); then
+    echo "error: expected malformed baseline JSON to fail closed: ${bad_json}" >&2
+    exit 1
+  fi
+done
+
+# Bootstrap baseline with --update-baseline on non-existent file, then verify read-only PASS.
+BOOT_BASE="${TMP_DIR}/boot-baseline.json"
+boot_out="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$BOOT_BASE" --update-baseline --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture)"
+grep -q "baseline-ratchet: PASS (bootstrap:" <<< "$boot_out"
+grep -q "baseline-ratchet: updated baseline file" <<< "$boot_out"
+[[ -s "$BOOT_BASE" ]] || {
+  echo "error: expected bootstrap baseline file to be created" >&2
+  exit 1
+}
+within_boot="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$BOOT_BASE" --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture)"
+grep -q "baseline-ratchet: PASS (within baseline;" <<< "$within_boot"
+
+# Per-package and per-file rules + untouched entry preservation.
+BASE_FILE="${TMP_DIR}/baseline.json"
+cat > "$BASE_FILE" <<'EOF'
+{
+  "version": 1,
+  "packages": {
+    "other-pkg": { "max_missed": 7, "min_score": 55.0 },
+    "ratchet-fixture": { "max_missed": 10, "min_score": 10.0 }
+  },
+  "files": {
+    "src/lib.rs": { "max_missed": 10, "min_score": 10.0 },
+    "src/untouched.rs": { "max_missed": 2 }
+  }
+}
+EOF
+within_out="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$BASE_FILE" --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture)"
+grep -q "baseline-ratchet: PASS (tightened:" <<< "$within_out"
+grep -q "Run with --update-baseline to persist tightened baseline ceilings." <<< "$within_out"
+grep -q '"max_missed": 10' "$BASE_FILE"
+
+# Loosening fails with exit 2 and does NOT modify baseline file even when --update-baseline is set.
+TIGHT_BASE="${TMP_DIR}/tight-baseline.json"
+cat > "$TIGHT_BASE" <<'EOF'
+{
+  "version": 1,
+  "packages": {
+    "ratchet-fixture": { "max_missed": 0, "min_score": 100.0 }
+  },
+  "files": {
+    "src/lib.rs": { "max_missed": 0, "min_score": 100.0 }
+  }
+}
+EOF
+tight_before="$(cat "$TIGHT_BASE")"
+loose_rc=0
+loose_out="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$TIGHT_BASE" --update-baseline --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture 2>&1)" || loose_rc=$?
+if [[ "$loose_rc" -ne 2 ]]; then
+  echo "error: expected loosening exit code 2, got ${loose_rc}: ${loose_out}" >&2
+  exit 1
+fi
+grep -q "baseline-ratchet: FAIL" <<< "$loose_out"
+grep -q "SURVIVOR:" <<< "$loose_out"
+[[ "$(cat "$TIGHT_BASE")" == "$tight_before" ]] || {
+  echo "error: loosening run must not modify baseline file" >&2
+  exit 1
+}
+
+# Untracked file absent from both files and packages fails closed on surviving mutants.
+EMPTY_BASE="${TMP_DIR}/empty-baseline.json"
+cat > "$EMPTY_BASE" <<'EOF'
+{
+  "version": 1,
+  "packages": {},
+  "files": {}
+}
+EOF
+untracked_out="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$EMPTY_BASE" --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture 2>&1 || true)"
+grep -q "not in baseline" <<< "$untracked_out"
+grep -q "SURVIVOR:" <<< "$untracked_out"
+
+# Tightening with --update-baseline lowers max_missed to 0, raises min_score to 100.0, preserves untouched entries.
+cat > "${RAT_REPO}/src/lib.rs" <<'EOF'
+pub fn stable(x: i32) -> i32 {
+    x
+}
+
+pub fn covered_add(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+pub fn legacy_weak(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_all() {
+        assert_eq!(stable(1), 1);
+        assert_eq!(covered_add(3, 5), 8);
+        assert_eq!(covered_add(0, 5), 5);
+        assert_eq!(legacy_weak(3, 5), 8);
+        assert_eq!(legacy_weak(0, 5), 5);
+    }
+}
+EOF
+(cd "$RAT_REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$RAT_DIFF")
+upd_out="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$BASE_FILE" --update-baseline --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture)"
+grep -q "baseline-ratchet: PASS (tightened:" <<< "$upd_out"
+grep -q "updated baseline file" <<< "$upd_out"
+grep -q '"ratchet-fixture": { "max_missed": 0, "min_score": 100.0 }' "$BASE_FILE"
+grep -q '"src/lib.rs": { "max_missed": 0, "min_score": 100.0 }' "$BASE_FILE"
+grep -q '"other-pkg": { "max_missed": 7, "min_score": 55.0 }' "$BASE_FILE"
+grep -q '"src/untouched.rs": { "max_missed": 2 }' "$BASE_FILE"
+
+# Combined --coverage + --baseline-file + SUMEX_MUTANT_CACHE_OUT (including mawk check if installed).
+COMBO_LCOV="${TMP_DIR}/combo.lcov"
+cat > "$COMBO_LCOV" <<EOF
+SF:${RAT_REPO}/src/lib.rs
+DA:6,2
+DA:10,2
+end_of_record
+EOF
+COMBO_CACHE="${TMP_DIR}/combo-cache.tsv"
+combo_out="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" SUMEX_MUTANT_CACHE_OUT="$COMBO_CACHE" "$RUNNER" --allow-no-git --coverage "$COMBO_LCOV" --baseline-file "$BASE_FILE" --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture)"
+grep -q "coverage-filter (format=lcov)" <<< "$combo_out"
+grep -q "baseline-ratchet: PASS" <<< "$combo_out"
+
+if [[ -x /usr/bin/mawk ]]; then
+  MAWK_BIN="${TMP_DIR}/mawk-bin"
+  mkdir -p "$MAWK_BIN"
+  ln -sf /usr/bin/mawk "${MAWK_BIN}/awk"
+  mawk_cov="$(cd "$COV_REPO" && PATH="${MAWK_BIN}:${PATH}" SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$COV_JSON_REMOTE" --list-only --package cov-diff-fixture)"
+  grep -q "covered_add" <<< "$mawk_cov"
+  mawk_rat="$(cd "$RAT_REPO" && PATH="${MAWK_BIN}:${PATH}" SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --coverage "$COMBO_LCOV" --baseline-file "$BASE_FILE" --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture)"
+  grep -q "baseline-ratchet: PASS" <<< "$mawk_rat"
+fi
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."
