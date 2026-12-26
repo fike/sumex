@@ -1,0 +1,122 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="486" viewBox="0 0 960 486" role="img" aria-labelledby="title desc">
+  <title id="title">Sumex End-to-End Patch Lifecycle (3 Triggers -&gt; 1 Pipeline DAG)</title>
+  <desc id="desc">Architecture flow showing three ingress triggers entering VirtualWorkspace and sumex-dsl, passing pre-run PolicyEngine checks, hitting 0 ms CAS/AST caches or executing on tiered runners, and writing scrubbed outputs, distilled diagnostics, SLSA v1.0 / Cosign provenance, and audit.jsonl.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0369a1"/>
+    </marker>
+    <marker id="arrow-poola" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect width="960" height="486" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Sumex End-to-End Patch Lifecycle (3 Triggers -&gt; 1 Pipeline DAG)</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Uncommitted CLI diffs, AI agent MCP patches, and outbound GitHub ETag polls share one speculative pipeline</text>
+  <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="32" y="92" width="206" height="100" rx="5" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="44" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">1. Human CLI / TUI</text>
+  <text x="44" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">sumex run / sumex watch</text>
+  <text x="44" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Streams uncommitted diff</text>
+  <text x="44" y="162" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">git diff HEAD + extra_files</text>
+  <text x="44" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">gRPC :50051 -&gt; Control Plane</text>
+  <rect x="32" y="210" width="206" height="100" rx="5" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="44" y="230" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">2. AI Coding Agents</text>
+  <text x="44" y="248" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">POST /mcp -&gt; submit_patch</text>
+  <text x="44" y="264" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Streamable HTTP/SSE (:8080)</text>
+  <text x="44" y="280" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Validates before git commit</text>
+  <text x="44" y="296" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">Tagged actor.kind = &quot;AGENT&quot;</text>
+  <rect x="32" y="328" width="206" height="100" rx="5" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="44" y="348" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">3. GitHub ETag Poller</text>
+  <text x="44" y="366" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Outbound If-None-Match (304)</text>
+  <text x="44" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Zero rate-limit burn on idle</text>
+  <text x="44" y="398" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">PRs, pushes, v* tags, cron</text>
+  <text x="44" y="414" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Zero inbound firewall ports</text>
+  <line x1="238" y1="142" x2="254" y2="142" stroke="#0369a1" stroke-width="1.6"/>
+  <line x1="238" y1="260" x2="254" y2="260" stroke="#0369a1" stroke-width="1.6"/>
+  <line x1="238" y1="378" x2="254" y2="378" stroke="#0369a1" stroke-width="1.6"/>
+  <line x1="254" y1="142" x2="254" y2="378" stroke="#0369a1" stroke-width="1.6"/>
+  <path d="M 254 146 L 274 146" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="270" y="92" width="194" height="110" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="282" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">1. Workspace &amp; DSL</text>
+  <text x="282" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">VirtualWorkspace</text>
+  <text x="282" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">git archive + git apply</text>
+  <text x="282" y="162" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">sumex-dsl (oxc + rquickjs)</text>
+  <text x="282" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">16 MiB heap / 200 ms cap</text>
+  <path d="M 464 146 L 484 146" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
+  <rect x="484" y="92" width="200" height="110" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="496" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">2. PolicyEngine Gate</text>
+  <text x="496" y="130" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Stage 1: Secrets, .sumex/,</text>
+  <text x="496" y="146" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Test Integrity Delta, TDD</text>
+  <text x="496" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Stage 2: Blast Radius score</text>
+  <text x="496" y="178" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">LOW / MEDIUM / HIGH risk</text>
+  <path d="M 684 146 L 704 146" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
+  <rect x="704" y="92" width="196" height="110" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="716" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">3. L2 Action Cache</text>
+  <text x="716" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">EXACT_CAS (sha256:...)</text>
+  <text x="716" y="146" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">AST_EARLY_CUTOFF (ast)</text>
+  <text x="716" y="162" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Hit -&gt; 0 ms replay + outputs</text>
+  <text x="716" y="178" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Miss -&gt; Dispatch DAG waves</text>
+  <rect x="270" y="232" width="194" height="80" rx="5" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="282" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Governance Routing</text>
+  <text x="282" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">AUTO_MERGE: LOW eligibility</text>
+  <text x="282" y="283" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">HUMAN_REVIEW: .sumex/ delta</text>
+  <text x="282" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f172a">HIGH risk -&gt; Pool B / KVM</text>
+  <path d="M 520 202 L 520 218 L 367 218 L 367 232" fill="none" stroke="#d97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <rect x="484" y="232" width="200" height="80" rx="5" fill="#fef2f2" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="496" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b91c1c">BLOCK (Pre-Run Abort)</text>
+  <text x="496" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b91c1c">BLOCKED_BY_POLICY (0 steps)</text>
+  <text x="496" y="283" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Leaked token or binary patch</text>
+  <text x="496" y="298" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Posts failure + writes audit</text>
+  <path d="M 584 202 L 584 232" fill="none" stroke="#dc2626" stroke-width="1.6" marker-end="url(#arrow-red)"/>
+  <rect x="548.0" y="207" width="72" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="584" y="218" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#dc2626">Secret/Bin</text>
+  <rect x="704" y="232" width="196" height="80" rx="5" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.4"/>
+  <text x="716" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">4. Tiered Runners</text>
+  <text x="716" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">local / overlay (8.4 ms)</text>
+  <text x="716" y="283" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Pool A (L1 CAS, 4.4 ms)</text>
+  <text x="716" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">firecracker / Kata Pool B</text>
+  <path d="M 796 202 L 796 232" fill="none" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <rect x="779.0" y="207" width="34" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="796" y="218" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#6d28d9">Miss</text>
+  <rect x="270" y="334" width="658" height="98" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="284" y="354" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f172a">5. POST-RUN SCRUBBING, DISTILLATION, PROVENANCE &amp; OUTPUTS</text>
+  <rect x="282" y="360" width="198" height="60" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="294" y="380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">SecretVault (Redact)</text>
+  <text x="294" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b91c1c">[REDACTED_BY_SUMEX]</text>
+  <text x="294" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Never injects into steps</text>
+  <rect x="492" y="360" width="212" height="60" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="504" y="380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">Distill &amp; Check Runs</text>
+  <text x="504" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">sumex-distill (&gt;80-98% cut)</text>
+  <text x="504" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Sumex CI vs. Sumex Policy</text>
+  <rect x="716" y="360" width="198" height="60" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="728" y="380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Provenance &amp; Audit</text>
+  <text x="728" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">SLSA v1.0 / DSSE + Cosign</text>
+  <text x="728" y="410" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">audit.jsonl + /finops</text>
+  <path d="M 584 312 L 584 334" fill="none" stroke="#dc2626" stroke-width="1.6" marker-end="url(#arrow-red)"/>
+  <path d="M 796 312 L 796 334" fill="none" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <path d="M 900 146 L 916 146 L 916 334" fill="none" stroke="#15803d" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrow-green)"/>
+  <rect x="870.5" y="207" width="59" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="900" y="218" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#15803d">0 ms Hit</text>
+  <line x1="32" y1="448" x2="928" y2="448" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="471" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Every patch passes identical PolicyEngine guardrails, CAS keys, and SecretVault scrubbing regardless of trigger</text>
+  <text x="928" y="471" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Zero inbound webhook ports</text>
+</svg>

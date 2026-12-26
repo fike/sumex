@@ -1,0 +1,425 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Why Speculative CI/CD, DAGs, TypeScript, CAS, ASTs &amp; MicroVMs - Sumex Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/sumex-book-c34df7e8.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-9c4a4498.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-9a0276a7.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <a class="sumex-skip-link" href="#main-content">Skip to main content</a>
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Dark</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <p class="menu-title"><span class="sumex-title-long">Sumex Documentation</span><span class="sumex-title-short">Sumex Docs</span></p>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex/edit/main/docs/explanation/why-these-technologies.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main id="main-content" tabindex="-1">
+                        <h1 id="why-sumex-uses-speculative-cicd-dags-typescript-cas-asts-risk-tiered-isolation--microvms"><a class="header" href="#why-sumex-uses-speculative-cicd-dags-typescript-cas-asts-risk-tiered-isolation--microvms">Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs, Risk-Tiered Isolation &amp; MicroVMs</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>Sumex adopts several tools and systems-engineering patterns that rarely appear together in conventional CI/CD platforms. Instead of inventing complexity for its own sake, each design choice solves a specific bottleneck in sub-second local feedback, autonomous AI-agent verification, and zero-trust pull-request isolation.</p>
+<p>This guide answers <strong>why each technology is here</strong>, <strong>what it actually means in plain English</strong>, and <strong>what concrete gain you get</strong> compared to traditional YAML pipelines and ephemeral cloud VMs.</p>
+<hr>
+<h2 id="1-why-speculative-cicd-and-how-sumex-implements-it"><a class="header" href="#1-why-speculative-cicd-and-how-sumex-implements-it">1. Why Speculative CI/CD and How Sumex Implements It</a></h2>
+<p>Traditional CI is <strong>reactive</strong>: checks start only <em>after</em> <code>git commit</code> and <code>git push</code>. That loop creates three concrete bottlenecks—especially when AI coding agents iterate autonomously:</p>
+<ul>
+<li><strong>Noisy Git history &amp; slow human/agent feedback:</strong> Developers and coding agents either commit unverified edits (“fix typo”, “retry lint”) or wait minutes per push while full cloud VMs boot (<code>10–22 s</code> tax per job) and dump megabytes of raw logs back into the LLM context window.</li>
+<li><strong>No pre-commit guardrails:</strong> Secrets, missing tests, or unsafe edits to <code>.sumex/pipeline.ts</code> are discovered late instead of before a commit is even recorded.</li>
+<li><strong>Serialized merge bottlenecks (<code>O(N * T)</code>):</strong> When concurrent PRs target <code>main</code>, traditional merge queues re-test one PR at a time after each merge lands.</li>
+</ul>
+<p>Inspired by CPU speculative execution and database <strong>Optimistic Concurrency Control (OCC)</strong>, Sumex executes your pipeline against a disposable <strong>hypothetical state</strong> (<em>“what if this uncommitted diff or stacked PR batch were already merged?”</em>)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—shifting verification <strong>left of <code>git commit</code> and ahead of serial merges</strong> across two complementary loops:</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/diagram-speculative-cicd.svg" alt="Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue"><span class="img-wrapper"><img src="../assets/diagram-speculative-cicd.svg" alt="Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue"></span></label></p>
+<h3 id="loop-1-pre-commit--mcp-patch-speculation"><a class="header" href="#loop-1-pre-commit--mcp-patch-speculation">Loop 1: Pre-Commit &amp; MCP Patch Speculation</a></h3>
+<ol>
+<li><strong>In-memory diff capture (zero Git mutation):</strong> <code>sumex run</code> and <code>sumex watch</code> collect <code>git diff HEAD</code> plus <code>.gitignore</code>-aware untracked <code>extra_files</code> (enforcing <code>1 MiB</code> per file and <code>2 MiB</code> total payload caps, with SHA-256 change tracking in <code>watch</code>). AI agents send uncommitted <code>unified_diff</code> + <code>extra_files</code> directly via MCP <code>POST /mcp</code> (<code>submit_patch</code>). Nothing is committed, branched, or pushed.</li>
+<li><strong>Hermetic <code>VirtualWorkspace</code> materialization (<code>sumex-core</code>):</strong> On <code>sumex-server</code>, <code>VirtualWorkspace</code> builds a clean, isolated copy of your repository at <code>&lt;base_commit&gt;</code> without modifying your working tree: <code>CachedWorkspaceProvider</code> (LRU capacity <code>4</code>) extracts <code>&lt;base_commit&gt;^{tree}</code> via <code>git archive --format=tar</code> + <code>tar -xf -</code> (with filtered directory copy fallback outside Git), applies <code>unified_diff</code> using <code>git apply --whitespace=nowarn</code>, and writes <code>extra_files</code> through confined <code>cap-std</code> directory handles (rejecting <code>GIT binary patch</code>, <code>..</code> traversal, and symlink escapes).</li>
+<li><strong>Policy gating, DAG execution &amp; distilled verdict:</strong> <code>sumex-dsl</code> evaluates <code>.sumex/pipeline.ts</code> inside <code>oxc</code> + <code>rquickjs</code>; <code>PolicyEngine</code> enforces secret blocking and workspace guardrails; <code>SumexEngine</code> skips cache-valid work in <code>0 ms</code> (<code>EXACT_CAS</code> / <code>AST_EARLY_CUTOFF</code>) or runs live steps in isolation tiers; <code>SecretVault</code> scrubs logs (<code>[REDACTED_BY_SUMEX]</code>); and <code>sumex-distill</code> emits token-compressed JSON plus <code>SLSA v1.0</code> JSON (<code>provenance_cas_hash</code>, optionally Cosign-signed at <code>provenance_bundle_cas_hash</code>) and <code>audit.jsonl</code>.</li>
+</ol>
+<h3 id="loop-2-optimistic-concurrency-merge-queue-speculativemergequeue"><a class="header" href="#loop-2-optimistic-concurrency-merge-queue-speculativemergequeue">Loop 2: Optimistic Concurrency Merge Queue (<code>SpeculativeMergeQueue</code>)</a></h3>
+<p>When <code>speculative_queue: true</code> is passed on gRPC <code>SubmitPatchRequest</code> or MCP <code>submit_patch</code> (not a <code>.sumex/pipeline.ts</code> field), multiple patches targeting the same <code>(repo_id, base_commit)</code> lane enter a speculative FIFO queue instead of waiting serially:</p>
+<ul>
+<li><strong>Why OCC scales (<code>O(T + log N)</code>):</strong> Using touched-path conflict detection (<code>has_path_conflict</code>), an OCC queue schedules cumulative batches (<code>[P1]</code>, <code>[P1+P2]</code>, <code>[P1+P2+P3]</code>) concurrently. If <code>P2</code> fails, clean neighbor batches (<code>P1</code>, or rebuilt <code>P1+P3</code>) do not throw away clean work, while out-of-order passes wait cleanly in <code>PassedWaitingHead</code> cascade order.</li>
+</ul>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Capability</th><th style="text-align: left">Status</th><th style="text-align: left">Implemented vs. Remaining Boundary</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Loop 1: Pre-Commit / MCP Speculation</strong></td><td style="text-align: left"><strong>Shipped (<code>v0.2.0</code>)</strong></td><td style="text-align: left">Full CLI (<code>run</code>/<code>watch</code>) &amp; MCP <code>submit_patch</code>, <code>VirtualWorkspace</code>, DAG planning, <code>PolicyEngine</code>, <code>AST_EARLY_CUTOFF</code>, and distilled verdict</td></tr>
+<tr><td style="text-align: left"><strong>Loop 2a: Engine Stacked Batch Execution &amp; Auto-Merge</strong></td><td style="text-align: left"><strong>Implemented on <code>main</code> (<a href="https://github.com/fike/sumex/issues/67"><code>#67</code></a>)</strong></td><td style="text-align: left"><code>merge_queue.rs</code> + <code>SumexEngine</code> execute concurrent stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, cascade <code>PassedWaitingHead</code> promotions, re-speculate after mid-queue ejection, and support opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> / <code>github</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Loop 2b: GitHub Poller PR Stacking</strong></td><td style="text-align: left"><strong>Tracked in <a href="https://github.com/fike/sumex/issues/303"><code>#303</code></a></strong></td><td style="text-align: left">Outbound <code>GitHubPoller</code> currently evaluates open PRs individually rather than enqueueing them into stacked <code>SpeculativeMergeQueue</code> lanes</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>(See <a href="./speculative-engine.html#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ">Speculative Engine, Virtual Workspaces &amp; Hermetic DSL</a> for state-machine details.)</em></p>
+<hr>
+<h2 id="2-why-a-dag-in-cicd--and-what-you-gain"><a class="header" href="#2-why-a-dag-in-cicd--and-what-you-gain">2. Why a DAG in CI/CD — and What You Gain</a></h2>
+<p>A <strong>DAG (Directed Acyclic Graph)</strong> models your CI pipeline as a graph of individual <strong>steps (nodes)</strong> connected by explicit <strong><code>depends_on</code> arrows (directed edges)</strong> with <strong>zero circular loops</strong> (<code>DagSpec</code> rejects cycles statically before running anything).</p>
+<p>If you currently put <code>cargo fmt &amp;&amp; cargo check &amp;&amp; cargo clippy &amp;&amp; cargo test</code> inside a single shell script—or wire coarse job matrices in YAML—switching to a fine-grained step DAG delivers four measurable gains:</p>
+<ol>
+<li><strong>Automatic Topological Wave Parallelism:</strong> Steps with no unmet dependencies run concurrently in the same <strong>DAG wave</strong>. Your wait time becomes the <strong>critical path</strong> (the longest single chain) rather than the sum of every job running back to back.</li>
+<li><strong>Fail-Fast Short-Circuiting:</strong> If Wave 1 (<code>check</code> or <code>fmt</code>) fails, Sumex stops before dispatching Wave 2 (<code>clippy</code>, <code>test-unit</code>) or Wave 3 (<code>test-e2e</code>), saving compute and giving developers or AI agents immediate root-cause diagnostics.</li>
+<li><strong>Granular <code>0 ms</code> Cache &amp; Blast-Radius Boundaries:</strong> When each step declares narrow <code>inputs</code> globs, editing <code>docs/</code> skips Rust compilation (<code>0 ms</code> <code>EXACT_CAS</code>), and editing a private function body inside a core library can skip downstream consumer suites (<code>0 ms</code> <code>AST_EARLY_CUTOFF</code>). A monolithic <code>ci.sh</code> script invalidates the <em>entire</em> pipeline on any one-line edit.</li>
+<li><strong>One Graph Sliced by Lifecycle or Target (<code>--stage</code>, <code>--step</code>):</strong> The same <code>.sumex/pipeline.ts</code> DAG drives local <code>pre_pr</code> runs, <code>post_merge</code> site builds, <code>release</code> packaging, <code>scheduled</code> security audits, and targeted single-step loops (<code>sumex run --step clippy</code>) without maintaining separate pipeline files.</li>
+</ol>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/diagram-why-dag-and-ast.svg" alt="Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff"><span class="img-wrapper"><img src="../assets/diagram-why-dag-and-ast.svg" alt="Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff"></span></label></p>
+<hr>
+<h2 id="3-why-sandboxed-typescript-instead-of-yaml"><a class="header" href="#3-why-sandboxed-typescript-instead-of-yaml">3. Why Sandboxed TypeScript Instead of YAML?</a></h2>
+<p>YAML was designed for static data serialization, not programmable CI logic. Once teams scale past three steps, YAML pipelines force engineers into “YAML programming”:</p>
+<ul>
+<li><strong>Silent typos and late failures:</strong> Broken indentation, misspelled keys, or subtle string-interpolation bugs often surface only <em>after</em> <code>git commit &amp;&amp; git push</code> when GitHub Actions rejects the workflow.</li>
+<li><strong>No safe abstraction:</strong> Sharing patterns across five microservices means copy-pasting blocks or relying on complex third-party Marketplace <code>uses:</code> actions.</li>
+<li><strong>Shell injection via <code>${{ ... }}</code>:</strong> Mixing YAML template expressions inside <code>run:</code> shell strings is one of the top sources of CI/CD supply-chain vulnerabilities (<code>Dangerous-Workflow</code>).</li>
+</ul>
+<p>At the same time, running an unrestricted <code>node pipeline.js</code> or <code>bash</code> script on a CI Control Plane is dangerous: an untrusted PR modifying <code>.sumex/pipeline.ts</code> could read host credentials, inspect files outside the workspace, or call external URLs during config parsing.</p>
+<p><strong>Sumex takes a third path—hermetic, sandboxed TypeScript (<code>oxc</code> + <code>rquickjs</code>):</strong></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Dimension</th><th style="text-align: left">Traditional YAML (<code>.github/workflows</code>)</th><th style="text-align: left">Unconfined Node.js / Shell Config</th><th style="text-align: left">Sumex Sandboxed TypeScript (<code>sumex-dsl</code>)</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Authoring &amp; Refactoring</strong></td><td style="text-align: left">No IDE type-checking; copy-paste heavy</td><td style="text-align: left">Full IDE types, functions, loops</td><td style="text-align: left">Full TypeScript autocomplete &amp; helpers via optional <code>@sumex/sdk</code></td></tr>
+<tr><td style="text-align: left"><strong>Runtime Dependencies</strong></td><td style="text-align: left">GitHub YAML parser + Marketplace actions</td><td style="text-align: left">Requires Node.js/Bun/Deno on every host</td><td style="text-align: left"><strong>Zero Node.js/Bun/Deno runtime</strong> (<code>oxc</code> + embedded <code>rquickjs</code> in Rust)</td></tr>
+<tr><td style="text-align: left"><strong>Determinism</strong></td><td style="text-align: left">Dynamic workflow expressions</td><td style="text-align: left">Unbounded ambient clock, RNG, env, disk</td><td style="text-align: left"><strong>Starlark-class determinism</strong> (<code>Math.random() -&gt; 0</code>, <code>Date.now() -&gt; 0</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Untrusted PR Safety</strong></td><td style="text-align: left"><code>${{ ... }}</code> shell injection risks</td><td style="text-align: left">Full host FS/network/env access</td><td style="text-align: left"><strong><code>16 MiB</code> heap, <code>512 KiB</code> stack, <code>200 ms</code> cap</strong>, zero host FS/net/env, <code>@sumex/sdk</code> imports only</td></tr>
+<tr><td style="text-align: left"><strong>Step Execution</strong></td><td style="text-align: left">Often wrapped in <code>sh -c</code></td><td style="text-align: left">Often spawns <code>child_process</code> shells</td><td style="text-align: left">Explicit argument arrays (<code>command: string[]</code> / <code>commands: string[][]</code>, no <code>sh -c</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>(See <a href="./speculative-engine.html#3-hermetic-typescript-pipelines-sumex-dsl-oxc--rquickjs">Speculative Engine, Virtual Workspaces &amp; Hermetic DSL</a> and <a href="../reference/pipeline-sdk.html">Pipeline DSL &amp; <code>@sumex/sdk</code></a> for the complete schema.)</em></p>
+<hr>
+<h2 id="4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it"><a class="header" href="#4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it">4. What Is Content-Addressed Storage (CAS) — and Why Build CI on It?</a></h2>
+<p>Most filesystems and CI caches are <strong>location-addressed</strong>: you look up data by <em>where</em> it lives or <em>what</em> you named it (for example <code>target/debug/app</code>, or a GitHub Actions cache key like <code>cargo-Linux-${{ hashFiles('Cargo.lock') }}</code>). If the file at that path is overwritten, corrupted, or drifts across branches, the path alone cannot tell you whether the contents still match.</p>
+<p><strong>Content-Addressed Storage (CAS)</strong> flips that model: <strong>an object’s address is the cryptographic hash (SHA-256) of its exact bytes.</strong></p>
+<pre><code class="language-text">Location-addressed:   "Give me whatever is currently at dist/bundle.js"
+Content-addressed:    "Give me the exact bytes whose SHA-256 is 9f86d081..."
+</code></pre>
+<p>If two files anywhere in your repository, across ten branches, or across fifty PR runs contain the exact same bytes, they produce the exact same SHA-256 digest and collapse into a <strong>single immutable object</strong> on disk. If a single byte changes, the digest changes completely and points to a brand-new object.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/diagram-cas-blob-vs-action-cache.svg" alt="How Content-Addressed Storage (CAS) Works in Sumex: Blob Store vs. Action Cache"><span class="img-wrapper"><img src="../assets/diagram-cas-blob-vs-action-cache.svg" alt="How Content-Addressed Storage (CAS) Works in Sumex: Blob Store vs. Action Cache"></span></label></p>
+<h3 id="you-already-use-cas-in-everyday-open-source-tools"><a class="header" href="#you-already-use-cas-in-everyday-open-source-tools">You Already Use CAS in Everyday Open-Source Tools</a></h3>
+<p>CAS is not a Sumex invention—it is a proven systems pattern powering tools most engineers rely on daily:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Open-Source Project</th><th style="text-align: left">How It Uses CAS</th><th style="text-align: left">Direct Parallel in Sumex</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Git</strong> (<em>Pro Git: Git Objects</em>)</td><td style="text-align: left">Stores file blobs, directory trees, and commits in <code>.git/objects/&lt;2-hex&gt;/...</code> addressed by content hash</td><td style="text-align: left"><code>CasStore</code> stores immutable workspace blobs, logs, outputs, and SLSA JSON under <code>cas/objects/&lt;2-hex&gt;/&lt;64-hex&gt;</code></td></tr>
+<tr><td style="text-align: left"><strong>Bazel &amp; Remote Execution API</strong> (<em>REAPI</em>, <strong>NativeLink</strong>, <strong>Buildbarn</strong>)</td><td style="text-align: left">Separates a <strong>CAS</strong> (immutable file blobs) from an <strong>Action Cache</strong> (maps <code>hash(command + env + input digests)</code> to cached results)</td><td style="text-align: left"><code>cas/objects/</code> (L2 Blob Store) paired with SQLite WAL <code>action_cache</code> (<code>EXACT_CAS</code> and <code>AST_EARLY_CUTOFF</code> keys)</td></tr>
+<tr><td style="text-align: left"><strong>pnpm</strong></td><td style="text-align: left">Keeps one global content-addressable store and projects files into multiple workspaces via zero-copy <strong>hard links</strong></td><td style="text-align: left"><code>L1CasStore</code> stores read-only (<code>0o444</code>) blobs per worker Pod and stages step workspaces via hard links / OverlayFS</td></tr>
+<tr><td style="text-align: left"><strong>Docker / OCI Images</strong></td><td style="text-align: left">Identifies image layers by <code>sha256:...</code> digests; <code>docker pull</code> skips layers that <code>Already exist</code> locally</td><td style="text-align: left">Shared-nothing <code>L2 -&gt; L1</code> delta sync over gRPC <code>FetchBlobs</code> (<code>99.97%</code> L1 hit rate, zero <code>RWX</code> NFS or <code>git clone</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Turborepo / Nx</strong></td><td style="text-align: left">Fingerprints each task from its command, env vars, input files, and upstream dependencies to skip unchanged tasks</td><td style="text-align: left"><code>EXACT_CAS</code> action keys skip passing steps in <code>0 ms</code> and replay logs, diagnostics, and declared <code>outputs</code></td></tr>
+<tr><td style="text-align: left"><strong>Nix</strong> (<em>Content-Addressed Store</em>) &amp; <strong>Restic</strong></td><td style="text-align: left">Verifies downloaded objects against their content hash without blind trust, and reclaims unreferenced blobs via mark-and-sweep GC</td><td style="text-align: left"><code>CasStore::get_blob</code> / <code>L1CasStore::put_verified</code> recompute SHA-256 on read/write; <code>/admin/gc</code> sweeps unreferenced blobs safely</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="the-two-halves-of-sumexs-cas-blob-store--action-cache"><a class="header" href="#the-two-halves-of-sumexs-cas-blob-store--action-cache">The Two Halves of Sumex’s CAS: Blob Store + Action Cache</a></h3>
+<p>Just like Bazel’s Remote Execution API, Sumex splits storage into two distinct layers inside <code>--data-dir</code>:</p>
+<ol>
+<li><strong>The Blob Store (<code>cas/objects/&lt;2-hex&gt;/&lt;64-hex&gt;</code>):</strong> Holds <strong>immutable raw bytes</strong>—workspace source files, secret-scrubbed logs, declared <code>step.outputs</code>, and SLSA v1.0 JSON statements / optional Cosign bundles—keyed strictly by their SHA-256 digest.</li>
+<li><strong>The Action Cache (<code>sumex.db</code> SQLite WAL <code>action_cache</code> table):</strong> Holds <strong>step execution outcomes</strong>—mapping an action fingerprint (<code>sha256:...</code> for <code>EXACT_CAS</code>, or <code>ast_sha256:...</code> for <code>AST_EARLY_CUTOFF</code>) to exit status, distilled JSON diagnostics, log blob digest, and output blob digests.</li>
+</ol>
+<h3 id="four-concrete-gains-over-traditional-ci-directory-caches"><a class="header" href="#four-concrete-gains-over-traditional-ci-directory-caches">Four Concrete Gains Over Traditional CI Directory Caches</a></h3>
+<ol>
+<li><strong><code>0 ms</code> Safe Step Skipping (Memoization):</strong> Unlike <code>actions/cache</code>, which still boots a VM and re-runs tests after unpacking tarballs, an Action Cache hit proves the exact inputs, command, environment, and platform already passed—replaying logs and restoring <code>step.outputs</code> in <code>0 ms</code>.</li>
+<li><strong>Automatic Deduplication Across PRs &amp; Agent Loops:</strong> When an AI agent iterates 6 times on a single 20-line file in a 3,300-file repository, the other 3,299 blobs already exist once in CAS.</li>
+<li><strong>Self-Verifying Integrity:</strong> Because every blob’s path <em>is</em> its SHA-256 hash, silent disk corruption or truncated network transfers are caught immediately when Sumex verifies the digest on read (<code>get_blob</code>) or worker ingest (<code>put_verified</code>).</li>
+<li><strong>Millisecond Worker Sync Without Shared Storage (<code>RWX</code> NFS):</strong> Remote <code>sumex-worker</code> Pods only fetch missing <code>sha256:...</code> digests from <code>sumex-server</code> into their local <code>L1CasStore</code>—cutting warm workspace sync to <strong><code>4.4 ms</code></strong> in the <a href="../BENCHMARK-CHARLESCD.html">CharlesCD benchmark</a>.</li>
+</ol>
+<p><em>(See <a href="./caching-and-ast-cutoff.html">Caching, AST Early Cutoff &amp; Shared-Nothing Sync</a> for the exact action key layout, on-disk sharding, <code>L1CasStore</code> delta sync, and concurrent garbage collection.)</em></p>
+<hr>
+<h2 id="5-what-is-an-ast--and-why-use-ast-caching"><a class="header" href="#5-what-is-an-ast--and-why-use-ast-caching">5. What Is an AST — and Why Use AST Caching?</a></h2>
+<p>An <strong>AST (Abstract Syntax Tree)</strong> is the structured tree representation a parser or compiler builds when reading source code. Instead of treating a <code>.rs</code> or <code>.ts</code> file as an opaque sequence of raw text bytes, an AST separates:</p>
+<ul>
+<li><strong>External API structure:</strong> <code>pub fn</code>, <code>export interface</code>, parameter types, return types, struct fields, and traits;</li>
+<li><strong>Internal implementation details:</strong> code comments, formatting, whitespace, and private function bodies <code>{ ... }</code>.</li>
+</ul>
+<p><strong>What is <code>tree-sitter</code>?</strong> <code>tree-sitter</code> is an ultra-fast, multi-language incremental parser written in C/Rust (the same engine powering syntax highlighting and code navigation in GitHub, Zed, and Neovim). It builds an accurate syntax tree across <strong>Rust</strong> (<code>.rs</code>), <strong>TypeScript/TSX</strong> (<code>.ts</code>, <code>.tsx</code>), <strong>Python</strong> (<code>.py</code>, <code>.pyi</code>), <strong>Go</strong> (<code>.go</code>), and <strong>Java</strong> (<code>.java</code>) in sub-milliseconds <em>without invoking <code>rustc</code>, <code>tsc</code>, <code>javac</code>, or language compilers</em>.</p>
+<h3 id="why-byte-hashing-isnt-enough-exact_cas-vs-ast_early_cutoff"><a class="header" href="#why-byte-hashing-isnt-enough-exact_cas-vs-ast_early_cutoff">Why Byte Hashing Isn’t Enough (<code>EXACT_CAS</code> vs. <code>AST_EARLY_CUTOFF</code>)</a></h3>
+<p>Standard file caches (<code>EXACT_CAS</code>) compute a SHA-256 hash over <strong>exact file bytes</strong>. If you add one comment or refactor a private variable inside <code>core-lib</code>:</p>
+<ol>
+<li>Raw SHA-256 changes (<code>8f2a...</code> -&gt; <code>3c41...</code>), so <code>core-test</code> <strong>must re-run</strong> to verify your internal logic still passes.</li>
+<li>Under byte-only caching, every downstream service (<code>app-test</code>, <code>api-test</code>) that <code>depends_on: ["core-test"]</code> <em>also</em> invalidates and re-runs its full test suite—even though no public function signature changed.</li>
+</ol>
+<p>With <strong><code>AST_EARLY_CUTOFF</code></strong>, once <code>core-test</code> passes, <code>sumex-core</code> parses <code>interface_inputs</code> (<code>core-lib</code>) with <code>tree-sitter</code>, strips comments and private bodies, sorts normalized public signatures, and hashes them (<code>ast_sha256:...</code>). When <code>app-test</code>’s own <code>inputs</code> match exact bytes and the upstream public signature matches a previous passing run, <code>app-test</code> skips in <strong><code>0 ms</code></strong>—cutting the CharlesCD TypeScript/Jest suite (<code>butler</code>) from <code>52.0 s</code> to <code>0.00 s</code>.</p>
+<p>And when static local inspection cannot prove safety (e.g., top-level Rust macros, <code>pub const fn</code>, or TypeScript exports missing explicit return types), <code>sumex-core</code> automatically falls back to exact whole-file SHA-256 hashing (<code>needs_exact</code>). See <a href="./caching-and-ast-cutoff.html#2-tree-sitter-ast-early-cutoff">Caching, AST Early Cutoff &amp; Shared-Nothing Sync</a>.</p>
+<hr>
+<h2 id="6-why-risk-tiered-isolation-and-what-is-a-microvm"><a class="header" href="#6-why-risk-tiered-isolation-and-what-is-a-microvm">6. Why Risk-Tiered Isolation (and What Is a MicroVM)?</a></h2>
+<p>Every CI platform wrestles with the <strong>Isolation Trilemma</strong>:</p>
+<ol>
+<li><strong>Speed (<code>&lt; 10 ms</code> overhead):</strong> Local processes and Copy-on-Write directories return feedback instantaneously.</li>
+<li><strong>Warm Incremental Caches:</strong> Long-lived Pods preserve <code>L1 CAS</code> blobs, Go/Maven/npm caches, and <code>CARGO_TARGET_DIR</code>.</li>
+<li><strong>Zero-Trust Kernel Isolation:</strong> Untrusted fork PRs or release builds must never share a Linux kernel with host secrets or other tenants.</li>
+</ol>
+<p>Running every keystroke inside a heavy cloud VM wastes <code>10–22 s</code> per job (<code>87%–96%</code> of total wall time on warm Go microservices in Sumex’s benchmark), while running untrusted code on a shared host risks kernel escapes. <strong>Risk-Tiered Isolation</strong> resolves the trade-off dynamically per patch and step:</p>
+<ul>
+<li><strong>Low-risk inner loops</strong> (<code>pre_pr</code> with <code>LOW</code>/<code>MEDIUM</code> risk) run in <strong><code>4.4–8.4 ms</code></strong> via rootless <code>overlay</code> Copy-on-Write or warm <strong>Pool A</strong> container Pods.</li>
+<li><strong>High-risk or sensitive work</strong> (<code>HIGH</code> risk from <code>PolicyEngine</code>, <code>stage: "release"</code>, or <code>isolation: "ephemeral_vm"</code>) routes automatically to single-use hardware <strong>MicroVMs</strong> (<strong><code>Firecracker</code></strong> on bare-metal Linux or <strong>Kata Containers Pool B</strong> on Kubernetes).</li>
+</ul>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/diagram-containers-vs-microvms.svg" alt="Why Risk-Tiered Isolation: Processes, Containers, MicroVMs, and Cloud VMs"><span class="img-wrapper"><img src="../assets/diagram-containers-vs-microvms.svg" alt="Why Risk-Tiered Isolation: Processes, Containers, MicroVMs, and Cloud VMs"></span></label></p>
+<h3 id="what-is-a-microvm-vs-containers-and-traditional-vms"><a class="header" href="#what-is-a-microvm-vs-containers-and-traditional-vms">What Is a MicroVM (vs. Containers and Traditional VMs)?</a></h3>
+<ul>
+<li><strong>Container (<code>Docker</code> / standard Kubernetes Pod):</strong> Isolates processes with Linux <strong>namespaces</strong> and <strong>cgroups</strong>, but <strong>every container on a node shares the same Linux kernel</strong>. One kernel exploit compromises the host.</li>
+<li><strong>Traditional Cloud VM (<code>ubuntu-latest</code>):</strong> Hardware-virtualized with its own Linux kernel, but emulates legacy PC hardware (BIOS, PCI/USB controllers, full guest OS services), taking <code>10–22 s</code> to boot and check out code.</li>
+<li><strong>MicroVM (<code>Firecracker</code> / <code>Kata Cloud Hypervisor</code>):</strong> Uses Linux <strong>KVM</strong> hardware virtualization and a <strong>dedicated guest Linux kernel</strong>—delivering real VM-grade kernel isolation—while stripping all legacy PC hardware down to minimal <code>virtio</code> devices. Combined with <strong>memory snapshot restore</strong> (<code>Firecracker</code>, <code>4.4 ms</code> VM restore / <code>52.6 ms</code> E2E) or pre-booted Pod pools (<strong>Kata <code>SandboxWarmPool</code></strong>, <code>23.6 ms</code> claim / <code>53.6 ms</code> E2E), each untrusted step gets its own disposable VM and is destroyed right after completion.</li>
+</ul>
+<p><em>(See <a href="./isolation-and-execution-tiers.html">Execution Tiers, Worker Pools &amp; MicroVM Isolation</a> for all six <code>--runner</code> backends and Pool B fallback boundaries.)</em></p>
+<hr>
+<h2 id="7-lesser-known-building-blocks-used-in-sumex-plain-english-primer"><a class="header" href="#7-lesser-known-building-blocks-used-in-sumex-plain-english-primer">7. Lesser-Known Building Blocks Used in Sumex (Plain-English Primer)</a></h2>
+<p>If you encounter an unfamiliar Rust crate, Linux primitive, or Kubernetes CRD anywhere in the docs, use this quick reference:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Term / Tool</th><th style="text-align: left">What It Is (Plain English)</th><th style="text-align: left">Why Sumex Uses It</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Content-Addressed Storage (<code>CAS</code>)</strong></td><td style="text-align: left">Storing files and outputs by the SHA-256 hash of their contents (the same core idea behind Git’s object database; see <a href="#4-what-is-content-addressed-storage-cas--and-why-build-ci-on-it">Section 4</a>)</td><td style="text-align: left">Guarantees automatic deduplication, tamper verification (<code>put_verified</code>), and <code>0 ms</code> action replay across L2 (<code>sumex-server</code>) and L1 (<code>sumex-worker</code>)</td></tr>
+<tr><td style="text-align: left"><strong><code>gRPC</code></strong></td><td style="text-align: left">High-speed binary Remote Procedure Call protocol over HTTP/2 using typed Protobuf schemas</td><td style="text-align: left">Powers low-latency streaming between <code>sumex</code> CLI -&gt; <code>sumex-server</code> (<code>:50051</code>) and remote worker blob transfers (<code>FetchBlobs</code>, <code>:50052</code>)</td></tr>
+<tr><td style="text-align: left"><strong><code>OCC</code> (Optimistic Concurrency Control)</strong></td><td style="text-align: left">Concurrency pattern that validates concurrent changes in parallel assuming conflicts are rare, rolling back only on real conflicts</td><td style="text-align: left">Allows <code>SpeculativeMergeQueue</code> to batch compatible PRs instead of validating one PR at a time</td></tr>
+<tr><td style="text-align: left"><strong><code>SQLite WAL</code></strong></td><td style="text-align: left">Embedded single-file database configured in Write-Ahead Logging mode for fast concurrent reads with zero external DB server</td><td style="text-align: left">Stores <code>action_cache</code>, persisted runs, and <code>/finops</code> metrics inside <code>--data-dir</code></td></tr>
+<tr><td style="text-align: left"><strong>Copy-on-Write (<code>OverlayFS</code> &amp; <code>fuse-overlayfs</code>)</strong></td><td style="text-align: left">Filesystem layering where reads come from a shared base tree and writes go to a thin private scratch layer without copying every file upfront</td><td style="text-align: left">Isolates workspace edits in <code>~8.4 ms</code> (<code>--runner overlay</code>) without root privileges</td></tr>
+<tr><td style="text-align: left"><strong><code>oxc</code> &amp; <code>rquickjs</code></strong></td><td style="text-align: left"><code>oxc</code> is a high-speed Rust JavaScript/TypeScript parser/transpiler; <code>rquickjs</code> embeds the lightweight QuickJS engine into Rust</td><td style="text-align: left">Evaluates <code>.sumex/pipeline.ts</code> safely in <code>16 MiB</code> / <code>200 ms</code> with zero Node.js installation</td></tr>
+<tr><td style="text-align: left"><strong><code>AF_VSOCK</code></strong></td><td style="text-align: left">A Linux kernel socket family connecting a host hypervisor directly to a guest VM by <code>(CID, port)</code> without virtual NICs or TCP/IP</td><td style="text-align: left">Lets <code>FirecrackerRunner</code> send steps and receive logs from a Firecracker microVM without configuring guest networking</td></tr>
+<tr><td style="text-align: left"><strong>Kata Containers &amp; <code>agent-sandbox</code></strong></td><td style="text-align: left">Kata runs Kubernetes Pods inside Cloud Hypervisor microVMs; <code>kubernetes-sigs/agent-sandbox</code> adds <code>SandboxWarmPool</code> and <code>SandboxClaim</code> CRDs</td><td style="text-align: left">Keeps idle Kata microVM Pods pre-booted so claiming a sterile VM takes <code>23.6 ms</code> instead of <code>4–7 s</code></td></tr>
+<tr><td style="text-align: left"><strong>KEDA</strong></td><td style="text-align: left">Kubernetes Event-Driven Autoscaling controller that scales Deployments from external metrics rather than CPU alone</td><td style="text-align: left">Scales Pool A <code>sumex-worker</code> Pods from <code>0..N</code> directly off <code>GET /cluster/status</code> (<code>cluster.queued_steps</code>)</td></tr>
+<tr><td style="text-align: left"><strong>OCI <code>ImageVolume</code> (<code>KEP-4639</code>)</strong></td><td style="text-align: left">Kubernetes <code>&gt;= 1.31</code> (<code>1.33+</code> beta) feature mounting an immutable OCI container image read-only into a Pod</td><td style="text-align: left">Distributes pre-hydrated Cargo dependencies to air-gapped Pool B Kata Pods without <code>ReadWriteMany</code> (<code>RWX</code>) storage</td></tr>
+<tr><td style="text-align: left"><strong><code>cap-std</code></strong></td><td style="text-align: left">Rust standard-library replacement enforcing <strong>capability-based</strong> path access confined inside a specific directory handle</td><td style="text-align: left">Prevents path traversal (<code>..</code>) and symlink escapes across <code>VirtualWorkspace</code>, workers, and diagnostic snippets</td></tr>
+<tr><td style="text-align: left"><strong>HTTP <code>ETag</code> / <code>304 Not Modified</code></strong></td><td style="text-align: left">Conditional HTTP polling header (<code>If-None-Match</code>) returning empty <code>304</code> when nothing changed</td><td style="text-align: left">Lets <code>sumex-server</code> watch GitHub PRs and branches behind firewalls with zero inbound webhooks and zero idle rate-limit burn</td></tr>
+<tr><td style="text-align: left"><strong><code>MCP</code> (Model Context Protocol)</strong></td><td style="text-align: left">Open JSON-RPC protocol connecting AI coding tools (Claude Code, Cursor, Antigravity, Copilot) to structured external tools</td><td style="text-align: left">Exposes <code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, and <code>get_finops</code> over <code>/mcp</code> without shell access</td></tr>
+<tr><td style="text-align: left"><strong><code>SARIF 2.1.0</code></strong></td><td style="text-align: left">OASIS standard JSON format emitted by static security scanners (CodeQL, Semgrep, Trivy, Uirapia)</td><td style="text-align: left">Parsed natively by <code>sumex-distill</code> (preserving CWE, reachability, EPSS, KEV, CVSS, and <code>codeFlows</code> stack traces)</td></tr>
+<tr><td style="text-align: left"><strong><code>in-toto</code> / <code>SLSA v1.0</code></strong></td><td style="text-align: left">Supply-chain metadata format linking built artifacts to source commits, builders, and inputs</td><td style="text-align: left">Recorded locally in L2 CAS (<code>provenance_cas_hash</code>) with optional DSSE/Cosign signing &amp; TSA failover (<code>provenance_bundle_cas_hash</code>, <code>#70</code>)</td></tr>
+<tr><td style="text-align: left"><strong><code>cargo-mutants</code> &amp; <code>Uirapia</code></strong></td><td style="text-align: left"><code>cargo-mutants</code> injects deliberate bugs into Rust code to test if unit tests catch them; <code>Uirapia</code> is an external Rust AppSec scanner</td><td style="text-align: left">Used in Sumex’s own CI gates (<code>0</code> surviving mutants on <code>sumex-policy</code> / <code>sumex-core</code>) and the CharlesCD SAST benchmark (<code>Uirapia</code> is optional and external)</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Continue exploring:</strong></p>
+<ul>
+<li><a href="./from-ci-to-sumex.html">From GitHub Actions to Sumex: Core Concepts</a> — Side-by-side mental-model map</li>
+<li><a href="../tutorials/quickstart.html">Quickstart: Install, Control Plane &amp; Speculative TUI</a> — Try <code>0 ms</code> CAS and AST hits locally in 10 minutes</li>
+<li><a href="../reference/glossary.html">Glossary of Sumex Terms</a> — Complete thematic reference of all Sumex concepts</li>
+</ul>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../explanation/from-ci-to-sumex.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../tutorials/quickstart.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../explanation/from-ci-to-sumex.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../tutorials/quickstart.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/sumex-book-01aad373.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

@@ -1,0 +1,107 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="550" viewBox="0 0 960 550" role="img" aria-labelledby="title desc">
+  <title id="title">Multi-Tier Execution Routing: Tier 0, Pool A, Pool B Kata &amp; Model C</title>
+  <desc id="desc">Execution tier routing diagram showing SumexEngine dispatch across local/overlay, Tier 0 hybrid spillover, Pool A warm workers with ConsistentHashRing, Pool B SandboxWarmPool Kata microVMs, KEDA Model C autoscaling, and bare-metal Firecracker.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0369a1"/>
+    </marker>
+    <marker id="arrow-poola" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect width="960" height="550" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Multi-Tier Execution Routing: Tier 0, Pool A, Pool B Kata &amp; Model C</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Sub-10 ms trusted fast-paths paired with ephemeral hardware-virtualized microVMs for untrusted or release runs</text>
+  <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="32" y="92" width="206" height="310" rx="5" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="44" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">SumexEngine Dispatch</text>
+  <text x="44" y="130" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Routes each step by:</text>
+  <text x="44" y="151" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">1. step.isolation</text>
+  <text x="44" y="172" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  auto | warm | ephemeral_vm</text>
+  <text x="44" y="193" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">2. step.stage</text>
+  <text x="44" y="214" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  pre_pr | release | ...</text>
+  <text x="44" y="235" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">3. Policy RiskLevel</text>
+  <text x="44" y="256" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  LOW | MEDIUM | HIGH</text>
+  <text x="44" y="277" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">4. Server --runner mode</text>
+  <text x="44" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  local | overlay | hybrid</text>
+  <text x="44" y="319" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  cluster | firecracker</text>
+  <text x="44" y="340" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  k8s-sandbox</text>
+  <path d="M 238 134 L 266 134" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <path d="M 238 238 L 266 238" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrow-poola)"/>
+  <path d="M 238 352 L 266 352" fill="none" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+  <rect x="266" y="92" width="432" height="82" rx="5" fill="#f8fafc" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="278" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Tier 0 — Local Spillover (--runner hybrid)</text>
+  <rect x="636" y="99" width="52" height="18" rx="3" fill="#0369a1"/>
+  <text x="662.0" y="111.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">TIER 0</text>
+  <text x="278" y="128" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">--local-slots / --local-vcpus (memory_mb not tracked)</text>
+  <text x="278" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Runs --hybrid-local-backend overlay (8.4 ms) or local first</text>
+  <text x="278" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Spills excess to Pool A (--hybrid-queue-for-autoscaler if 0)</text>
+  <path d="M 482 174 L 482 200" fill="none" stroke="#2563eb" stroke-width="1.6" marker-end="url(#arrow-poola)"/>
+  <rect x="449.5" y="179" width="65" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="482" y="190" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#2563eb">Spillover</text>
+  <rect x="266" y="200" width="432" height="86" rx="5" fill="#eff6ff" stroke="#2563eb" stroke-width="1.4"/>
+  <text x="278" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1d4ed8">Pool A — Warm Workers (--runner cluster)</text>
+  <rect x="636" y="207" width="52" height="18" rx="3" fill="#2563eb"/>
+  <text x="662.0" y="219.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">POOL A</text>
+  <text x="278" y="238" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">ConsistentHashRing (64 vnodes/repo_id) + least-loaded</text>
+  <text x="278" y="253" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Persistent Pods: L1 CAS (4.4 ms) + ToolchainCacheLayout</text>
+  <text x="278" y="268" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">FIFO wait queue (--cluster-no-worker-timeout-secs / queue)</text>
+  <rect x="266" y="304" width="432" height="102" rx="5" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.4"/>
+  <text x="278" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">Pool B — Ephemeral Kata (--runner k8s-sandbox)</text>
+  <rect x="636" y="311" width="52" height="18" rx="3" fill="#6d28d9"/>
+  <text x="662.0" y="323.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">POOL B</text>
+  <text x="278" y="342" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#5b21b6">Triggers: HIGH risk, stage: release, ephemeral_vm</text>
+  <text x="278" y="357" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">HTTP/TLS SandboxClaim (~23.6 ms) -&gt; kata-clh-runtime-rs</text>
+  <text x="278" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Passive worker (uid 10001) + Managed NetworkPolicy</text>
+  <text x="278" y="387" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Claim deleted after 1 step -&gt; sterile VM gone (53.6 ms)</text>
+  <rect x="716" y="92" width="212" height="82" rx="5" fill="#f8fafc" stroke="#64748b" stroke-width="1.4"/>
+  <text x="728" y="112" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Standalone local / overlay</text>
+  <text x="728" y="128" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Env scrub + PGID kill + timeout</text>
+  <text x="728" y="143" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">overlay adds CoW (copy on mac)</text>
+  <text x="728" y="158" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#0f766e">Kernel isolation (overlay def.)</text>
+  <rect x="716" y="200" width="212" height="86" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="728" y="220" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">Model C Autoscaling</text>
+  <rect x="879" y="207" width="39" height="18" rx="3" fill="#0d9488"/>
+  <text x="898.5" y="219.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">KEDA</text>
+  <text x="728" y="236" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f766e">GET /cluster/status</text>
+  <text x="728" y="250" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">-&gt; cluster.queued_steps</text>
+  <text x="728" y="264" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Drives KEDA ScaledObject (0..N)</text>
+  <text x="728" y="278" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">(Helm HPA uses Pod CPU only)</text>
+  <path d="M 698 243 L 716 243" fill="none" stroke="#0d9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+  <rect x="716" y="304" width="212" height="102" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="728" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Fail-Closed vs. Fallback</text>
+  <text x="728" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Without Pool B configured:</text>
+  <text x="728" y="354" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b91c1c">ephemeral_vm &amp; fork PRs fail</text>
+  <text x="728" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">Trusted HIGH / release</text>
+  <text x="728" y="382" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309">fall back to Pool A</text>
+  <text x="728" y="396" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#64748b">(or Tier 0 if 0 Pool A workers)</text>
+  <path d="M 698 355 L 716 355" fill="none" stroke="#d97706" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <rect x="32" y="424" width="896" height="70" rx="5" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.4"/>
+  <text x="44" y="444" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">Single-Host Hardware KVM Alternative: FirecrackerRunner (--runner firecracker)</text>
+  <rect x="834" y="431" width="84" height="18" rx="3" fill="#6d28d9"/>
+  <text x="876.0" y="443.5" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="700" fill="#ffffff">KVM / VSOCK</text>
+  <text x="44" y="462" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Needs /dev/kvm, vmlinux &amp; RO rootfs.ext4 (build-rootfs.sh); 4.4 ms restore (52.6 ms E2E) via AF_VSOCK -&gt; socat -&gt; /bin/sh</text>
+  <text x="44" y="478" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Current limits: workspace unpacked in /tmp tmpfs; fixed 1 vCPU / 128 MiB snapshot settings; env_allowlist &amp; ToolchainCacheLayout ignored.</text>
+  <line x1="32" y1="512" x2="928" y2="512" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="535" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">ephemeral_vm, fork PRs &amp; k8s-sandbox fail closed; trusted HIGH / release fall back if Pool B is omitted</text>
+  <text x="928" y="535" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Zero shared RWX cluster storage</text>
+</svg>

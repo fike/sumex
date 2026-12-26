@@ -1,0 +1,413 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Self-Hosted GitHub App CI/CD &amp; AI Agent MCP Setup - Sumex Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="../favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="../favicon-8114d1fc.png">
+        <link rel="stylesheet" href="../css/variables-8adf115d.css">
+        <link rel="stylesheet" href="../css/general-e96d0476.css">
+        <link rel="stylesheet" href="../css/chrome-d279d366.css">
+        <link rel="stylesheet" href="../css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="../fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="../highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="../tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="../ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="../theme/sumex-book-c34df7e8.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "../";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "../searchindex-9c4a4498.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="../toc-9a0276a7.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <a class="sumex-skip-link" href="#main-content">Skip to main content</a>
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="../toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Dark</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <p class="menu-title"><span class="sumex-title-long">Sumex Documentation</span><span class="sumex-title-short">Sumex Docs</span></p>
+
+                    <div class="right-buttons">
+                        <a href="../print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex/edit/main/docs/how-to/github-dogfood-agents.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main id="main-content" tabindex="-1">
+                        <h1 id="self-hosted-github-app-cicd--ai-agent-mcp-setup"><a class="header" href="#self-hosted-github-app-cicd--ai-agent-mcp-setup">Self-Hosted GitHub App CI/CD &amp; AI Agent MCP Setup</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>This guide explains how to run Sumex as a 100% self-hosted GitHub CI/CD control plane without <code>.github/workflows</code> or inbound public webhooks, and how to connect AI coding agents via MCP.</p>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p><strong>Prerequisites &amp; Background:</strong> First complete the <a href="../tutorials/quickstart.html">Quickstart: Install, Control Plane &amp; Speculative TUI</a> (or install <code>sumex-server</code> with <code>deploy/scripts/install.sh --components all</code>). For mental models and security background, see <a href="../explanation/from-ci-to-sumex.html">From GitHub Actions to Sumex: Core Concepts</a>, the <a href="../reference/glossary.html">Glossary of Sumex Terms</a>, and <a href="../explanation/policy-and-security.html">Guardrails, Trust Separation, SecretVault &amp; SLSA Provenance</a>.</p>
+</blockquote>
+<h2 id="1-create-a-github-app-zero-inbound-ports"><a class="header" href="#1-create-a-github-app-zero-inbound-ports">1. Create a GitHub App (Zero Inbound Ports)</a></h2>
+<p>Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) force platform teams to punch inbound firewall holes, manage ngrok/Cloudflare tunnels, or expose a public ingress URL inside a private VPC. Sumex eliminates inbound endpoints by polling GitHub strictly outbound using conditional <code>If-None-Match</code> ETags—unchanged <code>304 Not Modified</code> responses do not count against GitHub API rate-limit quota.</p>
+<ol>
+<li>
+<p>Create a GitHub App with <strong>Webhooks disabled</strong> and grant these repository permissions:</p>
+<ul>
+<li><strong>Checks:</strong> <code>Read &amp; write</code> (publishes per-step Check Runs, inline diff annotations, and sanitized CAS console logs)</li>
+<li><strong>Commit statuses:</strong> <code>Read &amp; write</code></li>
+<li><strong>Pull requests:</strong> <code>Read &amp; write</code></li>
+<li><strong>Contents:</strong> <code>Read-only</code></li>
+<li><strong>Metadata:</strong> <code>Read-only</code></li>
+</ul>
+</li>
+<li>
+<p>Download the RSA private key PEM and restrict permissions to owner-read-only:</p>
+<pre><code class="language-bash">chmod 0600 ~/.config/sumex/github-app.pem
+</code></pre>
+</li>
+<li>
+<p>Start <code>sumex-server</code> pointing at a local repository checkout (<code>--repo-root</code>) and persistent state directory (<code>--data-dir</code>, default <code>.sumex-data</code>):</p>
+<pre><code class="language-bash">sumex-server \
+  --repo-root /path/to/local-repo \
+  --data-dir /var/lib/sumex-data \
+  --runner overlay \
+  --github-repo owner/repo \
+  --github-app-id &lt;GITHUB_APP_ID&gt; \
+  --github-app-private-key ~/.config/sumex/github-app.pem \
+  --github-poll-secs 15
+</code></pre>
+<p><em>(Bare Git mirrors fetched for <code>--github-repo</code> are stored automatically under <code>--data-dir</code>; <code>--repo-root</code> is used only for local CLI / MCP speculative <code>submit_patch</code> runs. A <code>GITHUB_TOKEN</code> PAT (Personal Access Token) fallback is also supported for commit statuses and PR evidence comments when GitHub App JWT (JSON Web Token) credentials are not configured.)</em></p>
+</li>
+<li>
+<p><strong>Verify outbound polling is active</strong> (if <code>--auth-token</code> is set, add <code>-H "Authorization: Bearer $SUMEX_AUTH_TOKEN"</code>):</p>
+<pre><code class="language-bash">curl -s http://127.0.0.1:8080/github/status
+# Returns active auth_mode and conditional ETag 304 hit counters
+</code></pre>
+</li>
+</ol>
+<h2 id="2-lifecycle-stages-triggered-automatically"><a class="header" href="#2-lifecycle-stages-triggered-automatically">2. Lifecycle Stages Triggered Automatically</a></h2>
+<p>Once polling starts, Sumex maps repository events directly to pipeline stages in <code>.sumex/pipeline.ts</code>:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">GitHub Event</th><th style="text-align: left">Stages Executed</th><th style="text-align: left">Check Run &amp; Governance Behavior</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Open Pull Request</strong></td><td style="text-align: left"><code>pre_pr</code></td><td style="text-align: left">Live per-step Check Runs (<code>queued</code> -&gt; <code>in_progress</code> -&gt; <code>completed</code> / <code>skipped</code> / <code>cancelled</code>) + <code>Sumex CI</code> status + decoupled <code>Sumex Policy</code> Check Run (<code>success</code>, <code>action_required</code>, or <code>failure</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Default Branch Push</strong></td><td style="text-align: left"><code>pre_pr</code> + <code>post_merge</code></td><td style="text-align: left">Executes CI validation and post-merge deployment steps + <code>Sumex Policy</code> Check Run</td></tr>
+<tr><td style="text-align: left"><strong>Release Tag (<code>v*</code>)</strong></td><td style="text-align: left"><code>release</code></td><td style="text-align: left">Runs hermetic release packaging and attestation steps</td></tr>
+<tr><td style="text-align: left"><strong>Pipeline <code>schedule</code></strong></td><td style="text-align: left"><code>scheduled</code></td><td style="text-align: left">Triggered periodically by the background cron/interval scheduler</td></tr>
+</tbody>
+</table>
+</div>
+<p>Inspect poller telemetry and ETag <code>304</code> hit counts (including <code>manual_reruns_triggered</code>) via <code>GET /github/status</code>. When <code>--github-details-base-url</code> is configured, GitHub Check Runs link directly to <code>{base}/runs/{run_id}</code> and <code>{base}/runs/{run_id}#step-{step_id}</code>, served by the embedded, CSP-hardened, read-only Web Run Inspector UI (also reachable at <code>/ui</code> with Bearer auth). From the terminal, operators can inspect recent runs, redacted step log tails, FinOps summaries, and offline pipeline lints with <code>sumex runs</code>, <code>sumex logs &lt;run_id&gt;</code>, <code>sumex finops</code>, and <code>sumex validate</code>. For example, Sumex runs <code>post_merge</code> in production on its own repository to assemble <code>site/</code> + <code>mdBook</code> (<code>./deploy/scripts/build-site.sh</code> -&gt; <code>.site-dist/docs/</code>) and publish idempotently to <code>gh-pages</code> via <code>./deploy/scripts/publish-gh-pages.sh</code>.</p>
+<h3 id="re-running-ci-manually-zero-webhooks"><a class="header" href="#re-running-ci-manually-zero-webhooks">Re-running CI Manually (Zero Webhooks)</a></h3>
+<p>When a PR run finishes or trips the <code>RUNNER_ERROR</code> circuit breaker (<code>3/3</code> attempts exhausted), you can trigger a fresh run on the same commit without pushing a new commit or enabling inbound webhooks:</p>
+<ol>
+<li>
+<p><strong>GitHub UI Re-run button:</strong> When authenticated as a GitHub App (<code>--github-app-id</code>), Sumex polls <code>GET /repos/{repo}/commits/{sha}/check-suites?app_id={app_id}</code> with conditional <code>If-None-Match</code> ETags for already-evaluated or circuit-broken open PRs. Clicking <strong>Re-run</strong> transitions the Check Suite back to <code>queued</code> with a newer <code>updated_at</code>, clearing circuit-breaker/seen state once and persisting the handled timestamp in <code>github_poller_state.json</code>.</p>
+</li>
+<li>
+<p><strong>PR comment command (<code>/recheck</code> or <code>/sumex rerun</code>):</strong> Enabled by default (<code>--github-recheck-comments=true</code>, disable with <code>--github-recheck-comments=false</code>). Only trusted human maintainers (<code>OWNER</code>, <code>MEMBER</code>, or <code>COLLABORATOR</code>, excluding bots and GitHub Apps) can trigger a re-run; commands inside blockquotes, fenced code blocks, or Sumex’s own evidence comment are ignored, and handled comment IDs are persisted so restarts never replay them.</p>
+</li>
+<li>
+<p><strong>Speculative Merge Queue opt-in (<code>--github-speculative-queue</code>, <code>sumex:queue</code>, or <code>/merge</code>):</strong> Stack open PRs sharing the same <code>(repo, pr.base.sha)</code> lane in <code>SpeculativeMergeQueue</code> (<code>preapplied_diff: false</code> over <code>pr.base.sha</code>) either globally via <code>--github-speculative-queue</code> (<code>SUMEX_GITHUB_SPECULATIVE_QUEUE=true</code>), per-PR via the <code>sumex:queue</code> label, or via a trusted maintainer comment (<code>/merge</code>, <code>/sumex merge</code>, or <code>/sumex queue</code>). Pair with <code>--auto-merge-mode github</code> (supports GitHub App installation tokens with automatic <code>401</code> refresh as well as <code>GITHUB_TOKEN</code>) to auto-merge passing <code>AUTO_MERGE</code> PRs using pinned head <code>sha</code>. Active and completed queue lane status appears in both the <code>Sumex CI (Checks API)</code> summary (<code>Merge Queue: &lt;STATUS&gt;</code>) and the sticky PR comment (<code>Speculative Merge Queue</code>).</p>
+</li>
+<li>
+<p><strong>Authenticated Admin API (<code>POST /admin/github/rerun</code>):</strong> Operators can force a re-run immediately with Bearer auth:</p>
+<pre><code class="language-bash">curl -sS -X POST http://127.0.0.1:8080/admin/github/rerun \
+  -H "Authorization: Bearer $SUMEX_AUTH_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"repo":"owner/repo","pr_number":42}'
+</code></pre>
+<p>An optional <code>"head_sha"</code> field restricts the trigger to a specific commit so stale requests cannot re-run a newer push.</p>
+</li>
+</ol>
+<h3 id="github-branch-rulesets--human-review-workflow"><a class="header" href="#github-branch-rulesets--human-review-workflow">GitHub Branch Rulesets &amp; Human Review Workflow</a></h3>
+<p>Require <strong>both</strong> decoupled Check Runs in your GitHub branch ruleset / branch protection settings:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">GitHub Check Run Name</th><th style="text-align: left">Meaning</th><th style="text-align: left">Effect on Merge Gate</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>Sumex CI</code></strong> <em>(plus per-step <code>Sumex CI / &lt;step&gt;</code>)</em></td><td style="text-align: left">Build, test, and eval execution outcome (plus hard blocks on leaked credentials or binary patches)</td><td style="text-align: left"><code>success</code> when all required steps pass; <code>failure</code> on step failure or secret/binary block</td></tr>
+<tr><td style="text-align: left"><strong><code>Sumex Policy</code></strong></td><td style="text-align: left">Deterministic <code>PolicyEngine</code> governance verdict on the PR diff</td><td style="text-align: left"><code>success</code> (<code>"AUTO_MERGE"</code>), <code>action_required</code> (<code>"HUMAN_REVIEW_REQUIRED"</code>), or <code>failure</code> (<code>"BLOCK"</code>)</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Unblocking <code>Sumex Policy</code> when <code>action_required</code> appears:</strong>
+<code>Sumex Policy</code> reports <code>action_required</code> whenever any actor edits <code>.sumex/</code> (unconditional trust separation: <code>PIPELINE_MODIFIED_BY_AGENT</code> for bots/agents or <code>PIPELINE_MODIFIED</code> for humans -&gt; <code>HIGH</code>), a diff removes net test assertions or adds suppression/ignore attributes (<em>Test Integrity Delta</em>), production code changes under <code>src/</code> omit test updates (<code>--require-tests-on-src-change</code>), or <code>blast_radius_score &gt;= 0.5</code> (any single sensitive prefix match scores <code>&gt;= 0.50</code>). To unblock safely:</p>
+<ol>
+<li>Inspect the PR diff (<code>Files changed</code>) and the <strong>Asynchronous Human Review Synthesis</strong> published inside <code>Sumex CI (Checks API)</code>, <code>Sumex Policy</code>, and the sticky PR evidence comment:
+<ul>
+<li><strong>Semantic AST Diff:</strong> public API surface added (<code>+</code>), modified (<code>~</code>), or removed/breaking (<code>-</code>) vs. internal-only files (computed across Rust, TypeScript/TSX, Python, Go, and Java from base vs. head commits in the bare mirror).</li>
+<li><strong>Blast Radius Score:</strong> numeric <code>blast_radius_score</code> surfaced on Check Run summaries and the sticky comment metadata line.</li>
+<li><strong>LLM-as-a-Judge Evals:</strong> structured <code>eval_verdicts</code> table (<code>PASS</code>/<code>FAIL</code>, score, model, and redacted reasoning) when eval steps execute.</li>
+<li><strong>AppSec &amp; SARIF Summary:</strong> aggregated Uirapia / SARIF 2.1.0 security counts with <code>SSVC</code> priority badges (<code>ACT</code>, <code>ATTEND</code>, <code>TRACK*</code>, <code>TRACK</code>), <code>KEV</code> count, and secret-scrubbed findings sorted by urgency.</li>
+</ul>
+</li>
+<li>If an AI agent modified <code>.sumex/pipeline.ts</code> or dropped tests unintentionally, ask the agent to restore test coverage or revert the pipeline change.</li>
+<li>If the change is intentional (for example, legitimate pipeline maintenance—which escalates unconditionally for both humans and bots—or a broad human refactor with verified tests), approve per your repository ruleset policy after human inspection.</li>
+</ol>
+<h2 id="3-connect-ai-coding-agents-via-mcp--sumex-agent-pack"><a class="header" href="#3-connect-ai-coding-agents-via-mcp--sumex-agent-pack">3. Connect AI Coding Agents via MCP &amp; Sumex Agent Pack</a></h2>
+<p>Instead of giving an autonomous coding agent raw host shell access to commit WIP branches, push to remotes, and poll <code>gh run view</code>, install the <strong>Sumex Agent Pack</strong> and Streamable HTTP MCP client configurations (<code>POST /mcp</code> and SSE <code>GET /mcp</code>) with a single command:</p>
+<pre><code class="language-bash">sumex init --agents
+</code></pre>
+<p><code>sumex init --agents</code> is idempotent (safe to re-run): it creates <code>.sumex/pipeline.ts</code> if missing, merges <code>"sumex"</code> (<code>http://127.0.0.1:8080/mcp</code>) into <code>.agents/mcp_config.json</code>, <code>.mcp.json</code>, <code>.cursor/mcp.json</code>, and <code>.vscode/mcp.json</code> without clobbering other MCP servers, and installs <strong>5 Apache-2.0 CI/CD skills</strong> plus the <strong><code>sumex-ci-architect</code></strong> subagent across Antigravity (<code>.agents/</code>), Claude Code (<code>.claude/</code>), Cursor (<code>.cursor/</code>), and GitHub Copilot (<code>.github/agents/</code>).</p>
+<blockquote class="blockquote-tag blockquote-tag-warning">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path d="M6.457 1.047c.659-1.234 2.427-1.234 3.086 0l6.082 11.378A1.75 1.75 0 0 1 14.082 15H1.918a1.75 1.75 0 0 1-1.543-2.575Zm1.763.707a.25.25 0 0 0-.44 0L1.698 13.132a.25.25 0 0 0 .22.368h12.164a.25.25 0 0 0 .22-.368Zm.53 3.996v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 11a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>Warning</p>
+<p>Pass <code>--force</code> (<code>sumex init --agents --force</code>) to refresh installed pack files after upgrading <code>sumex</code>, <strong>but note that <code>--force</code> also overwrites <code>.sumex/pipeline.ts</code></strong>. Always commit or back up a customized <code>.sumex/pipeline.ts</code> before running <code>--force</code>.</p>
+</blockquote>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Installed Skill / Subagent</th><th style="text-align: left">Purpose</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>sumex-precommit-verify</code></td><td style="text-align: left">Submits uncommitted <code>git diff HEAD</code> and untracked <code>extra_files</code> speculatively via MCP <code>submit_patch</code> or <code>sumex run</code> before committing</td></tr>
+<tr><td style="text-align: left"><code>sumex-pipeline-author</code></td><td style="text-align: left">Authors and hardens <code>.sumex/pipeline.ts</code> with <code>@sumex/sdk</code> (<code>inputs</code> for <code>EXACT_CAS</code> and <code>AST_EARLY_CUTOFF</code>, <code>env_allowlist</code>, <code>resources</code>, <code>isolation</code>, <code>evalStep</code>)</td></tr>
+<tr><td style="text-align: left"><code>sumex-migrate-gha</code></td><td style="text-align: left">Converts <code>.github/workflows/*.yml</code> via <code>sumex import-gha</code> and refines lifecycle stages (<code>pre_pr</code>, <code>post_merge</code>, <code>release</code>, <code>scheduled</code>)</td></tr>
+<tr><td style="text-align: left"><code>sumex-triage-diagnostics</code></td><td style="text-align: left">Resolves failures using compact <code>sumex-distill</code> JSON (<code>get_distilled_diagnostics</code>) and <code>PolicyEngine</code> verdicts (<em>Test Integrity Delta</em>, secrets, trust separation)</td></tr>
+<tr><td style="text-align: left"><code>sumex-ops-and-runners</code></td><td style="text-align: left">Configures and troubleshoots <code>sumex-server</code> / <code>sumex-worker</code> (<code>local</code>, <code>overlay</code>, <code>firecracker</code>, <code>cluster</code>, <code>hybrid</code>, <code>k8s-sandbox</code>), ETag <code>304</code> polling, and <code>/mcp</code></td></tr>
+<tr><td style="text-align: left"><code>sumex-ci-architect</code> <em>(subagent)</em></td><td style="text-align: left">Specialist CI/CD architect and pipeline security reviewer</td></tr>
+</tbody>
+</table>
+</div>
+<p>Source definitions live in <a href="https://github.com/fike/sumex/tree/main/integrations/agent-pack">integrations/agent-pack/</a>. If configuring an MCP client manually, point it at <code>http://127.0.0.1:8080/mcp</code>:</p>
+<pre><code class="language-json">{
+  "mcpServers": {
+    "sumex": {
+      "url": "http://127.0.0.1:8080/mcp"
+    }
+  }
+}
+</code></pre>
+<p>If <code>--auth-token</code> (<code>SUMEX_AUTH_TOKEN</code>) is configured on <code>sumex-server</code>, pass <code>Authorization: Bearer &lt;SUMEX_AUTH_TOKEN&gt;</code> in client headers. Exposed MCP tools:</p>
+<ul>
+<li><strong><code>submit_patch</code></strong>: Materializes a virtual workspace over <code>base_commit</code> from a <code>unified_diff</code> and optional <code>extra_files</code> (with optional POSIX <code>mode</code>), evaluates <code>PolicyEngine</code> rules, runs the DAG, and returns distilled diagnostics + SLSA v1.0 provenance hash. Set <code>wait_for_completion: false</code> for an immediate <code>QUEUED</code> response with <code>events_url</code>, or send <code>Accept: text/event-stream</code> with <code>params._meta.progressToken</code> to stream <code>notifications/progress</code> SSE events until completion.</li>
+<li><strong><code>get_run_status</code></strong>: Queries step execution state, cache hits, latency, and policy verdict for a <code>run_id</code>.</li>
+<li><strong><code>get_distilled_diagnostics</code></strong>: Retrieves compact structured JSON diagnostics and <code>tree-sitter</code> line snippets for failed steps (<code>&gt;80%–98%</code> fewer tokens than raw logs, bounded by <code>max_diagnostics</code> and optional <code>max_tokens</code>, while full secret-scrubbed logs remain stored in CAS).</li>
+<li><strong><code>get_finops</code></strong>: Queries persistent SQLite FinOps convergence metrics, abandonment rate, tokens saved, compute vCPU-ms, and per-repo / per-agent rollups.</li>
+<li><strong><code>cancel_run</code></strong>: Cooperatively cancels an active speculative or asynchronous run (or reports the terminal state if it already finished).</li>
+<li><strong><code>get_step_logs</code></strong>: Retrieves secret-redacted raw CAS logs for <code>(run_id, step_id)</code> sliced by optional <code>tail_lines</code> and approximate <code>max_tokens</code> (4 bytes/token).</li>
+</ul>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="../assets/diagram-agent-mcp-distill-finops.svg" alt="AI Coding Agent MCP Feedback Loop and Diagnostic Distillation"><span class="img-wrapper"><img src="../assets/diagram-agent-mcp-distill-finops.svg" alt="AI Coding Agent MCP Feedback Loop and Diagnostic Distillation"></span></label></p>
+<p><strong>Verify your MCP client:</strong> Confirm <code>http://127.0.0.1:8080/healthz</code> returns <code>status: "ok"</code>, then inspect your AI client’s MCP tools list and verify <code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code>, <code>cancel_run</code>, and <code>get_step_logs</code> appear.</p>
+<h2 id="4-migrate-from-github-actions-workflows"><a class="header" href="#4-migrate-from-github-actions-workflows">4. Migrate From GitHub Actions Workflows</a></h2>
+<p>Convert <code>run:</code> steps, <code>needs:</code> dependencies, <code>working-directory</code>, and <code>schedule.cron</code> triggers into <code>.sumex/pipeline.ts</code> (<code>sumex import-gha</code> intentionally skips GHA-specific <code>uses:</code> actions such as <code>actions/checkout</code>, <code>actions/cache</code>, and <code>setup-*</code> because Sumex handles virtual workspace materialization and CAS caching natively), then remove <code>.github/workflows</code> once parity is verified:</p>
+<pre><code class="language-bash">sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
+</code></pre>
+<h2 id="5-troubleshooting"><a class="header" href="#5-troubleshooting">5. Troubleshooting</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Symptom</th><th style="text-align: left">Likely Cause</th><th style="text-align: left">Fix</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>Sumex Policy</code> stops with <code>action_required</code></strong></td><td style="text-align: left">Diff touched <code>.sumex/</code> (unconditional escalation), dropped test assertions, hit <code>blast_radius_score &gt;= 0.5</code>, or skipped tests under <code>--require-tests-on-src-change</code></td><td style="text-align: left">Review the PR diff and <code>Sumex Policy</code> check output; restore assertions or approve per your branch ruleset</td></tr>
+<tr><td style="text-align: left"><strong><code>Sumex Policy</code> fails with <code>BLOCK</code> immediately</strong></td><td style="text-align: left">Staged diff or <code>extra_files</code> matched a credential pattern (API token, cloud key, PEM header) or contained a <code>GIT binary patch</code></td><td style="text-align: left">Remove the secret or binary hunk before resubmitting; use <code>SUMEX_SECRET_*</code> only for runtime output scrubbing, never inside patches</td></tr>
+<tr><td style="text-align: left"><strong>No GitHub Check Runs appear after opening a PR</strong></td><td style="text-align: left">Poller interval hasn’t fired, <code>--github-app-private-key</code> lacks permissions, or App lacks <code>Checks</code> / <code>Pull requests</code> write scope</td><td style="text-align: left">Inspect <code>GET /github/status</code>, confirm GitHub App permissions and key file readability (<code>0600</code>), or adjust <code>--github-poll-secs</code></td></tr>
+<tr><td style="text-align: left"><strong>Circuit breaker opened (<code>3/3</code> retries exhausted) on a PR commit</strong></td><td style="text-align: left">Repeated <code>RUNNER_ERROR</code> failures or a step timeout opened the per-SHA circuit breaker</td><td style="text-align: left">Fix the underlying runner/timeout issue, then click <strong>Re-run</strong> in GitHub Checks (GitHub App mode), comment <code>/recheck</code> as <code>OWNER</code>/<code>MEMBER</code>/<code>COLLABORATOR</code>, call <code>POST /admin/github/rerun</code>, or push a new commit</td></tr>
+<tr><td style="text-align: left"><strong>MCP client receives <code>401 Unauthorized</code></strong></td><td style="text-align: left"><code>--auth-token</code> (<code>SUMEX_AUTH_TOKEN</code>) is enabled on <code>sumex-server</code>, but client omits <code>Authorization: Bearer ...</code></td><td style="text-align: left">Add the Bearer header to your MCP client configuration and verify connectivity with <code>GET /healthz</code></td></tr>
+</tbody>
+</table>
+</div>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="../explanation/policy-and-security.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="../how-to/distributed-kubernetes.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="../explanation/policy-and-security.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="../how-to/distributed-kubernetes.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="../elasticlunr-ef4e11c1.min.js"></script>
+        <script src="../mark-09e88c2c.min.js"></script>
+        <script src="../searcher-09f2665d.js"></script>
+
+        <script src="../clipboard-1626706a.min.js"></script>
+        <script src="../highlight-abc7f01d.js"></script>
+        <script src="../book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="../theme/sumex-book-01aad373.js"></script>
+
+
+
+    </div>
+    </body>
+</html>
