@@ -144,9 +144,8 @@ pub fn init_otel_metrics(otlp_endpoint: Option<&str>) -> Result<TelemetryGuard> 
     })
 }
 
-#[path = "metrics_histogram.rs"]
-mod metrics_histogram;
-pub use metrics_histogram::FixedHistogram;
+mod histogram;
+pub use histogram::FixedHistogram;
 
 /// Thread-safe metrics registry exporting live Prometheus counters, histograms, and persistent SQLite FinOps gauges.
 pub struct MetricsRegistry {
@@ -1480,5 +1479,4 @@ fn render_histogram(out: &mut String, name: &str, help: &str, hist: &FixedHistog
 }
 
 #[cfg(test)]
-#[path = "metrics_tests.rs"]
 mod tests;
