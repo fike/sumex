@@ -1295,3 +1295,534 @@ async fn issue_301_merge_cancel_receivers_honors_all_paths() {
         let _ = h.await;
     }
 }
+
+fn issue_331_mk_output(
+    exit_code: i32,
+    stdout: &[u8],
+    stderr: &[u8],
+    duration_ms: u64,
+    mutant_cache_updates: Vec<u8>,
+) -> sumex_runner::StepExecutionOutput {
+    sumex_runner::StepExecutionOutput {
+        exit_code,
+        stdout: stdout.to_vec(),
+        stderr: stderr.to_vec(),
+        duration_ms,
+        vm_boot_ms: 0,
+        runner_backend: "scripted_331".into(),
+        worker_id: None,
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+        compile_cache_seed_outcome: None,
+        compile_cache_seed_ms: 0,
+        compiler_cache_hits: 0,
+        compiler_cache_misses: 0,
+        seed_hydration_outcome: None,
+        seed_hydration_ms: 0,
+        mutant_cache_updates,
+    }
+}
+
+fn issue_331_mk_sub(repo_id: &str) -> PatchSubmission {
+    PatchSubmission {
+        repo_id: repo_id.into(),
+        base_commit: "main".into(),
+        unified_diff: String::new(),
+        extra_files: vec![],
+        target_steps: vec![],
+        stages: vec![],
+        preapplied_diff: true,
+        speculative_queue: false,
+        actor: sumex_policy::AuditActor {
+            kind: "HUMAN".into(),
+            identity: "dev".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        },
+    }
+}
+
+#[tokio::test]
+async fn issue_331_ready_queue_starts_dependent_before_unrelated_slow_wave_step_finishes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let pipeline_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "ready-queue-early-dispatch",
+            steps: [
+                step("fast_check", { command: ["true"], cache_policy: "disabled" }),
+                step("unit_after_check", {
+                    depends_on: ["fast_check"],
+                    command: ["true"],
+                    cache_policy: "disabled",
+                }),
+                step("slow_install", { command: ["true"], cache_policy: "disabled" }),
+            ],
+        });
+    "#;
+    std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+    struct EarlyDispatchRunner {
+        unit_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for EarlyDispatchRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted_331"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            match step.id.as_str() {
+                "fast_check" => Ok(issue_331_mk_output(0, b"check ok", b"", 5, vec![])),
+                "unit_after_check" => {
+                    self.unit_started.notify_one();
+                    Ok(issue_331_mk_output(0, b"unit ok", b"", 5, vec![]))
+                }
+                "slow_install" => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.unit_started.notified(),
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(issue_331_mk_output(0, b"install ok", b"", 10, vec![])),
+                        Err(_) => Ok(issue_331_mk_output(
+                            1,
+                            b"",
+                            b"blocked by global wave barrier",
+                            2000,
+                            vec![],
+                        )),
+                    }
+                }
+                other => unreachable!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let engine = SumexEngine::new(
+        cas,
+        Arc::new(EarlyDispatchRunner {
+            unit_started: Arc::new(tokio::sync::Notify::new()),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/rq-early"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.state, "PASSED");
+    assert_eq!(res.steps.len(), 3);
+    assert!(res.steps.iter().all(|s| s.state == "PASSED"));
+}
+
+#[tokio::test]
+async fn issue_331_ready_queue_cancels_in_flight_cancelable_steps_and_blocks_downstream_on_failure()
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let k_new = "d".repeat(64);
+    let tsv_line = format!("{k_new}\tcaught\tpkg\tsrc/lib.rs\tmut_d\n");
+
+    let pipeline_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "ready-queue-fail-cancel",
+            steps: [
+                step("fast_fail", { command: ["false"], cache_policy: "disabled" }),
+                step("slow_cancelable", {
+                    command: ["true"],
+                    cache_policy: "disabled",
+                    cancel_on_wave_failure: true,
+                    env_allowlist: ["SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
+                }),
+                step("slow_non_cancelable", { command: ["true"], cache_policy: "disabled" }),
+                step("downstream_after_ok", {
+                    depends_on: ["slow_non_cancelable"],
+                    command: ["true"],
+                    cache_policy: "disabled",
+                }),
+            ],
+        });
+    "#;
+    std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+    struct DropFlag(Arc<AtomicBool>, bool);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    struct FailCancelRunner {
+        saw_drop: Arc<AtomicBool>,
+        downstream_calls: Arc<AtomicUsize>,
+        emit_tsv: Vec<u8>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for FailCancelRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted_331"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            match step.id.as_str() {
+                "fast_fail" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                    Ok(issue_331_mk_output(1, b"", b"boom", 15, vec![]))
+                }
+                "slow_cancelable" => {
+                    let mut guard = DropFlag(Arc::clone(&self.saw_drop), false);
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    guard.1 = true;
+                    Ok(issue_331_mk_output(
+                        0,
+                        b"done",
+                        b"",
+                        5000,
+                        self.emit_tsv.clone(),
+                    ))
+                }
+                "slow_non_cancelable" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Ok(issue_331_mk_output(0, b"ok", b"", 60, vec![]))
+                }
+                "downstream_after_ok" => {
+                    self.downstream_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(issue_331_mk_output(0, b"should not run", b"", 5, vec![]))
+                }
+                other => unreachable!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let saw_drop = Arc::new(AtomicBool::new(false));
+    let downstream_calls = Arc::new(AtomicUsize::new(0));
+    let engine = SumexEngine::new(
+        cas.clone(),
+        Arc::new(FailCancelRunner {
+            saw_drop: Arc::clone(&saw_drop),
+            downstream_calls: Arc::clone(&downstream_calls),
+            emit_tsv: tsv_line.into_bytes(),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let started = Instant::now();
+    let res = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/rq-cancel"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(res.state, "FAILED");
+    assert!(saw_drop.load(Ordering::SeqCst));
+    assert_eq!(downstream_calls.load(Ordering::SeqCst), 0);
+    assert!(!res.steps.iter().any(|s| s.step_id == "downstream_after_ok"));
+    assert_eq!(
+        res.steps
+            .iter()
+            .find(|s| s.step_id == "slow_cancelable")
+            .unwrap()
+            .state,
+        "CANCELLED"
+    );
+    assert_eq!(
+        res.steps
+            .iter()
+            .find(|s| s.step_id == "slow_non_cancelable")
+            .unwrap()
+            .state,
+        "PASSED"
+    );
+    let cached = cas
+        .list_mutant_outcomes_for_repo("acme/rq-cancel", 10)
+        .await
+        .unwrap();
+    assert!(cached.is_empty());
+}
+
+#[tokio::test]
+async fn issue_331_ready_queue_refreshes_outputs_and_cas_hits_while_sibling_runs() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let pipeline_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "ready-queue-outputs-cas",
+            steps: [
+                step("producer", {
+                    inputs: ["seed.txt"],
+                    outputs: ["artifact.txt"],
+                    command: ["true"],
+                    cache_policy: "read_write",
+                }),
+                step("consumer", {
+                    depends_on: ["producer"],
+                    inputs: ["artifact.txt"],
+                    command: ["true"],
+                    cache_policy: "disabled",
+                }),
+                step("slow_sibling", {
+                    command: ["true"],
+                    cache_policy: "disabled",
+                }),
+            ],
+        });
+    "#;
+    std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+    std::fs::write(repo_dir.path().join("seed.txt"), "seed-v1").unwrap();
+
+    struct OutputAndCasRunner {
+        consumer_started: Arc<tokio::sync::Notify>,
+        producer_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for OutputAndCasRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted_331"
+        }
+        fn isolates_workspace(&self) -> bool {
+            true
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            ws: &Path,
+            step: &sumex_core::StepSpec,
+            ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            match step.id.as_str() {
+                "producer" => {
+                    self.producer_calls.fetch_add(1, Ordering::SeqCst);
+                    std::fs::write(ws.join("artifact.txt"), b"built-artifact").unwrap();
+                    Ok(issue_331_mk_output(0, b"produced", b"", 5, vec![]))
+                }
+                "consumer" => {
+                    assert!(
+                        ctx.file_hashes.contains_key("artifact.txt"),
+                        "consumer must see refreshed artifact.txt hash before slow_sibling finishes"
+                    );
+                    self.consumer_started.notify_one();
+                    Ok(issue_331_mk_output(0, b"consumed", b"", 5, vec![]))
+                }
+                "slow_sibling" => {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(2),
+                        self.consumer_started.notified(),
+                    )
+                    .await
+                    {
+                        Ok(()) => Ok(issue_331_mk_output(0, b"sibling ok", b"", 10, vec![])),
+                        Err(_) => Ok(issue_331_mk_output(
+                            1,
+                            b"",
+                            b"consumer waited on slow_sibling",
+                            2000,
+                            vec![],
+                        )),
+                    }
+                }
+                other => unreachable!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let producer_calls = Arc::new(AtomicUsize::new(0));
+    let consumer_started = Arc::new(tokio::sync::Notify::new());
+    let engine = SumexEngine::new(
+        cas.clone(),
+        Arc::new(OutputAndCasRunner {
+            consumer_started: Arc::clone(&consumer_started),
+            producer_calls: Arc::clone(&producer_calls),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+
+    // Part A: live producer output refresh unblocks consumer before slow_sibling finishes.
+    let res_live = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/rq-out"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_live.state, "PASSED");
+    assert_eq!(producer_calls.load(Ordering::SeqCst), 1);
+
+    // Part B: cached producer (EXACT_CAS) immediately restores artifact.txt and unblocks consumer.
+    let res_cached = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/rq-out"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_cached.state, "PASSED");
+    assert_eq!(producer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        res_cached
+            .steps
+            .iter()
+            .find(|s| s.step_id == "producer")
+            .unwrap()
+            .cache_hit,
+        "EXACT_CAS"
+    );
+
+    // Part C: concurrency_group limit=1 stays strictly serialized across dependency levels.
+    let serial_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "ready-queue-concurrency",
+            concurrency_limits: { serial: 1 },
+            steps: [
+                step("s1", { command: ["true"], cache_policy: "disabled", concurrency_group: "serial" }),
+                step("s2", { command: ["true"], cache_policy: "disabled", concurrency_group: "serial" }),
+                step("s3", {
+                    depends_on: ["s1"],
+                    command: ["true"],
+                    cache_policy: "disabled",
+                    concurrency_group: "serial",
+                }),
+            ],
+        });
+    "#;
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), serial_ts).unwrap();
+    struct SerialRunner {
+        active: Arc<AtomicUsize>,
+        max_active: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for SerialRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted_331"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            let cur = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(issue_331_mk_output(0, b"ok", b"", 25, vec![]))
+        }
+    }
+    let max_active = Arc::new(AtomicUsize::new(0));
+    let serial_engine = SumexEngine::new(
+        cas,
+        Arc::new(SerialRunner {
+            active: Arc::new(AtomicUsize::new(0)),
+            max_active: Arc::clone(&max_active),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit-serial.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res_serial = serial_engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/rq-serial"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_serial.state, "PASSED");
+    assert_eq!(res_serial.steps.len(), 3);
+    assert_eq!(max_active.load(Ordering::SeqCst), 1);
+}

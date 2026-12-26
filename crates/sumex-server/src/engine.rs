@@ -2,6 +2,7 @@
 
 pub(crate) mod async_runs;
 mod auth;
+mod dag_scheduler;
 pub mod merge_queue_exec;
 mod pipeline_io;
 mod proto_conv;
