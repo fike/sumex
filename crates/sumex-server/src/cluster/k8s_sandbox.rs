@@ -7,7 +7,10 @@ use super::endpoint::{
     format_grpc_endpoint, format_remote_step_rpc_error, validate_k8s_api_url,
     validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
-use super::manifest::{build_workspace_manifest, encode_step_diff_for_rpc, write_back_outputs};
+use super::manifest::{
+    build_workspace_manifest, encode_mutant_cache_seed_for_rpc, encode_step_diff_for_rpc,
+    write_back_outputs,
+};
 use super::registry::WorkerRegistry;
 use crate::engine::pb;
 use anyhow::{Context, Result};
@@ -2134,6 +2137,7 @@ impl K8sSandboxPoolRunner {
         let step_json = serde_json::to_string(step)
             .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
         let (unified_diff, has_unified_diff) = encode_step_diff_for_rpc(step, ctx)?;
+        let (mutant_cache_seed, has_mutant_cache) = encode_mutant_cache_seed_for_rpc(step, ctx)?;
         let req_run_id = ctx
             .run_id
             .as_deref()
@@ -2155,6 +2159,8 @@ impl K8sSandboxPoolRunner {
                 // Pool B sandboxes are strictly untrusted/ephemeral: never write shared caches or seeds.
                 allow_compiler_cache_write: false,
                 hydrate_cargo_target_seed: false,
+                mutant_cache_seed,
+                has_mutant_cache,
             },
             self.cfg.worker_auth_token.as_deref(),
         )
@@ -2213,6 +2219,8 @@ impl K8sSandboxPoolRunner {
             compiler_cache_misses: resp.compiler_cache_misses,
             seed_hydration_outcome,
             seed_hydration_ms: resp.seed_hydration_ms,
+            // Pool B sandboxes are strictly untrusted: never accept mutant cache writes.
+            mutant_cache_updates: Vec::new(),
         })
     }
 

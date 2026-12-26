@@ -540,6 +540,209 @@ grep -q -- "--in-diff" <<< "$quoted_out"
 fifo_out="$(cd "$NO_GIT_WS" && PATH="${FAKE_ARG_BIN}:/usr/bin:/bin" /bin/bash "$RUNNER" --allow-no-git --test-tool cargo --diff-file <(cat "$STRONG_DIFF") --package mutants-diff-fixture)"
 grep -q "source=diff-file" <<< "$fifo_out"
 
+echo "[9/9] Verifying per-mutant CAS cache (TSV seed/out + dir + invalidation + shard collapse) and two-phase nextest pre-filtering..."
+# Test A: TSV seed/out roundtrip and invalidation when test is weakened.
+OUT_TSV="${TMP_DIR}/mutant-out.tsv"
+cache_r1="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" SUMEX_MUTANT_CACHE_OUT="$OUT_TSV" "$RUNNER" --allow-no-git --test-tool cargo -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "cache: total=5 hit=0 uncached=5" <<< "$cache_r1"
+[[ -s "$OUT_TSV" ]] || {
+  echo "error: expected SUMEX_MUTANT_CACHE_OUT to be populated" >&2
+  exit 1
+}
+tsv_lines="$(wc -l < "$OUT_TSV" | tr -d ' ')"
+[[ "$tsv_lines" == "5" ]] || {
+  echo "error: expected 5 TSV rows, got ${tsv_lines}" >&2
+  cat "$OUT_TSV" >&2
+  exit 1
+}
+if ! awk -F'\t' 'NF >= 5 && $1 ~ /^[0-9a-f]{64}$/ && $2 == "caught" { ok++ } END { exit (ok == 5 ? 0 : 1) }' "$OUT_TSV"; then
+  echo "error: malformed TSV cache output" >&2
+  cat "$OUT_TSV" >&2
+  exit 1
+fi
+
+cache_r2="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" SUMEX_MUTANT_CACHE_SEED="$OUT_TSV" "$RUNNER" --allow-no-git --test-tool cargo -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "All 5 diff mutant(s) hit per-mutant CAS cache; skipping cargo mutants." <<< "$cache_r2"
+
+# Test C: Partial seed (4 of 5 mutants) collapses --shard 1/3 --min-mutants-per-shard 2 -> 1 active shard.
+PARTIAL_TSV="${TMP_DIR}/partial-seed.tsv"
+head -n 4 "$OUT_TSV" > "$PARTIAL_TSV"
+partial_skip="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" SUMEX_MUTANT_CACHE_SEED="$PARTIAL_TSV" "$RUNNER" --allow-no-git --min-mutants-per-shard 2 --shard 1/3 --package mutants-diff-fixture)"
+grep -q "Collapsing 1 mutant(s) into 1 active shard(s) (min=2); shard 1/3 skipped." <<< "$partial_skip"
+
+# Weakening the test must invalidate the per-mutant key and fail.
+cat > "${NO_GIT_WS}/src/lib.rs" <<'EOF'
+pub fn stable_identity(x: i32) -> i32 {
+    x
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weakened_test_invalidates_cache() {
+        assert_eq!(stable_identity(7), 7);
+        let _ = add_pair(3, 5);
+    }
+}
+EOF
+if (cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" SUMEX_MUTANT_CACHE_SEED="$OUT_TSV" "$RUNNER" --allow-no-git --test-tool cargo -j 1 --timeout 30 --package mutants-diff-fixture >/dev/null 2>&1); then
+  echo "error: expected weakened test to invalidate per-mutant CAS cache and fail" >&2
+  exit 1
+fi
+
+# Test B: Standalone --mutant-cache-dir roundtrip.
+cat > "${NO_GIT_WS}/src/lib.rs" <<'EOF'
+pub fn stable_identity(x: i32) -> i32 {
+    x
+}
+
+pub fn add_pair(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_identity_and_add() {
+        assert_eq!(stable_identity(7), 7);
+        assert_eq!(add_pair(3, 5), 8);
+        assert_eq!(add_pair(0, 5), 5);
+    }
+}
+EOF
+LOCAL_CACHE_DIR="${TMP_DIR}/mutant-cache-dir"
+dir_r1="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --mutant-cache-dir "$LOCAL_CACHE_DIR" --test-tool cargo -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "cache: total=5 hit=0 uncached=5" <<< "$dir_r1"
+dir_r2="$(cd "$NO_GIT_WS" && SUMEX_DIFF_FILE="$STRONG_DIFF" "$RUNNER" --allow-no-git --mutant-cache-dir "$LOCAL_CACHE_DIR" --test-tool cargo -j 1 --timeout 30 --package mutants-diff-fixture)"
+grep -q "All 5 diff mutant(s) hit per-mutant CAS cache; skipping cargo mutants." <<< "$dir_r2"
+
+# Test D: Two-phase nextest pre-filtering (alpha killed in Phase 1 skipping Phase 2; beta falls back to Phase 2).
+if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
+  TP_REPO="${TMP_DIR}/two-phase-crate"
+  mkdir -p "${TP_REPO}/src"
+  cat > "${TP_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "two-phase-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+  cat > "${TP_REPO}/src/lib.rs" <<'EOF'
+pub mod alpha;
+pub mod beta;
+pub mod gamma;
+EOF
+  cat > "${TP_REPO}/src/alpha.rs" <<'EOF'
+pub fn double(x: i32) -> i32 {
+    x + x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_double_values() {
+        assert_eq!(double(3), 6);
+        assert_eq!(double(1), 2);
+    }
+}
+EOF
+  cat > "${TP_REPO}/src/beta.rs" <<'EOF'
+pub fn triple(x: i32) -> i32 {
+    x + x + x
+}
+EOF
+  cat > "${TP_REPO}/src/gamma.rs" <<'EOF'
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checks_cross_module_triple() {
+        assert_eq!(crate::beta::triple(3), 9);
+        assert_eq!(crate::beta::triple(1), 3);
+    }
+
+    #[test]
+    fn filler_one() {
+        assert_eq!(1 + 1, 2);
+    }
+
+    #[test]
+    fn filler_two() {
+        assert_eq!(2 + 2, 4);
+    }
+}
+EOF
+
+  tp_alpha="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture -f src/alpha.rs)"
+  grep -q "two-phase P1:" <<< "$tp_alpha"
+  grep -q "remaining_for_phase2=0" <<< "$tp_alpha"
+
+  # Test D1b: --two-phase auto skips Phase 1 on tiny files/crates and falls through cleanly to Phase 2.
+  tp_auto="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase auto -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture -f src/alpha.rs)"
+  if grep -q "two-phase P1:" <<< "$tp_auto"; then
+    echo "error: expected --two-phase auto to skip Phase 1 on tiny fixture" >&2
+    echo "$tp_auto" >&2
+    exit 1
+  fi
+  grep -q "two-phase: phase1_caught=0" <<< "$tp_auto"
+
+  # Test D1c: --lib + --bins runs Phase 1 as lib-only for library files while preserving Phase 2 fallback soundness.
+  cat > "${TP_REPO}/src/main.rs" <<'EOF'
+fn main() {}
+EOF
+  tp_lib_only_alpha="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib --cargo-test-arg=--bins -p two-phase-fixture -f src/alpha.rs)"
+  grep -q "two-phase P1:.*scope=lib-only" <<< "$tp_lib_only_alpha"
+  grep -q "remaining_for_phase2=0" <<< "$tp_lib_only_alpha"
+  tp_lib_only_beta="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib --cargo-test-arg=--bins -p two-phase-fixture -f src/beta.rs)"
+  if grep -q "remaining_for_phase2=0" <<< "$tp_lib_only_beta"; then
+    echo "error: expected beta.rs to fall back to full --lib --bins Phase 2" >&2
+    echo "$tp_lib_only_beta" >&2
+    exit 1
+  fi
+  grep -q "two-phase: phase1_caught=0" <<< "$tp_lib_only_beta"
+  rm -f "${TP_REPO}/src/main.rs"
+
+  tp_beta="$(cd "$TP_REPO" && "$WRAPPER" --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture -f src/beta.rs)"
+  if grep -q "remaining_for_phase2=0" <<< "$tp_beta"; then
+    echo "error: expected beta.rs cross-module mutant to fall back to Phase 2" >&2
+    echo "$tp_beta" >&2
+    exit 1
+  fi
+  grep -q "two-phase: phase1_caught=0" <<< "$tp_beta"
+
+  # Test D2: --in-diff + --two-phase on must forward --in-diff to Phase 1 so untouched functions in the same file are never tested.
+  cat >> "${TP_REPO}/src/alpha.rs" <<'EOF'
+
+pub fn untouched_legacy(x: i32) -> i32 {
+    x + 99
+}
+EOF
+  (
+    cd "$TP_REPO"
+    GIT_CONFIG_GLOBAL=/dev/null git init -q -b main
+    GIT_CONFIG_GLOBAL=/dev/null git config user.email "ci@sumex.local"
+    GIT_CONFIG_GLOBAL=/dev/null git config user.name "Sumex CI"
+    GIT_CONFIG_GLOBAL=/dev/null git add .
+    GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "base with untested legacy fn"
+  )
+  sed -i 's/x + x/x * 2/' "${TP_REPO}/src/alpha.rs"
+  tp_diff_out="$(cd "$TP_REPO" && GIT_CONFIG_GLOBAL=/dev/null "$RUNNER" --base main --test-tool nextest --two-phase on -j 1 --timeout 30 --cargo-test-arg=--lib -p two-phase-fixture)"
+  if grep -q "untouched_legacy" <<< "$tp_diff_out"; then
+    echo "error: Phase 1 leaked untouched_legacy mutant outside --in-diff!" >&2
+    echo "$tp_diff_out" >&2
+    exit 1
+  fi
+  grep -q "remaining_for_phase2=0" <<< "$tp_diff_out"
+fi
+
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
 echo "All run-mutants-diff.sh checks passed."

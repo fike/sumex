@@ -110,6 +110,8 @@ export interface StepBaseInput {
   isolation?: IsolationTier;
   /** Optional scheduling concurrency group limiting parallel execution of heavy steps. */
   concurrency_group?: string;
+  /** Optional scheduling hint: cancel this step immediately if a sibling step in the same wave fails. */
+  cancel_on_wave_failure?: boolean;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
   services?: ServiceSpec[];
 }
@@ -448,6 +450,12 @@ function validateStepConfig(stepId: string, config: StepInput): void {
   validateStaticEnv(stepId, raw.env);
   if (raw.concurrency_group !== undefined) {
     validateConcurrencyGroupName(`step '${stepId}' concurrency_group`, raw.concurrency_group);
+  }
+  if (
+    raw.cancel_on_wave_failure !== undefined &&
+    typeof raw.cancel_on_wave_failure !== "boolean"
+  ) {
+    throw new Error(`step '${stepId}' cancel_on_wave_failure must be a boolean`);
   }
   validateServices(stepId, raw.services);
 }

@@ -333,3 +333,18 @@ test("step() validates declarative services across ESM and CJS", () => {
     );
   }
 });
+
+test("step() supports and validates cancel_on_wave_failure across ESM and CJS", () => {
+  for (const sdk of [{ step }, cjsSdk]) {
+    const enabled = sdk.step("mut", { command: ["true"], cancel_on_wave_failure: true });
+    assert.equal(enabled.cancel_on_wave_failure, true);
+    const disabled = sdk.step("unit", { command: ["true"], cancel_on_wave_failure: false });
+    assert.equal(disabled.cancel_on_wave_failure, false);
+    for (const bad of ["yes", 1, null, {}]) {
+      assert.throws(
+        () => sdk.step("bad", { command: ["true"], cancel_on_wave_failure: bad }),
+        /cancel_on_wave_failure must be a boolean/,
+      );
+    }
+  }
+});

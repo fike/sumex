@@ -2413,6 +2413,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
 
@@ -4303,6 +4304,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: String::new(),
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 }))
             }
         }
@@ -4468,6 +4470,7 @@ export default definePipeline({
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let drop_ctx = sumex_runner::StepDispatchContext {

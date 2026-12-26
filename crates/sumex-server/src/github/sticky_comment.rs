@@ -899,7 +899,11 @@ impl GitHubPoller {
             step_logs.insert(s.step_id.clone(), log_text);
         }
 
-        let failed_steps: Vec<_> = res.steps.iter().filter(|s| s.state != "PASSED").collect();
+        let failed_steps: Vec<_> = res
+            .steps
+            .iter()
+            .filter(|s| s.state != "PASSED" && s.state != "CANCELLED")
+            .collect();
         if !failed_steps.is_empty() {
             md.push_str("#### 🚨 Root Cause\n\n");
             for fs in &failed_steps {
@@ -976,7 +980,13 @@ impl GitHubPoller {
             md.push_str("| Step | State | Cache | Duration | Exit | Log CAS Hash |\n");
             md.push_str("| :--- | :---: | :--- | ---: | :---: | :--- |\n");
             for s in &res.steps {
-                let sicon = if s.state == "PASSED" { "✅" } else { "❌" };
+                let sicon = if s.state == "PASSED" {
+                    "✅"
+                } else if s.state == "CANCELLED" {
+                    "⚪"
+                } else {
+                    "❌"
+                };
                 let safe_id = sanitize_code_cell(&self.engine.redact_str(&s.step_id));
                 let step_cell = match step_urls.get(&s.step_id) {
                     Some(url) if is_safe_http_url(url) => format!("[`{safe_id}`]({url})"),

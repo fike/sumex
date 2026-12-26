@@ -68,6 +68,7 @@ export default definePipeline({
 | `distiller` | `"auto" \| "cargo" \| "tsc" \| "jest" \| "vitest" \| "pytest" \| "go" \| "junit" \| "maven" \| "gradle" \| "javac" \| "sarif" \| "generic"` | `"auto"` | Output parser preset for structured JSON diagnostics *(tree-sitter `AstContext` enclosing symbols)* |
 | `isolation` | `"auto" \| "warm" \| "ephemeral_vm"` | `"auto"` | Execution tier selector across Pool A warm workers and Pool B Kata microVMs (`cluster` / `hybrid` modes; falls back to Pool A when Pool B is not configured) |
 | `concurrency_group` | `string` | `undefined` | Optional scheduling group (`[A-Za-z0-9._-]`, `1..=64` chars, excluding `.`/`..`) enforcing bounded DRR-fair admission across concurrent runs and repos via `StepConcurrencyQueue` (separate from `resources.timeout_ms`; not hashed into `EXACT_CAS` keys) |
+| `cancel_on_wave_failure` | `boolean` | `false` | Optional scheduling hint: cancel this step immediately if a sibling step in the same DAG wave fails, releasing its `StepConcurrencyQueue` slot while letting normal siblings finish reporting diagnostics (not hashed into `EXACT_CAS` keys; cancelled steps render neutrally as `CANCELLED` in GitHub checks and sticky comments) |
 | `services` | `ServiceSpec[]` | `[]` | Optional ephemeral sidecar services (`molock`, `postgres`, `redis`) started before the step, verified on exit `0` when requested, and torn down unconditionally (hashed into `EXACT_CAS` keys only when non-empty) |
 
 > [!WARNING]
@@ -216,7 +217,10 @@ Worker images `sumex-worker:*-rust` and `sumex-worker:*-polyglot` ship two versi
 | :--- | :--- | :--- |
 | `--test-tool <auto\|cargo\|nextest>` (`SUMEX_MUTANTS_TEST_TOOL`) | `auto` | Prefers `cargo-nextest` fail-fast execution when installed, falling back to `cargo` |
 | `--sharding <round-robin\|slice>` (`SUMEX_MUTANTS_SHARDING`) | `round-robin` | Applied automatically whenever `--shard K/N` is passed to balance heavy/light crates evenly |
-| `--min-mutants-per-shard <N>` (`SUMEX_MUTANTS_MIN_PER_SHARD`) | `8` | Runs `--list` before compiling any unmutated baseline: exits `0` on `0` matched mutants and collapses small diffs into fewer active shards (skipping excess shards with exit `0`) |
+| `--two-phase <auto\|on\|off>` (`SUMEX_MUTANTS_TWO_PHASE`) | `auto` | With `cargo-nextest`, runs targeted `-E` module tests first (in `auto`: files with `>= 6` shard mutants, crates with `>= 20` tests, and `< 50%` test match ratio; in `on`: `>= 1` mutant and `< 80%` match ratio; tunable via `SUMEX_MUTANTS_TWO_PHASE_{MIN_FILE_MUTANTS,MAX_TEST_RATIO,MIN_TOTAL_TESTS}`). For library files when both `--lib` and `--bins` are passed, Phase 1 runs `--lib`-only (`scope=lib-only`) and falls back to the full `--lib --bins` suite in Phase 2 on surviving mutants; disjoint shard assignment is resolved once before Phase 1 |
+| `--mutant-cache-dir <DIR>` (`SUMEX_MUTANT_CACHE_DIR`) | *(unset)* | Local content-addressed per-mutant outcome cache (`<2-hex>/<64-hex>.outcome`); stores only `caught`/`unviable` outcomes and skips writes under `--baseline skip` unless the full run exits `0` |
+| `SUMEX_MUTANT_CACHE_SEED` / `SUMEX_MUTANT_CACHE_OUT` | *(unset)* | Opt-in Control Plane `env_allowlist` TSV bridge feeding L2 `mutant_cache` hits read-only into steps and collecting new `caught`/`unviable` rows committed only when the entire wave passes (`!any_failed && !force_high_risk_isolation`) |
+| `--min-mutants-per-shard <N>` (`SUMEX_MUTANTS_MIN_PER_SHARD`) | `8` | Runs `--list` (and `--list-uncached` when caching is enabled) before compiling any unmutated baseline: exits `0` on `0` uncached mutants and collapses small diffs into fewer active shards |
 | `--baseline <run\|skip>` | *(cargo-mutants default)* | Pass `skip` in CI when `test-unit` already ran in an upstream `depends_on` wave |
 | `--build-timeout <SECS>` | *(unset)* | Bounds per-mutant compile time (recommended: `600`) |
 | `-j, --jobs <N>` (`SUMEX_MUTANTS_JOBS`) | `4` (`sumex-mutants-diff`) | Automatically clamped to `1` whenever `CARGO_TARGET_DIR` is set to avoid Cargo target lock contention; budgets `CARGO_BUILD_JOBS = cpus / jobs` when `jobs > 1` |
@@ -274,7 +278,8 @@ export default definePipeline({
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 600000 },
     }),
     step("test-mutation-diff-0", {
-      depends_on: ["test-unit"],
+      depends_on: ["check"],
+      cancel_on_wave_failure: true,
       concurrency_group: "mutation",
       command: [
         "sumex-mutants-diff",
@@ -289,7 +294,7 @@ export default definePipeline({
         "--cargo-test-arg=--bins",
       ],
       inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "**/*.rs"],
-      env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"],
+      env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE", "SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
     step("test-mutation-full", {
@@ -307,7 +312,7 @@ export default definePipeline({
         "--build-timeout", "600",
       ],
       inputs: ["Cargo.toml", "**/Cargo.toml", "Cargo.lock", "crates/my-core/**/*.rs"],
-      env_allowlist: ["CARGO_TARGET_DIR"],
+      env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
       resources: { vcpus: 4, memory_mb: 4096, timeout_ms: 1800000 },
     }),
   ],

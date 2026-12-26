@@ -485,7 +485,14 @@ pub(super) fn build_step_check_output_with_redactor(
     redact: &dyn Fn(&str) -> String,
 ) -> serde_json::Value {
     let passed = summary.state == crate::engine::pb::RunState::Passed as i32;
-    let state_label = if passed { "PASSED" } else { "FAILED" };
+    let cancelled = summary.state == crate::engine::pb::RunState::Cancelled as i32;
+    let state_label = if passed {
+        "PASSED"
+    } else if cancelled {
+        "CANCELLED"
+    } else {
+        "FAILED"
+    };
     let cache_label = step_cache_hit_label(summary.cache_hit);
     let worker_label = if summary.worker_id.is_empty() {
         if summary.runner_backend.is_empty() {
@@ -503,6 +510,8 @@ pub(super) fn build_step_check_output_with_redactor(
         } else {
             format!("Passed in {} ms ({worker_label})", summary.duration_ms)
         }
+    } else if cancelled {
+        "Cancelled (sibling step in wave failed)".to_string()
     } else if let Some(msg) = diag_opt.and_then(format_first_diag_summary) {
         truncate(&redact(&msg), 240)
     } else {
@@ -533,6 +542,8 @@ pub(super) fn build_step_check_output_with_redactor(
     let cas_hash_safe = super::sticky_comment::sanitize_code_cell(&summary.raw_log_cas_hash);
     let status_badge = if passed {
         format!("✅ `PASSED` (exit `{}`)", summary.exit_code)
+    } else if cancelled {
+        format!("⚪ `{state_label}` (sibling step in wave failed)")
     } else {
         format!("❌ `{state_label}` (exit `{}`)", summary.exit_code)
     };
@@ -1117,6 +1128,8 @@ fn build_completed_step_payload(
         build_step_check_output_with_redactor(summary, spec_opt, diag_opt, clean_log, redact);
     let conclusion = if summary.state == crate::engine::pb::RunState::Passed as i32 {
         "success"
+    } else if summary.state == crate::engine::pb::RunState::Cancelled as i32 {
+        "cancelled"
     } else {
         "failure"
     };
@@ -1322,7 +1335,7 @@ impl GitHubPoller {
         fallback_url: Option<&str>,
     ) {
         for step in &res.steps {
-            if step_check_urls.contains_key(&step.step_id) {
+            if step_check_urls.contains_key(&step.step_id) || step.state == "CANCELLED" {
                 continue;
             }
             let st_state = if step.state == "PASSED" {

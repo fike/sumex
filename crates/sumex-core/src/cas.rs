@@ -247,6 +247,30 @@ pub struct StoredStepQueueEntry {
     pub started_at_unix_ms: Option<u64>,
 }
 
+/// Persisted per-mutant outcome cached across runs for a repository.
+/// Only `"caught"` and `"unviable"` outcomes are accepted and stored.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredMutantOutcome {
+    pub mutant_key: String,
+    pub repo_id: String,
+    pub outcome: String,
+    pub package_name: String,
+    pub mutated_file: String,
+    pub mutant_name: String,
+    #[serde(default)]
+    pub duration_ms: u64,
+}
+
+/// Returns `true` iff `key` is a 64-character lowercase hexadecimal SHA-256 digest.
+pub fn is_valid_mutant_key(key: &str) -> bool {
+    key.len() == 64 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns `true` iff `outcome` is an eligible positive cache outcome (`"caught"` or `"unviable"`).
+pub fn is_cacheable_mutant_outcome(outcome: &str) -> bool {
+    matches!(outcome, "caught" | "unviable")
+}
+
 /// Configuration options for a single CAS garbage collection cycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcOptions {
@@ -815,6 +839,194 @@ impl CasStore {
         .execute(&self.pool)
         .await?;
         Ok(res.rows_affected())
+    }
+
+    /// Inserts validated per-mutant cache entries (`"caught"` or `"unviable"` only) inside a
+    /// single transaction. Entries with invalid keys, empty `repo_id`, or non-cacheable outcomes
+    /// (`"missed"`, `"timeout"`, etc.) are skipped silently.
+    pub async fn put_mutant_outcomes(&self, entries: &[StoredMutantOutcome]) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
+        let mut tx = self.pool.begin().await?;
+        let mut inserted = 0usize;
+        for entry in entries {
+            if !is_valid_mutant_key(&entry.mutant_key)
+                || !is_cacheable_mutant_outcome(&entry.outcome)
+                || entry.repo_id.trim().is_empty()
+            {
+                continue;
+            }
+            let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+            sqlx::query(
+                r#"
+                INSERT OR REPLACE INTO mutant_cache (
+                    mutant_key, repo_id, outcome, package_name, mutated_file,
+                    mutant_name, duration_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&entry.mutant_key)
+            .bind(&entry.repo_id)
+            .bind(&entry.outcome)
+            .bind(&entry.package_name)
+            .bind(&entry.mutated_file)
+            .bind(&entry.mutant_name)
+            .bind(duration_i64)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
+
+    /// Fetches cached per-mutant outcomes for the requested `keys` in parameterized chunks.
+    pub async fn get_mutant_outcomes(
+        &self,
+        keys: &[String],
+    ) -> Result<HashMap<String, StoredMutantOutcome>> {
+        let mut out = HashMap::new();
+        for chunk in keys.chunks(500) {
+            let valid: Vec<&str> = chunk
+                .iter()
+                .map(String::as_str)
+                .filter(|k| is_valid_mutant_key(k))
+                .collect();
+            if valid.is_empty() {
+                continue;
+            }
+            let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+                "SELECT mutant_key, repo_id, outcome, package_name, mutated_file, mutant_name, duration_ms \
+                 FROM mutant_cache WHERE mutant_key IN (",
+            );
+            let mut sep = qb.separated(", ");
+            for k in &valid {
+                sep.push_bind(*k);
+            }
+            sep.push_unseparated(")");
+            let rows = qb.build().fetch_all(&self.pool).await?;
+            for r in rows {
+                let item = StoredMutantOutcome {
+                    mutant_key: r.get("mutant_key"),
+                    repo_id: r.get("repo_id"),
+                    outcome: r.get("outcome"),
+                    package_name: r.get("package_name"),
+                    mutated_file: r.get("mutated_file"),
+                    mutant_name: r.get("mutant_name"),
+                    duration_ms: r.get::<i64, _>("duration_ms").max(0) as u64,
+                };
+                out.insert(item.mutant_key.clone(), item);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Lists up to `limit` most recently recorded mutant outcomes for `repo_id`.
+    pub async fn list_mutant_outcomes_for_repo(
+        &self,
+        repo_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredMutantOutcome>> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            r#"
+            SELECT mutant_key, repo_id, outcome, package_name, mutated_file, mutant_name, duration_ms
+            FROM mutant_cache
+            WHERE repo_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(repo_id)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| StoredMutantOutcome {
+                mutant_key: r.get("mutant_key"),
+                repo_id: r.get("repo_id"),
+                outcome: r.get("outcome"),
+                package_name: r.get("package_name"),
+                mutated_file: r.get("mutated_file"),
+                mutant_name: r.get("mutant_name"),
+                duration_ms: r.get::<i64, _>("duration_ms").max(0) as u64,
+            })
+            .collect())
+    }
+
+    /// Computes median live (non-cached, non-cancelled) execution duration in milliseconds per
+    /// `step_id` across the last `limit_runs` terminal (`PASSED`/`FAILED`) runs for `repo_id`.
+    pub async fn recent_step_durations_ms(
+        &self,
+        repo_id: &str,
+        limit_runs: usize,
+    ) -> Result<HashMap<String, u64>> {
+        let limit_i64 = i64::try_from(limit_runs).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                json_extract(j.value, '$.step_id') AS step_id,
+                json_extract(j.value, '$.duration_ms') AS duration_ms
+            FROM (
+                SELECT steps_json
+                FROM runs
+                WHERE repo_id = ? AND state IN ('PASSED', 'FAILED')
+                ORDER BY created_at DESC
+                LIMIT ?
+            ) r,
+            json_each(
+                CASE
+                    WHEN json_valid(r.steps_json) AND json_type(r.steps_json) = 'array'
+                        THEN r.steps_json
+                    ELSE '[]'
+                END
+            ) j
+            WHERE json_type(j.value) = 'object'
+              AND json_type(j.value, '$.step_id') = 'text'
+              AND json_type(j.value, '$.duration_ms') = 'integer'
+              AND json_extract(j.value, '$.cache_hit') = 'NONE'
+              AND COALESCE(json_extract(j.value, '$.state'), '') != 'CANCELLED'
+              AND json_extract(j.value, '$.duration_ms') > 0
+            "#,
+        )
+        .bind(repo_id)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut samples_by_step: HashMap<String, Vec<u64>> = HashMap::new();
+        for row in rows {
+            let step_id: String = row.get("step_id");
+            let duration_ms = row.get::<i64, _>("duration_ms").max(0) as u64;
+            if !step_id.is_empty() {
+                samples_by_step
+                    .entry(step_id)
+                    .or_default()
+                    .push(duration_ms);
+            }
+        }
+
+        let mut medians = HashMap::with_capacity(samples_by_step.len());
+        for (step_id, mut samples) in samples_by_step {
+            samples.sort_unstable();
+            let mid = samples.len() / 2;
+            let median = if samples.len() % 2 == 1 {
+                samples.get(mid).copied().unwrap_or(0)
+            } else {
+                let lo = mid.checked_sub(1).and_then(|i| samples.get(i)).copied();
+                let hi = samples.get(mid).copied();
+                match (lo, hi) {
+                    (Some(a), Some(b)) => a.saturating_add(b) / 2,
+                    _ => 0,
+                }
+            };
+            medians.insert(step_id, median);
+        }
+        Ok(medians)
     }
 
     /// Persists a queued step concurrency ticket in SQLite WAL.
@@ -1416,6 +1628,11 @@ impl CasStore {
                 .rows_affected();
         removed_cache_entries = removed_cache_entries.saturating_add(removed_compiler_cache);
 
+        sqlx::query("DELETE FROM mutant_cache WHERE created_at < ?")
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?;
+
         let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
             let runs_cutoff_ms =
                 i64::try_from(now_ms.saturating_sub(runs_max_age_secs.saturating_mul(1_000)))
@@ -1952,6 +2169,32 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
             .execute(&mut *conn)
             .await?;
             record_migration(&mut conn, 7, "v7_compiler_cache", now).await?;
+        }
+
+        if !applied.contains(&8) {
+            sqlx::query(
+                r#"
+                CREATE TABLE IF NOT EXISTS mutant_cache (
+                    mutant_key TEXT PRIMARY KEY,
+                    repo_id TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    package_name TEXT NOT NULL,
+                    mutated_file TEXT NOT NULL,
+                    mutant_name TEXT NOT NULL,
+                    duration_ms INTEGER NOT NULL DEFAULT 0,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_mutant_cache_repo_created
+                    ON mutant_cache(repo_id, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_mutant_cache_created_at
+                    ON mutant_cache(created_at);
+                CREATE INDEX IF NOT EXISTS idx_runs_repo_state_created
+                    ON runs(repo_id, state, created_at DESC);
+                "#,
+            )
+            .execute(&mut *conn)
+            .await?;
+            record_migration(&mut conn, 8, "v8_mutant_cache", now).await?;
         }
 
         Ok::<(), anyhow::Error>(())
@@ -3373,17 +3616,23 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7]
+            vec![1, 2, 3, 4, 5, 6, 7, 8]
         );
         let idx_names: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_runs_state_created') ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_mutant_cache_created_at', 'idx_mutant_cache_repo_created', 'idx_runs_repo_state_created', 'idx_runs_state_created') ORDER BY name",
         )
         .fetch_all(&cas.pool)
         .await
         .unwrap();
         assert_eq!(
             idx_names,
-            vec!["idx_action_cache_created_at", "idx_runs_state_created"]
+            vec![
+                "idx_action_cache_created_at",
+                "idx_mutant_cache_created_at",
+                "idx_mutant_cache_repo_created",
+                "idx_runs_repo_state_created",
+                "idx_runs_state_created",
+            ]
         );
 
         // Reopening is idempotent and does not rewrite applied_at.
@@ -4480,5 +4729,278 @@ mod tests {
                 .iter()
                 .all(|r| r.repo_id == "acme/alpha" && r.state == "FAILED")
         );
+    }
+
+    #[tokio::test]
+    async fn issue_299_mutant_cache_roundtrip_validation_and_gc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let k3 = "c".repeat(64);
+        let k_upper = "A".repeat(64);
+        let k_short = "abc".to_string();
+
+        assert!(is_valid_mutant_key(&k1));
+        assert!(!is_valid_mutant_key(&k_upper));
+        assert!(!is_valid_mutant_key(&k_short));
+        assert!(is_cacheable_mutant_outcome("caught"));
+        assert!(is_cacheable_mutant_outcome("unviable"));
+        assert!(!is_cacheable_mutant_outcome("missed"));
+        assert!(!is_cacheable_mutant_outcome("timeout"));
+
+        assert_eq!(cas.put_mutant_outcomes(&[]).await.unwrap(), 0);
+        let inserted = cas
+            .put_mutant_outcomes(&[
+                StoredMutantOutcome {
+                    mutant_key: k1.clone(),
+                    repo_id: "fike/sumex".into(),
+                    outcome: "caught".into(),
+                    package_name: "sumex-core".into(),
+                    mutated_file: "crates/sumex-core/src/cas.rs".into(),
+                    mutant_name: "replace foo with true".into(),
+                    duration_ms: 1200,
+                },
+                StoredMutantOutcome {
+                    mutant_key: k2.clone(),
+                    repo_id: "fike/sumex".into(),
+                    outcome: "unviable".into(),
+                    package_name: "sumex-core".into(),
+                    mutated_file: "crates/sumex-core/src/dag.rs".into(),
+                    mutant_name: "replace bar with false".into(),
+                    duration_ms: 50,
+                },
+                StoredMutantOutcome {
+                    mutant_key: k3.clone(),
+                    repo_id: "fike/sumex".into(),
+                    outcome: "missed".into(),
+                    package_name: "sumex-core".into(),
+                    mutated_file: "a.rs".into(),
+                    mutant_name: "should be skipped".into(),
+                    duration_ms: 100,
+                },
+                StoredMutantOutcome {
+                    mutant_key: "d".repeat(64),
+                    repo_id: "fike/sumex".into(),
+                    outcome: "timeout".into(),
+                    package_name: "sumex-core".into(),
+                    mutated_file: "a.rs".into(),
+                    mutant_name: "should be skipped".into(),
+                    duration_ms: 100,
+                },
+                StoredMutantOutcome {
+                    mutant_key: k_upper.clone(),
+                    repo_id: "fike/sumex".into(),
+                    outcome: "caught".into(),
+                    package_name: "sumex-core".into(),
+                    mutated_file: "a.rs".into(),
+                    mutant_name: "bad uppercase key".into(),
+                    duration_ms: 100,
+                },
+                StoredMutantOutcome {
+                    mutant_key: "e".repeat(64),
+                    repo_id: "   ".into(),
+                    outcome: "caught".into(),
+                    package_name: "sumex-core".into(),
+                    mutated_file: "a.rs".into(),
+                    mutant_name: "empty repo".into(),
+                    duration_ms: 100,
+                },
+                StoredMutantOutcome {
+                    mutant_key: "f".repeat(64),
+                    repo_id: "other/repo".into(),
+                    outcome: "caught".into(),
+                    package_name: "other".into(),
+                    mutated_file: "src/lib.rs".into(),
+                    mutant_name: "other repo mutant".into(),
+                    duration_ms: 200,
+                },
+            ])
+            .await
+            .unwrap();
+        assert_eq!(inserted, 3);
+
+        let got = cas
+            .get_mutant_outcomes(&[k1.clone(), k2.clone(), k3.clone(), k_short])
+            .await
+            .unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[&k1].outcome, "caught");
+        assert_eq!(got[&k2].outcome, "unviable");
+        assert!(!got.contains_key(&k3));
+
+        // Only invalid keys returns empty map without SQLite error.
+        assert!(
+            cas.get_mutant_outcomes(&["INVALID".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(
+            cas.list_mutant_outcomes_for_repo("fike/sumex", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cas.list_mutant_outcomes_for_repo("   ", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let listed = cas
+            .list_mutant_outcomes_for_repo("fike/sumex", 10)
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|e| e.repo_id == "fike/sumex"));
+        let capped = cas
+            .list_mutant_outcomes_for_repo("fike/sumex", 1)
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 1);
+
+        // Age only k1 past GC cutoff while keeping k2 fresh.
+        sqlx::query("UPDATE mutant_cache SET created_at = 1 WHERE mutant_key = ?")
+            .bind(&k1)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        cas.gc_with_options(GcOptions {
+            max_age_secs: 60,
+            min_blob_age_secs: 300,
+            runs_max_age_secs: None,
+        })
+        .await
+        .unwrap();
+        let after_gc = cas.get_mutant_outcomes(&[k1, k2.clone()]).await.unwrap();
+        assert_eq!(after_gc.len(), 1);
+        assert!(after_gc.contains_key(&k2));
+    }
+
+    #[tokio::test]
+    async fn issue_299_recent_step_durations_computes_live_medians() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        assert!(
+            cas.recent_step_durations_ms("fike/sumex", 0)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cas.recent_step_durations_ms("  ", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let seed_run = |id: &str, repo: &str, state: &str, steps_json: &str| StoredRun {
+            run_id: id.into(),
+            repo_id: repo.into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: state.into(),
+            patch_to_feedback_ms: 10,
+            policy_json: "{}".into(),
+            steps_json: steps_json.into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        };
+
+        // 3 live samples for "mut" (odd median -> 5000), 2 live samples for "unit" (even median -> 1500),
+        // ignore EXACT_CAS, AST_EARLY_CUTOFF, duration_ms == 0, CANCELLED, RUNNING, other repo, malformed JSON.
+        cas.upsert_run(&seed_run(
+            "r1",
+            "fike/sumex",
+            "PASSED",
+            r#"[
+                {"step_id":"mut","cache_hit":"NONE","duration_ms":9000,"state":"PASSED"},
+                {"step_id":"unit","cache_hit":"NONE","duration_ms":1000,"state":"PASSED"},
+                {"step_id":"cached","cache_hit":"EXACT_CAS","duration_ms":50,"state":"PASSED"}
+            ]"#,
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&seed_run(
+            "r2",
+            "fike/sumex",
+            "FAILED",
+            r#"[
+                {"step_id":"mut","cache_hit":"NONE","duration_ms":1000,"state":"FAILED"},
+                {"step_id":"unit","cache_hit":"NONE","duration_ms":2000,"state":"PASSED"},
+                {"step_id":"","cache_hit":"NONE","duration_ms":100,"state":"PASSED"},
+                {"step_id":"zero","cache_hit":"NONE","duration_ms":0,"state":"PASSED"},
+                {"step_id":"canc","cache_hit":"NONE","duration_ms":4000,"state":"CANCELLED"}
+            ]"#,
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&seed_run(
+            "r3",
+            "fike/sumex",
+            "PASSED",
+            r#"[
+                {"step_id":"mut","cache_hit":"NONE","duration_ms":5000,"state":"PASSED"},
+                {"step_id":"ast","cache_hit":"AST_EARLY_CUTOFF","duration_ms":12,"state":"PASSED"}
+            ]"#,
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&seed_run(
+            "r4",
+            "fike/sumex",
+            "RUNNING",
+            r#"[{"step_id":"mut","cache_hit":"NONE","duration_ms":99999,"state":"PASSED"}]"#,
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&seed_run(
+            "r5",
+            "other/repo",
+            "PASSED",
+            r#"[{"step_id":"mut","cache_hit":"NONE","duration_ms":88888,"state":"PASSED"}]"#,
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&seed_run("r6", "fike/sumex", "PASSED", "not-json"))
+            .await
+            .unwrap();
+
+        let medians = cas
+            .recent_step_durations_ms("fike/sumex", 20)
+            .await
+            .unwrap();
+        assert_eq!(medians.get("mut"), Some(&5000));
+        assert_eq!(medians.get("unit"), Some(&1500));
+        assert!(!medians.contains_key("cached"));
+        assert!(!medians.contains_key("ast"));
+        assert!(!medians.contains_key("zero"));
+        assert!(!medians.contains_key("canc"));
+        assert!(!medians.contains_key(""));
+
+        // Limit = 1 returns only the most recent run.
+        sqlx::query("UPDATE runs SET created_at = 100 WHERE run_id = 'r1'")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runs SET created_at = 200 WHERE run_id = 'r2'")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runs SET created_at = 300 WHERE run_id = 'r3'")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE runs SET created_at = 50 WHERE run_id = 'r6'")
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        let latest = cas.recent_step_durations_ms("fike/sumex", 1).await.unwrap();
+        assert_eq!(latest.get("mut"), Some(&5000));
+        assert!(!latest.contains_key("unit"));
     }
 }

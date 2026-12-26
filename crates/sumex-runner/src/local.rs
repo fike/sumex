@@ -190,6 +190,110 @@ pub(crate) fn materialize_step_diff_env(
     Ok(Some(tmp_dir))
 }
 
+pub(crate) struct MutantCacheGuard {
+    _seed_dir: Option<tempfile::TempDir>,
+    _out_dir: Option<tempfile::TempDir>,
+    out_path: Option<PathBuf>,
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    std::io::Write::write_all(&mut file, bytes)
+}
+
+pub(crate) fn materialize_mutant_cache_env(
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+    extra_env: &mut BTreeMap<String, String>,
+) -> Result<Option<MutantCacheGuard>, RunnerError> {
+    let allows_seed = step
+        .env_allowlist
+        .iter()
+        .any(|k| k == super::STEP_MUTANT_CACHE_SEED_ENV_VAR);
+    let allows_out = step
+        .env_allowlist
+        .iter()
+        .any(|k| k == super::STEP_MUTANT_CACHE_OUT_ENV_VAR)
+        && ctx.allow_compiler_cache_write;
+
+    let mut seed_dir = None;
+    if allows_seed && let Some(seed) = ctx.mutant_cache_seed.as_deref() {
+        if seed.len() > super::MAX_MUTANT_CACHE_SEED_BYTES {
+            return Err(RunnerError::Remote(format!(
+                "mutant cache seed ({} bytes) exceeds {} byte limit",
+                seed.len(),
+                super::MAX_MUTANT_CACHE_SEED_BYTES
+            )));
+        }
+        let dir = tempfile::Builder::new()
+            .prefix("sumex-mutant-seed-")
+            .tempdir()?;
+        let seed_path = dir.path().join("seed.tsv");
+        write_private_file(&seed_path, seed)?;
+        extra_env.insert(
+            super::STEP_MUTANT_CACHE_SEED_ENV_VAR.to_string(),
+            seed_path.to_string_lossy().into_owned(),
+        );
+        seed_dir = Some(dir);
+    }
+
+    let mut out_dir = None;
+    let mut out_path = None;
+    if allows_out {
+        let dir = tempfile::Builder::new()
+            .prefix("sumex-mutant-out-")
+            .tempdir()?;
+        let path = dir.path().join("updates.tsv");
+        write_private_file(&path, &[])?;
+        extra_env.insert(
+            super::STEP_MUTANT_CACHE_OUT_ENV_VAR.to_string(),
+            path.to_string_lossy().into_owned(),
+        );
+        out_path = Some(path);
+        out_dir = Some(dir);
+    }
+
+    if seed_dir.is_none() && out_dir.is_none() {
+        Ok(None)
+    } else {
+        Ok(Some(MutantCacheGuard {
+            _seed_dir: seed_dir,
+            _out_dir: out_dir,
+            out_path,
+        }))
+    }
+}
+
+pub(crate) fn read_mutant_cache_updates(guard: &Option<MutantCacheGuard>) -> Vec<u8> {
+    let Some(path) = guard.as_ref().and_then(|g| g.out_path.as_deref()) else {
+        return Vec::new();
+    };
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return Vec::new();
+    };
+    if !meta.file_type().is_file() {
+        return Vec::new();
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let mut buf = Vec::new();
+    let limit = super::MAX_MUTANT_CACHE_UPDATES_BYTES;
+    let mut reader = std::io::Read::take(file, (limit as u64).saturating_add(1));
+    if std::io::Read::read_to_end(&mut reader, &mut buf).is_err() {
+        return Vec::new();
+    }
+    super::truncate_mutant_cache_updates_to_limit(&mut buf, limit);
+    buf
+}
+
 #[async_trait]
 impl SandboxRunner for LocalIsolatedRunner {
     fn backend_name(&self) -> &'static str {
@@ -218,7 +322,8 @@ impl SandboxRunner for LocalIsolatedRunner {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
         let mut extra_env = BTreeMap::new();
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
-        let (out, _report) = execute_in_dir_with_env_and_sandbox(
+        let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
+        let (mut out, _report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
             &workdir,
@@ -231,6 +336,7 @@ impl SandboxRunner for LocalIsolatedRunner {
             },
         )
         .await?;
+        out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
         Ok(out)
     }
 }
@@ -287,6 +393,7 @@ impl SandboxRunner for EnvLocalRunner {
         )
         .await;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
+        let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
@@ -300,6 +407,7 @@ impl SandboxRunner for EnvLocalRunner {
             },
         )
         .await?;
+        out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
         let hydration_report = maybe_hydrate_after_step(
             self.cargo_seed_publish.as_ref(),
             slot_guard.as_ref(),
@@ -472,7 +580,8 @@ impl SandboxRunner for OverlayIsolatedRunner {
             let workdir = resolve_contained_workdir(&overlay.merged_dir, &step.workdir)?;
             let mut extra_env = BTreeMap::new();
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
-            let (out, _report) = execute_in_dir_with_env_and_sandbox(
+            let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
+            let (mut out, _report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
                 &workdir,
@@ -485,6 +594,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
                 },
             )
             .await?;
+            out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
             Ok::<StepExecutionOutput, RunnerError>(out)
         }
         .await;
@@ -556,6 +666,7 @@ impl SandboxRunner for EnvOverlayRunner {
             )
             .await;
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
+            let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
             let (mut out, report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
@@ -569,6 +680,7 @@ impl SandboxRunner for EnvOverlayRunner {
                 },
             )
             .await?;
+            out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
             let hydration_report = maybe_hydrate_after_step(
                 self.cargo_seed_publish.as_ref(),
                 slot_guard.as_ref(),

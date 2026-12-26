@@ -338,6 +338,170 @@ pub(crate) fn compose_step_unified_diff(
     Some(out)
 }
 
+fn sanitize_mutant_tsv_field(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\t' | '\r' | '\n' | '\0' => ' ',
+            other => other,
+        })
+        .collect()
+}
+
+/// Encodes cached per-mutant outcomes into the plain TSV seed format consumed by `sumex-mutants`.
+/// Stops cleanly before exceeding `max_bytes` so partial lines are never written.
+pub(crate) fn encode_mutant_cache_seed(
+    outcomes: &[sumex_core::StoredMutantOutcome],
+    max_bytes: usize,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    for entry in outcomes {
+        if !sumex_core::is_valid_mutant_key(&entry.mutant_key)
+            || !sumex_core::is_cacheable_mutant_outcome(&entry.outcome)
+        {
+            continue;
+        }
+        let line = format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            entry.mutant_key,
+            entry.outcome,
+            sanitize_mutant_tsv_field(&entry.package_name),
+            sanitize_mutant_tsv_field(&entry.mutated_file),
+            sanitize_mutant_tsv_field(&entry.mutant_name),
+        );
+        if out.len().saturating_add(line.len()) > max_bytes {
+            break;
+        }
+        out.extend_from_slice(line.as_bytes());
+    }
+    out
+}
+
+/// Parses bounded TSV mutant outcome updates emitted via `SUMEX_MUTANT_CACHE_OUT`.
+/// Strictly validates 64-char lowercase hex keys and `"caught"`/`"unviable"` outcomes.
+pub(crate) fn decode_mutant_cache_updates(
+    raw: &[u8],
+    repo_id: &str,
+    max_entries: usize,
+) -> Vec<sumex_core::StoredMutantOutcome> {
+    if repo_id.trim().is_empty() || max_entries == 0 {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(raw);
+    let mut by_key: std::collections::BTreeMap<String, sumex_core::StoredMutantOutcome> =
+        std::collections::BTreeMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(5, '\t');
+        let (Some(key), Some(outcome), Some(pkg), Some(file), Some(name)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if !sumex_core::is_valid_mutant_key(key)
+            || !sumex_core::is_cacheable_mutant_outcome(outcome)
+        {
+            continue;
+        }
+        if !by_key.contains_key(key) && by_key.len() >= max_entries {
+            break;
+        }
+        by_key.insert(
+            key.to_string(),
+            sumex_core::StoredMutantOutcome {
+                mutant_key: key.to_string(),
+                repo_id: repo_id.to_string(),
+                outcome: outcome.to_string(),
+                package_name: sanitize_mutant_tsv_field(pkg),
+                mutated_file: sanitize_mutant_tsv_field(file),
+                mutant_name: sanitize_mutant_tsv_field(name),
+                duration_ms: 0,
+            },
+        );
+    }
+    by_key.into_values().collect()
+}
+
+/// Orders a DAG wave in Longest-Processing-Time-First (LPT) order using historical median
+/// live durations, falling back to configured `timeout_ms` descending and `step_id` ascending.
+pub(crate) fn sort_wave_lpt(
+    wave: &mut [String],
+    dag: &sumex_core::DagSpec,
+    history_ms: &std::collections::HashMap<String, u64>,
+) {
+    wave.sort_by(|a, b| {
+        let timeout_a = dag.step_by_id(a).map_or(0, |s| s.resources.timeout_ms);
+        let timeout_b = dag.step_by_id(b).map_or(0, |s| s.resources.timeout_ms);
+        let est_a = history_ms.get(a).copied().unwrap_or(timeout_a);
+        let est_b = history_ms.get(b).copied().unwrap_or(timeout_b);
+        est_b
+            .cmp(&est_a)
+            .then_with(|| timeout_b.cmp(&timeout_a))
+            .then_with(|| a.cmp(b))
+    });
+}
+
+struct WaveCancelNotice<'a> {
+    cas: &'a sumex_core::CasStore,
+    tx: &'a broadcast::Sender<pb::RunEvent>,
+    observer: Option<&'a mpsc::Sender<pb::RunEvent>>,
+    run_id: &'a str,
+    step_id: &'a str,
+    runner_backend: &'a str,
+    duration_ms: u64,
+}
+
+async fn emit_wave_cancelled_step(
+    notice: WaveCancelNotice<'_>,
+) -> (
+    RunStepResult,
+    Option<DistilledDiagnostics>,
+    Vec<String>,
+    bool,
+    Vec<u8>,
+) {
+    let raw_log_cas_hash = notice
+        .cas
+        .put_blob(b"cancelled: sibling step in wave failed\n")
+        .await
+        .unwrap_or_default();
+    let summary = RunStepResult {
+        step_id: notice.step_id.to_string(),
+        state: "CANCELLED".to_string(),
+        cache_hit: "NONE".to_string(),
+        duration_ms: notice.duration_ms,
+        exit_code: -1,
+        flaky_detected: false,
+        raw_log_cas_hash,
+        runner_backend: notice.runner_backend.to_string(),
+        vm_boot_ms: 0,
+        worker_id: None,
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+        output_digests: Vec::new(),
+    };
+    emit_run_event(
+        notice.tx,
+        notice.observer,
+        pb::RunEvent {
+            run_id: notice.run_id.to_string(),
+            timestamp_unix_ms: unix_now_ms(),
+            payload: Some(pb::run_event::Payload::StepFinished(
+                pb::StepFinishedEvent {
+                    summary: Some(step_to_pb(&summary)),
+                },
+            )),
+        },
+    );
+    (summary, None, Vec::new(), false, Vec::new())
+}
+
 impl SumexEngine {
     pub async fn execute_patch(&self, sub: PatchSubmission) -> Result<RunResult> {
         self.execute_patch_with_events(sub, None).await
@@ -1861,10 +2025,35 @@ impl SumexEngine {
         } else {
             (None, None)
         };
+        let step_duration_estimates = self
+            .cas
+            .recent_step_durations_ms(&sub.repo_id, 20)
+            .await
+            .unwrap_or_default();
         let run_id = run_id.to_string();
         let observer_owned = observer.cloned();
 
-        for wave in waves {
+        for mut wave in waves {
+            sort_wave_lpt(&mut wave, &dag, &step_duration_estimates);
+            let wave_requests_mutant_cache = wave.iter().any(|step_id| {
+                dag.step_by_id(step_id).is_some_and(|s| {
+                    s.env_allowlist
+                        .iter()
+                        .any(|k| k == sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR)
+                })
+            });
+            let mutant_cache_seed = if wave_requests_mutant_cache {
+                let rows = self
+                    .cas
+                    .list_mutant_outcomes_for_repo(&sub.repo_id, 10_000)
+                    .await
+                    .unwrap_or_default();
+                let encoded =
+                    encode_mutant_cache_seed(&rows, sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES);
+                Some(Arc::new(encoded))
+            } else {
+                None
+            };
             if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
                 return Err(WaveFailure {
                     err: anyhow::Error::new(RunCancelledError {
@@ -1927,6 +2116,8 @@ impl SumexEngine {
             }
             let observer = &observer_owned;
             let options = cancel_rx_run.clone();
+            let (wave_fail_tx, wave_fail_rx) = tokio::sync::watch::channel(false);
+            let mut wave_mutant_updates: Vec<Vec<u8>> = Vec::new();
             let mut wave_join_set = tokio::task::JoinSet::new();
             for step_id in wave {
                 if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
@@ -1940,6 +2131,10 @@ impl SumexEngine {
                     .env_allowlist
                     .iter()
                     .any(|k| k == sumex_runner::STEP_DIFF_ENV_VAR);
+                let step_allows_mutant_seed = step
+                    .env_allowlist
+                    .iter()
+                    .any(|k| k == sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR);
                 let (mut resolved_env, static_env) = sumex_runner::resolve_action_env(&step);
                 if step_allows_diff {
                     let diff_key_val = step_diff_sha256.as_ref().map(|h| format!("sha256:{h}"));
@@ -2152,48 +2347,70 @@ impl SumexEngine {
                     } else {
                         None
                     },
+                    mutant_cache_seed: if step_allows_mutant_seed {
+                        mutant_cache_seed.clone()
+                    } else {
+                        None
+                    },
                     allow_compiler_cache_write,
                     hydrate_cargo_target_seed,
                     allow_warm_trunk_routing,
                 };
+                let wave_fail_rx_step = step.cancel_on_wave_failure.then(|| wave_fail_rx.clone());
 
                 wave_join_set.spawn(async move {
+                    let step_spawned_at = Instant::now();
                     let _concurrency_permit = if let Some(ref group) = step.concurrency_group {
                         let tx_q = tx_c.clone();
                         let obs_q = observer_c.clone();
                         let run_id_q = run_id_c.clone();
-                        let permit = step_queue
-                            .acquire(
-                                StepQueueRequest {
-                                    run_id: run_id_c.clone(),
-                                    repo_id: repo_id_step,
-                                    pr_key: pr_key_step,
-                                    step_id: step.id.clone(),
-                                    group: group.clone(),
-                                    pipeline_limit: pipeline_group_limit,
-                                    queue_timeout: None,
-                                },
-                                cancel_rx_step.clone(),
-                                &|info| {
-                                    emit_run_event(
-                                        &tx_q,
-                                        obs_q.as_ref(),
-                                        pb::RunEvent {
-                                            run_id: run_id_q.clone(),
-                                            timestamp_unix_ms: unix_now_ms(),
-                                            payload: Some(pb::run_event::Payload::StepQueued(
-                                                pb::StepQueuedEvent {
-                                                    step_id: info.step_id,
-                                                    concurrency_group: info.group,
-                                                    queue_position: info.queue_position,
-                                                    reason: info.reason,
-                                                },
-                                            )),
+                        let mut wave_fail_q = wave_fail_rx_step.clone();
+                        let on_queued = |info: crate::engine::StepQueuedInfo| {
+                            emit_run_event(
+                                &tx_q,
+                                obs_q.as_ref(),
+                                pb::RunEvent {
+                                    run_id: run_id_q.clone(),
+                                    timestamp_unix_ms: unix_now_ms(),
+                                    payload: Some(pb::run_event::Payload::StepQueued(
+                                        pb::StepQueuedEvent {
+                                            step_id: info.step_id,
+                                            concurrency_group: info.group,
+                                            queue_position: info.queue_position,
+                                            reason: info.reason,
                                         },
-                                    );
+                                    )),
                                 },
-                            )
-                            .await?;
+                            );
+                        };
+                        let acquire_fut = step_queue.acquire(
+                            StepQueueRequest {
+                                run_id: run_id_c.clone(),
+                                repo_id: repo_id_step,
+                                pr_key: pr_key_step,
+                                step_id: step.id.clone(),
+                                group: group.clone(),
+                                pipeline_limit: pipeline_group_limit,
+                                queue_timeout: None,
+                            },
+                            cancel_rx_step.clone(),
+                            &on_queued,
+                        );
+                        let permit = tokio::select! {
+                            biased;
+                            () = wait_for_shutdown(&mut wave_fail_q) => {
+                                return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                                    cas: &cas,
+                                    tx: &tx_c,
+                                    observer: observer_c.as_ref(),
+                                    run_id: &run_id_c,
+                                    step_id: &step.id,
+                                    runner_backend: runner.backend_name(),
+                                    duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                }).await);
+                            }
+                            res = acquire_fut => res?,
+                        };
                         metrics_step.record_queue_wait_ms(permit.waited_ms());
                         Some(permit)
                     } else {
@@ -2204,6 +2421,17 @@ impl SumexEngine {
                         return Err(anyhow::Error::new(RunCancelledError {
                             reason: format!("run cancelled before starting step '{}'", step.id),
                         }));
+                    }
+                    if wave_fail_rx_step.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                            cas: &cas,
+                            tx: &tx_c,
+                            observer: observer_c.as_ref(),
+                            run_id: &run_id_c,
+                            step_id: &step.id,
+                            runner_backend: runner.backend_name(),
+                            duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                        }).await);
                     }
 
                     emit_run_event(
@@ -2228,22 +2456,30 @@ impl SumexEngine {
                     let mut flaky_detected = false;
                     let mut attempt_logs: Vec<(String, i32, Vec<u8>, Vec<u8>)> = Vec::new();
                     let (exec, clean_stdout, clean_stderr) = if retry_enabled {
+                        enum IsolatedAttemptOutcome {
+                            Completed(
+                                Box<sumex_runner::StepExecutionOutput>,
+                                Vec<sumex_core::patch::CollectedOutput>,
+                            ),
+                            WaveCancelled,
+                        }
+                        struct IsolatedAttemptCtx<'a> {
+                            runner: &'a Arc<dyn SandboxRunner>,
+                            ws_root: &'a Path,
+                            step: &'a sumex_core::StepSpec,
+                            dispatch_ctx: &'a StepDispatchContext,
+                            cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+                            wave_fail_rx: Option<tokio::sync::watch::Receiver<bool>>,
+                            secrets: &'a sumex_policy::SecretVault,
+                            runtime_secrets: &'a std::sync::RwLock<sumex_policy::SecretVault>,
+                        }
                         async fn run_isolated_attempt(
-                            runner: &Arc<dyn SandboxRunner>,
-                            ws_root: &Path,
-                            step: &sumex_core::StepSpec,
-                            dispatch_ctx: &StepDispatchContext,
-                            mut cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
-                            secrets: &sumex_policy::SecretVault,
-                            runtime_secrets: &std::sync::RwLock<sumex_policy::SecretVault>,
-                        ) -> anyhow::Result<(
-                            sumex_runner::StepExecutionOutput,
-                            Vec<sumex_core::patch::CollectedOutput>,
-                        )> {
-                            let overlay = if runner.isolates_workspace() {
+                            mut ctx: IsolatedAttemptCtx<'_>,
+                        ) -> anyhow::Result<IsolatedAttemptOutcome> {
+                            let overlay = if ctx.runner.isolates_workspace() {
                                 None
                             } else {
-                                let ws_buf = ws_root.to_path_buf();
+                                let ws_buf = ctx.ws_root.to_path_buf();
                                 Some(
                                     tokio::task::spawn_blocking(move || {
                                         sumex_runner::OverlayMount::mount_or_copy(&ws_buf)
@@ -2255,40 +2491,61 @@ impl SumexEngine {
                             let exec_root = overlay
                                 .as_ref()
                                 .map(|o| o.merged_dir.as_path())
-                                .unwrap_or(ws_root);
+                                .unwrap_or(ctx.ws_root);
                             let out = tokio::select! {
                                 biased;
-                                () = wait_for_shutdown(&mut cancel_rx) => {
+                                () = wait_for_shutdown(&mut ctx.cancel_rx) => {
                                     return Err(anyhow::Error::new(RunCancelledError {
-                                        reason: format!("run cancelled during step '{}'", step.id),
+                                        reason: format!("run cancelled during step '{}'", ctx.step.id),
                                     }));
                                 }
-                                res = runner.execute_step_with_context(exec_root, step, dispatch_ctx) => {
-                                    res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(secrets, runtime_secrets, &e.to_string())))?
+                                () = wait_for_shutdown(&mut ctx.wave_fail_rx) => {
+                                    drop(overlay);
+                                    return Ok(IsolatedAttemptOutcome::WaveCancelled);
+                                }
+                                res = ctx.runner.execute_step_with_context(exec_root, ctx.step, ctx.dispatch_ctx) => {
+                                    res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(ctx.secrets, ctx.runtime_secrets, &e.to_string())))?
                                 }
                             };
-                            let collected = if out.exit_code == 0 && !step.outputs.is_empty() {
+                            let collected = if out.exit_code == 0 {
                                 sumex_core::patch::collect_declared_output_files(
                                     exec_root,
-                                    &step.outputs,
+                                    &ctx.step.outputs,
                                 )?
                             } else {
                                 Vec::new()
                             };
                             drop(overlay);
-                            Ok((out, collected))
+                            Ok(IsolatedAttemptOutcome::Completed(Box::new(out), collected))
                         }
 
-                        let (first_exec, first_outputs) = run_isolated_attempt(
-                            &runner,
-                            &ws_root,
-                            &step,
-                            &dispatch_ctx,
-                            cancel_rx_step.clone(),
-                            &secrets,
-                            &runtime_secrets,
-                        )
-                        .await?;
+                        let (first_exec, first_outputs) =
+                            match run_isolated_attempt(IsolatedAttemptCtx {
+                                runner: &runner,
+                                ws_root: &ws_root,
+                                step: &step,
+                                dispatch_ctx: &dispatch_ctx,
+                                cancel_rx: cancel_rx_step.clone(),
+                                wave_fail_rx: wave_fail_rx_step.clone(),
+                                secrets: &secrets,
+                                runtime_secrets: &runtime_secrets,
+                            })
+                            .await?
+                            {
+                                IsolatedAttemptOutcome::Completed(out, outputs) => (*out, outputs),
+                                IsolatedAttemptOutcome::WaveCancelled => {
+                                    return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                                        cas: &cas,
+                                        tx: &tx_c,
+                                        observer: observer_c.as_ref(),
+                                        run_id: &run_id_c,
+                                        step_id: &step.id,
+                                        runner_backend: runner.backend_name(),
+                                        duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                    })
+                                    .await);
+                                }
+                            };
                         record_step_cache_telemetry(&metrics_step, &first_exec);
                         let first_out =
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stdout);
@@ -2315,16 +2572,36 @@ impl SumexEngine {
                         if chosen_exec.exit_code != 0 {
                             for retry_idx in 1..=step.flakiness.max_retries {
                                 reexecutions = reexecutions.saturating_add(1);
-                                let (retry_exec, retry_outputs) = run_isolated_attempt(
-                                    &runner,
-                                    &ws_root,
-                                    &step,
-                                    &dispatch_ctx,
-                                    cancel_rx_step.clone(),
-                                    &secrets,
-                                    &runtime_secrets,
-                                )
-                                .await?;
+                                let (retry_exec, retry_outputs) =
+                                    match run_isolated_attempt(IsolatedAttemptCtx {
+                                        runner: &runner,
+                                        ws_root: &ws_root,
+                                        step: &step,
+                                        dispatch_ctx: &dispatch_ctx,
+                                        cancel_rx: cancel_rx_step.clone(),
+                                        wave_fail_rx: wave_fail_rx_step.clone(),
+                                        secrets: &secrets,
+                                        runtime_secrets: &runtime_secrets,
+                                    })
+                                    .await?
+                                    {
+                                        IsolatedAttemptOutcome::Completed(out, outputs) => {
+                                            (*out, outputs)
+                                        }
+                                        IsolatedAttemptOutcome::WaveCancelled => {
+                                            return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                                                cas: &cas,
+                                                tx: &tx_c,
+                                                observer: observer_c.as_ref(),
+                                                run_id: &run_id_c,
+                                                step_id: &step.id,
+                                                runner_backend: runner.backend_name(),
+                                                duration_ms: step_spawned_at.elapsed().as_millis()
+                                                    as u64,
+                                            })
+                                        .await);
+                                    }
+                                };
                                 record_step_cache_telemetry(&metrics_step, &retry_exec);
                                 total_duration_ms =
                                     total_duration_ms.saturating_add(retry_exec.duration_ms);
@@ -2366,6 +2643,7 @@ impl SumexEngine {
                         chosen_exec.vm_boot_ms = total_vm_boot_ms;
                         (chosen_exec, chosen_stdout, chosen_stderr)
                     } else {
+                        let mut wave_fail_exec = wave_fail_rx_step.clone();
                         let mut cancel_rx_exec = cancel_rx_step.clone();
                         let first_exec = tokio::select! {
                             biased;
@@ -2373,6 +2651,17 @@ impl SumexEngine {
                                 return Err(anyhow::Error::new(RunCancelledError {
                                     reason: format!("run cancelled during step '{}'", step.id),
                                 }));
+                            }
+                            () = wait_for_shutdown(&mut wave_fail_exec) => {
+                                return Ok(emit_wave_cancelled_step(WaveCancelNotice {
+                                    cas: &cas,
+                                    tx: &tx_c,
+                                    observer: observer_c.as_ref(),
+                                    run_id: &run_id_c,
+                                    step_id: &step.id,
+                                    runner_backend: runner.backend_name(),
+                                    duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                }).await);
                             }
                             res = runner.execute_step_with_context(&ws_root, &step, &dispatch_ctx) => {
                                 res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(&secrets, &runtime_secrets, &e.to_string())))?
@@ -2566,10 +2855,28 @@ impl SumexEngine {
                         },
                     );
 
+                    let mutant_updates = if allow_compiler_cache_write && !flaky_detected {
+                        exec.mutant_cache_updates
+                    } else {
+                        Vec::new()
+                    };
+
                     Ok::<
-                        (RunStepResult, Option<DistilledDiagnostics>, Vec<String>, bool),
+                        (
+                            RunStepResult,
+                            Option<DistilledDiagnostics>,
+                            Vec<String>,
+                            bool,
+                            Vec<u8>,
+                        ),
                         anyhow::Error,
-                    >((summary, distilled_opt, written_outputs, mutated_in_place))
+                    >((
+                        summary,
+                        distilled_opt,
+                        written_outputs,
+                        mutated_in_place,
+                        mutant_updates,
+                    ))
                 });
             }
 
@@ -2593,7 +2900,13 @@ impl SumexEngine {
                     break;
                 };
                 match joined {
-                    Ok(Ok((summary, diag_opt, written_outputs, mutated_in_place))) => {
+                    Ok(Ok((
+                        summary,
+                        diag_opt,
+                        written_outputs,
+                        mutated_in_place,
+                        mutant_updates,
+                    ))) => {
                         if mutated_in_place {
                             wave_requires_full_scan = true;
                         } else {
@@ -2601,8 +2914,12 @@ impl SumexEngine {
                         }
                         if summary.state == "PASSED" {
                             passed_steps.insert(summary.step_id.clone());
-                        } else {
+                            if !mutant_updates.is_empty() {
+                                wave_mutant_updates.push(mutant_updates);
+                            }
+                        } else if summary.state != "CANCELLED" {
                             any_failed = true;
+                            let _ = wave_fail_tx.send(true);
                         }
                         if let Some(d) = diag_opt {
                             self.compression_ratio_hist
@@ -2635,6 +2952,14 @@ impl SumexEngine {
 
             if any_failed {
                 break;
+            }
+            // Commit per-mutant cache updates ONLY when every sibling in the wave passed
+            // so `--baseline skip` cannot poison L2 mutant_cache when `test-unit` fails.
+            for raw in wave_mutant_updates {
+                let entries = decode_mutant_cache_updates(&raw, &sub.repo_id, 10_000);
+                if !entries.is_empty() {
+                    let _ = self.cas.put_mutant_outcomes(&entries).await;
+                }
             }
         }
 
@@ -3410,6 +3735,7 @@ mod merge_queue_runner_tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
 
@@ -3552,6 +3878,7 @@ mod merge_queue_runner_tests {
                 compiler_cache_misses: misses,
                 seed_hydration_outcome: outcome.map(String::from),
                 seed_hydration_ms: ms,
+                mutant_cache_updates: Vec::new(),
             }
         };
         record_step_cache_telemetry(&reg, &mk_out(0, 0, None, 0));
@@ -3688,6 +4015,7 @@ mod merge_queue_runner_tests {
             isolation: sumex_core::IsolationTier::Warm,
             env_allowlist: vec![],
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         assert!(!compute_allow_compiler_cache_write(
@@ -3810,6 +4138,7 @@ mod merge_queue_runner_tests {
             isolation: sumex_core::IsolationTier::Auto,
             env_allowlist: vec![],
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let stages = [sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge];
@@ -3873,5 +4202,593 @@ mod merge_queue_runner_tests {
             &stages,
             &mk(vec![], vec![vec!["cargo", "check"], vec!["cargo", "test"]]),
         ));
+    }
+
+    #[test]
+    fn issue_299_mutant_tsv_codec_and_lpt_wave_ordering() {
+        use std::collections::{BTreeMap, HashMap};
+        let k1 = "a".repeat(64);
+        let k2 = "b".repeat(64);
+        let entries = vec![
+            sumex_core::StoredMutantOutcome {
+                mutant_key: k1.clone(),
+                repo_id: "org/repo".into(),
+                outcome: "caught".into(),
+                package_name: "pkg\tone".into(),
+                mutated_file: "src/a\nb.rs".into(),
+                mutant_name: "replace x\r\nwith y".into(),
+                duration_ms: 100,
+            },
+            sumex_core::StoredMutantOutcome {
+                mutant_key: k2.clone(),
+                repo_id: "org/repo".into(),
+                outcome: "missed".into(),
+                package_name: "pkg".into(),
+                mutated_file: "src/b.rs".into(),
+                mutant_name: "skip".into(),
+                duration_ms: 100,
+            },
+            sumex_core::StoredMutantOutcome {
+                mutant_key: "BAD".into(),
+                repo_id: "org/repo".into(),
+                outcome: "caught".into(),
+                package_name: "pkg".into(),
+                mutated_file: "src/b.rs".into(),
+                mutant_name: "skip".into(),
+                duration_ms: 100,
+            },
+        ];
+        let encoded = encode_mutant_cache_seed(&entries, 1024);
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert_eq!(text.lines().count(), 1);
+        assert!(text.contains("pkg one\tsrc/a b.rs\treplace x  with y"));
+        // Exact boundary fits; smaller than single line yields empty output.
+        assert_eq!(encode_mutant_cache_seed(&entries, encoded.len()), encoded);
+        assert!(encode_mutant_cache_seed(&entries, 10).is_empty());
+
+        let mixed = format!(
+            "\n{k1}\tcaught\tpkg\tsrc/a.rs\tmut1\n{k1}\tunviable\tpkg\tsrc/a.rs\tmut1\n{k2}\tmissed\tpkg\tsrc/b.rs\tmut2\nBAD\tcaught\tpkg\tsrc/c.rs\tmut3\nshort\tline\n"
+        );
+        let decoded = decode_mutant_cache_updates(mixed.as_bytes(), "org/repo", 10);
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].mutant_key, k1);
+        assert_eq!(decoded[0].outcome, "unviable");
+        assert_eq!(decoded[0].repo_id, "org/repo");
+        let dedup_cap = format!(
+            "{k1}\tcaught\tpkg\tsrc/a.rs\tmut1\n{k1}\tunviable\tpkg\tsrc/a.rs\tmut1\n{k2}\tcaught\tpkg\tsrc/b.rs\tmut2\n"
+        );
+        let capped = decode_mutant_cache_updates(dedup_cap.as_bytes(), "org/repo", 1);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].mutant_key, k1);
+        assert_eq!(capped[0].outcome, "unviable");
+        assert!(decode_mutant_cache_updates(mixed.as_bytes(), "  ", 10).is_empty());
+        assert!(decode_mutant_cache_updates(mixed.as_bytes(), "org/repo", 0).is_empty());
+
+        let mk_step = |id: &str, timeout_ms: u64| sumex_core::StepSpec {
+            id: id.into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec!["**/*".into()],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: BTreeMap::new(),
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits {
+                vcpus: 1,
+                memory_mb: 128,
+                timeout_ms,
+            },
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            cancel_on_wave_failure: false,
+            services: vec![],
+        };
+        let dag = sumex_core::DagSpec {
+            schema_version: "1.0".into(),
+            name: "lpt".into(),
+            steps: vec![
+                mk_step("alpha", 1_000),
+                mk_step("beta", 5_000),
+                mk_step("gamma", 2_000),
+                mk_step("delta", 2_000),
+            ],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        let mut history = HashMap::new();
+        history.insert("alpha".into(), 9_000);
+        history.insert("beta".into(), 500);
+        let mut wave = vec![
+            "beta".into(),
+            "gamma".into(),
+            "delta".into(),
+            "alpha".into(),
+        ];
+        sort_wave_lpt(&mut wave, &dag, &history);
+        assert_eq!(wave, vec!["alpha", "delta", "gamma", "beta"]);
+    }
+
+    #[tokio::test]
+    async fn issue_299_early_cancel_on_wave_failure_and_sound_post_wave_mutant_commit() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path()).await.unwrap();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let k_new = "c".repeat(64);
+        let tsv_line = format!("{k_new}\tcaught\tpkg\tsrc/lib.rs\tmut_c\n");
+
+        // Case 1: Wave has `mut` (cancel_on_wave_failure=true, passes & emits TSV),
+        // `unit` (fails fast), and `clippy` (cancel_on_wave_failure=false, completes cleanly).
+        // `mut` must be cancelled early when `unit` fails, `clippy` must still finish, and
+        // ZERO rows may be committed to mutant_cache.
+        let mut_seen_seed = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let mut_cancelled_early = Arc::new(AtomicBool::new(false));
+        struct ScriptedRunner {
+            fail_unit: bool,
+            emit_tsv: Vec<u8>,
+            mut_delay_ms: u64,
+            seen_seed: Arc<std::sync::Mutex<Vec<u8>>>,
+            saw_drop: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        struct DropFlag(Arc<AtomicBool>, bool);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                if !self.1 {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for ScriptedRunner {
+            fn backend_name(&self) -> &'static str {
+                "scripted"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                unreachable!()
+            }
+            async fn execute_step_with_context(
+                &self,
+                _ws: &Path,
+                step: &sumex_core::StepSpec,
+                ctx: &StepDispatchContext,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match step.id.as_str() {
+                    "unit" => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                        Ok(sumex_runner::StepExecutionOutput {
+                            exit_code: if self.fail_unit { 1 } else { 0 },
+                            stdout: vec![],
+                            stderr: if self.fail_unit {
+                                b"unit failed".to_vec()
+                            } else {
+                                vec![]
+                            },
+                            duration_ms: 20,
+                            vm_boot_ms: 0,
+                            runner_backend: "scripted".into(),
+                            worker_id: None,
+                            l1_cache_hits: 0,
+                            blobs_fetched: 0,
+                            compile_cache_seed_outcome: None,
+                            compile_cache_seed_ms: 0,
+                            compiler_cache_hits: 0,
+                            compiler_cache_misses: 0,
+                            seed_hydration_outcome: None,
+                            seed_hydration_ms: 0,
+                            mutant_cache_updates: vec![],
+                        })
+                    }
+                    "clippy" => {
+                        assert!(
+                            ctx.mutant_cache_seed.is_none(),
+                            "non-seed step must not receive mutant_cache_seed"
+                        );
+                        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                        Ok(sumex_runner::StepExecutionOutput {
+                            exit_code: 0,
+                            stdout: b"clippy ok".to_vec(),
+                            stderr: vec![],
+                            duration_ms: 80,
+                            vm_boot_ms: 0,
+                            runner_backend: "scripted".into(),
+                            worker_id: None,
+                            l1_cache_hits: 0,
+                            blobs_fetched: 0,
+                            compile_cache_seed_outcome: None,
+                            compile_cache_seed_ms: 0,
+                            compiler_cache_hits: 0,
+                            compiler_cache_misses: 0,
+                            seed_hydration_outcome: None,
+                            seed_hydration_ms: 0,
+                            mutant_cache_updates: vec![],
+                        })
+                    }
+                    _ => {
+                        if let Some(seed) = ctx.mutant_cache_seed.as_deref() {
+                            *self.seen_seed.lock().unwrap() = seed.clone();
+                        }
+                        let mut guard = DropFlag(Arc::clone(&self.saw_drop), false);
+                        tokio::time::sleep(std::time::Duration::from_millis(self.mut_delay_ms))
+                            .await;
+                        guard.1 = true;
+                        Ok(sumex_runner::StepExecutionOutput {
+                            exit_code: 0,
+                            stdout: b"mut ok".to_vec(),
+                            stderr: vec![],
+                            duration_ms: self.mut_delay_ms,
+                            vm_boot_ms: 0,
+                            runner_backend: "scripted".into(),
+                            worker_id: None,
+                            l1_cache_hits: 0,
+                            blobs_fetched: 0,
+                            compile_cache_seed_outcome: None,
+                            compile_cache_seed_ms: 0,
+                            compiler_cache_hits: 0,
+                            compiler_cache_misses: 0,
+                            seed_hydration_outcome: None,
+                            seed_hydration_ms: 0,
+                            mutant_cache_updates: self.emit_tsv.clone(),
+                        })
+                    }
+                }
+            }
+        }
+
+        let pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-cancel-test",
+                steps: [
+                    step("unit", { command: ["true"], cache_policy: "disabled" }),
+                    step("clippy", { command: ["true"], cache_policy: "disabled", env_allowlist: ["CARGO_TARGET_DIR"] }),
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        cancel_on_wave_failure: true,
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
+                    }),
+                ],
+            });
+        "#;
+        std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+        std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+        let make_sub = || PatchSubmission {
+            repo_id: "acme/mut".into(),
+            base_commit: "main".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            target_steps: vec![],
+            stages: vec![],
+            preapplied_diff: true,
+            speculative_queue: false,
+            actor: sumex_policy::AuditActor {
+                kind: "HUMAN".into(),
+                identity: "dev".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+        };
+
+        // Run A: unit fails fast while mut sleeps 5s -> mut cancelled early, clippy finishes, 0 cache writes.
+        let engine_fail = SumexEngine::new(
+            cas.clone(),
+            Arc::new(ScriptedRunner {
+                fail_unit: true,
+                emit_tsv: tsv_line.as_bytes().to_vec(),
+                mut_delay_ms: 5_000,
+                seen_seed: Arc::clone(&mut_seen_seed),
+                saw_drop: Arc::clone(&mut_cancelled_early),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit-a.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let res_fail = engine_fail
+            .execute_patch_with_options(
+                make_sub(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_fail.state, "FAILED");
+        assert!(mut_cancelled_early.load(Ordering::SeqCst));
+        assert_eq!(
+            res_fail
+                .steps
+                .iter()
+                .find(|s| s.step_id == "mut")
+                .unwrap()
+                .state,
+            "CANCELLED"
+        );
+        assert_eq!(
+            res_fail
+                .steps
+                .iter()
+                .find(|s| s.step_id == "mut")
+                .unwrap()
+                .exit_code,
+            -1
+        );
+        assert_eq!(
+            res_fail
+                .steps
+                .iter()
+                .find(|s| s.step_id == "clippy")
+                .unwrap()
+                .state,
+            "PASSED"
+        );
+        assert!(
+            cas.list_mutant_outcomes_for_repo("acme/mut", 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Run B (zero poisoning!): mut finishes BEFORE unit fails -> mut PASSED with TSV updates,
+        // yet unit FAILED in the same wave, so 0 rows may be committed to mutant_cache!
+        let mut_fast_fail_sibling = SumexEngine::new(
+            cas.clone(),
+            Arc::new(ScriptedRunner {
+                fail_unit: true,
+                emit_tsv: tsv_line.as_bytes().to_vec(),
+                mut_delay_ms: 1,
+                seen_seed: Arc::clone(&mut_seen_seed),
+                saw_drop: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit-b.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let res_poison = mut_fast_fail_sibling
+            .execute_patch_with_options(
+                make_sub(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_poison.state, "FAILED");
+        assert_eq!(
+            res_poison
+                .steps
+                .iter()
+                .find(|s| s.step_id == "mut")
+                .unwrap()
+                .state,
+            "PASSED"
+        );
+        assert!(
+            cas.list_mutant_outcomes_for_repo("acme/mut", 10)
+                .await
+                .unwrap()
+                .is_empty(),
+            "failed sibling in wave must block committing mutant_cache updates"
+        );
+
+        // Run C: whole wave passes (trusted) -> commits TSV updates into mutant_cache.
+        let engine_ok = SumexEngine::new(
+            cas.clone(),
+            Arc::new(ScriptedRunner {
+                fail_unit: false,
+                emit_tsv: tsv_line.as_bytes().to_vec(),
+                mut_delay_ms: 5,
+                seen_seed: Arc::clone(&mut_seen_seed),
+                saw_drop: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit-c.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let res_ok = engine_ok
+            .execute_patch_with_options(
+                make_sub(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ok.state, "PASSED");
+        let cached = cas
+            .list_mutant_outcomes_for_repo("acme/mut", 10)
+            .await
+            .unwrap();
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0].mutant_key, k_new);
+
+        // Run D: high-risk Pool B isolation receives read-only seed (even when it is the sole allowlist entry) and writes 0 new rows.
+        let k_untrusted = "d".repeat(64);
+        let untrusted_tsv = format!("{k_untrusted}\tcaught\tpkg\tsrc/lib.rs\tmut_d\n");
+        let ro_pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-ro-test",
+                steps: [
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED"],
+                    }),
+                ],
+            });
+        "#;
+        std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), ro_pipeline_ts).unwrap();
+        let seen_ro = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let engine_ro = SumexEngine::new(
+            cas.clone(),
+            Arc::new(ScriptedRunner {
+                fail_unit: false,
+                emit_tsv: untrusted_tsv.into_bytes(),
+                mut_delay_ms: 5,
+                seen_seed: Arc::clone(&seen_ro),
+                saw_drop: Arc::new(AtomicBool::new(false)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit-d.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let res_ro = engine_ro
+            .execute_patch_with_options(
+                make_sub(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    force_high_risk_isolation: true,
+                    trusted_pipeline_ts: Some(ro_pipeline_ts.to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ro.state, "PASSED");
+        assert!(
+            String::from_utf8_lossy(&seen_ro.lock().unwrap()).contains(&k_new),
+            "Pool B must still receive read-only mutant_cache seed"
+        );
+        let after_ro = cas
+            .list_mutant_outcomes_for_repo("acme/mut", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_ro.len(), 1);
+        assert!(!after_ro.iter().any(|e| e.mutant_key == k_untrusted));
+
+        // Run E: flaky step that passes on retry must NOT commit mutant_cache updates.
+        let k_flaky = "e".repeat(64);
+        let flaky_tsv = format!("{k_flaky}\tcaught\tpkg\tsrc/lib.rs\tmut_e\n");
+        let flaky_pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-flaky-test",
+                steps: [
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        flakiness: { retry_on_fail: true, max_retries: 1 },
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
+                    }),
+                ],
+            });
+        "#;
+        std::fs::write(
+            repo_dir.path().join(".sumex/pipeline.ts"),
+            flaky_pipeline_ts,
+        )
+        .unwrap();
+        struct FlakyMutRunner {
+            calls: AtomicUsize,
+            tsv: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl SandboxRunner for FlakyMutRunner {
+            fn backend_name(&self) -> &'static str {
+                "flaky"
+            }
+            async fn execute_step(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                unreachable!()
+            }
+            async fn execute_step_with_context(
+                &self,
+                _ws: &Path,
+                _step: &sumex_core::StepSpec,
+                _ctx: &StepDispatchContext,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(sumex_runner::StepExecutionOutput {
+                    exit_code: if n == 0 { 1 } else { 0 },
+                    stdout: vec![],
+                    stderr: vec![],
+                    duration_ms: 5,
+                    vm_boot_ms: 0,
+                    runner_backend: "flaky".into(),
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    compile_cache_seed_outcome: None,
+                    compile_cache_seed_ms: 0,
+                    compiler_cache_hits: 0,
+                    compiler_cache_misses: 0,
+                    seed_hydration_outcome: None,
+                    seed_hydration_ms: 0,
+                    mutant_cache_updates: if n == 0 { vec![] } else { self.tsv.clone() },
+                })
+            }
+        }
+        let engine_flaky = SumexEngine::new(
+            cas.clone(),
+            Arc::new(FlakyMutRunner {
+                calls: AtomicUsize::new(0),
+                tsv: flaky_tsv.into_bytes(),
+            }),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit-e.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        );
+        let res_flaky = engine_flaky
+            .execute_patch_with_options(
+                make_sub(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_flaky.state, "PASSED");
+        assert!(res_flaky.steps[0].flaky_detected);
+        let after_flaky = cas
+            .list_mutant_outcomes_for_repo("acme/mut", 10)
+            .await
+            .unwrap();
+        assert_eq!(after_flaky.len(), 1);
+        assert!(!after_flaky.iter().any(|e| e.mutant_key == k_flaky));
     }
 }

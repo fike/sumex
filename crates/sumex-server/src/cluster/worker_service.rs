@@ -627,6 +627,16 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
         } else {
             None
         };
+        if req.mutant_cache_seed.len() > sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES {
+            return Err(Status::invalid_argument(format!(
+                "mutant_cache_seed ({} bytes) exceeds {} byte limit",
+                req.mutant_cache_seed.len(),
+                sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES
+            )));
+        }
+        let mutant_cache_seed = req
+            .has_mutant_cache
+            .then(|| Arc::new(req.mutant_cache_seed.clone()));
 
         let _permit = {
             let drain_notified = self.drain_notify.notified();
@@ -665,6 +675,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             repo_id: req.repo_id.clone(),
             risk_level: req.risk_level.clone(),
             step_diff,
+            mutant_cache_seed,
             allow_compiler_cache_write: req.allow_compiler_cache_write,
             hydrate_cargo_target_seed: req.hydrate_cargo_target_seed,
             ..Default::default()
@@ -690,6 +701,17 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             (Vec::new(), Vec::new())
         };
 
+        let mutant_cache_updates = if req.allow_compiler_cache_write {
+            let mut raw = out.mutant_cache_updates;
+            sumex_runner::truncate_mutant_cache_updates_to_limit(
+                &mut raw,
+                sumex_runner::MAX_MUTANT_CACHE_UPDATES_BYTES,
+            );
+            raw
+        } else {
+            Vec::new()
+        };
+
         Ok(Response::new(pb::ExecuteRemoteStepResponse {
             exit_code: out.exit_code,
             stdout: out.stdout,
@@ -708,6 +730,7 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             compiler_cache_misses: out.compiler_cache_misses,
             seed_hydration_outcome: out.seed_hydration_outcome.unwrap_or_default(),
             seed_hydration_ms: out.seed_hydration_ms,
+            mutant_cache_updates,
         }))
     }
 }

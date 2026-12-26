@@ -2005,6 +2005,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -14444,6 +14445,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -14884,6 +14886,7 @@ export default definePipeline({{
                         compiler_cache_misses: 0,
                         seed_hydration_outcome: None,
                         seed_hydration_ms: 0,
+                        mutant_cache_updates: Vec::new(),
                     }),
                     Err(msg) => Err(RunnerError::Remote(msg)),
                 }
@@ -15431,6 +15434,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -16597,6 +16601,7 @@ export default definePipeline({
                         compiler_cache_misses: 0,
                         seed_hydration_outcome: None,
                         seed_hydration_ms: 0,
+                        mutant_cache_updates: Vec::new(),
                     }),
                     Err(msg) => Err(RunnerError::Remote(msg)),
                 }
@@ -17871,6 +17876,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -18114,6 +18120,7 @@ export default definePipeline({
                     compiler_cache_misses: 0,
                     seed_hydration_outcome: None,
                     seed_hydration_ms: 0,
+                    mutant_cache_updates: Vec::new(),
                 })
             }
         }
@@ -18715,6 +18722,7 @@ export default definePipeline({
             flakiness: sumex_core::FlakinessConfig::default(),
             distiller: sumex_core::DistillerKind::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let summary = crate::engine::pb::StepSummary {
@@ -18850,6 +18858,7 @@ export default definePipeline({
             "{log_ev}"
         );
     }
+
     #[test]
     fn issue_303_queue_label_merge_command_and_status_renderers() {
         let mk_pr = |label_names: &[&str]| GhPullRequest {
@@ -19425,5 +19434,127 @@ export default definePipeline({
         assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path()).await.unwrap();
+        let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(crate::engine::SumexEngine::new(
+            cas,
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            sumex_policy::SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/demo".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: "http://127.0.0.1:9".into(),
+                git_clone_base_url: "http://127.0.0.1:9".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: true,
+            },
+            engine,
+        );
+
+        let summary = crate::engine::pb::StepSummary {
+            step_id: "test-mutation-diff".into(),
+            state: crate::engine::pb::RunState::Cancelled as i32,
+            cache_hit: crate::engine::pb::CacheHitKind::CacheHitNone as i32,
+            duration_ms: 42,
+            exit_code: -1,
+            flaky_detected: false,
+            raw_log_cas_hash:
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            runner_backend: "local_isolated".into(),
+            vm_boot_ms: 0,
+            worker_id: String::new(),
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+        };
+        let out = checks::build_step_check_output_with_redactor(
+            &summary,
+            None,
+            None,
+            "cancelled: sibling step in wave failed",
+            &|s| s.to_string(),
+        );
+        assert_eq!(
+            out["title"].as_str().unwrap(),
+            "Cancelled (sibling step in wave failed)"
+        );
+        assert!(out["summary"].as_str().unwrap().contains("⚪ `CANCELLED`"));
+
+        let res = crate::engine::RunResult {
+            run_id: "run_299".into(),
+            repo_id: "acme/demo".into(),
+            base_commit: "main".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "FAILED".into(),
+            patch_to_feedback_ms: 100,
+            policy: sumex_policy::PolicyEvaluation {
+                decision: sumex_policy::PolicyDecision::Allow,
+                risk_level: sumex_policy::RiskLevel::Low,
+                blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
+                violations: vec![],
+            },
+            steps: vec![
+                crate::engine::RunStepResult {
+                    step_id: "test-unit".into(),
+                    state: "FAILED".into(),
+                    cache_hit: "NONE".into(),
+                    duration_ms: 50,
+                    exit_code: 1,
+                    flaky_detected: false,
+                    raw_log_cas_hash: "sha256:1111".into(),
+                    runner_backend: "local_isolated".into(),
+                    vm_boot_ms: 0,
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    output_digests: vec![],
+                },
+                crate::engine::RunStepResult {
+                    step_id: "test-mutation-diff".into(),
+                    state: "CANCELLED".into(),
+                    cache_hit: "NONE".into(),
+                    duration_ms: 12,
+                    exit_code: -1,
+                    flaky_detected: false,
+                    raw_log_cas_hash: "sha256:2222".into(),
+                    runner_backend: "local_isolated".into(),
+                    vm_boot_ms: 0,
+                    worker_id: None,
+                    l1_cache_hits: 0,
+                    blobs_fetched: 0,
+                    output_digests: vec![],
+                },
+            ],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: None,
+        };
+        let comment = poller.build_evidence_markdown(&res, 7).await;
+        assert!(comment.contains("⚪ `CANCELLED`"));
+        let root_cause = comment
+            .split("#### 🚨 Root Cause")
+            .nth(1)
+            .unwrap()
+            .split("| Step |")
+            .next()
+            .unwrap();
+        assert!(root_cause.contains("test-unit"));
+        assert!(!root_cause.contains("test-mutation-diff"));
     }
 }

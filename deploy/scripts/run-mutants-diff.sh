@@ -12,6 +12,8 @@ JOBS="${SUMEX_MUTANTS_JOBS:-4}"
 TIMEOUT="${SUMEX_MUTANTS_TIMEOUT:-30}"
 TEST_TOOL="${SUMEX_MUTANTS_TEST_TOOL:-auto}"
 SHARDING="${SUMEX_MUTANTS_SHARDING:-round-robin}"
+TWO_PHASE="${SUMEX_MUTANTS_TWO_PHASE:-auto}"
+MUTANT_CACHE_DIR="${SUMEX_MUTANT_CACHE_DIR:-}"
 BASELINE=""
 BUILD_TIMEOUT=""
 MIN_MUTANTS_PER_SHARD=""
@@ -36,6 +38,9 @@ Options:
   --timeout <SECS>        Per-mutant timeout in seconds (default: 30)
   --test-tool <MODE>      Test runner mode: auto, cargo, or nextest (default: auto)
   --sharding <MODE>       Sharding strategy: round-robin or slice (default: round-robin)
+  --two-phase <MODE>      Two-phase nextest pre-filter: auto, on, or off (default: auto)
+  --mutant-cache-dir <DIR>
+                          Local per-mutant CAS outcome cache directory (or SUMEX_MUTANT_CACHE_DIR)
   --baseline <MODE>       Baseline strategy passed to cargo mutants (run or skip)
   --build-timeout <SECS>  Per-mutant build timeout in seconds passed to cargo mutants
   --min-mutants-per-shard <N>
@@ -119,6 +124,24 @@ while [[ $# -gt 0 ]]; do
       ;;
     --sharding=*)
       SHARDING="${1#--sharding=}"
+      shift
+      ;;
+    --two-phase)
+      require_arg "$1" "$#"
+      TWO_PHASE="$2"
+      shift 2
+      ;;
+    --two-phase=*)
+      TWO_PHASE="${1#--two-phase=}"
+      shift
+      ;;
+    --mutant-cache-dir)
+      require_arg "$1" "$#"
+      MUTANT_CACHE_DIR="$2"
+      shift 2
+      ;;
+    --mutant-cache-dir=*)
+      MUTANT_CACHE_DIR="${1#--mutant-cache-dir=}"
       shift
       ;;
     --version)
@@ -205,6 +228,11 @@ done
 
 if [[ "$SHARDING" != "round-robin" && "$SHARDING" != "slice" ]]; then
   echo "error: invalid --sharding value '${SHARDING}' (expected round-robin or slice)" >&2
+  exit 1
+fi
+
+if [[ "$TWO_PHASE" != "auto" && "$TWO_PHASE" != "on" && "$TWO_PHASE" != "off" ]]; then
+  echo "error: invalid --two-phase value '${TWO_PHASE}' (expected auto, on, or off)" >&2
   exit 1
 fi
 
@@ -329,6 +357,7 @@ resolve_mutants_runner() {
   exit 1
 }
 
+MUTANTS_RUNNER="$(resolve_mutants_runner)"
 EFFECTIVE_SHARD="$SHARD"
 if [[ "$LIST_ONLY" -eq 0 ]]; then
   LIST_CMD=(mutants --no-shuffle --in-diff "$EFFECTIVE_DIFF" --list)
@@ -348,10 +377,38 @@ if [[ "$LIST_ONLY" -eq 0 ]]; then
     echo "[mutants-diff] Diff matches 0 mutants; skipping cargo mutants."
     exit 0
   fi
+
+  EFFECTIVE_MUTANTS="$TOTAL_MUTANTS"
+  if [[ -n "${SUMEX_MUTANT_CACHE_SEED:-}" || -n "$MUTANT_CACHE_DIR" ]]; then
+    UNCACHED_CMD=("$MUTANTS_RUNNER" --list-uncached --in-diff "$EFFECTIVE_DIFF")
+    if [[ -n "$MANIFEST_PATH" ]]; then
+      UNCACHED_CMD+=(--manifest-path "$MANIFEST_PATH")
+    fi
+    if [[ "$NO_WORKSPACE" -eq 0 ]]; then
+      UNCACHED_CMD+=(--workspace)
+    else
+      for pkg in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+        UNCACHED_CMD+=(-p "$pkg")
+      done
+    fi
+    for arg in "${CARGO_TEST_ARGS[@]+"${CARGO_TEST_ARGS[@]}"}"; do
+      UNCACHED_CMD+=(--cargo-test-arg="$arg")
+    done
+    if [[ -n "$MUTANT_CACHE_DIR" ]]; then
+      UNCACHED_CMD+=(--mutant-cache-dir "$MUTANT_CACHE_DIR")
+    fi
+    UNCACHED_OUTPUT="$("${UNCACHED_CMD[@]}")"
+    EFFECTIVE_MUTANTS="$(printf '%s\n' "$UNCACHED_OUTPUT" | awk 'NF { c++ } END { print c + 0 }')"
+    if (( EFFECTIVE_MUTANTS == 0 )); then
+      echo "[mutants-diff] All ${TOTAL_MUTANTS} diff mutant(s) hit per-mutant CAS cache; skipping cargo mutants."
+      exit 0
+    fi
+  fi
+
   if [[ -n "$SHARD" ]]; then
     SHARD_K=$((10#${SHARD%/*}))
     SHARD_N=$((10#${SHARD#*/}))
-    ACTIVE_SHARDS=$(( (TOTAL_MUTANTS + EFFECTIVE_MIN_PER_SHARD - 1) / EFFECTIVE_MIN_PER_SHARD ))
+    ACTIVE_SHARDS=$(( (EFFECTIVE_MUTANTS + EFFECTIVE_MIN_PER_SHARD - 1) / EFFECTIVE_MIN_PER_SHARD ))
     if (( ACTIVE_SHARDS < 1 )); then
       ACTIVE_SHARDS=1
     fi
@@ -359,25 +416,29 @@ if [[ "$LIST_ONLY" -eq 0 ]]; then
       ACTIVE_SHARDS="$SHARD_N"
     fi
     if (( SHARD_K >= ACTIVE_SHARDS )); then
-      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${EFFECTIVE_MIN_PER_SHARD}); shard ${SHARD} skipped."
+      echo "[mutants-diff] Collapsing ${EFFECTIVE_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${EFFECTIVE_MIN_PER_SHARD}); shard ${SHARD} skipped."
       exit 0
     fi
     EFFECTIVE_SHARD="${SHARD_K}/${ACTIVE_SHARDS}"
     if [[ "$EFFECTIVE_SHARD" != "$SHARD" ]]; then
-      echo "[mutants-diff] Collapsing ${TOTAL_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${EFFECTIVE_MIN_PER_SHARD}); remapping shard ${SHARD} -> ${EFFECTIVE_SHARD}."
+      echo "[mutants-diff] Collapsing ${EFFECTIVE_MUTANTS} mutant(s) into ${ACTIVE_SHARDS} active shard(s) (min=${EFFECTIVE_MIN_PER_SHARD}); remapping shard ${SHARD} -> ${EFFECTIVE_SHARD}."
     fi
   fi
 fi
 
-MUTANTS_RUNNER="$(resolve_mutants_runner)"
 CMD=(
   "$MUTANTS_RUNNER"
   --test-tool "$TEST_TOOL"
+  --two-phase "$TWO_PHASE"
   --no-shuffle
   -j "$JOBS"
   --timeout "$TIMEOUT"
   --in-diff "$EFFECTIVE_DIFF"
 )
+
+if [[ -n "$MUTANT_CACHE_DIR" ]]; then
+  CMD+=(--mutant-cache-dir "$MUTANT_CACHE_DIR")
+fi
 
 if [[ -n "$BASELINE" ]]; then
   CMD+=(--baseline "$BASELINE")

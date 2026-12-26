@@ -369,6 +369,9 @@ function step(id, config) {
   if (config.concurrency_group !== undefined) {
     __validateConcurrencyGroupName(`step '${id}' concurrency_group`, config.concurrency_group);
   }
+  if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
+    throw new Error(`step '${id}' cancel_on_wave_failure must be a boolean`);
+  }
   __validateServices(id, config.services);
   return Object.assign({}, config, { id: id });
 }
@@ -1885,5 +1888,41 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
         "#;
         let dag = evaluate_pipeline_ts(ok_ts).expect("realistic pipeline should pass");
         assert_eq!(dag.steps.len(), 3);
+    }
+
+    #[test]
+    fn issue_299_validates_cancel_on_wave_failure_boolean() {
+        let valid = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "cancel-flag",
+                steps: [
+                    step("fast", { command: ["true"] }),
+                    step("mut", { command: ["true"], cancel_on_wave_failure: true }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(valid).unwrap();
+        assert!(!dag.steps[0].cancel_on_wave_failure);
+        assert!(dag.steps[1].cancel_on_wave_failure);
+
+        for bad in ["\"yes\"", "1", "null", "{}"] {
+            let invalid = format!(
+                r#"
+                import {{ definePipeline, step }} from "@sumex/sdk";
+                export default definePipeline({{
+                    name: "cancel-bad",
+                    steps: [step("mut", {{ command: ["true"], cancel_on_wave_failure: {bad} as any }})],
+                }});
+                "#
+            );
+            assert!(
+                matches!(
+                    evaluate_pipeline_ts(&invalid),
+                    Err(DslError::SandboxError(_))
+                ),
+                "expected SandboxError for cancel_on_wave_failure={bad}"
+            );
+        }
     }
 }

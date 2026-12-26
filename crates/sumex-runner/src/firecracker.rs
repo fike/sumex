@@ -426,6 +426,7 @@ impl SandboxRunner for FirecrackerRunner {
                 compiler_cache_misses: 0,
                 seed_hydration_outcome: None,
                 seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
             })
         }
         .await;
@@ -630,6 +631,7 @@ mod tests {
                 distiller: sumex_core::DistillerKind::Auto,
                 isolation: sumex_core::IsolationTier::Auto,
                 concurrency_group: None,
+                cancel_on_wave_failure: false,
                 services: vec![],
             };
             let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
@@ -663,6 +665,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
@@ -702,6 +705,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
@@ -1135,6 +1139,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         let markers = FramingMarkers::random();
@@ -1271,6 +1276,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         step.env.insert("SAFE_VAR".into(), "it's ok".into());
@@ -1501,6 +1507,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![],
         };
         step.env.insert("PATH".into(), "/tmp/ws/bin".into());
@@ -1723,6 +1730,7 @@ mod tests {
             distiller: sumex_core::DistillerKind::Auto,
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
+            cancel_on_wave_failure: false,
             services: vec![sumex_core::ServiceSpec {
                 name: "mock".into(),
                 kind: sumex_core::ServiceKind::Molock,
