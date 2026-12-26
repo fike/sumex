@@ -1760,8 +1760,13 @@ impl GitHubPoller {
         }
 
         let planned_steps = if let Some(ref trusted_ts) = options.trusted_pipeline_ts {
-            load_planned_steps_from_ts(trusted_ts, &sub.stages, &self.engine.dsl_eval_semaphore)
-                .await
+            load_planned_steps_from_ts(
+                trusted_ts,
+                &sub.stages,
+                &sub.target_steps,
+                &self.engine.dsl_eval_semaphore,
+            )
+            .await
         } else if options.force_high_risk_isolation {
             // Untrusted PR without a base `.sumex/pipeline.ts`: never inspect head commit's pipeline.
             Vec::new()
@@ -1770,6 +1775,7 @@ impl GitHubPoller {
                 mirror_path,
                 sha,
                 &sub.stages,
+                &sub.target_steps,
                 &self.engine.dsl_eval_semaphore,
             )
             .await

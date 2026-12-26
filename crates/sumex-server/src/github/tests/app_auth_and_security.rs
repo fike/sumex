@@ -3007,7 +3007,7 @@ async fn issue_261_mutant_killers_401_rate_limit_etag_truncation_and_request_pr_
         .insert("pr-comments:acme/mk:1".into(), "\"stale\"".into());
     assert!(
         poller
-            .check_pr_comment_commands("acme/mk", 1, None)
+            .check_pr_comment_commands("acme/mk", 1, "head-sha", None)
             .await
             .is_none()
     );
@@ -4324,4 +4324,328 @@ async fn issue_307_fetch_paginated_json_with_401_retry_typed_error_paths() {
         Some(GitHubApiError::HttpStatus { status, .. }) if *status == StatusCode::UNAUTHORIZED
     ));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn issue_334_on_demand_pr_comment_triggers_targeted_steps_and_audits_rejections() {
+    use axum::Router;
+    use axum::extract::{Path as AxumPath, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, patch, post};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Clone)]
+    struct OdState {
+        head_sha: Arc<tokio::sync::Mutex<String>>,
+        pulls_etag: Arc<tokio::sync::Mutex<String>>,
+        comments: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+        comments_etag: Arc<tokio::sync::Mutex<String>>,
+        posted_checks: Arc<tokio::sync::Mutex<Vec<String>>>,
+        next_check_id: Arc<AtomicU64>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repos_root = dir.path().join("repos");
+    let repo_dir = repos_root.join("acme/od");
+    std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+    std::fs::write(repo_dir.join("seed.txt"), "seed\n").unwrap();
+    std::fs::write(
+        repo_dir.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "od-ci",
+  steps: [
+    step("prep", { inputs: ["seed.txt"], command: ["true"], cache_policy: "read_write" }),
+    step("unit", { depends_on: ["prep"], inputs: ["seed.txt"], command: ["true"], cache_policy: "read_write" }),
+    step("deep-fuzz", { depends_on: ["prep"], inputs: ["seed.txt"], command: ["true"], on_demand: true, cache_policy: "read_write" }),
+    step("release-pub", { stage: "release", inputs: ["seed.txt"], command: ["true"], cache_policy: "disabled" }),
+  ],
+});
+"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-b", "main"],
+        vec!["config", "user.email", "t@example.com"],
+        vec!["config", "user.name", "t"],
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "init"],
+    ] {
+        assert!(
+            hermetic_git()
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let head_sha = String::from_utf8_lossy(
+        &hermetic_git()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let st = OdState {
+        head_sha: Arc::new(tokio::sync::Mutex::new(head_sha.clone())),
+        pulls_etag: Arc::new(tokio::sync::Mutex::new("\"pr-1\"".into())),
+        comments: Arc::new(tokio::sync::Mutex::new(vec![])),
+        comments_etag: Arc::new(tokio::sync::Mutex::new("\"cm-1\"".into())),
+        posted_checks: Arc::new(tokio::sync::Mutex::new(vec![])),
+        next_check_id: Arc::new(AtomicU64::new(1)),
+    };
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/od/pulls",
+            get(|State(st): State<OdState>, headers: HeaderMap| async move {
+                let etag = st.pulls_etag.lock().await.clone();
+                if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str())
+                {
+                    return (StatusCode::NOT_MODIFIED, HeaderMap::new(), String::new());
+                }
+                let sha = st.head_sha.lock().await.clone();
+                let mut h = HeaderMap::new();
+                h.insert("etag", etag.parse().unwrap());
+                let body = serde_json::json!([{
+                    "number": 7,
+                    "title": "on-demand test PR",
+                    "state": "open",
+                    "author_association": "OWNER",
+                    "user": { "login": "fike", "type": "User" },
+                    "head": { "sha": sha, "ref": "feat", "repo": { "full_name": "acme/od" } },
+                    "base": { "sha": sha, "ref": "main", "repo": { "full_name": "acme/od" } }
+                }])
+                .to_string();
+                (StatusCode::OK, h, body)
+            }),
+        )
+        .route(
+            "/repos/acme/od/issues/7/comments",
+            get(|State(st): State<OdState>, headers: HeaderMap| async move {
+                let etag = st.comments_etag.lock().await.clone();
+                if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str())
+                {
+                    return (StatusCode::NOT_MODIFIED, HeaderMap::new(), String::new());
+                }
+                let mut h = HeaderMap::new();
+                h.insert("etag", etag.parse().unwrap());
+                let body = serde_json::Value::Array(st.comments.lock().await.clone()).to_string();
+                (StatusCode::OK, h, body)
+            })
+            .post(|axum::Json(_): axum::Json<serde_json::Value>| async move {
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({ "id": 999, "html_url": "https://github.com/acme/od/pull/7#issuecomment-999" }).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/od/issues/comments/{id}",
+            patch(|AxumPath(id): AxumPath<u64>, axum::Json(_): axum::Json<serde_json::Value>| async move {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "html_url": "https://github.com/acme/od/pull/7#issuecomment-999" }).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/od/statuses/{sha}",
+            post(|axum::Json(_): axum::Json<serde_json::Value>| async move {
+                (StatusCode::CREATED, "{}".to_string())
+            }),
+        )
+        .route(
+            "/repos/acme/od/check-runs",
+            post(|State(st): State<OdState>, axum::Json(v): axum::Json<serde_json::Value>| async move {
+                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                    st.posted_checks.lock().await.push(name.to_string());
+                }
+                let id = st.next_check_id.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/od/runs/{id}") }).to_string(),
+                )
+            })
+            .get(|| async move {
+                (StatusCode::OK, serde_json::json!({ "check_runs": [] }).to_string())
+            }),
+        )
+        .route(
+            "/repos/acme/od/check-runs/{id}",
+            patch(|AxumPath(id): AxumPath<u64>, axum::Json(_): axum::Json<serde_json::Value>| async move {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/od/runs/{id}") }).to_string(),
+                )
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let audit = AuditLog::open(audit_path.clone()).unwrap();
+    let engine = Arc::new(SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let state_path = dir.path().join("gh_state.json");
+    let mk_poller = || {
+        GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/od".into()],
+                token: Some("pat_od".into()),
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: repos_root.to_string_lossy().to_string(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: Some(state_path.clone()),
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine.clone(),
+        )
+        .with_recheck_comments(true)
+        .with_per_step_checks(true)
+    };
+
+    let poller = mk_poller();
+    // Poll 1: routine pre_pr runs prep + unit (skips deep-fuzz and release-pub).
+    poller.poll_repo("acme/od").await.unwrap();
+    assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+    let checks_p1 = st.posted_checks.lock().await.clone();
+    assert!(checks_p1.iter().any(|c| c == "Sumex CI / unit"));
+    assert!(!checks_p1.iter().any(|c| c == "Sumex CI / deep-fuzz"));
+    assert!(!checks_p1.iter().any(|c| c == "Sumex CI / release-pub"));
+    st.posted_checks.lock().await.clear();
+
+    // Poll 2: untrusted CONTRIBUTOR /test -> ignored + HIGH audit entry.
+    *st.comments_etag.lock().await = "\"cm-2\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 10,
+        "body": "/test deep-fuzz",
+        "author_association": "CONTRIBUTOR",
+        "user": { "login": "ext", "type": "User" }
+    }));
+    poller.poll_repo("acme/od").await.unwrap();
+    assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+    assert!(st.posted_checks.lock().await.is_empty());
+    let audit_txt = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_txt.contains("ON_DEMAND_COMMAND_REJECTED"));
+    assert!(audit_txt.contains("untrusted_commenter"));
+
+    // Poll 3: trusted OWNER shell injection -> rejected fail-closed + audited.
+    *st.comments_etag.lock().await = "\"cm-3\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 11,
+        "body": "/test deep-fuzz;id",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    poller.poll_repo("acme/od").await.unwrap();
+    assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+    assert!(st.posted_checks.lock().await.is_empty());
+    assert!(
+        std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .contains("invalid_step_command")
+    );
+
+    // Poll 4: trusted OWNER targets release-only step -> rejected against DAG + audited, zero checks clobbered.
+    *st.comments_etag.lock().await = "\"cm-4\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 12,
+        "body": "/test release-pub",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    poller.poll_repo("acme/od").await.unwrap();
+    assert_eq!(poller.telemetry.read().await.evaluated_prs.len(), 1);
+    assert!(st.posted_checks.lock().await.is_empty());
+    assert!(
+        std::fs::read_to_string(&audit_path)
+            .unwrap()
+            .contains("invalid_step_target")
+    );
+
+    // Poll 5: trusted OWNER runs /test deep-fuzz -> executes prep (EXACT_CAS) + deep-fuzz (live) under Sumex CI (On-Demand).
+    *st.comments_etag.lock().await = "\"cm-5\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 13,
+        "body": "/test deep-fuzz",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    poller.poll_repo("acme/od").await.unwrap();
+    let evals = poller.telemetry.read().await.evaluated_prs.clone();
+    assert_eq!(evals.len(), 2);
+    // Poll 4 (/test release-pub, later rejected against DAG) and Poll 5 (/test deep-fuzz) both entered on-demand dispatch.
+    assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 2);
+    let checks_p5 = st.posted_checks.lock().await.clone();
+    assert!(checks_p5.iter().any(|c| c == "Sumex CI (On-Demand)"));
+    assert!(checks_p5.iter().any(|c| c == "Sumex CI / deep-fuzz"));
+    assert!(!checks_p5.iter().any(|c| c == "Sumex CI / unit"));
+    let od_run = cas.get_run(&evals[1].run_id).await.unwrap().unwrap();
+    assert_eq!(od_run.state, "PASSED");
+    let od_steps: serde_json::Value = serde_json::from_str(&od_run.steps_json).unwrap();
+    let prep_entry = od_steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step_id"] == "prep")
+        .unwrap();
+    assert_eq!(prep_entry["cache_hit"], "EXACT_CAS");
+    assert!(
+        od_steps
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["step_id"] == "deep-fuzz" && s["state"] == "PASSED")
+    );
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_test_comment_id
+            .get("acme/od#7")
+            .copied(),
+        Some(13)
+    );
+    assert!(poller.cursors.read().await.seen_pr_keys.contains(&(
+        "acme/od".into(),
+        7,
+        head_sha.clone(),
+        head_sha
+    )));
+
+    // Poll 6: restart with persisted state must NOT replay comment 13; equal ID must NOT rewrite state file.
+    let restarted = mk_poller();
+    restarted.poll_repo("acme/od").await.unwrap();
+    assert_eq!(restarted.telemetry.read().await.evaluated_prs.len(), 0);
+    std::fs::remove_file(&state_path).unwrap();
+    restarted
+        .advance_handled_test_comment_id("acme/od", 7, 13)
+        .await;
+    assert!(
+        !state_path.exists(),
+        "cursor state must not rewrite when test comment_id == prev"
+    );
 }

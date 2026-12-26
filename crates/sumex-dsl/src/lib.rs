@@ -402,6 +402,9 @@ function step(id, config) {
   if (config.blocking !== undefined && typeof config.blocking !== "boolean") {
     throw new Error(`step '${id}' blocking must be a boolean`);
   }
+  if (config.on_demand !== undefined && typeof config.on_demand !== "boolean") {
+    throw new Error(`step '${id}' on_demand must be a boolean`);
+  }
   if (config.schedule !== undefined) {
     if (config.stage !== "scheduled") {
       throw new Error(`step '${id}' schedule is only allowed when stage is 'scheduled'`);
@@ -2086,6 +2089,61 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
             evaluate_pipeline_ts(bad_dep),
             Err(DslError::DagValidation(
                 sumex_core::DagError::BlockingDependsOnAdvisory { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn issue_334_validates_on_demand_boolean_and_dependency_rule() {
+        let valid = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "on-demand-steps",
+                steps: [
+                    step("prep", { command: ["true"] }),
+                    step("unit", { command: ["true"], on_demand: false }),
+                    step("fuzz", { command: ["true"], depends_on: ["prep"], on_demand: true }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(valid).unwrap();
+        assert!(!dag.steps[0].on_demand);
+        assert!(!dag.steps[1].on_demand);
+        assert!(dag.steps[2].on_demand);
+
+        for bad in ["\"true\"", "1", "null", "{}"] {
+            let invalid = format!(
+                r#"
+                import {{ definePipeline, step }} from "@sumex/sdk";
+                export default definePipeline({{
+                    name: "on-demand-bad",
+                    steps: [step("fuzz", {{ command: ["true"], on_demand: {bad} as any }})],
+                }});
+                "#
+            );
+            assert!(
+                matches!(
+                    evaluate_pipeline_ts(&invalid),
+                    Err(DslError::SandboxError(_))
+                ),
+                "expected SandboxError for on_demand={bad}"
+            );
+        }
+
+        let bad_dep = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "required-on-demand",
+                steps: [
+                    step("fuzz", { command: ["true"], on_demand: true }),
+                    step("unit", { command: ["true"], depends_on: ["fuzz"], on_demand: false }),
+                ],
+            });
+        "#;
+        assert!(matches!(
+            evaluate_pipeline_ts(bad_dep),
+            Err(DslError::DagValidation(
+                sumex_core::DagError::RequiredDependsOnOnDemand { .. }
             ))
         ));
     }

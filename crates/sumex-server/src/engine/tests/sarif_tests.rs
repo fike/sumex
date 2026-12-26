@@ -1956,6 +1956,7 @@ export default definePipeline({
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule: None,
     };

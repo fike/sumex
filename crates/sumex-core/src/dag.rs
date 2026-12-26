@@ -68,6 +68,8 @@ pub enum DagError {
     UnknownDependency { step: String, dep: String },
     #[error("blocking step '{step}' cannot depend on non-blocking (advisory) step '{dep}'")]
     BlockingDependsOnAdvisory { step: String, dep: String },
+    #[error("non-on-demand step '{step}' cannot depend on on-demand step '{dep}'")]
+    RequiredDependsOnOnDemand { step: String, dep: String },
     #[error("step '{step}' declares interface_inputs without any depends_on upstream step")]
     InterfaceInputsWithoutDependency { step: String },
     #[error("cycle detected in pipeline DAG involving: {0:?}")]
@@ -462,6 +464,8 @@ pub struct StepSpec {
     #[serde(default = "default_blocking")]
     pub blocking: bool,
     #[serde(default)]
+    pub on_demand: bool,
+    #[serde(default)]
     pub services: Vec<ServiceSpec>,
     #[serde(default)]
     pub schedule: Option<ScheduleSpec>,
@@ -579,7 +583,7 @@ impl DagSpec {
         }
 
         let mut step_ids = HashSet::new();
-        let mut blocking_by_id = HashMap::new();
+        let mut step_flags_by_id: HashMap<&str, (bool, bool)> = HashMap::new();
         for step in &self.steps {
             if step.id.trim().is_empty() {
                 return Err(DagError::EmptyStepId);
@@ -593,7 +597,7 @@ impl DagSpec {
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
             }
-            blocking_by_id.insert(step.id.as_str(), step.blocking);
+            step_flags_by_id.insert(step.id.as_str(), (step.blocking, step.on_demand));
             if let Some(ref sched) = step.schedule {
                 if step.stage != Stage::Scheduled {
                     return Err(DagError::ScheduleOnNonScheduledStep {
@@ -712,7 +716,8 @@ impl DagSpec {
                 });
             }
             for dep in &step.depends_on {
-                let Some(&dep_blocking) = blocking_by_id.get(dep.as_str()) else {
+                let Some(&(dep_blocking, dep_on_demand)) = step_flags_by_id.get(dep.as_str())
+                else {
                     return Err(DagError::UnknownDependency {
                         step: step.id.clone(),
                         dep: dep.clone(),
@@ -720,6 +725,12 @@ impl DagSpec {
                 };
                 if step.blocking && !dep_blocking {
                     return Err(DagError::BlockingDependsOnAdvisory {
+                        step: step.id.clone(),
+                        dep: dep.clone(),
+                    });
+                }
+                if !step.on_demand && dep_on_demand {
+                    return Err(DagError::RequiredDependsOnOnDemand {
                         step: step.id.clone(),
                         dep: dep.clone(),
                     });
@@ -790,7 +801,7 @@ impl DagSpec {
         let mut queue: VecDeque<String> = self
             .steps
             .iter()
-            .filter(|s| stages.contains(&s.stage))
+            .filter(|s| stages.contains(&s.stage) && !s.on_demand)
             .map(|s| s.id.clone())
             .collect();
         if stages.contains(&Stage::Eval) {
@@ -1019,7 +1030,7 @@ pub fn validate_concurrency_group_name(group: &str) -> Result<(), &'static str> 
     Ok(())
 }
 
-fn validate_identifier(id: &str) -> Result<(), &'static str> {
+pub fn validate_identifier(id: &str) -> Result<(), &'static str> {
     if id.len() > MAX_STEP_ID_LEN {
         return Err("exceeds maximum length of 128 bytes");
     }
@@ -1384,6 +1395,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             blocking: true,
+            on_demand: false,
             services: vec![],
             schedule: None,
         }
@@ -3289,5 +3301,68 @@ mod tests {
             concurrency_limits: BTreeMap::new(),
         };
         assert_eq!(ok_dag.validate_and_plan().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn issue_334_on_demand_steps_excluded_from_stage_plan_and_planned_transitively() {
+        let raw_json = serde_json::json!({
+            "schema_version": "1.0",
+            "name": "on-demand-defaults",
+            "steps": [
+                { "id": "prep", "command": ["true"] },
+                { "id": "unit", "command": ["true"], "depends_on": ["prep"] },
+                { "id": "deep-fuzz", "command": ["true"], "depends_on": ["prep"], "on_demand": true },
+                { "id": "deep-report", "command": ["true"], "depends_on": ["deep-fuzz"], "on_demand": true }
+            ]
+        });
+        let dag: DagSpec = serde_json::from_value(raw_json).unwrap();
+        assert!(!dag.steps[0].on_demand);
+        assert!(dag.steps[2].on_demand);
+        assert!(dag.steps[3].on_demand);
+
+        // Default pre_pr skips on_demand steps while retaining regular steps.
+        assert_eq!(
+            dag.plan_for_stages(&[Stage::PrePr]).unwrap(),
+            vec![vec!["prep"], vec!["unit"]]
+        );
+        // Empty step_ids returns empty plan.
+        assert!(dag.plan_for_step_ids(&[]).unwrap().is_empty());
+        // Unknown step fails closed with UnknownStepId.
+        let err = dag.plan_for_step_ids(&["missing".to_string()]).unwrap_err();
+        assert!(
+            matches!(&err, DagError::UnknownStepId(step) if step == "missing"),
+            "unexpected error: {err:?}"
+        );
+        // Targeted plan expands transitive dependencies in topological order.
+        assert_eq!(
+            dag.plan_for_step_ids(&["deep-report".to_string()]).unwrap(),
+            vec![vec!["prep"], vec!["deep-fuzz"], vec!["deep-report"]]
+        );
+
+        // Regular step depending on on_demand step is rejected.
+        let mut opt_step = mk_step("opt", &[]);
+        opt_step.on_demand = true;
+        let req_child = mk_step("req", &["opt"]);
+        let bad_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-on-demand".into(),
+            steps: vec![opt_step, req_child],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        let dep_err = bad_dag.validate_and_plan().unwrap_err();
+        assert!(
+            matches!(
+                &dep_err,
+                DagError::RequiredDependsOnOnDemand { step, dep }
+                    if step == "req" && dep == "opt"
+            ),
+            "unexpected error: {dep_err:?}"
+        );
+        assert_eq!(
+            dep_err.to_string(),
+            "non-on-demand step 'req' cannot depend on on-demand step 'opt'"
+        );
     }
 }

@@ -192,7 +192,7 @@ impl SumexEngine {
         }
     }
 
-    pub(in crate::engine) async fn append_audit_record(
+    pub(crate) async fn append_audit_record(
         &self,
         record: sumex_policy::AuditRecord,
     ) -> std::io::Result<sumex_policy::AuditEntry> {

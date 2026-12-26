@@ -495,9 +495,28 @@ pub(super) fn latest_trusted_merge_comment_id(
         .max()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OnDemandPrRequest {
+    pub(super) comment_id: u64,
+    pub(super) commenter: String,
+    pub(super) requested_steps: Vec<String>,
+}
+
+struct RejectedOnDemandAudit<'a> {
+    repo: &'a str,
+    pr_number: u64,
+    head_sha: &'a str,
+    comment_id: u64,
+    commenter: &'a str,
+    risk_level: &'a str,
+    reason_code: &'a str,
+    detail: &'a str,
+}
+
 pub(super) enum PrCommentTrigger {
     Recheck,
     Merge,
+    OnDemandSteps(OnDemandPrRequest),
 }
 
 pub(super) fn parse_recheck_comment_command(body: &str) -> bool {
@@ -1297,10 +1316,74 @@ impl GitHubPoller {
         }
     }
 
+    pub(super) async fn advance_handled_test_comment_id(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        comment_id: u64,
+    ) {
+        let key = recheck_comment_cursor_key(repo, pr_number);
+        let updated = {
+            let mut cur = self.cursors.write().await;
+            let prev = cur.handled_test_comment_id.get(&key).copied().unwrap_or(0);
+            if comment_id > prev {
+                insert_cursor_u64(&mut cur.handled_test_comment_id, key, comment_id);
+                true
+            } else {
+                false
+            }
+        };
+        if updated {
+            self.persist_cursors().await;
+        }
+    }
+
+    async fn audit_rejected_on_demand_command(&self, event: RejectedOnDemandAudit<'_>) {
+        let redacted_detail = self.engine.redact_str(event.detail);
+        warn!(
+            repo = %event.repo,
+            pr = event.pr_number,
+            comment_id = event.comment_id,
+            commenter = %event.commenter,
+            reason_code = event.reason_code,
+            detail = %redacted_detail,
+            "rejected PR /test on-demand command"
+        );
+        let _ = self
+            .engine
+            .append_audit_record(sumex_policy::AuditRecord {
+                timestamp_unix_ms: unix_now_ms(),
+                actor: AuditActor {
+                    kind: "HUMAN".into(),
+                    identity: event.commenter.to_string(),
+                    model_name: None,
+                    model_version: None,
+                    session_id: Some(format!("gh-pr-{}#{}", event.repo, event.pr_number)),
+                    origin_ref: Some(format!(
+                        "https://github.com/{}/pull/{}#issuecomment-{}",
+                        event.repo, event.pr_number, event.comment_id
+                    )),
+                },
+                run_id: format!(
+                    "ondemand-rejected-{}-{}-{}",
+                    event.pr_number, event.comment_id, event.reason_code
+                ),
+                repo_id: event.repo.to_string(),
+                base_commit: event.head_sha.to_string(),
+                virtual_tree_hash: String::new(),
+                run_state: "ON_DEMAND_COMMAND_REJECTED".into(),
+                policy_decision: "BLOCK".into(),
+                risk_level: event.risk_level.to_string(),
+                provenance_cas_hash: String::new(),
+            })
+            .await;
+    }
+
     pub(super) async fn check_pr_comment_commands(
         &self,
         repo: &str,
         pr_number: u64,
+        head_sha: &str,
         token: Option<&str>,
     ) -> Option<PrCommentTrigger> {
         if !self.recheck_comments {
@@ -1355,7 +1438,7 @@ impl GitHubPoller {
             self.etags.write().await.remove(&etag_key);
         }
         let key = recheck_comment_cursor_key(repo, pr_number);
-        let (last_recheck_id, last_merge_id) = {
+        let (last_recheck_id, last_merge_id, last_test_id) = {
             let cur = self.cursors.read().await;
             (
                 cur.handled_recheck_comment_id
@@ -1363,6 +1446,7 @@ impl GitHubPoller {
                     .copied()
                     .unwrap_or(0),
                 cur.handled_merge_comment_id.get(&key).copied().unwrap_or(0),
+                cur.handled_test_comment_id.get(&key).copied().unwrap_or(0),
             )
         };
         let merge_id = latest_trusted_merge_comment_id(&comments, last_merge_id);
@@ -1376,10 +1460,53 @@ impl GitHubPoller {
             }
             return Some(PrCommentTrigger::Merge);
         }
-        let comment_id = recheck_id?;
-        self.advance_handled_recheck_comment_id(repo, pr_number, comment_id)
+        if let Some(comment_id) = recheck_id {
+            self.advance_handled_recheck_comment_id(repo, pr_number, comment_id)
+                .await;
+            return Some(PrCommentTrigger::Recheck);
+        }
+        let unhandled = super::on_demand::collect_unhandled_test_comments(&comments, last_test_id);
+        for (cid, login) in unhandled.untrusted {
+            self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                repo,
+                pr_number,
+                head_sha,
+                comment_id: cid,
+                commenter: &login,
+                risk_level: "HIGH",
+                reason_code: "untrusted_commenter",
+                detail: "commenter is not a trusted OWNER/MEMBER/COLLABORATOR",
+            })
             .await;
-        Some(PrCommentTrigger::Recheck)
+        }
+        if let Some(max_id) = unhandled.max_seen_id {
+            self.advance_handled_test_comment_id(repo, pr_number, max_id)
+                .await;
+        }
+        let (comment_id, commenter, parsed) = unhandled.latest_trusted?;
+        match parsed {
+            super::on_demand::ParsedTestCommand::Rejected { reason } => {
+                self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                    repo,
+                    pr_number,
+                    head_sha,
+                    comment_id,
+                    commenter: &commenter,
+                    risk_level: "MEDIUM",
+                    reason_code: "invalid_step_command",
+                    detail: &reason,
+                })
+                .await;
+                None
+            }
+            super::on_demand::ParsedTestCommand::Valid(requested_steps) => {
+                Some(PrCommentTrigger::OnDemandSteps(OnDemandPrRequest {
+                    comment_id,
+                    commenter,
+                    requested_steps,
+                }))
+            }
+        }
     }
 
     /// Validates and queues a manual PR re-run, clearing circuit-breaker and seen state.
@@ -1757,6 +1884,7 @@ impl GitHubPoller {
             .queued_pr_keys
             .contains(&detailed_key);
         let mut use_speculative_queue = label_or_global_queue;
+        let mut on_demand_request: Option<OnDemandPrRequest> = None;
         let circuit_breaker_open = self
             .pr_failures
             .read()
@@ -1774,7 +1902,10 @@ impl GitHubPoller {
             {
                 manual_rerun_reason = Some("check_suite_rerequested");
             } else {
-                match self.check_pr_comment_commands(repo, pr.number, token).await {
+                match self
+                    .check_pr_comment_commands(repo, pr.number, &pr.head.sha, token)
+                    .await
+                {
                     Some(PrCommentTrigger::Merge) => {
                         manual_rerun_reason = Some("comment_merge");
                         use_speculative_queue = true;
@@ -1782,34 +1913,49 @@ impl GitHubPoller {
                     Some(PrCommentTrigger::Recheck) => {
                         manual_rerun_reason = Some("comment_recheck");
                     }
+                    Some(PrCommentTrigger::OnDemandSteps(req)) => {
+                        manual_rerun_reason = Some("comment_test");
+                        on_demand_request = Some(req);
+                    }
                     None => return PrEvalOutcome::SkippedOrSucceeded,
                 }
             }
         }
 
         if let Some(reason) = manual_rerun_reason {
-            self.pr_failures.write().await.remove(&fail_key);
-            let cleared_seen = {
-                let mut seen_shas = self.seen_shas.write().await;
-                let mut cur = self.cursors.write().await;
-                clear_pr_seen_state(
-                    &mut seen_shas,
-                    &mut cur.seen_pr_keys,
-                    repo,
-                    pr.number,
-                    Some(&pr.head.sha),
-                )
-            };
-            self.persist_cursors().await;
-            self.telemetry.write().await.manual_reruns_triggered += 1;
-            info!(
-                repo = %repo,
-                pr = pr.number,
-                sha = %pr.head.sha,
-                reason,
-                cleared_seen,
-                "triggering manual Sumex CI re-run for PR"
-            );
+            if on_demand_request.is_none() {
+                self.pr_failures.write().await.remove(&fail_key);
+                let cleared_seen = {
+                    let mut seen_shas = self.seen_shas.write().await;
+                    let mut cur = self.cursors.write().await;
+                    clear_pr_seen_state(
+                        &mut seen_shas,
+                        &mut cur.seen_pr_keys,
+                        repo,
+                        pr.number,
+                        Some(&pr.head.sha),
+                    )
+                };
+                self.persist_cursors().await;
+                self.telemetry.write().await.manual_reruns_triggered += 1;
+                info!(
+                    repo = %repo,
+                    pr = pr.number,
+                    sha = %pr.head.sha,
+                    reason,
+                    cleared_seen,
+                    "triggering manual Sumex CI re-run for PR"
+                );
+            } else {
+                self.telemetry.write().await.manual_reruns_triggered += 1;
+                info!(
+                    repo = %repo,
+                    pr = pr.number,
+                    sha = %pr.head.sha,
+                    reason,
+                    "triggering on-demand PR /test step run"
+                );
+            }
         }
 
         // Immediately cancel any obsolete in-flight run for an older SHA on this PR and reset
@@ -1838,22 +1984,32 @@ impl GitHubPoller {
                 0
             };
 
+        let is_on_demand = on_demand_request.is_some();
         let next_attempt = prior_attempts.saturating_add(1);
         match self
-            .process_pr_inner(repo, &pr, next_attempt, pre_cancel, use_speculative_queue)
+            .process_pr_inner(
+                repo,
+                &pr,
+                next_attempt,
+                pre_cancel,
+                use_speculative_queue,
+                on_demand_request,
+            )
             .await
         {
             Ok(()) => {
-                self.pr_failures.write().await.remove(&fail_key);
-                insert_cursor_sha(&mut *self.seen_shas.write().await, key);
-                {
-                    let mut cur = self.cursors.write().await;
-                    if use_speculative_queue {
-                        insert_cursor_pr_key(&mut cur.queued_pr_keys, detailed_key.clone());
+                if !is_on_demand {
+                    self.pr_failures.write().await.remove(&fail_key);
+                    insert_cursor_sha(&mut *self.seen_shas.write().await, key);
+                    {
+                        let mut cur = self.cursors.write().await;
+                        if use_speculative_queue {
+                            insert_cursor_pr_key(&mut cur.queued_pr_keys, detailed_key.clone());
+                        }
+                        insert_cursor_pr_key(&mut cur.seen_pr_keys, detailed_key);
                     }
-                    insert_cursor_pr_key(&mut cur.seen_pr_keys, detailed_key);
+                    self.persist_cursors().await;
                 }
-                self.persist_cursors().await;
                 PrEvalOutcome::SkippedOrSucceeded
             }
             Err(e) if crate::engine::is_run_cancelled_error(&e) => {
@@ -2475,6 +2631,7 @@ impl GitHubPoller {
             attempt,
             None,
             self.speculative_queue || pr_has_queue_label(pr),
+            None,
         )
         .await
     }
@@ -2489,6 +2646,7 @@ impl GitHubPoller {
             tokio::sync::watch::Receiver<bool>,
         )>,
         use_speculative_queue: bool,
+        on_demand_request: Option<OnDemandPrRequest>,
     ) -> Result<()> {
         struct ActivePrRunGuard {
             runs: Arc<std::sync::Mutex<HashMap<(String, u64), super::ActivePrRun>>>,
@@ -2543,29 +2701,44 @@ impl GitHubPoller {
             "detected new PR commit; starting Sumex CI run"
         );
 
-        let _ = self
-            .post_commit_status(
-                repo,
-                &pr.head.sha,
-                "Sumex CI",
-                "pending",
-                &format!("Running Sumex CI on PR #{}...", pr.number),
-                None,
-            )
-            .await;
+        let is_on_demand = on_demand_request.is_some();
+        let overall_check_name = if is_on_demand {
+            "Sumex CI (On-Demand)"
+        } else {
+            "Sumex CI (Checks API)"
+        };
+        let overall_status_context = if is_on_demand {
+            "Sumex CI (On-Demand)"
+        } else {
+            "Sumex CI"
+        };
 
-        let check_run_id = self
-            .start_check_run(
-                repo,
-                "Sumex CI (Checks API)",
-                &pr.head.sha,
-                &format!("Sumex CI — Running PR #{}", pr.number),
-                &format!(
-                    "Executing Pre-PR pipeline on `{}`...",
-                    utf8_prefix(&pr.head.sha, 12)
-                ),
-            )
-            .await;
+        let mut check_run_id = None;
+        if !is_on_demand {
+            let _ = self
+                .post_commit_status(
+                    repo,
+                    &pr.head.sha,
+                    overall_status_context,
+                    "pending",
+                    &format!("Running Sumex CI on PR #{}...", pr.number),
+                    None,
+                )
+                .await;
+
+            check_run_id = self
+                .start_check_run(
+                    repo,
+                    overall_check_name,
+                    &pr.head.sha,
+                    &format!("Sumex CI — Running PR #{}", pr.number),
+                    &format!(
+                        "Executing Pre-PR pipeline on `{}`...",
+                        utf8_prefix(&pr.head.sha, 12)
+                    ),
+                )
+                .await;
+        }
 
         let untrusted_pr = is_untrusted_pr(repo, pr);
         let token = match self.resolve_auth_token(repo).await {
@@ -2661,26 +2834,146 @@ impl GitHubPoller {
             }
         };
 
-        let author = pr
-            .user
-            .as_ref()
-            .map(|u| u.login.clone())
-            .unwrap_or_else(|| "github-user".into());
-        let actor_kind = classify_pr_actor(pr.user.as_ref(), &self.bot_actors);
-
-        let actor = AuditActor {
-            kind: actor_kind.into(),
-            identity: author,
-            model_name: None,
-            model_version: None,
-            session_id: Some(format!("gh-pr-{repo}#{}", pr.number)),
-            origin_ref: Some(format!("https://github.com/{repo}/pull/{}", pr.number)),
-        };
-
-        let (base_commit, speculative_queue, preapplied_diff) = match queue_base_sha {
-            Some(base_sha) => (base_sha, true, false),
-            None => (pr.head.sha.clone(), false, true),
-        };
+        let (target_steps, actor, base_commit, speculative_queue, preapplied_diff) =
+            if let Some(req) = on_demand_request {
+                let pipeline_ts = if let Some(ref ts) = trusted_pipeline_ts {
+                    ts.clone()
+                } else if untrusted_pr {
+                    self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        repo,
+                        pr_number: pr.number,
+                        head_sha: &pr.head.sha,
+                        comment_id: req.comment_id,
+                        commenter: &req.commenter,
+                        risk_level: "MEDIUM",
+                        reason_code: "invalid_step_target",
+                        detail: "untrusted PR has no trusted base .sumex/pipeline.ts",
+                    })
+                    .await;
+                    return Ok(());
+                } else {
+                    match read_pipeline_ts_from_commit(&mirror_path, &pr.head.sha).await? {
+                        Some(ts) => ts,
+                        None => {
+                            self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                                repo,
+                                pr_number: pr.number,
+                                head_sha: &pr.head.sha,
+                                comment_id: req.comment_id,
+                                commenter: &req.commenter,
+                                risk_level: "MEDIUM",
+                                reason_code: "invalid_step_target",
+                                detail: "missing .sumex/pipeline.ts on PR commit",
+                            })
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                };
+                let dag = match self
+                    .engine
+                    .evaluate_pipeline_ts_offloaded(pipeline_ts)
+                    .await
+                {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let detail = format!("invalid pipeline.ts: {e:#}");
+                        self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                            repo,
+                            pr_number: pr.number,
+                            head_sha: &pr.head.sha,
+                            comment_id: req.comment_id,
+                            commenter: &req.commenter,
+                            risk_level: "MEDIUM",
+                            reason_code: "invalid_step_target",
+                            detail: &detail,
+                        })
+                        .await;
+                        return Ok(());
+                    }
+                };
+                let resolved_steps = match super::on_demand::resolve_on_demand_target_steps(
+                    &dag,
+                    &req.requested_steps,
+                ) {
+                    Ok(s) => s,
+                    Err(reason) => {
+                        self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                            repo,
+                            pr_number: pr.number,
+                            head_sha: &pr.head.sha,
+                            comment_id: req.comment_id,
+                            commenter: &req.commenter,
+                            risk_level: "MEDIUM",
+                            reason_code: "invalid_step_target",
+                            detail: &reason,
+                        })
+                        .await;
+                        return Ok(());
+                    }
+                };
+                let _ = self
+                    .post_commit_status(
+                        repo,
+                        &pr.head.sha,
+                        overall_status_context,
+                        "pending",
+                        &format!("Running on-demand steps on PR #{}...", pr.number),
+                        None,
+                    )
+                    .await;
+                check_run_id = self
+                    .start_check_run(
+                        repo,
+                        overall_check_name,
+                        &pr.head.sha,
+                        &format!("Sumex CI (On-Demand) — Running PR #{}", pr.number),
+                        &format!(
+                            "Executing on-demand steps (`{}`) on `{}`...",
+                            req.requested_steps.join(", "),
+                            utf8_prefix(&pr.head.sha, 12)
+                        ),
+                    )
+                    .await;
+                let actor = AuditActor {
+                    kind: "HUMAN".into(),
+                    identity: req.commenter,
+                    model_name: None,
+                    model_version: None,
+                    session_id: Some(format!("gh-pr-{repo}#{}", pr.number)),
+                    origin_ref: Some(format!(
+                        "https://github.com/{repo}/pull/{}#issuecomment-{}",
+                        pr.number, req.comment_id
+                    )),
+                };
+                (resolved_steps, actor, pr.head.sha.clone(), false, true)
+            } else {
+                let author = pr
+                    .user
+                    .as_ref()
+                    .map(|u| u.login.clone())
+                    .unwrap_or_else(|| "github-user".into());
+                let actor_kind = classify_pr_actor(pr.user.as_ref(), &self.bot_actors);
+                let actor = AuditActor {
+                    kind: actor_kind.into(),
+                    identity: author,
+                    model_name: None,
+                    model_version: None,
+                    session_id: Some(format!("gh-pr-{repo}#{}", pr.number)),
+                    origin_ref: Some(format!("https://github.com/{repo}/pull/{}", pr.number)),
+                };
+                let (base_commit, speculative_queue, preapplied_diff) = match queue_base_sha {
+                    Some(base_sha) => (base_sha, true, false),
+                    None => (pr.head.sha.clone(), false, true),
+                };
+                (
+                    vec![],
+                    actor,
+                    base_commit,
+                    speculative_queue,
+                    preapplied_diff,
+                )
+            };
         let (run_res, step_checks_outcome) = {
             let mut exec_fut = std::pin::pin!(self.execute_with_live_step_checks(
                 repo,
@@ -2693,7 +2986,7 @@ impl GitHubPoller {
                     unified_diff: unified_diff.clone(),
                     extra_files: vec![],
                     actor,
-                    target_steps: vec![],
+                    target_steps,
                     stages: vec![sumex_core::Stage::PrePr],
                     speculative_queue,
                     preapplied_diff,
@@ -2783,7 +3076,7 @@ impl GitHubPoller {
                 let check_res = self
                     .complete_res_check_run_with_posted_steps(super::checks::RunCheckCompletion {
                         repo,
-                        check_name: "Sumex CI (Checks API)",
+                        check_name: overall_check_name,
                         sha: &pr.head.sha,
                         check_run_id,
                         res: &res,
@@ -2796,21 +3089,23 @@ impl GitHubPoller {
                     .post_run_commit_status(
                         repo,
                         &pr.head.sha,
-                        "Sumex CI",
+                        overall_status_context,
                         &res,
                         "Passed",
                         evidence_url.as_deref(),
                     )
                     .await;
 
-                self.report_policy_check_with_review(
-                    repo,
-                    &pr.head.sha,
-                    &res,
-                    evidence_url.as_deref(),
-                    semantic_diff.as_ref(),
-                )
-                .await;
+                if !is_on_demand {
+                    self.report_policy_check_with_review(
+                        repo,
+                        &pr.head.sha,
+                        &res,
+                        evidence_url.as_deref(),
+                        semantic_diff.as_ref(),
+                    )
+                    .await;
+                }
 
                 // Fallback per-step Commit Statuses when native per-step Check Runs were not posted
                 self.post_missing_step_commit_statuses(

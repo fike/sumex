@@ -358,6 +358,31 @@ pub(super) fn step_terminal_state(passed: bool, blocking: bool) -> &'static str 
     }
 }
 
+pub(super) fn resolve_target_execution_plan(
+    dag: &sumex_core::DagSpec,
+    stages: &[sumex_core::Stage],
+    target_steps: &[String],
+) -> Result<(Vec<Vec<String>>, Vec<String>), sumex_core::DagError> {
+    if target_steps.is_empty() {
+        return Ok((dag.plan_for_stages(stages)?, Vec::new()));
+    }
+    let step_targets: Vec<String> = target_steps
+        .iter()
+        .filter(|id| dag.step_by_id(id).is_some())
+        .cloned()
+        .collect();
+    if step_targets
+        .iter()
+        .any(|id| dag.step_by_id(id).is_some_and(|s| s.on_demand))
+    {
+        let waves = dag.plan_for_step_ids(&step_targets)?;
+        let expanded: Vec<String> = waves.iter().flatten().cloned().collect();
+        Ok((waves, expanded))
+    } else {
+        Ok((dag.validate_and_plan()?, target_steps.to_vec()))
+    }
+}
+
 async fn emit_wave_cancelled_step(
     notice: WaveCancelNotice<'_>,
 ) -> (
@@ -1860,17 +1885,15 @@ impl SumexEngine {
                 });
             }
         }
-        let waves = if !sub.target_steps.is_empty() {
-            dag.validate_and_plan()
-        } else {
-            dag.plan_for_stages(&sub.stages)
-        }
-        .map_err(|e| WaveFailure {
-            err: anyhow::Error::from(e),
-            step_results: vec![],
-            diagnostics: vec![],
-            dag: Some(Box::new(dag.clone())),
-        })?;
+        let (waves, effective_target_steps) =
+            resolve_target_execution_plan(&dag, &sub.stages, &sub.target_steps).map_err(|e| {
+                WaveFailure {
+                    err: anyhow::Error::from(e),
+                    step_results: vec![],
+                    diagnostics: vec![],
+                    dag: Some(Box::new(dag.clone())),
+                }
+            })?;
 
         let mut step_results = Vec::new();
         let mut all_diagnostics = Vec::new();
@@ -1947,7 +1970,7 @@ impl SumexEngine {
 
         let mut scheduler = DagReadyQueue::from_planned_waves(
             &waves,
-            &sub.target_steps,
+            &effective_target_steps,
             &dag,
             &step_duration_estimates,
         );

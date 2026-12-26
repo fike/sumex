@@ -7,6 +7,7 @@ pub(crate) mod auth;
 mod checks;
 mod error_classify;
 mod git_mirror;
+mod on_demand;
 mod review_synthesis;
 mod sticky_comment;
 
@@ -97,6 +98,8 @@ pub(in crate::github) struct PollerCursorState {
     pub(in crate::github) handled_recheck_comment_id: HashMap<String, u64>,
     #[serde(default)]
     pub(in crate::github) handled_merge_comment_id: HashMap<String, u64>,
+    #[serde(default)]
+    pub(in crate::github) handled_test_comment_id: HashMap<String, u64>,
     #[serde(default)]
     pub(in crate::github) exhausted_pr_failures: Vec<((String, u64, String), PrFailureBackoff)>,
     #[serde(default)]

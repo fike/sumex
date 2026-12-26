@@ -407,3 +407,20 @@ test("step() supports and validates blocking across ESM and CJS", () => {
     }
   }
 });
+
+test("step() supports and validates on_demand across ESM and CJS", () => {
+  for (const sdk of [{ step }, cjsSdk]) {
+    const omitted = sdk.step("default-step", { command: ["true"] });
+    assert.equal(omitted.on_demand, undefined);
+    const enabled = sdk.step("fuzz", { command: ["true"], on_demand: true });
+    assert.equal(enabled.on_demand, true);
+    const disabled = sdk.step("unit", { command: ["true"], on_demand: false });
+    assert.equal(disabled.on_demand, false);
+    for (const bad of ["true", 1, null, {}]) {
+      assert.throws(
+        () => sdk.step("bad", { command: ["true"], on_demand: bad }),
+        /on_demand must be a boolean/,
+      );
+    }
+  }
+});

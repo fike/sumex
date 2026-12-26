@@ -3314,6 +3314,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule: None,
     };
@@ -3780,7 +3781,9 @@ export default definePipeline({
         "user": { "login": "alice", "type": "User" }
     }));
     poller.etags.write().await.clear();
-    let trig = poller.check_pr_comment_commands("acme/app", 1, None).await;
+    let trig = poller
+        .check_pr_comment_commands("acme/app", 1, "head-sha", None)
+        .await;
     assert!(matches!(trig, Some(PrCommentTrigger::Merge)));
     {
         let cur = poller.cursors.read().await;
@@ -3802,7 +3805,9 @@ export default definePipeline({
         "user": { "login": "alice", "type": "User" }
     }));
     poller.etags.write().await.clear();
-    let trig2 = poller.check_pr_comment_commands("acme/app", 1, None).await;
+    let trig2 = poller
+        .check_pr_comment_commands("acme/app", 1, "head-sha", None)
+        .await;
     assert!(matches!(trig2, Some(PrCommentTrigger::Merge)));
     {
         let cur = poller.cursors.read().await;

@@ -128,8 +128,11 @@ pub(super) async fn repo_commit_has_release_stage(
 pub(super) fn plan_steps_from_dag(
     dag: &sumex_core::DagSpec,
     stages: &[Stage],
+    target_steps: &[String],
 ) -> Vec<sumex_core::StepSpec> {
-    let waves = if stages.is_empty() {
+    let waves = if !target_steps.is_empty() {
+        dag.plan_for_step_ids(target_steps)
+    } else if stages.is_empty() {
         dag.validate_and_plan()
     } else {
         dag.plan_for_stages(stages)
@@ -151,6 +154,7 @@ pub(super) fn plan_steps_from_dag(
 pub(super) async fn load_planned_steps_from_ts(
     ts: &str,
     stages: &[Stage],
+    target_steps: &[String],
     dsl_eval_semaphore: &tokio::sync::Semaphore,
 ) -> Vec<sumex_core::StepSpec> {
     let ts_owned = ts.to_string();
@@ -161,19 +165,20 @@ pub(super) async fn load_planned_steps_from_ts(
     else {
         return Vec::new();
     };
-    plan_steps_from_dag(&dag, stages)
+    plan_steps_from_dag(&dag, stages, target_steps)
 }
 
 pub(super) async fn load_planned_steps_for_commit(
     mirror_dir: &Path,
     sha: &str,
     stages: &[Stage],
+    target_steps: &[String],
     dsl_eval_semaphore: &tokio::sync::Semaphore,
 ) -> Vec<sumex_core::StepSpec> {
     let Some(dag) = evaluate_commit_dag(mirror_dir, sha, dsl_eval_semaphore).await else {
         return Vec::new();
     };
-    plan_steps_from_dag(&dag, stages)
+    plan_steps_from_dag(&dag, stages, target_steps)
 }
 
 pub(super) struct GitAskPassGuard {

@@ -1077,7 +1077,7 @@ impl GitHubPoller {
         }
         if ref_label.starts_with("PR #") {
             md.push_str(
-                "\n---\n_Comment `/recheck` on this PR to re-run Sumex CI on the current commit._\n",
+                "\n---\n_Comment `/recheck` on this PR to re-run Sumex CI (or `/test <step-id>` for on-demand steps) on the current commit._\n",
             );
         }
         format!("{head_prefix}{}", neutralize_sticky_markers(&md))

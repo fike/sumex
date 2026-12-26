@@ -198,6 +198,7 @@ fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule: None,
     };
@@ -480,6 +481,7 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule: None,
     };
@@ -605,6 +607,7 @@ fn issue_302_compute_hydrate_skips_cargo_metadata_only_steps() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule: None,
     };
@@ -757,6 +760,7 @@ fn issue_299_mutant_tsv_codec_and_lpt_wave_ordering() {
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule: None,
     };
@@ -2105,4 +2109,221 @@ async fn issue_337_advisory_step_failure_preserves_passing_run_diagnostics_and_s
         .unwrap();
     assert_eq!(adv_cncl.state, "CANCELLED");
     assert!(adv_cncl.advisory);
+}
+
+#[tokio::test]
+async fn issue_334_on_demand_steps_skipped_by_default_and_reuse_cas_prerequisites_when_targeted() {
+    use std::sync::atomic::AtomicUsize;
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+    std::fs::write(repo_dir.path().join("seed.txt"), "seed").unwrap();
+
+    let pipeline_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "on-demand-engine",
+            steps: [
+                step("prep", { inputs: ["seed.txt"], command: ["true"], cache_policy: "read_write" }),
+                step("unit", { depends_on: ["prep"], inputs: ["seed.txt"], command: ["true"], cache_policy: "read_write" }),
+                step("deep_fuzz", {
+                    depends_on: ["prep"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    on_demand: true,
+                    concurrency_group: "heavy",
+                    cache_policy: "read_write",
+                }),
+                step("deep_report", {
+                    depends_on: ["deep_fuzz"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    on_demand: true,
+                    cache_policy: "read_write",
+                }),
+            ],
+        });
+    "#;
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+    // Direct unit checks for resolve_target_execution_plan.
+    let dag = sumex_dsl::evaluate_pipeline_ts(pipeline_ts).unwrap();
+    let (default_waves, default_targets) = crate::engine::runner::resolve_target_execution_plan(
+        &dag,
+        &[sumex_core::Stage::PrePr],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(default_waves, vec![vec!["prep"], vec!["unit"]]);
+    assert!(default_targets.is_empty());
+
+    let (_, req_targets) = crate::engine::runner::resolve_target_execution_plan(
+        &dag,
+        &[sumex_core::Stage::PrePr],
+        &["unit".into()],
+    )
+    .unwrap();
+    assert_eq!(req_targets, vec!["unit"]);
+
+    let (opt_waves, opt_targets) = crate::engine::runner::resolve_target_execution_plan(
+        &dag,
+        &[sumex_core::Stage::PrePr],
+        &["deep_fuzz".into()],
+    )
+    .unwrap();
+    assert_eq!(opt_waves, vec![vec!["prep"], vec!["deep_fuzz"]]);
+    assert_eq!(opt_targets, vec!["prep", "deep_fuzz"]);
+
+    struct CountingRunner {
+        prep_calls: Arc<AtomicUsize>,
+        fuzz_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for CountingRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted_334"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            match step.id.as_str() {
+                "prep" => {
+                    self.prep_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                "deep_fuzz" => {
+                    self.fuzz_calls.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Ok(issue_331_mk_output(0, b"ok\n", b"", 5, vec![]))
+        }
+    }
+
+    let prep_calls = Arc::new(AtomicUsize::new(0));
+    let fuzz_calls = Arc::new(AtomicUsize::new(0));
+    let engine = SumexEngine::new(
+        cas,
+        Arc::new(CountingRunner {
+            prep_calls: Arc::clone(&prep_calls),
+            fuzz_calls: Arc::clone(&fuzz_calls),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+
+    // 1. Default pre_pr skips deep_fuzz and deep_report.
+    let mut sub_default = issue_331_mk_sub("acme/od-334");
+    sub_default.stages = vec![sumex_core::Stage::PrePr];
+    let res_default = engine
+        .execute_patch_with_options(
+            sub_default,
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_default.state, "PASSED");
+    let mut ids_default: Vec<&str> = res_default
+        .steps
+        .iter()
+        .map(|s| s.step_id.as_str())
+        .collect();
+    ids_default.sort();
+    assert_eq!(ids_default, vec!["prep", "unit"]);
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fuzz_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Targeted deep_fuzz pulls prep (EXACT_CAS hit, zero re-exec) and runs deep_fuzz live.
+    let mut sub_fuzz = issue_331_mk_sub("acme/od-334");
+    sub_fuzz.target_steps = vec!["deep_fuzz".into()];
+    let res_fuzz = engine
+        .execute_patch_with_options(
+            sub_fuzz,
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fuzz.state, "PASSED");
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fuzz_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        res_fuzz
+            .steps
+            .iter()
+            .find(|s| s.step_id == "prep")
+            .unwrap()
+            .cache_hit,
+        "EXACT_CAS"
+    );
+    assert_eq!(
+        res_fuzz
+            .steps
+            .iter()
+            .find(|s| s.step_id == "deep_fuzz")
+            .unwrap()
+            .cache_hit,
+        "NONE"
+    );
+
+    // 3. Targeted deep_report hits EXACT_CAS for both prep and deep_fuzz.
+    let mut sub_rep = issue_331_mk_sub("acme/od-334");
+    sub_rep.target_steps = vec!["deep_report".into()];
+    let res_rep = engine
+        .execute_patch_with_options(
+            sub_rep,
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_rep.state, "PASSED");
+    assert_eq!(prep_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(fuzz_calls.load(Ordering::SeqCst), 1);
+    for hit_id in ["prep", "deep_fuzz"] {
+        assert_eq!(
+            res_rep
+                .steps
+                .iter()
+                .find(|s| s.step_id == hit_id)
+                .unwrap()
+                .cache_hit,
+            "EXACT_CAS"
+        );
+    }
+    assert_eq!(
+        res_rep
+            .steps
+            .iter()
+            .find(|s| s.step_id == "deep_report")
+            .unwrap()
+            .cache_hit,
+        "NONE"
+    );
 }

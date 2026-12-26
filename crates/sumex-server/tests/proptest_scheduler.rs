@@ -41,6 +41,7 @@ fn mk_step(id: &str, stage: Stage, deps: Vec<String>, schedule: Option<ScheduleS
         concurrency_group: None,
         cancel_on_wave_failure: false,
         blocking: true,
+        on_demand: false,
         services: vec![],
         schedule,
     }

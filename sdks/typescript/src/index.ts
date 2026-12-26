@@ -114,6 +114,8 @@ export interface StepBaseInput {
   cancel_on_wave_failure?: boolean;
   /** Optional execution mode: when `false`, step failures emit advisory warnings without failing the enclosing run (defaults to `true`). */
   blocking?: boolean;
+  /** Optional opt-in trigger mode: when `true`, excluded from routine `pre_pr` runs and executed only when explicitly triggered via `/test <step-id>` or CLI/API step selection (defaults to `false`). */
+  on_demand?: boolean;
   /** Optional per-step schedule override (allowed only when `stage` is `"scheduled"`). */
   schedule?: ScheduleSpec;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
@@ -491,6 +493,9 @@ function validateStepConfig(stepId: string, config: StepInput): void {
   }
   if (raw.blocking !== undefined && typeof raw.blocking !== "boolean") {
     throw new Error(`step '${stepId}' blocking must be a boolean`);
+  }
+  if (raw.on_demand !== undefined && typeof raw.on_demand !== "boolean") {
+    throw new Error(`step '${stepId}' on_demand must be a boolean`);
   }
   if (raw.schedule !== undefined) {
     if (raw.stage !== "scheduled") {

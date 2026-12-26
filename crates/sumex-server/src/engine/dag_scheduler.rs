@@ -146,6 +146,7 @@ mod tests {
             services: vec![],
             cancel_on_wave_failure: false,
             blocking: true,
+            on_demand: false,
         }
     }
 
