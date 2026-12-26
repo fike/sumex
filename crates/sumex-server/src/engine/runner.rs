@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::dag_scheduler::DagReadyQueue;
 use super::merge_queue_exec::{
     AutoMergeMode, MergeCommitRequest, MergeEntryMeta, MergeExecutionStatus, PolicyStackLayer,
     PromotedLayer, evaluate_combined_stack_policy, promoted_layer_from_meta,
@@ -1933,332 +1934,346 @@ impl SumexEngine {
         let run_id = run_id.to_string();
         let observer_owned = observer.cloned();
 
-        for mut wave in waves {
-            sort_wave_lpt(&mut wave, &dag, &step_duration_estimates);
-            let wave_requests_mutant_cache = wave.iter().any(|step_id| {
-                dag.step_by_id(step_id).is_some_and(|s| {
-                    s.env_allowlist
-                        .iter()
-                        .any(|k| k == sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR)
-                })
-            });
-            let mutant_cache_seed = if wave_requests_mutant_cache {
-                let rows = self
-                    .cas
-                    .list_mutant_outcomes_for_repo(&sub.repo_id, 10_000)
-                    .await
-                    .unwrap_or_default();
-                let encoded =
-                    encode_mutant_cache_seed(&rows, sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES);
-                Some(Arc::new(encoded))
-            } else {
-                None
-            };
-            if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
-                return Err(WaveFailure {
-                    err: anyhow::Error::new(RunCancelledError {
-                        reason: "run superseded before starting next wave".to_string(),
-                    }),
-                    step_results,
-                    diagnostics: all_diagnostics,
-                    dag: Some(Box::new(dag)),
-                });
-            }
-            match classify_wave_index_action(wave_requires_full_scan, &wave_dirty_paths) {
-                WaveIndexAction::FullScan => {
-                    let ws_root = ws.root.clone();
-                    file_index = tokio::task::spawn_blocking(move || {
-                        sumex_core::WorkspaceFileIndex::scan(&ws_root)
-                    })
-                    .await
-                    .context("workspace index scan task panicked")
-                    .map_err(|err| WaveFailure {
-                        err,
-                        step_results: step_results.clone(),
-                        diagnostics: all_diagnostics.clone(),
-                        dag: Some(Box::new(dag.clone())),
-                    })?
-                    .map_err(|e| WaveFailure {
-                        err: anyhow::Error::from(e),
-                        step_results: step_results.clone(),
-                        diagnostics: all_diagnostics.clone(),
-                        dag: Some(Box::new(dag.clone())),
-                    })?;
-                    wave_requires_full_scan = false;
-                    wave_dirty_paths.clear();
-                }
-                WaveIndexAction::IncrementalRefresh => {
-                    let mut dirty = std::mem::take(&mut wave_dirty_paths);
-                    dirty.sort();
-                    dirty.dedup();
-                    let mut idx = file_index;
-                    let ws_root = ws.root.clone();
-                    file_index = tokio::task::spawn_blocking(move || {
-                        idx.refresh_paths(&ws_root, &dirty)?;
-                        Ok::<_, std::io::Error>(idx)
-                    })
-                    .await
-                    .context("workspace index refresh task panicked")
-                    .map_err(|err| WaveFailure {
-                        err,
-                        step_results: step_results.clone(),
-                        diagnostics: all_diagnostics.clone(),
-                        dag: Some(Box::new(dag.clone())),
-                    })?
-                    .map_err(|e| WaveFailure {
-                        err: anyhow::Error::from(e),
-                        step_results: step_results.clone(),
-                        diagnostics: all_diagnostics.clone(),
-                        dag: Some(Box::new(dag.clone())),
-                    })?;
-                }
-                WaveIndexAction::Reuse => {}
-            }
-            let observer = &observer_owned;
-            let options = cancel_rx_run.clone();
-            let (wave_fail_tx, wave_fail_rx) = tokio::sync::watch::channel(false);
-            let mut wave_mutant_updates: Vec<Vec<u8>> = Vec::new();
-            let mut wave_join_set = tokio::task::JoinSet::new();
-            for step_id in wave {
-                if !sub.target_steps.is_empty() && !sub.target_steps.contains(&step_id) {
-                    continue;
-                }
-                let Some(step) = dag.step_by_id(&step_id).cloned() else {
-                    continue;
-                };
-                let upstream_inputs = dag.upstream_interface_inputs(&step.id);
-                let step_allows_diff = step
-                    .env_allowlist
-                    .iter()
-                    .any(|k| k == sumex_runner::STEP_DIFF_ENV_VAR);
-                let step_allows_mutant_seed = step
-                    .env_allowlist
-                    .iter()
-                    .any(|k| k == sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR);
-                let (mut resolved_env, static_env) = sumex_runner::resolve_action_env(&step);
-                if step_allows_diff {
-                    let diff_key_val = step_diff_sha256.as_ref().map(|h| format!("sha256:{h}"));
-                    for (k, v) in &mut resolved_env {
-                        if k == sumex_runner::STEP_DIFF_ENV_VAR {
-                            *v = diff_key_val.clone();
-                        }
+        let mut scheduler = DagReadyQueue::from_planned_waves(
+            &waves,
+            &sub.target_steps,
+            &dag,
+            &step_duration_estimates,
+        );
+        let mutant_cache_seed = if scheduler
+            .any_selected_requests_env(&dag, sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR)
+        {
+            let rows = self
+                .cas
+                .list_mutant_outcomes_for_repo(&sub.repo_id, 10_000)
+                .await
+                .unwrap_or_default();
+            let encoded =
+                encode_mutant_cache_seed(&rows, sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES);
+            Some(Arc::new(encoded))
+        } else {
+            None
+        };
+        let (failure_cancel_tx, failure_cancel_rx) = tokio::sync::watch::channel(false);
+        let mut pending_mutant_updates: Vec<Vec<u8>> = Vec::new();
+        let mut in_flight = tokio::task::JoinSet::new();
+        let mut runner_err: Option<anyhow::Error> = None;
+        let observer = &observer_owned;
+        let options = cancel_rx_run.clone();
+
+        loop {
+            if !any_failed {
+                loop {
+                    if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        runner_err = Some(anyhow::Error::new(RunCancelledError {
+                            reason: "run superseded before starting next ready step".to_string(),
+                        }));
+                        break;
                     }
-                }
-                let key_inputs = sumex_core::ActionKeyInputs {
-                    repo_id: &sub.repo_id,
-                    step_id: &step.id,
-                    command: &step.command,
-                    commands: &step.commands,
-                    workdir: &step.workdir,
-                    self_inputs: &step.inputs,
-                    upstream_inputs: &upstream_inputs,
-                    outputs: &step.outputs,
-                    env_vars: &resolved_env,
-                    static_env: &static_env,
-                    distiller: step.distiller.as_str(),
-                    isolation: step.isolation.as_str(),
-                    runner_backend: self.runner.backend_name(),
-                    platform: &action_platform,
-                    services: &step.services,
-                };
-                let action_key =
-                    file_index
-                        .compute_scoped_action_key(&key_inputs)
-                        .map_err(|e| WaveFailure {
-                            err: anyhow::Error::from(e),
-                            step_results: step_results.clone(),
-                            diagnostics: all_diagnostics.clone(),
-                            dag: Some(Box::new(dag.clone())),
-                        })?;
-                let all_deps_passed = !step.depends_on.is_empty()
-                    && dag
-                        .transitive_dependencies(&step.id)
-                        .iter()
-                        .all(|dep| passed_steps.contains(dep));
-                let ast_action_key = if should_compute_ast_action_key(
-                    &step.cache_policy,
-                    step.ast_early_cutoff.enabled,
-                    all_deps_passed,
-                ) {
-                    file_index
-                        .compute_ast_action_key(
-                            &ws.root,
-                            &key_inputs,
-                            &step.ast_early_cutoff.languages,
-                        )
-                        .map_err(|e| WaveFailure {
-                            err: anyhow::Error::from(e),
-                            step_results: step_results.clone(),
-                            diagnostics: all_diagnostics.clone(),
-                            dag: Some(Box::new(dag.clone())),
-                        })?
-                } else {
-                    None
-                };
-
-                // Check CAS Action Cache (Exact match first, then sound upstream-interface AST Early Cutoff).
-                // Only cache/replay passing (exit_code == 0) outcomes so transient or pre-fix failures
-                // cannot poison subsequent runs across identical step inputs.
-                if step.cache_policy != CachePolicy::Disabled {
-                    let cached_hit = if let Some(c) = self
-                        .cas
-                        .get_action_cache(&action_key)
-                        .await
-                        .map_err(|err| WaveFailure {
-                            err,
-                            step_results: step_results.clone(),
-                            diagnostics: all_diagnostics.clone(),
-                            dag: Some(Box::new(dag.clone())),
-                        })?
-                        .filter(|c| c.exit_code == 0)
-                    {
-                        Some((c, "EXACT_CAS"))
-                    } else if let Some(ref ast_key) = ast_action_key {
-                        self.cas
-                            .get_action_cache(ast_key)
-                            .await
-                            .map_err(|err| WaveFailure {
-                                err,
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?
-                            .filter(|c| c.exit_code == 0)
-                            .map(|c| (c, "AST_EARLY_CUTOFF"))
-                    } else {
-                        None
-                    };
-
-                    if let Some((cached, hit_kind)) = cached_hit
-                        && restore_cached_outputs(&self.cas, &ws.root, &cached.outputs)
-                            .await
-                            .map_err(|err| WaveFailure {
-                                err,
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?
-                    {
-                        wave_dirty_paths.extend(cached.outputs.iter().map(|o| o.path.clone()));
-                        passed_steps.insert(step.id.clone());
-                        let output_digests = cached
-                            .outputs
-                            .iter()
-                            .map(|o| SlsaArtifactDigest {
-                                name: format!("step/{}/{}", step.id, o.path),
-                                sha256: o.cas_hash.clone(),
+                    let batch = scheduler.take_ready_batch();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    match classify_wave_index_action(wave_requires_full_scan, &wave_dirty_paths) {
+                        WaveIndexAction::FullScan => {
+                            let ws_root = ws.root.clone();
+                            file_index = tokio::task::spawn_blocking(move || {
+                                sumex_core::WorkspaceFileIndex::scan(&ws_root)
                             })
-                            .collect();
-                        let summary = RunStepResult {
-                            step_id: step.id.clone(),
-                            state: "PASSED".to_string(),
-                            cache_hit: hit_kind.to_string(),
-                            duration_ms: 0,
-                            exit_code: cached.exit_code,
-                            flaky_detected: false,
-                            raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
-                            runner_backend: "cas_cache".to_string(),
-                            vm_boot_ms: 0,
-                            worker_id: None,
-                            l1_cache_hits: 0,
-                            blobs_fetched: 0,
-                            output_digests,
-                        };
-                        if let Some(dj) = &cached.distilled_json
-                            && let Ok(diag) = serde_json::from_str::<DistilledDiagnostics>(dj)
-                        {
-                            emit_run_event(
-                                tx,
-                                observer.as_ref(),
-                                pb::RunEvent {
-                                    run_id: run_id.clone(),
-                                    timestamp_unix_ms: unix_now_ms(),
-                                    payload: Some(pb::run_event::Payload::DiagnosticsReady(
-                                        pb::DiagnosticsReadyEvent {
-                                            step_id: step.id.clone(),
-                                            distilled_json: dj.clone(),
-                                            compression_ratio: diag.compression.compression_ratio,
-                                        },
-                                    )),
-                                },
-                            );
-                            all_diagnostics.push(diag);
+                            .await
+                            .context("workspace index scan task panicked")
+                            .map_err(|err| WaveFailure {
+                                err,
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?
+                            .map_err(|e| WaveFailure {
+                                err: anyhow::Error::from(e),
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?;
+                            wave_requires_full_scan = false;
+                            wave_dirty_paths.clear();
                         }
-                        emit_run_event(
-                            tx,
-                            observer.as_ref(),
-                            pb::RunEvent {
-                                run_id: run_id.clone(),
-                                timestamp_unix_ms: unix_now_ms(),
-                                payload: Some(pb::run_event::Payload::StepFinished(
-                                    pb::StepFinishedEvent {
-                                        summary: Some(step_to_pb(&summary)),
-                                    },
-                                )),
-                            },
-                        );
-                        step_results.push(summary);
-                        continue;
+                        WaveIndexAction::IncrementalRefresh => {
+                            let mut dirty = std::mem::take(&mut wave_dirty_paths);
+                            dirty.sort();
+                            dirty.dedup();
+                            let mut idx = file_index;
+                            let ws_root = ws.root.clone();
+                            file_index = tokio::task::spawn_blocking(move || {
+                                idx.refresh_paths(&ws_root, &dirty)?;
+                                Ok::<_, std::io::Error>(idx)
+                            })
+                            .await
+                            .context("workspace index refresh task panicked")
+                            .map_err(|err| WaveFailure {
+                                err,
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?
+                            .map_err(|e| WaveFailure {
+                                err: anyhow::Error::from(e),
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?;
+                        }
+                        WaveIndexAction::Reuse => {}
                     }
-                }
+                    for step_id in batch {
+                        let Some(step) = dag.step_by_id(&step_id).cloned() else {
+                            runner_err = Some(anyhow::anyhow!(
+                                "ready-queue scheduler yielded unknown step '{step_id}'"
+                            ));
+                            break;
+                        };
+                        let upstream_inputs = dag.upstream_interface_inputs(&step.id);
+                        let step_allows_diff = step
+                            .env_allowlist
+                            .iter()
+                            .any(|k| k == sumex_runner::STEP_DIFF_ENV_VAR);
+                        let step_allows_mutant_seed = step
+                            .env_allowlist
+                            .iter()
+                            .any(|k| k == sumex_runner::STEP_MUTANT_CACHE_SEED_ENV_VAR);
+                        let (mut resolved_env, static_env) =
+                            sumex_runner::resolve_action_env(&step);
+                        if step_allows_diff {
+                            let diff_key_val =
+                                step_diff_sha256.as_ref().map(|h| format!("sha256:{h}"));
+                            for (k, v) in &mut resolved_env {
+                                if k == sumex_runner::STEP_DIFF_ENV_VAR {
+                                    *v = diff_key_val.clone();
+                                }
+                            }
+                        }
+                        let key_inputs = sumex_core::ActionKeyInputs {
+                            repo_id: &sub.repo_id,
+                            step_id: &step.id,
+                            command: &step.command,
+                            commands: &step.commands,
+                            workdir: &step.workdir,
+                            self_inputs: &step.inputs,
+                            upstream_inputs: &upstream_inputs,
+                            outputs: &step.outputs,
+                            env_vars: &resolved_env,
+                            static_env: &static_env,
+                            distiller: step.distiller.as_str(),
+                            isolation: step.isolation.as_str(),
+                            runner_backend: self.runner.backend_name(),
+                            platform: &action_platform,
+                            services: &step.services,
+                        };
+                        let action_key = file_index
+                            .compute_scoped_action_key(&key_inputs)
+                            .map_err(|e| WaveFailure {
+                                err: anyhow::Error::from(e),
+                                step_results: step_results.clone(),
+                                diagnostics: all_diagnostics.clone(),
+                                dag: Some(Box::new(dag.clone())),
+                            })?;
+                        let all_deps_passed = !step.depends_on.is_empty()
+                            && dag
+                                .transitive_dependencies(&step.id)
+                                .iter()
+                                .all(|dep| passed_steps.contains(dep));
+                        let ast_action_key = if should_compute_ast_action_key(
+                            &step.cache_policy,
+                            step.ast_early_cutoff.enabled,
+                            all_deps_passed,
+                        ) {
+                            file_index
+                                .compute_ast_action_key(
+                                    &ws.root,
+                                    &key_inputs,
+                                    &step.ast_early_cutoff.languages,
+                                )
+                                .map_err(|e| WaveFailure {
+                                    err: anyhow::Error::from(e),
+                                    step_results: step_results.clone(),
+                                    diagnostics: all_diagnostics.clone(),
+                                    dag: Some(Box::new(dag.clone())),
+                                })?
+                        } else {
+                            None
+                        };
 
-                // Cache miss -> run in parallel within the wave
-                let runner = self.runner.clone();
-                let cas = self.cas.clone();
-                let secrets = self.secrets.clone();
-                let runtime_secrets = self.runtime_secrets.clone();
-                let step_queue = self.step_queue.clone();
-                let metrics_step = self.metrics.clone();
-                let cancel_rx_step = options.clone();
-                let repo_id_step = sub.repo_id.clone();
-                let pr_key_step = step_pr_key.clone();
-                let pipeline_group_limit = step
-                    .concurrency_group
-                    .as_deref()
-                    .and_then(|g| dag.concurrency_limits.get(g).copied());
-                let ws_root = ws.root.clone();
-                let run_id_c = run_id.clone();
-                let tx_c = tx.clone();
-                let observer_c = observer.clone();
-                let allow_cache_write = !force_high_risk_isolation;
-                let allow_compiler_cache_write = compute_allow_compiler_cache_write(
-                    force_high_risk_isolation,
-                    &dispatch_risk_level,
-                    &step,
-                );
-                let hydrate_cargo_target_seed = compute_hydrate_cargo_target_seed(
-                    allow_compiler_cache_write,
-                    authoritative_trunk_push,
-                    sub.preapplied_diff,
-                    sub.extra_files.is_empty(),
-                    &sub.stages,
-                    &step,
-                );
-                let dispatch_ctx = StepDispatchContext {
-                    run_id: Some(run_id.clone()),
-                    repo_id: sub.repo_id.clone(),
-                    risk_level: dispatch_risk_level.clone(),
-                    require_ephemeral_vm: force_high_risk_isolation,
-                    file_hashes: file_index.files().clone(),
-                    symlinks: file_index.symlinks().clone(),
-                    upstream_inputs: upstream_inputs.clone(),
-                    step_diff: if step_allows_diff {
-                        step_diff.clone()
-                    } else {
-                        None
-                    },
-                    mutant_cache_seed: if step_allows_mutant_seed {
-                        mutant_cache_seed.clone()
-                    } else {
-                        None
-                    },
-                    allow_compiler_cache_write,
-                    hydrate_cargo_target_seed,
-                    allow_warm_trunk_routing,
-                };
-                let wave_fail_rx_step = step.cancel_on_wave_failure.then(|| wave_fail_rx.clone());
+                        // Check CAS Action Cache (Exact match first, then sound upstream-interface AST Early Cutoff).
+                        // Only cache/replay passing (exit_code == 0) outcomes so transient or pre-fix failures
+                        // cannot poison subsequent runs across identical step inputs.
+                        if step.cache_policy != CachePolicy::Disabled {
+                            let cached_hit = if let Some(c) = self
+                                .cas
+                                .get_action_cache(&action_key)
+                                .await
+                                .map_err(|err| WaveFailure {
+                                    err,
+                                    step_results: step_results.clone(),
+                                    diagnostics: all_diagnostics.clone(),
+                                    dag: Some(Box::new(dag.clone())),
+                                })?
+                                .filter(|c| c.exit_code == 0)
+                            {
+                                Some((c, "EXACT_CAS"))
+                            } else if let Some(ref ast_key) = ast_action_key {
+                                self.cas
+                                    .get_action_cache(ast_key)
+                                    .await
+                                    .map_err(|err| WaveFailure {
+                                        err,
+                                        step_results: step_results.clone(),
+                                        diagnostics: all_diagnostics.clone(),
+                                        dag: Some(Box::new(dag.clone())),
+                                    })?
+                                    .filter(|c| c.exit_code == 0)
+                                    .map(|c| (c, "AST_EARLY_CUTOFF"))
+                            } else {
+                                None
+                            };
 
-                wave_join_set.spawn(async move {
+                            if let Some((cached, hit_kind)) = cached_hit
+                                && restore_cached_outputs(&self.cas, &ws.root, &cached.outputs)
+                                    .await
+                                    .map_err(|err| WaveFailure {
+                                        err,
+                                        step_results: step_results.clone(),
+                                        diagnostics: all_diagnostics.clone(),
+                                        dag: Some(Box::new(dag.clone())),
+                                    })?
+                            {
+                                wave_dirty_paths
+                                    .extend(cached.outputs.iter().map(|o| o.path.clone()));
+                                passed_steps.insert(step.id.clone());
+                                let output_digests = cached
+                                    .outputs
+                                    .iter()
+                                    .map(|o| SlsaArtifactDigest {
+                                        name: format!("step/{}/{}", step.id, o.path),
+                                        sha256: o.cas_hash.clone(),
+                                    })
+                                    .collect();
+                                let summary = RunStepResult {
+                                    step_id: step.id.clone(),
+                                    state: "PASSED".to_string(),
+                                    cache_hit: hit_kind.to_string(),
+                                    duration_ms: 0,
+                                    exit_code: cached.exit_code,
+                                    flaky_detected: false,
+                                    raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
+                                    runner_backend: "cas_cache".to_string(),
+                                    vm_boot_ms: 0,
+                                    worker_id: None,
+                                    l1_cache_hits: 0,
+                                    blobs_fetched: 0,
+                                    output_digests,
+                                };
+                                if let Some(dj) = &cached.distilled_json
+                                    && let Ok(diag) =
+                                        serde_json::from_str::<DistilledDiagnostics>(dj)
+                                {
+                                    emit_run_event(
+                                        tx,
+                                        observer.as_ref(),
+                                        pb::RunEvent {
+                                            run_id: run_id.clone(),
+                                            timestamp_unix_ms: unix_now_ms(),
+                                            payload: Some(
+                                                pb::run_event::Payload::DiagnosticsReady(
+                                                    pb::DiagnosticsReadyEvent {
+                                                        step_id: step.id.clone(),
+                                                        distilled_json: dj.clone(),
+                                                        compression_ratio: diag
+                                                            .compression
+                                                            .compression_ratio,
+                                                    },
+                                                ),
+                                            ),
+                                        },
+                                    );
+                                    all_diagnostics.push(diag);
+                                }
+                                emit_run_event(
+                                    tx,
+                                    observer.as_ref(),
+                                    pb::RunEvent {
+                                        run_id: run_id.clone(),
+                                        timestamp_unix_ms: unix_now_ms(),
+                                        payload: Some(pb::run_event::Payload::StepFinished(
+                                            pb::StepFinishedEvent {
+                                                summary: Some(step_to_pb(&summary)),
+                                            },
+                                        )),
+                                    },
+                                );
+                                step_results.push(summary);
+                                scheduler.on_step_passed(&step.id, &dag, &step_duration_estimates);
+                                continue;
+                            }
+                        }
+
+                        // Cache miss -> run in parallel within the wave
+                        let runner = self.runner.clone();
+                        let cas = self.cas.clone();
+                        let secrets = self.secrets.clone();
+                        let runtime_secrets = self.runtime_secrets.clone();
+                        let step_queue = self.step_queue.clone();
+                        let metrics_step = self.metrics.clone();
+                        let cancel_rx_step = options.clone();
+                        let repo_id_step = sub.repo_id.clone();
+                        let pr_key_step = step_pr_key.clone();
+                        let pipeline_group_limit = step
+                            .concurrency_group
+                            .as_deref()
+                            .and_then(|g| dag.concurrency_limits.get(g).copied());
+                        let ws_root = ws.root.clone();
+                        let run_id_c = run_id.clone();
+                        let tx_c = tx.clone();
+                        let observer_c = observer.clone();
+                        let allow_cache_write = !force_high_risk_isolation;
+                        let allow_compiler_cache_write = compute_allow_compiler_cache_write(
+                            force_high_risk_isolation,
+                            &dispatch_risk_level,
+                            &step,
+                        );
+                        let hydrate_cargo_target_seed = compute_hydrate_cargo_target_seed(
+                            allow_compiler_cache_write,
+                            authoritative_trunk_push,
+                            sub.preapplied_diff,
+                            sub.extra_files.is_empty(),
+                            &sub.stages,
+                            &step,
+                        );
+                        let dispatch_ctx = StepDispatchContext {
+                            run_id: Some(run_id.clone()),
+                            repo_id: sub.repo_id.clone(),
+                            risk_level: dispatch_risk_level.clone(),
+                            require_ephemeral_vm: force_high_risk_isolation,
+                            file_hashes: file_index.files().clone(),
+                            symlinks: file_index.symlinks().clone(),
+                            upstream_inputs: upstream_inputs.clone(),
+                            step_diff: if step_allows_diff {
+                                step_diff.clone()
+                            } else {
+                                None
+                            },
+                            mutant_cache_seed: if step_allows_mutant_seed {
+                                mutant_cache_seed.clone()
+                            } else {
+                                None
+                            },
+                            allow_compiler_cache_write,
+                            hydrate_cargo_target_seed,
+                            allow_warm_trunk_routing,
+                        };
+                        let wave_fail_rx_step = step
+                            .cancel_on_wave_failure
+                            .then(|| failure_cancel_rx.clone());
+
+                        in_flight.spawn(async move {
                     let step_spawned_at = Instant::now();
                     let _concurrency_permit = if let Some(ref group) = step.concurrency_group {
                         let tx_q = tx_c.clone();
@@ -2778,84 +2793,86 @@ impl SumexEngine {
                         mutant_updates,
                     ))
                 });
-            }
-
-            let mut wave_runner_err: Option<anyhow::Error> = None;
-            loop {
-                let next_joined = if wave_join_set.is_empty() {
-                    None
-                } else {
-                    tokio::select! {
-                        biased;
-                        () = wait_for_shutdown(&mut cancel_rx_run) => {
-                            wave_runner_err = Some(anyhow::Error::new(RunCancelledError {
-                                reason: "run superseded while executing DAG wave".to_string(),
-                            }));
-                            break;
-                        }
-                        joined = wave_join_set.join_next() => joined,
                     }
-                };
-                let Some(joined) = next_joined else {
-                    break;
-                };
-                match joined {
-                    Ok(Ok((
-                        summary,
-                        diag_opt,
-                        written_outputs,
-                        mutated_in_place,
-                        mutant_updates,
-                    ))) => {
-                        if mutated_in_place {
-                            wave_requires_full_scan = true;
-                        } else {
-                            wave_dirty_paths.extend(written_outputs);
-                        }
-                        if summary.state == "PASSED" {
-                            passed_steps.insert(summary.step_id.clone());
-                            if !mutant_updates.is_empty() {
-                                wave_mutant_updates.push(mutant_updates);
-                            }
-                        } else if summary.state != "CANCELLED" {
-                            any_failed = true;
-                            let _ = wave_fail_tx.send(true);
-                        }
-                        if let Some(d) = diag_opt {
-                            self.compression_ratio_hist
-                                .record(d.compression.compression_ratio, &[]);
-                            all_diagnostics.push(d);
-                        }
-                        step_results.push(summary);
-                    }
-                    Ok(Err(step_err)) => {
-                        wave_runner_err = Some(step_err);
-                        break;
-                    }
-                    Err(join_err) => {
-                        wave_runner_err =
-                            Some(anyhow::anyhow!("step worker task failed: {join_err}"));
+                    if runner_err.is_some() {
                         break;
                     }
                 }
             }
-            if let Some(err) = wave_runner_err {
-                wave_join_set.abort_all();
-                while wave_join_set.join_next().await.is_some() {}
-                return Err(WaveFailure {
-                    err,
-                    step_results,
-                    diagnostics: all_diagnostics,
-                    dag: Some(Box::new(dag)),
-                });
-            }
-
-            if any_failed {
+            if runner_err.is_some() {
                 break;
             }
-            // Commit per-mutant cache updates ONLY when every sibling in the wave passed
-            // so `--baseline skip` cannot poison L2 mutant_cache when `test-unit` fails.
-            for raw in wave_mutant_updates {
+            if in_flight.is_empty() {
+                break;
+            }
+            let joined = tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut cancel_rx_run) => {
+                    runner_err = Some(anyhow::Error::new(RunCancelledError {
+                        reason: "run superseded while executing DAG".to_string(),
+                    }));
+                    break;
+                }
+                joined = in_flight.join_next() => joined,
+            };
+            let Some(joined) = joined else {
+                break;
+            };
+            match joined {
+                Ok(Ok((summary, diag_opt, written_outputs, mutated_in_place, mutant_updates))) => {
+                    if mutated_in_place {
+                        wave_requires_full_scan = true;
+                    } else {
+                        wave_dirty_paths.extend(written_outputs);
+                    }
+                    if summary.state == "PASSED" {
+                        passed_steps.insert(summary.step_id.clone());
+                        if !mutant_updates.is_empty() {
+                            pending_mutant_updates.push(mutant_updates);
+                        }
+                        if !any_failed {
+                            scheduler.on_step_passed(
+                                &summary.step_id,
+                                &dag,
+                                &step_duration_estimates,
+                            );
+                        }
+                    } else if summary.state != "CANCELLED" {
+                        any_failed = true;
+                        scheduler.clear_ready();
+                        let _ = failure_cancel_tx.send(true);
+                    }
+                    if let Some(d) = diag_opt {
+                        self.compression_ratio_hist
+                            .record(d.compression.compression_ratio, &[]);
+                        all_diagnostics.push(d);
+                    }
+                    step_results.push(summary);
+                }
+                Ok(Err(step_err)) => {
+                    runner_err = Some(step_err);
+                    break;
+                }
+                Err(join_err) => {
+                    runner_err = Some(anyhow::anyhow!("step worker task failed: {join_err}"));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = runner_err {
+            in_flight.abort_all();
+            while in_flight.join_next().await.is_some() {}
+            return Err(WaveFailure {
+                err,
+                step_results,
+                diagnostics: all_diagnostics,
+                dag: Some(Box::new(dag)),
+            });
+        }
+        // Commit per-mutant cache updates ONLY when the entire DAG passed
+        // so `--baseline skip` cannot poison L2 mutant_cache when any step fails.
+        if !any_failed {
+            for raw in pending_mutant_updates {
                 let entries = decode_mutant_cache_updates(&raw, &sub.repo_id, 10_000);
                 if !entries.is_empty() {
                     let _ = self.cas.put_mutant_outcomes(&entries).await;
