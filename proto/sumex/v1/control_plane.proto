@@ -81,6 +81,7 @@ enum RunState {
   RUN_STATE_FAILED = 4;
   RUN_STATE_BLOCKED_BY_POLICY = 5;
   RUN_STATE_CANCELLED = 6;
+  RUN_STATE_ADVISORY_FAILED = 7;
 }
 
 enum CacheHitKind {
@@ -118,6 +119,7 @@ message StepSummary {
   string worker_id = 10;
   uint64 l1_cache_hits = 11;
   uint64 blobs_fetched = 12;
+  bool advisory = 13;
 }
 
 message RunEvent {

@@ -37,7 +37,8 @@ pub fn is_terminal_state(state: i32) -> bool {
         Ok(pb::RunState::Passed
             | pb::RunState::Failed
             | pb::RunState::BlockedByPolicy
-            | pb::RunState::Cancelled)
+            | pb::RunState::Cancelled
+            | pb::RunState::AdvisoryFailed)
     )
 }
 
@@ -291,6 +292,13 @@ fn format_step_state_label(state: i32, compact: bool) -> &'static str {
                 "Cancelled"
             }
         }
+        Ok(pb::RunState::AdvisoryFailed) => {
+            if compact {
+                "AdvWarn"
+            } else {
+                "Advisory"
+            }
+        }
         _ => "Unknown",
     }
 }
@@ -328,6 +336,7 @@ fn classify_step_state(state: i32) -> StatusTone {
         Ok(pb::RunState::Failed | pb::RunState::BlockedByPolicy | pb::RunState::Cancelled) => {
             StatusTone::Danger
         }
+        // Queued, AdvisoryFailed, and Unspecified map to StatusTone::Warn.
         _ => StatusTone::Warn,
     }
 }
@@ -373,7 +382,19 @@ fn classify_run_status(resp: &pb::SubmitPatchResponse) -> (StatusTone, String) {
     } else if is_review {
         (StatusTone::Warn, "HUMAN_REVIEW_REQUIRED".into())
     } else if resp.state == pb::RunState::Passed as i32 {
-        (StatusTone::Ok, "Passed".into())
+        let advisory_warnings = resp
+            .steps
+            .iter()
+            .filter(|s| s.state == pb::RunState::AdvisoryFailed as i32)
+            .count();
+        if advisory_warnings > 0 {
+            (
+                StatusTone::Warn,
+                format!("Passed ({advisory_warnings} advisory)"),
+            )
+        } else {
+            (StatusTone::Ok, "Passed".into())
+        }
     } else {
         let st = pb::RunState::try_from(resp.state)
             .map(|s| format!("{s:?}"))
@@ -623,6 +644,13 @@ fn format_empty_diagnostics_notice(resp: &pb::SubmitPatchResponse, tone: StatusT
                 || decision.eq_ignore_ascii_case("HUMANREVIEWREQUIRED")
             {
                 "HUMAN_REVIEW_REQUIRED — review policy findings above before merge.".into()
+            } else if resp.state == pb::RunState::Passed as i32
+                && resp
+                    .steps
+                    .iter()
+                    .any(|s| s.state == pb::RunState::AdvisoryFailed as i32)
+            {
+                "Run passed with advisory step warning(s) — inspect step logs above.".into()
             } else {
                 "Run has not passed yet (queued, running, or unspecified state).".into()
             }
@@ -767,6 +795,7 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
                     worker_id: String::new(),
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    advisory: false,
                 });
             }
             false
@@ -792,6 +821,7 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
                     worker_id: String::new(),
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
+                    advisory: false,
                 });
             }
             if resp.state == pb::RunState::Queued as i32
@@ -999,7 +1029,11 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
             .map(|tone| state.theme.tone_style(tone))
             .unwrap_or_default();
         let exit_style = if s.exit_code != 0 {
-            state.theme.tone_style(StatusTone::Danger)
+            if s.state == pb::RunState::AdvisoryFailed as i32 {
+                state.theme.tone_style(StatusTone::Warn)
+            } else {
+                state.theme.tone_style(StatusTone::Danger)
+            }
         } else {
             Style::default()
         };
@@ -1240,6 +1274,7 @@ mod tests {
                 worker_id: String::new(),
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                advisory: false,
             }],
             distilled_diagnostics_json: vec![],
             provenance_cas_hash: String::new(),
@@ -1559,6 +1594,7 @@ mod tests {
                 worker_id: String::new(),
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                advisory: false,
             }],
             distilled_diagnostics_json: (1..=18)
                 .map(|i| format!("diag-line-{i}: compiler error sample"))
@@ -1727,6 +1763,7 @@ mod tests {
                         worker_id: String::new(),
                         l1_cache_hits: 0,
                         blobs_fetched: 0,
+                        advisory: false,
                     }),
                 },
             )),
@@ -2583,6 +2620,146 @@ mod tests {
         assert!(
             text_with_evals.contains("FAIL bad-eval (model=m2 score=0.20): missed auth check"),
             "{text_with_evals}"
+        );
+    }
+
+    #[test]
+    fn issue_337_tui_renders_advisory_failures_as_warnings() {
+        assert!(is_terminal_state(pb::RunState::AdvisoryFailed as i32));
+        assert!(!is_terminal_state(pb::RunState::Running as i32));
+        assert!(!is_terminal_state(pb::RunState::Queued as i32));
+        assert_eq!(
+            format_step_state_label(pb::RunState::AdvisoryFailed as i32, true),
+            "AdvWarn"
+        );
+        assert_eq!(
+            format_step_state_label(pb::RunState::AdvisoryFailed as i32, false),
+            "Advisory"
+        );
+        assert_eq!(
+            classify_step_state(pb::RunState::AdvisoryFailed as i32),
+            StatusTone::Warn
+        );
+
+        let resp = pb::SubmitPatchResponse {
+            run_id: "r-adv".into(),
+            state: pb::RunState::Passed as i32,
+            patch_to_feedback_ms: 42,
+            steps: vec![pb::StepSummary {
+                step_id: "mut-adv".into(),
+                state: pb::RunState::AdvisoryFailed as i32,
+                cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                duration_ms: 15,
+                exit_code: 2,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:adv".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: String::new(),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                advisory: true,
+            }],
+            ..pb::SubmitPatchResponse::default()
+        };
+        assert_eq!(
+            classify_run_status(&resp),
+            (StatusTone::Warn, "Passed (1 advisory)".into())
+        );
+        assert_eq!(
+            format_empty_diagnostics_notice(&resp, StatusTone::Warn),
+            "Run passed with advisory step warning(s) — inspect step logs above."
+        );
+        let passed_no_adv = pb::SubmitPatchResponse {
+            run_id: "r-ok".into(),
+            state: pb::RunState::Passed as i32,
+            ..pb::SubmitPatchResponse::default()
+        };
+        assert_eq!(
+            classify_run_status(&passed_no_adv),
+            (StatusTone::Ok, "Passed".into())
+        );
+        assert_eq!(
+            format_empty_diagnostics_notice(&passed_no_adv, StatusTone::Warn),
+            "Run has not passed yet (queued, running, or unspecified state)."
+        );
+        let queued_with_adv = pb::SubmitPatchResponse {
+            run_id: "r-q".into(),
+            state: pb::RunState::Queued as i32,
+            steps: resp.steps.clone(),
+            ..pb::SubmitPatchResponse::default()
+        };
+        assert_eq!(
+            format_empty_diagnostics_notice(&queued_with_adv, StatusTone::Warn),
+            "Run has not passed yet (queued, running, or unspecified state)."
+        );
+
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let mut state = TuiState::default();
+        terminal
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut state))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = (0..24)
+            .map(|y| {
+                (0..100)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<Vec<_>>()
+                    .join("")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains("Passed (1 advisory)"), "{rendered}");
+        assert!(rendered.contains("Advisory"), "{rendered}");
+        assert!(
+            rendered.contains("Run passed with advisory step warning(s)"),
+            "{rendered}"
+        );
+        // Verify exit_code cell for mut-adv uses yellow (Warn) rather than red (Danger),
+        // and blocking failures keep red (Danger).
+        let mut found_yellow_exit = false;
+        let mut found_red_exit = false;
+        let mut mixed = resp.clone();
+        mixed.steps.push(pb::StepSummary {
+            step_id: "blk-fail".into(),
+            state: pb::RunState::Failed as i32,
+            cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+            duration_ms: 10,
+            exit_code: 3,
+            flaky_detected: false,
+            raw_log_cas_hash: "sha256:blk".into(),
+            runner_backend: "local".into(),
+            vm_boot_ms: 0,
+            worker_id: String::new(),
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+            advisory: false,
+        });
+        terminal
+            .draw(|f| draw_run_ui_with_state(f, &mixed, &mut state))
+            .unwrap();
+        let buf_mixed = terminal.backend().buffer();
+        for y in 0..24 {
+            let line: String = (0..100).map(|x| buf_mixed[(x, y)].symbol()).collect();
+            if line.contains("mut-adv")
+                && let Some(col) = line.chars().enumerate().filter(|&(_, c)| c == '2').last()
+            {
+                found_yellow_exit = buf_mixed[(col.0 as u16, y)].fg == Color::Yellow;
+            }
+            if line.contains("blk-fail")
+                && let Some(col) = line.chars().enumerate().filter(|&(_, c)| c == '3').last()
+            {
+                found_red_exit = buf_mixed[(col.0 as u16, y)].fg == Color::Red;
+            }
+        }
+        assert!(
+            found_yellow_exit,
+            "expected advisory exit code cell to render in Warn yellow"
+        );
+        assert!(
+            found_red_exit,
+            "expected blocking failure exit code cell to render in Danger red"
         );
     }
 }

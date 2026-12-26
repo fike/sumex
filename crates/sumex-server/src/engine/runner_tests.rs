@@ -197,6 +197,7 @@ fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
 
@@ -477,6 +478,7 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
         env_allowlist: vec![],
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     assert!(!compute_allow_compiler_cache_write(
@@ -600,6 +602,7 @@ fn issue_302_compute_hydrate_skips_cargo_metadata_only_steps() {
         env_allowlist: vec![],
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let stages = [sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge];
@@ -750,6 +753,7 @@ fn issue_299_mutant_tsv_codec_and_lpt_wave_ordering() {
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let dag = sumex_core::DagSpec {
@@ -1825,4 +1829,276 @@ async fn issue_331_ready_queue_refreshes_outputs_and_cas_hits_while_sibling_runs
     assert_eq!(res_serial.state, "PASSED");
     assert_eq!(res_serial.steps.len(), 3);
     assert_eq!(max_active.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn issue_337_advisory_step_failure_preserves_passing_run_diagnostics_and_siblings() {
+    use std::sync::atomic::AtomicUsize;
+
+    assert_eq!(
+        crate::engine::runner::step_terminal_state(true, true),
+        "PASSED"
+    );
+    assert_eq!(
+        crate::engine::runner::step_terminal_state(true, false),
+        "PASSED"
+    );
+    assert_eq!(
+        crate::engine::runner::step_terminal_state(false, true),
+        "FAILED"
+    );
+    assert_eq!(
+        crate::engine::runner::step_terminal_state(false, false),
+        "ADVISORY_FAILED"
+    );
+    assert_eq!(
+        crate::engine::proto_conv::state_str_to_pb("ADVISORY_FAILED"),
+        pb::RunState::AdvisoryFailed as i32
+    );
+    let sample_pb = crate::engine::proto_conv::step_to_pb(&RunStepResult {
+        step_id: "adv".into(),
+        state: "ADVISORY_FAILED".into(),
+        cache_hit: "NONE".into(),
+        duration_ms: 12,
+        exit_code: 2,
+        flaky_detected: false,
+        raw_log_cas_hash: "sha256:abc".into(),
+        runner_backend: "local".into(),
+        vm_boot_ms: 0,
+        worker_id: None,
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+        output_digests: vec![],
+        advisory: true,
+    });
+    assert_eq!(sample_pb.state, pb::RunState::AdvisoryFailed as i32);
+    assert!(sample_pb.advisory);
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+    std::fs::write(repo_dir.path().join("seed.txt"), "seed").unwrap();
+
+    let pipeline_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "advisory-steps-e2e",
+            steps: [
+                step("prep", { inputs: ["seed.txt"], command: ["true"], cache_policy: "read_write" }),
+                step("adv_fail", {
+                    depends_on: ["prep"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: false,
+                    distiller: "generic",
+                    cache_policy: "read_write",
+                }),
+                step("adv_child", {
+                    depends_on: ["adv_fail"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: false,
+                    cache_policy: "disabled",
+                }),
+                step("adv_pass", {
+                    depends_on: ["prep"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: false,
+                    cache_policy: "read_write",
+                }),
+                step("sibling_blocking", {
+                    depends_on: ["prep"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: true,
+                    cancel_on_wave_failure: true,
+                    cache_policy: "disabled",
+                }),
+                step("downstream_blocking", {
+                    depends_on: ["sibling_blocking"],
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: true,
+                    cache_policy: "disabled",
+                }),
+            ],
+        });
+    "#;
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+    struct AdvisoryRunner {
+        adv_child_calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for AdvisoryRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted_337"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            match step.id.as_str() {
+                "prep" | "adv_pass" | "downstream_blocking" => {
+                    Ok(issue_331_mk_output(0, b"ok\n", b"", 10, vec![]))
+                }
+                "adv_fail" => Ok(issue_331_mk_output(
+                    2,
+                    b"",
+                    b"src/lib.rs:42: advisory warning boom\n",
+                    15,
+                    vec![],
+                )),
+                "adv_child" => {
+                    self.adv_child_calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(issue_331_mk_output(0, b"should not run", b"", 5, vec![]))
+                }
+                "sibling_blocking" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    Ok(issue_331_mk_output(0, b"ok\n", b"", 60, vec![]))
+                }
+                "block_fail" => Ok(issue_331_mk_output(1, b"", b"blocking boom\n", 5, vec![])),
+                "adv_cancelable" => {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    Ok(issue_331_mk_output(0, b"late\n", b"", 5000, vec![]))
+                }
+                other => unreachable!("unexpected step {other}"),
+            }
+        }
+    }
+
+    let adv_child_calls = Arc::new(AtomicUsize::new(0));
+    let engine = SumexEngine::new(
+        cas.clone(),
+        Arc::new(AdvisoryRunner {
+            adv_child_calls: Arc::clone(&adv_child_calls),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+
+    // Part A: advisory failure does not fail the run, skips only adv_child, records diagnostics & CAS.
+    let res1 = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/adv-337"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res1.state, "PASSED");
+    assert_eq!(adv_child_calls.load(Ordering::SeqCst), 0);
+    assert!(!res1.steps.iter().any(|s| s.step_id == "adv_child"));
+    let adv_fail = res1.steps.iter().find(|s| s.step_id == "adv_fail").unwrap();
+    assert_eq!(adv_fail.state, "ADVISORY_FAILED");
+    assert!(adv_fail.advisory);
+    assert_eq!(adv_fail.exit_code, 2);
+    assert!(!adv_fail.raw_log_cas_hash.is_empty());
+    assert!(
+        res1.diagnostics.iter().any(|d| d.step_id == "adv_fail"),
+        "expected distilled diagnostics for adv_fail"
+    );
+    let adv_pass = res1.steps.iter().find(|s| s.step_id == "adv_pass").unwrap();
+    assert_eq!(adv_pass.state, "PASSED");
+    assert!(adv_pass.advisory);
+    assert_eq!(adv_pass.exit_code, 0);
+    for req_id in ["prep", "sibling_blocking", "downstream_blocking"] {
+        let s = res1.steps.iter().find(|s| s.step_id == req_id).unwrap();
+        assert_eq!(s.state, "PASSED");
+        assert!(!s.advisory);
+    }
+    let stored = cas.get_run(&res1.run_id).await.unwrap().unwrap();
+    assert_eq!(stored.state, "PASSED");
+    assert!(stored.compute_vcpu_ms > 0);
+    let stored_steps: serde_json::Value = serde_json::from_str(&stored.steps_json).unwrap();
+    let stored_adv = stored_steps
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["step_id"] == "adv_fail")
+        .unwrap();
+    assert_eq!(stored_adv["state"], "ADVISORY_FAILED");
+    assert_eq!(stored_adv["advisory"], true);
+
+    // Re-running identical patch: adv_pass hits EXACT_CAS preserving advisory=true, adv_fail re-runs live.
+    let res2 = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/adv-337"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res2.state, "PASSED");
+    let adv_pass_2 = res2.steps.iter().find(|s| s.step_id == "adv_pass").unwrap();
+    assert_eq!(adv_pass_2.cache_hit, "EXACT_CAS");
+    assert!(adv_pass_2.advisory);
+    let adv_fail_2 = res2.steps.iter().find(|s| s.step_id == "adv_fail").unwrap();
+    assert_eq!(adv_fail_2.cache_hit, "NONE");
+    assert_eq!(adv_fail_2.state, "ADVISORY_FAILED");
+
+    // Part B: blocking failure still fails run and cancels advisory cancel_on_wave_failure sibling with advisory=true.
+    let part_b_ts = r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "blocking-cancels-advisory",
+            steps: [
+                step("block_fail", {
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: true,
+                    cache_policy: "disabled",
+                }),
+                step("adv_cancelable", {
+                    inputs: ["seed.txt"],
+                    command: ["true"],
+                    blocking: false,
+                    cancel_on_wave_failure: true,
+                    cache_policy: "disabled",
+                }),
+            ],
+        });
+    "#;
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), part_b_ts).unwrap();
+    let res3 = engine
+        .execute_patch_with_options(
+            issue_331_mk_sub("acme/adv-337-cancel"),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res3.state, "FAILED");
+    let adv_cncl = res3
+        .steps
+        .iter()
+        .find(|s| s.step_id == "adv_cancelable")
+        .unwrap();
+    assert_eq!(adv_cncl.state, "CANCELLED");
+    assert!(adv_cncl.advisory);
 }

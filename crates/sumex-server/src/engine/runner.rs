@@ -348,6 +348,16 @@ pub(crate) fn sort_wave_lpt(
             .then_with(|| a.cmp(b))
     });
 }
+pub(super) fn step_terminal_state(passed: bool, blocking: bool) -> &'static str {
+    if passed {
+        "PASSED"
+    } else if blocking {
+        "FAILED"
+    } else {
+        "ADVISORY_FAILED"
+    }
+}
+
 async fn emit_wave_cancelled_step(
     notice: WaveCancelNotice<'_>,
 ) -> (
@@ -376,6 +386,7 @@ async fn emit_wave_cancelled_step(
         l1_cache_hits: 0,
         blobs_fetched: 0,
         output_digests: Vec::new(),
+        advisory: notice.advisory,
     };
     emit_run_event(
         notice.tx,
@@ -2170,6 +2181,7 @@ impl SumexEngine {
                                     l1_cache_hits: 0,
                                     blobs_fetched: 0,
                                     output_digests,
+                                    advisory: !step.blocking,
                                 };
                                 if let Some(dj) = &cached.distilled_json
                                     && let Ok(diag) =
@@ -2275,6 +2287,7 @@ impl SumexEngine {
 
                         in_flight.spawn(async move {
                     let step_spawned_at = Instant::now();
+                    let step_is_advisory = !step.blocking;
                     let _concurrency_permit = if let Some(ref group) = step.concurrency_group {
                         let tx_q = tx_c.clone();
                         let obs_q = observer_c.clone();
@@ -2322,6 +2335,7 @@ impl SumexEngine {
                                     step_id: &step.id,
                                     runner_backend: runner.backend_name(),
                                     duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                    advisory: step_is_advisory,
                                 }).await);
                             }
                             res = acquire_fut => res?,
@@ -2346,6 +2360,7 @@ impl SumexEngine {
                             step_id: &step.id,
                             runner_backend: runner.backend_name(),
                             duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                            advisory: step_is_advisory,
                         }).await);
                     }
 
@@ -2457,6 +2472,7 @@ impl SumexEngine {
                                         step_id: &step.id,
                                         runner_backend: runner.backend_name(),
                                         duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                        advisory: step_is_advisory,
                                     })
                                     .await);
                                 }
@@ -2513,6 +2529,7 @@ impl SumexEngine {
                                                 runner_backend: runner.backend_name(),
                                                 duration_ms: step_spawned_at.elapsed().as_millis()
                                                     as u64,
+                                                advisory: step_is_advisory,
                                             })
                                         .await);
                                     }
@@ -2576,6 +2593,7 @@ impl SumexEngine {
                                     step_id: &step.id,
                                     runner_backend: runner.backend_name(),
                                     duration_ms: step_spawned_at.elapsed().as_millis() as u64,
+                                    advisory: step_is_advisory,
                                 }).await);
                             }
                             res = runner.execute_step_with_context(&ws_root, &step, &dispatch_ctx) => {
@@ -2742,7 +2760,7 @@ impl SumexEngine {
 
                     let summary = RunStepResult {
                         step_id: step.id.clone(),
-                        state: if passed { "PASSED" } else { "FAILED" }.to_string(),
+                        state: step_terminal_state(passed, step.blocking).to_string(),
                         cache_hit: "NONE".to_string(),
                         duration_ms: exec.duration_ms,
                         exit_code: exec.exit_code,
@@ -2754,6 +2772,7 @@ impl SumexEngine {
                         l1_cache_hits: exec.l1_cache_hits,
                         blobs_fetched: exec.blobs_fetched,
                         output_digests,
+                        advisory: step_is_advisory,
                     };
 
                     emit_run_event(
@@ -2837,7 +2856,7 @@ impl SumexEngine {
                                 &step_duration_estimates,
                             );
                         }
-                    } else if summary.state != "CANCELLED" {
+                    } else if summary.state != "CANCELLED" && summary.state != "ADVISORY_FAILED" {
                         any_failed = true;
                         scheduler.clear_ready();
                         let _ = failure_cancel_tx.send(true);

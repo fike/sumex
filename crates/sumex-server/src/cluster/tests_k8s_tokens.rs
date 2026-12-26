@@ -52,6 +52,7 @@ fn mk_step(id: &str, cmd: Vec<&str>) -> StepSpec {
         isolation: IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     }
 }
@@ -1069,6 +1070,7 @@ async fn issue_200_fetch_blobs_blocks_symlink_swap_toctou_and_oversized_and_isol
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let out = hybrid.execute_step(&hybrid_ws, &step).await.unwrap();
@@ -3563,6 +3565,7 @@ async fn issue_245_propagates_run_id_and_repo_id_through_worker_service() {
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     runner
@@ -3801,6 +3804,7 @@ async fn issue_245_run_scoped_pool_b_lease_reuse_strict_isolation_deadlock_and_r
         isolation: iso,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let ctx_r1 = StepDispatchContext {
@@ -4282,6 +4286,7 @@ async fn issue_254_remote_worker_propagates_timeout_partial_output_via_grpc() {
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let req = pb::ExecuteRemoteStepRequest {
@@ -6873,6 +6878,7 @@ async fn issue_273_grpc_propagates_cache_metrics_and_pool_b_forces_read_only() {
         isolation: IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let trusted_ctx = StepDispatchContext {

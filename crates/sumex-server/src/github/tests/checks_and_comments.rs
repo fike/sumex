@@ -327,6 +327,7 @@ async fn evidence_markdown_renders_open_failure_cause_policy_and_status_summarie
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             },
             RunStepResult {
                 step_id: "zero-pii-gate".into(),
@@ -342,6 +343,7 @@ async fn evidence_markdown_renders_open_failure_cause_policy_and_status_summarie
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             },
         ],
         diagnostics: vec![DistilledDiagnostics {
@@ -1711,6 +1713,7 @@ async fn sticky_pr_comment_caps_history_at_10_dedups_escapes_and_trims_oldest_un
             l1_cache_hits: 0,
             blobs_fetched: 0,
             output_digests: vec![],
+            advisory: false,
         }],
         diagnostics: diag_msg
             .map(|m| {
@@ -1897,6 +1900,7 @@ async fn sticky_pr_comment_caps_history_at_10_dedups_escapes_and_trims_oldest_un
             l1_cache_hits: 0,
             blobs_fetched: 0,
             output_digests: vec![],
+            advisory: false,
         });
     }
     let huge_head_md = poller.build_evidence_markdown(&huge_res, 9).await;
@@ -2519,6 +2523,7 @@ export default definePipeline({
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             },
             RunStepResult {
                 step_id: "unit".into(),
@@ -2534,6 +2539,7 @@ export default definePipeline({
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             },
         ],
         diagnostics: vec![DistilledDiagnostics {
@@ -2671,6 +2677,7 @@ export default definePipeline({
         worker_id: String::new(),
         l1_cache_hits: 0,
         blobs_fetched: 0,
+        advisory: false,
     };
     let out = build_step_check_output(&summary, Some(&multi_spec), None, "ok");
     assert!(
@@ -4400,6 +4407,7 @@ async fn wave_d1_github_canonical_labels_contributors_check_dedup_and_sticky_hyg
             l1_cache_hits: 0,
             blobs_fetched: 0,
             output_digests: vec![],
+            advisory: false,
         },
         crate::engine::RunStepResult {
             step_id: "unsafe-url".into(),
@@ -4415,6 +4423,7 @@ async fn wave_d1_github_canonical_labels_contributors_check_dedup_and_sticky_hyg
             l1_cache_hits: 0,
             blobs_fetched: 0,
             output_digests: vec![],
+            advisory: false,
         },
     ];
     let mut urls = HashMap::new();
@@ -4712,6 +4721,7 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
         worker_id: String::new(),
         l1_cache_hits: 0,
         blobs_fetched: 0,
+        advisory: false,
     };
     let out = checks::build_step_check_output_with_redactor(
         &summary,
@@ -4755,6 +4765,7 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             },
             crate::engine::RunStepResult {
                 step_id: "test-mutation-diff".into(),
@@ -4770,6 +4781,7 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             },
         ],
         diagnostics: vec![],
@@ -4788,4 +4800,366 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
         .unwrap();
     assert!(root_cause.contains("test-unit"));
     assert!(!root_cause.contains("test-mutation-diff"));
+}
+
+#[tokio::test]
+async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comment() {
+    use crate::github::checks::{
+        build_completed_step_payload, build_overall_failure_desc, check_run_verdict_for_run,
+        commit_status_for_run,
+    };
+    use crate::github::sticky_comment::sticky_entry_for_run_result;
+
+    let adv_diag = sumex_distill::DistilledDiagnostics {
+        schema_version: "1.0".into(),
+        run_id: "r-adv".into(),
+        step_id: "adv-mut".into(),
+        flakiness: sumex_distill::FlakinessReport {
+            verified_deterministic: true,
+            reexecutions: 0,
+            flaky_detected: false,
+        },
+        compression: sumex_distill::CompressionStats {
+            raw_bytes: 100,
+            distilled_bytes: 50,
+            compression_ratio: 0.5,
+            estimated_tokens_saved: 10,
+        },
+        diagnostics: vec![sumex_distill::DistilledDiagnostic {
+            id: "d1".into(),
+            severity: "error".into(),
+            category: "test".into(),
+            code: Some("MUT1".into()),
+            file: Some("src/lib.rs".into()),
+            line: Some(10),
+            column: None,
+            end_line: Some(10),
+            symbol_signature: None,
+            ast_context: None,
+            message: "surviving mutant".into(),
+            clean_stack_trace: vec![],
+            hint: None,
+        }],
+        raw_log_cas_hash: "sha256:advlog".into(),
+        workdir: None,
+        truncated_count: 0,
+    };
+    let adv_summary = crate::engine::pb::StepSummary {
+        step_id: "adv-mut".into(),
+        state: crate::engine::pb::RunState::AdvisoryFailed as i32,
+        cache_hit: crate::engine::pb::CacheHitKind::CacheHitNone as i32,
+        duration_ms: 25,
+        exit_code: 2,
+        flaky_detected: false,
+        raw_log_cas_hash: "sha256:advlog".into(),
+        runner_backend: "local".into(),
+        vm_boot_ms: 0,
+        worker_id: String::new(),
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+        advisory: true,
+    };
+    let (conc, output) =
+        build_completed_step_payload(&adv_summary, None, Some(&adv_diag), "mutant log\n", &|s| {
+            s.to_string()
+        });
+    assert_eq!(conc, "neutral");
+    assert!(
+        output["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Advisory warning —")
+    );
+    assert!(
+        output["summary"]
+            .as_str()
+            .unwrap()
+            .contains("⚠️ `ADVISORY_FAILED` (non-blocking, exit `2`)")
+    );
+    assert!(
+        output["text"]
+            .as_str()
+            .unwrap()
+            .contains("#### ⚠️ Distilled Advisory Findings")
+    );
+    assert_eq!(output["annotations"][0]["annotation_level"], "warning");
+
+    // Passing advisory step marks `(advisory)` in badge.
+    let mut adv_pass_pb = adv_summary.clone();
+    adv_pass_pb.state = crate::engine::pb::RunState::Passed as i32;
+    adv_pass_pb.exit_code = 0;
+    let (pass_conc, pass_out) =
+        build_completed_step_payload(&adv_pass_pb, None, None, "ok\n", &|s| s.to_string());
+    assert_eq!(pass_conc, "success");
+    assert!(
+        pass_out["summary"]
+            .as_str()
+            .unwrap()
+            .contains("✅ `PASSED` (advisory, exit `0`)")
+    );
+
+    // Blocking failure still returns failure with failure annotation level.
+    let mut blk_pb = adv_summary.clone();
+    blk_pb.state = crate::engine::pb::RunState::Failed as i32;
+    blk_pb.advisory = false;
+    let (blk_conc, blk_out) =
+        build_completed_step_payload(&blk_pb, None, Some(&adv_diag), "boom\n", &|s| s.to_string());
+    assert_eq!(blk_conc, "failure");
+    assert_eq!(blk_out["annotations"][0]["annotation_level"], "failure");
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let adv_hash = cas.put_blob(b"raw advisory tail\n").await.unwrap();
+    let suppressed_hash = cas.put_blob(b"inline-tail-suppressed\n").await.unwrap();
+    let missing_line_hash = cas.put_blob(b"missing-line-tail\n").await.unwrap();
+    let blank_hash = cas.put_blob(b"   \n").await.unwrap();
+    let engine = std::sync::Arc::new(crate::engine::SumexEngine::new(
+        cas,
+        std::sync::Arc::new(sumex_runner::LocalIsolatedRunner),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    ));
+    let poller = crate::github::GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/demo".into()],
+            token: None,
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: "http://127.0.0.1:9".into(),
+            git_clone_base_url: "http://127.0.0.1:9".into(),
+            mirrors_dir: dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: true,
+        },
+        engine,
+    );
+
+    let res = crate::engine::RunResult {
+        run_id: "r-adv".into(),
+        repo_id: "acme/app".into(),
+        base_commit: "deadbeef1234567890".into(),
+        virtual_tree_hash: "tree123".into(),
+        state: "PASSED".into(),
+        patch_to_feedback_ms: 88,
+        policy: sumex_policy::PolicyEvaluation {
+            decision: sumex_policy::PolicyDecision::Allow,
+            risk_level: sumex_policy::RiskLevel::Low,
+            blast_radius_score: 0.1,
+            blast_radius_contributors: vec![],
+            violations: vec![],
+        },
+        steps: vec![
+            crate::engine::RunStepResult {
+                step_id: "unit".into(),
+                state: "PASSED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 20,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:ok".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+                advisory: false,
+            },
+            crate::engine::RunStepResult {
+                step_id: "adv-mut".into(),
+                state: "ADVISORY_FAILED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 25,
+                exit_code: 2,
+                flaky_detected: false,
+                raw_log_cas_hash: adv_hash,
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+                advisory: true,
+            },
+            crate::engine::RunStepResult {
+                step_id: "adv-ok".into(),
+                state: "PASSED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 5,
+                exit_code: 0,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:ok2".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+                advisory: true,
+            },
+        ],
+        diagnostics: vec![],
+        eval_verdicts: vec![],
+        provenance_cas_hash: "sha256:prov".into(),
+        provenance_bundle_cas_hash: None,
+    };
+
+    let (verdict_conc, verdict_title, verdict_summary) = check_run_verdict_for_run(&res);
+    assert_eq!(verdict_conc, "success");
+    assert!(verdict_title.contains("1 advisory warning(s)"));
+    assert!(verdict_summary.contains("1 advisory warning(s)"));
+
+    let (st_state, st_desc) = commit_status_for_run(&res, "Passed");
+    assert_eq!(st_state, "success");
+    assert!(st_desc.contains("1 advisory warning(s)"));
+
+    let entry = sticky_entry_for_run_result(&res);
+    assert_eq!(entry.summary, "2 step(s) passed, 1 advisory warning(s)");
+
+    // Blocking failure description must skip earlier advisory failure.
+    let mut mixed = res.clone();
+    mixed.state = "FAILED".into();
+    mixed.steps.insert(
+        0,
+        crate::engine::RunStepResult {
+            step_id: "adv-first".into(),
+            state: "ADVISORY_FAILED".into(),
+            cache_hit: "NONE".into(),
+            duration_ms: 5,
+            exit_code: 2,
+            flaky_detected: false,
+            raw_log_cas_hash: "sha256:a".into(),
+            runner_backend: "local".into(),
+            vm_boot_ms: 0,
+            worker_id: None,
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+            output_digests: vec![],
+            advisory: true,
+        },
+    );
+    mixed.steps.push(crate::engine::RunStepResult {
+        step_id: "blk-real".into(),
+        state: "FAILED".into(),
+        cache_hit: "NONE".into(),
+        duration_ms: 5,
+        exit_code: 1,
+        flaky_detected: false,
+        raw_log_cas_hash: "sha256:b".into(),
+        runner_backend: "local".into(),
+        vm_boot_ms: 0,
+        worker_id: None,
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+        output_digests: vec![],
+        advisory: false,
+    });
+    assert!(build_overall_failure_desc(&mixed).starts_with("[blk-real]"));
+
+    let comment = poller.build_evidence_markdown(&res, 9).await;
+    assert!(comment.starts_with("<!-- sumex-ci-evidence -->"));
+    assert!(comment.contains("### ⚠️ Sumex CI — PR #9 (`PASSED`)"));
+    assert!(!comment.contains("#### 🚨 Root Cause"));
+    assert!(comment.contains("#### ⚠️ Findings (Non-Blocking)"));
+    assert!(comment.contains("raw advisory tail"));
+    assert!(comment.contains("⚠️ `ADVISORY_FAILED`"));
+    assert!(comment.contains("✅ `PASSED` _(advisory)_"));
+
+    // checks.rs verdict boundaries: 0 vs 1 advisory warnings across Allow, HumanReviewRequired, FAILED.
+    let mut pass_no_adv = res.clone();
+    pass_no_adv
+        .steps
+        .retain(|s| s.state == "PASSED" && !s.advisory);
+    let (_, ok_title, ok_summary) = check_run_verdict_for_run(&pass_no_adv);
+    assert!(!ok_title.contains("advisory warning"), "{ok_title}");
+    assert!(!ok_summary.contains("advisory warning"), "{ok_summary}");
+    assert_eq!(
+        sticky_entry_for_run_result(&pass_no_adv).summary,
+        "1 step(s) passed"
+    );
+
+    let mut failed_with_adv = res.clone();
+    failed_with_adv.state = "FAILED".into();
+    let (_, fail_title, _) = check_run_verdict_for_run(&failed_with_adv);
+    assert!(fail_title.starts_with("Sumex CI — FAILED"), "{fail_title}");
+
+    let mut hr_no_adv = pass_no_adv.clone();
+    hr_no_adv.policy.decision = sumex_policy::PolicyDecision::HumanReviewRequired;
+    let (_, hr0_title, hr0_summary) = check_run_verdict_for_run(&hr_no_adv);
+    assert!(hr0_title.contains("Human review required, "), "{hr0_title}");
+    assert!(!hr0_title.contains("advisory warning"), "{hr0_title}");
+    assert!(!hr0_summary.contains("advisory warning"), "{hr0_summary}");
+
+    let mut hr_with_adv = res.clone();
+    hr_with_adv.policy.decision = sumex_policy::PolicyDecision::HumanReviewRequired;
+    let (_, hr1_title, hr1_summary) = check_run_verdict_for_run(&hr_with_adv);
+    assert!(
+        hr1_title.contains("Human review required, 1 advisory warning(s), "),
+        "{hr1_title}"
+    );
+    assert!(
+        hr1_summary.contains("| 1 advisory warning(s)"),
+        "{hr1_summary}"
+    );
+
+    // sticky_comment.rs Findings section tail-fallback matrix (slice before `| Step |`).
+    let findings_of = |md: &str| -> String {
+        md.split("#### ⚠️ Findings (Non-Blocking)")
+            .nth(1)
+            .unwrap()
+            .split("| Step |")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    // Case A: adv-mut has file+line diag, another step has non-located diag -> inline tail suppressed.
+    let mut case_a = res.clone();
+    case_a.steps[1].raw_log_cas_hash = suppressed_hash;
+    let mut other_diag = adv_diag.clone();
+    other_diag.step_id = "other-step".into();
+    other_diag.diagnostics[0].file = None;
+    other_diag.diagnostics[0].line = None;
+    case_a.diagnostics = vec![other_diag, adv_diag.clone()];
+    let findings_a = findings_of(&poller.build_evidence_markdown(&case_a, 9).await);
+    assert!(findings_a.contains("surviving mutant"), "{findings_a}");
+    assert!(
+        !findings_a.contains("inline-tail-suppressed"),
+        "{findings_a}"
+    );
+
+    // Case B: structured diag with file present but line=None -> raw tail shown.
+    let mut case_b = res.clone();
+    case_b.steps[1].raw_log_cas_hash = missing_line_hash;
+    let mut no_line_diag = adv_diag.clone();
+    no_line_diag.diagnostics[0].line = None;
+    case_b.diagnostics = vec![no_line_diag];
+    let findings_b = findings_of(&poller.build_evidence_markdown(&case_b, 9).await);
+    assert!(findings_b.contains("missing-line-tail"), "{findings_b}");
+
+    // Case C: no diagnostics + whitespace-only cached log -> no empty fenced text block.
+    let mut case_c = res.clone();
+    case_c.steps[1].raw_log_cas_hash = blank_hash.clone();
+    case_c.diagnostics = vec![];
+    let mut blank_cached = std::collections::HashMap::new();
+    blank_cached.insert(blank_hash, "   \n".to_string());
+    let empty_urls = std::collections::HashMap::new();
+    let findings_c = findings_of(
+        &poller
+            .build_ref_evidence_markdown_with_review_logs_and_urls(
+                &case_c,
+                "PR #9",
+                None,
+                &blank_cached,
+                &empty_urls,
+            )
+            .await,
+    );
+    assert!(!findings_c.contains("```text"), "{findings_c}");
 }

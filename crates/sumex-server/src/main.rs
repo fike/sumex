@@ -1940,6 +1940,7 @@ mod issue_112_k8s_runner_tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         };
         let err = runner.execute_step(ws_dir.path(), &step).await.unwrap_err();

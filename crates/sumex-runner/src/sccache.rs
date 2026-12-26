@@ -846,6 +846,7 @@ mod tests {
             isolation: IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         }
     }

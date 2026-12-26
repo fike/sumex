@@ -113,4 +113,5 @@ pub(super) struct WaveCancelNotice<'a> {
     pub(super) step_id: &'a str,
     pub(super) runner_backend: &'a str,
     pub(super) duration_ms: u64,
+    pub(super) advisory: bool,
 }

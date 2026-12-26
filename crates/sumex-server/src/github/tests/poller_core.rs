@@ -942,6 +942,7 @@ async fn dynamic_backtick_fences_escape_embedded_fences_in_evidence_diagnostics_
             l1_cache_hits: 0,
             blobs_fetched: 0,
             output_digests: vec![],
+            advisory: false,
         }],
         diagnostics: vec![DistilledDiagnostics {
             schema_version: "1.0".into(),
@@ -3312,6 +3313,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
         distiller: sumex_core::DistillerKind::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let summary = crate::engine::pb::StepSummary {
@@ -3327,6 +3329,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
         worker_id: format!("worker|`\n{secret}"),
         l1_cache_hits: 0,
         blobs_fetched: 0,
+        advisory: false,
     };
     let out =
         checks::build_step_check_output_with_redactor(&summary, Some(&spec), None, "ok\n", &|s| {
@@ -3401,6 +3404,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
             l1_cache_hits: 0,
             blobs_fetched: 0,
             output_digests: vec![],
+            advisory: false,
         }],
         diagnostics: vec![],
         eval_verdicts: vec![],

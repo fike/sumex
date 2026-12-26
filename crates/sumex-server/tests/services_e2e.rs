@@ -55,6 +55,7 @@ fn bare_step(id: &str, cmd: Vec<String>, timeout_ms: u64, services: Vec<ServiceS
         isolation: IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services,
     }
 }

@@ -31,6 +31,8 @@ pub struct RunStepResult {
     pub blobs_fetched: u64,
     #[serde(default)]
     pub output_digests: Vec<sumex_policy::SlsaArtifactDigest>,
+    #[serde(default)]
+    pub advisory: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

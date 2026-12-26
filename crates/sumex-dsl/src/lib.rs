@@ -372,6 +372,9 @@ function step(id, config) {
   if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
     throw new Error(`step '${id}' cancel_on_wave_failure must be a boolean`);
   }
+  if (config.blocking !== undefined && typeof config.blocking !== "boolean") {
+    throw new Error(`step '${id}' blocking must be a boolean`);
+  }
   __validateServices(id, config.services);
   return Object.assign({}, config, { id: id });
 }
@@ -1924,5 +1927,60 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
                 "expected SandboxError for cancel_on_wave_failure={bad}"
             );
         }
+    }
+
+    #[test]
+    fn issue_337_validates_step_blocking_boolean_and_dependency_rule() {
+        let valid = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "advisory-steps",
+                steps: [
+                    step("default-step", { command: ["true"] }),
+                    step("req", { command: ["true"], blocking: true }),
+                    step("adv", { command: ["true"], depends_on: ["req"], blocking: false }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(valid).unwrap();
+        assert!(dag.steps[0].blocking);
+        assert!(dag.steps[1].blocking);
+        assert!(!dag.steps[2].blocking);
+
+        for bad in ["\"false\"", "0", "1", "null", "{}"] {
+            let invalid = format!(
+                r#"
+                import {{ definePipeline, step }} from "@sumex/sdk";
+                export default definePipeline({{
+                    name: "blocking-bad",
+                    steps: [step("adv", {{ command: ["true"], blocking: {bad} as any }})],
+                }});
+                "#
+            );
+            assert!(
+                matches!(
+                    evaluate_pipeline_ts(&invalid),
+                    Err(DslError::SandboxError(_))
+                ),
+                "expected SandboxError for blocking={bad}"
+            );
+        }
+
+        let bad_dep = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "blocking-on-advisory",
+                steps: [
+                    step("adv", { command: ["true"], blocking: false }),
+                    step("req", { command: ["true"], depends_on: ["adv"], blocking: true }),
+                ],
+            });
+        "#;
+        assert!(matches!(
+            evaluate_pipeline_ts(bad_dep),
+            Err(DslError::DagValidation(
+                sumex_core::DagError::BlockingDependsOnAdvisory { .. }
+            ))
+        ));
     }
 }

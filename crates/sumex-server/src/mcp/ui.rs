@@ -198,7 +198,12 @@ pub(super) async fn get_run_logs_http(
         None => run
             .steps
             .iter()
-            .find(|s| s.exit_code != 0 || s.state.eq_ignore_ascii_case("FAILED"))
+            .find(|s| !s.advisory && (s.exit_code != 0 || s.state.eq_ignore_ascii_case("FAILED")))
+            .or_else(|| {
+                run.steps
+                    .iter()
+                    .find(|s| s.exit_code != 0 || !s.state.eq_ignore_ascii_case("PASSED"))
+            })
             .or_else(|| run.steps.first()),
     };
     let Some(step) = step else {
@@ -221,6 +226,7 @@ pub(super) async fn get_run_logs_http(
             "run_id": run.run_id,
             "step_id": step.step_id,
             "state": step.state,
+            "advisory": step.advisory,
             "exit_code": step.exit_code,
             "raw_log_cas_hash": step.raw_log_cas_hash,
             "total_bytes": total_bytes,
@@ -698,5 +704,235 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_logs.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn issue_337_ui_logs_prioritizes_blocking_over_advisory_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let adv_hash = cas.put_blob(b"adv-log").await.unwrap();
+        let blk_hash = cas.put_blob(b"blk-log").await.unwrap();
+        let prep_hash = cas.put_blob(b"prep-log").await.unwrap();
+        let mk_run = |run_id: &str, steps: serde_json::Value| {
+            StoredRun {
+            run_id: run_id.into(),
+            repo_id: "acme/app".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "def".into(),
+            state: "FAILED".into(),
+            patch_to_feedback_ms: 10,
+            policy_json: r#"{"risk_level":"LOW","decision":"ALLOW","violations":[],"blast_radius_score":0.1}"#.into(),
+            steps_json: steps.to_string(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: "sha256:p".into(),
+            provenance_bundle_cas_hash: String::new(),
+            actor_json: r#"{"kind":"HUMAN","identity":"dev"}"#.into(),
+            actor_id: "dev".into(),
+            actor_kind: "HUMAN".into(),
+            model_name: None,
+            session_id: None,
+            attempt_number: 1,
+            tokens_saved: 0,
+            compute_vcpu_ms: 10,
+            cache_hits_exact: 0,
+            cache_hits_ast: 0,
+            cache_misses: 1,
+            eval_verdicts_json: "[]".into(),
+        }
+        };
+        cas.upsert_run(&mk_run(
+            "r-adv-and-blk",
+            serde_json::json!([
+                {
+                    "step_id": "adv",
+                    "state": "ADVISORY_FAILED",
+                    "advisory": true,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 2,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": adv_hash
+                },
+                {
+                    "step_id": "blk",
+                    "state": "FAILED",
+                    "advisory": false,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 1,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": blk_hash
+                }
+            ]),
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&mk_run(
+            "r-adv-only",
+            serde_json::json!([
+                {
+                    "step_id": "adv",
+                    "state": "ADVISORY_FAILED",
+                    "advisory": true,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 2,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": adv_hash
+                }
+            ]),
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&mk_run(
+            "r-adv-before-blk-state-only",
+            serde_json::json!([
+                {
+                    "step_id": "adv",
+                    "state": "ADVISORY_FAILED",
+                    "advisory": true,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 2,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": adv_hash
+                },
+                {
+                    "step_id": "blk",
+                    "state": "FAILED",
+                    "advisory": false,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 0,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": blk_hash
+                }
+            ]),
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&mk_run(
+            "r-adv-before-blk-exit-only",
+            serde_json::json!([
+                {
+                    "step_id": "adv",
+                    "state": "ADVISORY_FAILED",
+                    "advisory": true,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 2,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": adv_hash
+                },
+                {
+                    "step_id": "blk",
+                    "state": "CANCELLED",
+                    "advisory": false,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 1,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": blk_hash
+                }
+            ]),
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&mk_run(
+            "r-prep-then-adv-state",
+            serde_json::json!([
+                {
+                    "step_id": "prep",
+                    "state": "PASSED",
+                    "advisory": false,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 0,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": prep_hash
+                },
+                {
+                    "step_id": "adv",
+                    "state": "ADVISORY_FAILED",
+                    "advisory": true,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 0,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": adv_hash
+                }
+            ]),
+        ))
+        .await
+        .unwrap();
+        cas.upsert_run(&mk_run(
+            "r-prep-then-adv-exit",
+            serde_json::json!([
+                {
+                    "step_id": "prep",
+                    "state": "PASSED",
+                    "advisory": false,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 0,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": prep_hash
+                },
+                {
+                    "step_id": "adv",
+                    "state": "PASSED",
+                    "advisory": true,
+                    "cache_hit": "NONE",
+                    "duration_ms": 5,
+                    "exit_code": 2,
+                    "flaky_detected": false,
+                    "raw_log_cas_hash": adv_hash
+                }
+            ]),
+        ))
+        .await
+        .unwrap();
+
+        let app = build_http_router(engine, None, None);
+        for (rid, want_step, want_adv, want_log) in [
+            ("r-adv-and-blk", "blk", false, "blk-log"),
+            ("r-adv-only", "adv", true, "adv-log"),
+            ("r-adv-before-blk-state-only", "blk", false, "blk-log"),
+            ("r-adv-before-blk-exit-only", "blk", false, "blk-log"),
+            ("r-prep-then-adv-state", "adv", true, "adv-log"),
+            ("r-prep-then-adv-exit", "adv", true, "adv-log"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get(format!("/runs/{rid}/logs"))
+                        .header("authorization", "Bearer tok-ui")
+                        .header("host", "127.0.0.1:8080")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{rid}");
+            let j: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(r.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(j["step_id"], want_step, "{rid}");
+            assert_eq!(j["advisory"], want_adv, "{rid}");
+            assert_eq!(j["log"], want_log, "{rid}");
+        }
     }
 }
