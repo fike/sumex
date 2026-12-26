@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::endpoint::*;
+use super::k8s_lease_fairness::LeaseWaiter;
 use super::k8s_sandbox::*;
 use super::manifest::*;
 use super::registry::*;
@@ -6956,7 +6957,8 @@ async fn issue_273_grpc_propagates_cache_metrics_and_pool_b_forces_read_only() {
         },
         reg,
     )
-    .unwrap();
+    .unwrap()
+    .with_claim_queue_timeout(Duration::from_secs(5));
     let out_b = pool_b
         .execute_step_with_context(ws.path(), &step, &trusted_ctx)
         .await
@@ -7899,11 +7901,12 @@ async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
     let (picked, _) = select_claim_with_free_slot(&[draining, healthy]).unwrap();
     assert_eq!(picked.sandbox_name, "sb-ok");
 
-    // LeaseWaiterTicketGuard::clear removes only its own ticket; Drop removes remaining ticket.
+    // LeaseWaiterTicketGuard::clear removes only its own ticket; Drop removes remaining ticket
+    // and notifies waiters only when an entry was actually removed.
     {
         let mut inner = lease.state.lock().unwrap();
-        inner.waiter_queue.push_back(1);
-        inner.waiter_queue.push_back(2);
+        inner.waiter_queue.push_back(LeaseWaiter::new(1, 60_000));
+        inner.waiter_queue.push_back(LeaseWaiter::new(2, 60_000));
     }
     let mut g1 = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
     g1.ticket = Some(1);
@@ -7911,15 +7914,98 @@ async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
     g2.ticket = Some(2);
     {
         let mut inner = lease.state.lock().unwrap();
-        g1.clear(&mut inner);
+        assert!(g1.clear(&mut inner));
         assert_eq!(
-            inner.waiter_queue.iter().copied().collect::<Vec<_>>(),
+            inner
+                .waiter_queue
+                .iter()
+                .map(|w| w.ticket)
+                .collect::<Vec<_>>(),
             vec![2]
         );
     }
     drop(g1);
+    let notified_drop = lease.notify.notified();
+    tokio::pin!(notified_drop);
+    notified_drop.as_mut().enable();
     drop(g2);
     assert!(lease.state.lock().unwrap().waiter_queue.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), notified_drop)
+            .await
+            .is_ok(),
+        "dropping LeaseWaiterTicketGuard with active ticket must notify waiters"
+    );
+    let notified_absent = lease.notify.notified();
+    tokio::pin!(notified_absent);
+    notified_absent.as_mut().enable();
+    let mut g_absent = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
+    g_absent.ticket = Some(999);
+    drop(g_absent);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), notified_absent)
+            .await
+            .is_err(),
+        "dropping LeaseWaiterTicketGuard with absent ticket must not notify waiters"
+    );
+
+    // ActiveLongStepGuard tracks only explicit long-running steps and removes only its own entry.
+    let base = Instant::now();
+    let short_guard = ActiveLongStepGuard::enter(
+        Arc::clone(&lease),
+        60_000,
+        Duration::from_millis(300),
+        base + Duration::from_secs(10),
+    );
+    assert!(
+        lease
+            .state
+            .lock()
+            .unwrap()
+            .soonest_active_long_step_deadline()
+            .is_none()
+    );
+    drop(short_guard);
+    let dl_later = base + Duration::from_secs(120);
+    let dl_sooner = base + Duration::from_secs(45);
+    let lg_later = ActiveLongStepGuard::enter(
+        Arc::clone(&lease),
+        120_000,
+        Duration::from_millis(300),
+        dl_later,
+    );
+    let lg_sooner = ActiveLongStepGuard::enter(
+        Arc::clone(&lease),
+        120_000,
+        Duration::from_millis(300),
+        dl_sooner,
+    );
+    assert_eq!(
+        lease
+            .state
+            .lock()
+            .unwrap()
+            .soonest_active_long_step_deadline(),
+        Some(dl_sooner)
+    );
+    drop(lg_sooner);
+    assert_eq!(
+        lease
+            .state
+            .lock()
+            .unwrap()
+            .soonest_active_long_step_deadline(),
+        Some(dl_later)
+    );
+    drop(lg_later);
+    assert!(
+        lease
+            .state
+            .lock()
+            .unwrap()
+            .soonest_active_long_step_deadline()
+            .is_none()
+    );
 
     // push_cleanup_task_pruned drops finished handles while retaining pending and new ones.
     let finished = tokio::spawn(async {});

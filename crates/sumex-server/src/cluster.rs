@@ -4,6 +4,7 @@ mod endpoint;
 mod hash_ring;
 mod hybrid;
 mod k8s_circuit_breaker;
+mod k8s_lease_fairness;
 mod k8s_sandbox;
 mod l1_cas;
 mod manifest;
