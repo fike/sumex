@@ -632,6 +632,7 @@ mod tests {
                 isolation: sumex_core::IsolationTier::Auto,
                 concurrency_group: None,
                 cancel_on_wave_failure: false,
+                blocking: true,
                 services: vec![],
                 schedule: None,
             };
@@ -667,6 +668,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
             schedule: None,
         };
@@ -708,6 +710,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
             schedule: None,
         };
@@ -1143,6 +1146,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
             schedule: None,
         };
@@ -1281,6 +1285,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
             schedule: None,
         };
@@ -1513,6 +1518,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
             schedule: None,
         };
@@ -1737,6 +1743,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![sumex_core::ServiceSpec {
                 name: "mock".into(),
                 kind: sumex_core::ServiceKind::Molock,

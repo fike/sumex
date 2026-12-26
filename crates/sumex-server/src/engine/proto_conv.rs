@@ -48,6 +48,7 @@ pub fn state_str_to_pb(state: &str) -> i32 {
         "FAILED" => pb::RunState::Failed as i32,
         "BLOCKED_BY_POLICY" => pb::RunState::BlockedByPolicy as i32,
         "CANCELLED" => pb::RunState::Cancelled as i32,
+        "ADVISORY_FAILED" => pb::RunState::AdvisoryFailed as i32,
         _ => pb::RunState::Unspecified as i32,
     }
 }
@@ -81,5 +82,6 @@ pub fn step_to_pb(s: &RunStepResult) -> pb::StepSummary {
         worker_id: s.worker_id.clone().unwrap_or_default(),
         l1_cache_hits: s.l1_cache_hits,
         blobs_fetched: s.blobs_fetched,
+        advisory: s.advisory,
     }
 }

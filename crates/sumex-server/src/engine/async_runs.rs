@@ -531,6 +531,7 @@ mod tests {
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 output_digests: vec![],
+                advisory: false,
             }],
             diagnostics: vec![],
             eval_verdicts: vec![],

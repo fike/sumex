@@ -390,3 +390,20 @@ test("step() and definePipeline() validate multi-cadence schedules across ESM an
     }
   }
 });
+
+test("step() supports and validates blocking across ESM and CJS", () => {
+  for (const sdk of [{ step }, cjsSdk]) {
+    const omitted = sdk.step("default-step", { command: ["true"] });
+    assert.equal(omitted.blocking, undefined);
+    const blockingTrue = sdk.step("req", { command: ["true"], blocking: true });
+    assert.equal(blockingTrue.blocking, true);
+    const blockingFalse = sdk.step("adv", { command: ["true"], blocking: false });
+    assert.equal(blockingFalse.blocking, false);
+    for (const bad of ["false", 0, null, {}]) {
+      assert.throws(
+        () => sdk.step("bad", { command: ["true"], blocking: bad }),
+        /blocking must be a boolean/,
+      );
+    }
+  }
+});

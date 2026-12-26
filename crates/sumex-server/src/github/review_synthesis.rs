@@ -372,6 +372,19 @@ pub(super) fn render_policy_review_addendum(
             ));
         }
     }
+    let advisory_ids: Vec<String> = res
+        .steps
+        .iter()
+        .filter(|s| s.state == "ADVISORY_FAILED")
+        .map(|s| format!("`{}`", sanitize_code_cell(&s.step_id)))
+        .collect();
+    if !advisory_ids.is_empty() {
+        out.push_str(&format!(
+            "- **Advisory Warnings:** `{}` non-blocking step(s) failed ({})\n",
+            advisory_ids.len(),
+            advisory_ids.join(", ")
+        ));
+    }
     out
 }
 
@@ -923,5 +936,48 @@ mod tests {
         assert!(over_23.contains("ev-19"));
         assert!(!over_23.contains("ev-20"));
         assert!(over_23.contains("_... 3 additional eval verdict(s) omitted._"));
+    }
+
+    #[test]
+    fn issue_337_policy_review_addendum_reports_advisory_warnings() {
+        let res = RunResult {
+            run_id: "r-adv".into(),
+            repo_id: "acme/app".into(),
+            base_commit: "abc".into(),
+            virtual_tree_hash: "def".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 42,
+            policy: PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                risk_level: RiskLevel::Low,
+                blast_radius_score: 0.1,
+                blast_radius_contributors: vec![],
+                violations: vec![],
+            },
+            steps: vec![crate::engine::RunStepResult {
+                step_id: "mut-adv".into(),
+                state: "ADVISORY_FAILED".into(),
+                cache_hit: "NONE".into(),
+                duration_ms: 10,
+                exit_code: 2,
+                flaky_detected: false,
+                raw_log_cas_hash: "sha256:adv".into(),
+                runner_backend: "local".into(),
+                vm_boot_ms: 0,
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                output_digests: vec![],
+                advisory: true,
+            }],
+            diagnostics: vec![],
+            eval_verdicts: vec![],
+            provenance_cas_hash: "sha256:p".into(),
+            provenance_bundle_cas_hash: None,
+        };
+        let add = render_policy_review_addendum(&res, None);
+        assert!(
+            add.contains("- **Advisory Warnings:** `1` non-blocking step(s) failed (`mut-adv`)")
+        );
     }
 }

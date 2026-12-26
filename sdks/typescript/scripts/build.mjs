@@ -326,6 +326,9 @@ function validateStepConfig(stepId, config) {
   if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
     throw new Error("step '" + stepId + "' cancel_on_wave_failure must be a boolean");
   }
+  if (config.blocking !== undefined && typeof config.blocking !== "boolean") {
+    throw new Error("step '" + stepId + "' blocking must be a boolean");
+  }
   if (config.schedule !== undefined) {
     if (config.stage !== "scheduled") {
       throw new Error("step '" + stepId + "' schedule is only allowed when stage is 'scheduled'");
@@ -501,6 +504,8 @@ export interface StepBaseInput {
   concurrency_group?: string;
   /** Optional scheduling hint: cancel this step immediately if a sibling step in the same wave fails. */
   cancel_on_wave_failure?: boolean;
+  /** Optional execution mode: when \`false\`, step failures emit advisory warnings without failing the enclosing run (defaults to \`true\`). */
+  blocking?: boolean;
   /** Optional per-step schedule override (allowed only when \`stage\` is \`"scheduled"\`). */
   schedule?: ScheduleSpec;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */

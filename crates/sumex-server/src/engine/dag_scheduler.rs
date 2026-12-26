@@ -145,6 +145,7 @@ mod tests {
             schedule: None,
             services: vec![],
             cancel_on_wave_failure: false,
+            blocking: true,
         }
     }
 

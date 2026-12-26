@@ -1662,6 +1662,7 @@ mod tests {
                 worker_id: String::new(),
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
+                advisory: false,
             }],
             distilled_diagnostics_json: vec!["{}".into()],
             provenance_cas_hash: String::new(),

@@ -18,6 +18,7 @@ pub(super) fn pb_run_state_str(state: i32) -> &'static str {
         Ok(RunState::Failed) => "FAILED",
         Ok(RunState::BlockedByPolicy) => "BLOCKED_BY_POLICY",
         Ok(RunState::Cancelled) => "CANCELLED",
+        Ok(RunState::AdvisoryFailed) => "ADVISORY_FAILED",
         Ok(RunState::Unspecified) | Err(_) => "UNSPECIFIED",
     }
 }
@@ -62,6 +63,7 @@ pub(super) fn pb_step_to_json(s: &crate::engine::pb::StepSummary) -> Value {
         "worker_id": (!s.worker_id.is_empty()).then_some(&s.worker_id),
         "l1_cache_hits": s.l1_cache_hits,
         "blobs_fetched": s.blobs_fetched,
+        "advisory": s.advisory,
     })
 }
 
@@ -584,5 +586,18 @@ mod tests {
             )),
         };
         assert!(run_event_to_mcp_progress(&log_chunk, &tok, 7).is_none());
+
+        assert_eq!(
+            pb_run_state_str(crate::engine::pb::RunState::AdvisoryFailed as i32),
+            "ADVISORY_FAILED"
+        );
+        let adv_json = pb_step_to_json(&crate::engine::pb::StepSummary {
+            step_id: "adv".into(),
+            state: crate::engine::pb::RunState::AdvisoryFailed as i32,
+            advisory: true,
+            ..Default::default()
+        });
+        assert_eq!(adv_json["state"], "ADVISORY_FAILED");
+        assert_eq!(adv_json["advisory"], true);
     }
 }

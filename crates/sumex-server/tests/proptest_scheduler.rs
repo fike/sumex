@@ -40,6 +40,7 @@ fn mk_step(id: &str, stage: Stage, deps: Vec<String>, schedule: Option<ScheduleS
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
         schedule,
     }
