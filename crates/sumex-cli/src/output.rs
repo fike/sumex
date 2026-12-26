@@ -58,6 +58,14 @@ pub(crate) struct JsonRunOutput {
     pub(crate) inline_diagnostics: Vec<Value>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub(crate) struct JsonCancelOutput {
+    pub(crate) run_id: String,
+    pub(crate) cancelled: bool,
+    pub(crate) state: &'static str,
+    pub(crate) message: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct JsonStatusOutput {
     pub(crate) run_id: String,
@@ -168,6 +176,31 @@ pub(crate) fn format_run_json(resp: &pb::SubmitPatchResponse) -> Result<String> 
         inline_diagnostics,
     };
     Ok(format!("{}\n", serde_json::to_string_pretty(&out)?))
+}
+
+pub(crate) fn format_cancel_json(resp: &pb::CancelRunResponse) -> Result<String> {
+    let out = JsonCancelOutput {
+        run_id: resp.run_id.clone(),
+        cancelled: resp.cancelled,
+        state: run_state_str(resp.state),
+        message: resp.message.clone(),
+    };
+    Ok(format!("{}\n", serde_json::to_string_pretty(&out)?))
+}
+
+pub(crate) fn format_cancel_summary(resp: &pb::CancelRunResponse) -> String {
+    let verb = if resp.cancelled {
+        "cancellation requested"
+    } else {
+        "not cancelled"
+    };
+    format!(
+        "Run: {} | State: {} | {} ({})\n",
+        resp.run_id,
+        run_state_str(resp.state),
+        verb,
+        resp.message
+    )
 }
 
 pub(crate) fn format_status_json(resp: &pb::GetRunStatusResponse) -> Result<String> {
@@ -733,5 +766,46 @@ mod tests {
         let empty_txt = format_run_summary(&empty_resp);
         assert!(!empty_txt.contains("Cosign Bundle:"), "{empty_txt}");
         assert!(!empty_txt.contains("Evals:"), "{empty_txt}");
+    }
+
+    #[test]
+    fn issue_301_formats_cancel_json_and_summary() {
+        let active = pb::CancelRunResponse {
+            run_id: "run_123".into(),
+            cancelled: true,
+            state: pb::RunState::Cancelled as i32,
+            message: "cancellation requested for active run".into(),
+        };
+        let active_json: Value =
+            serde_json::from_str(&format_cancel_json(&active).unwrap()).unwrap();
+        assert_eq!(active_json["run_id"], "run_123");
+        assert_eq!(active_json["cancelled"], true);
+        assert_eq!(active_json["state"], "CANCELLED");
+        assert_eq!(
+            active_json["message"],
+            "cancellation requested for active run"
+        );
+        let active_txt = format_cancel_summary(&active);
+        assert!(active_txt.contains("run_123"), "{active_txt}");
+        assert!(active_txt.contains("CANCELLED"), "{active_txt}");
+        assert!(
+            active_txt.contains("cancellation requested"),
+            "{active_txt}"
+        );
+
+        let finished = pb::CancelRunResponse {
+            run_id: "run_456".into(),
+            cancelled: false,
+            state: pb::RunState::Passed as i32,
+            message: "run is not active".into(),
+        };
+        let fin_json: Value =
+            serde_json::from_str(&format_cancel_json(&finished).unwrap()).unwrap();
+        assert_eq!(fin_json["cancelled"], false);
+        assert_eq!(fin_json["state"], "PASSED");
+        let fin_txt = format_cancel_summary(&finished);
+        assert!(fin_txt.contains("run_456"), "{fin_txt}");
+        assert!(fin_txt.contains("PASSED"), "{fin_txt}");
+        assert!(fin_txt.contains("not cancelled"), "{fin_txt}");
     }
 }

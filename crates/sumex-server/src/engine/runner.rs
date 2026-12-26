@@ -582,10 +582,15 @@ impl SumexEngine {
             engine: &'a SumexEngine,
             run_id: String,
             queued_in_mq: bool,
+            cancel_fwd_task: Option<tokio::task::JoinHandle<()>>,
         }
 
         impl Drop for RunExecutionGuard<'_> {
             fn drop(&mut self) {
+                if let Some(handle) = self.cancel_fwd_task.take() {
+                    handle.abort();
+                }
+                self.engine.unregister_cancellation(&self.run_id);
                 self.engine.unregister_events(&self.run_id);
                 if self.queued_in_mq {
                     let lane_key = self
@@ -627,10 +632,16 @@ impl SumexEngine {
         let _active_run = self.cas.enter_active_run();
         let run_id = explicit_run_id.unwrap_or_else(|| format!("run_{}", Ulid::generate()));
         let tx = self.register_events(&run_id);
+        let mut options = options;
+        let registered_cancel_rx = self.register_cancellation(&run_id);
+        let (merged_cancel_rx, cancel_fwd_task) =
+            merge_cancel_receivers(options.cancel_rx, registered_cancel_rx);
+        options.cancel_rx = Some(merged_cancel_rx);
         let mut guard = RunExecutionGuard {
             engine: self,
             run_id: run_id.clone(),
             queued_in_mq: false,
+            cancel_fwd_task,
         };
 
         self.execute_patch_core(PatchCoreInput {
@@ -3535,6 +3546,41 @@ fn merge_gate_receipt(
     }
 }
 
+fn merge_cancel_receivers(
+    ext_opt: Option<tokio::sync::watch::Receiver<bool>>,
+    registered_cancel_rx: tokio::sync::watch::Receiver<bool>,
+) -> (
+    tokio::sync::watch::Receiver<bool>,
+    Option<tokio::task::JoinHandle<()>>,
+) {
+    match ext_opt {
+        None => (registered_cancel_rx, None),
+        Some(ext_rx) => {
+            if *ext_rx.borrow() || *registered_cancel_rx.borrow() {
+                let (merged_tx, merged_rx) = tokio::sync::watch::channel(true);
+                drop(merged_tx);
+                (merged_rx, None)
+            } else {
+                let (merged_tx, merged_rx) = tokio::sync::watch::channel(false);
+                let mut ext_watch = Some(ext_rx);
+                let mut reg_watch = Some(registered_cancel_rx);
+                let handle = tokio::spawn(async move {
+                    tokio::select! {
+                        () = wait_for_shutdown(&mut ext_watch) => {
+                            let _ = merged_tx.send(true);
+                        }
+                        () = wait_for_shutdown(&mut reg_watch) => {
+                            let _ = merged_tx.send(true);
+                        }
+                        () = merged_tx.closed() => {}
+                    }
+                });
+                (merged_rx, Some(handle))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod merge_queue_runner_tests {
     use super::*;
@@ -4790,5 +4836,49 @@ mod merge_queue_runner_tests {
             .unwrap();
         assert_eq!(after_flaky.len(), 1);
         assert!(!after_flaky.iter().any(|e| e.mutant_key == k_flaky));
+    }
+
+    #[tokio::test]
+    async fn issue_301_merge_cancel_receivers_honors_all_paths() {
+        let (_reg_tx0, reg_rx0) = tokio::sync::watch::channel(false);
+        let (merged0, h0) = merge_cancel_receivers(None, reg_rx0);
+        assert!(!*merged0.borrow());
+        assert!(h0.is_none());
+
+        let (_ext_tx1, ext_rx1) = tokio::sync::watch::channel(true);
+        let (_reg_tx1, reg_rx1) = tokio::sync::watch::channel(false);
+        let (merged1, h1) = merge_cancel_receivers(Some(ext_rx1), reg_rx1);
+        assert!(*merged1.borrow());
+        assert!(h1.is_none());
+
+        let (_ext_tx2, ext_rx2) = tokio::sync::watch::channel(false);
+        let (_reg_tx2, reg_rx2) = tokio::sync::watch::channel(true);
+        let (merged2, h2) = merge_cancel_receivers(Some(ext_rx2), reg_rx2);
+        assert!(*merged2.borrow());
+        assert!(h2.is_none());
+
+        let (ext_tx3, ext_rx3) = tokio::sync::watch::channel(false);
+        let (_reg_tx3, reg_rx3) = tokio::sync::watch::channel(false);
+        let (mut merged3, h3) = merge_cancel_receivers(Some(ext_rx3), reg_rx3);
+        assert!(!*merged3.borrow());
+        assert!(h3.is_some());
+        ext_tx3.send(true).unwrap();
+        merged3.changed().await.unwrap();
+        assert!(*merged3.borrow());
+        if let Some(h) = h3 {
+            let _ = h.await;
+        }
+
+        let (_ext_tx4, ext_rx4) = tokio::sync::watch::channel(false);
+        let (reg_tx4, reg_rx4) = tokio::sync::watch::channel(false);
+        let (mut merged4, h4) = merge_cancel_receivers(Some(ext_rx4), reg_rx4);
+        assert!(!*merged4.borrow());
+        assert!(h4.is_some());
+        reg_tx4.send(true).unwrap();
+        merged4.changed().await.unwrap();
+        assert!(*merged4.borrow());
+        if let Some(h) = h4 {
+            let _ = h.await;
+        }
     }
 }

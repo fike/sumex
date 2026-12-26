@@ -3118,7 +3118,7 @@ export default definePipeline({
         .await
         .unwrap();
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
-        let engine = SumexEngine::new(
+        let engine = Arc::new(SumexEngine::new(
             cas,
             Arc::new(sumex_runner::LocalIsolatedRunner),
             None,
@@ -3126,7 +3126,7 @@ export default definePipeline({
             audit,
             None,
             SecretVault::new(),
-        );
+        ));
         let val = match tools::dispatch_tool(
             &engine,
             "get_run_status",
@@ -3387,7 +3387,7 @@ export default definePipeline({
         .await
         .unwrap();
         let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
-        let engine = SumexEngine::new(
+        let engine = Arc::new(SumexEngine::new(
             cas,
             Arc::new(sumex_runner::LocalIsolatedRunner),
             None,
@@ -3395,7 +3395,7 @@ export default definePipeline({
             audit,
             None,
             SecretVault::new(),
-        );
+        ));
         let val = match tools::dispatch_tool(
             &engine,
             "get_run_status",

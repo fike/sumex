@@ -11,6 +11,9 @@ service ControlPlane {
 
   // Returns the current status snapshot for a given run.
   rpc GetRunStatus(GetRunStatusRequest) returns (GetRunStatusResponse);
+
+  // Requests cooperative cancellation of an active run.
+  rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
 }
 
 message Actor {
@@ -188,4 +191,15 @@ message GetRunStatusResponse {
   string provenance_cas_hash = 7;
   string provenance_bundle_cas_hash = 8;
   repeated EvalVerdictSummary eval_verdicts = 9;
+}
+
+message CancelRunRequest {
+  string run_id = 1;
+}
+
+message CancelRunResponse {
+  string run_id = 1;
+  bool cancelled = 2;
+  RunState state = 3;
+  string message = 4;
 }

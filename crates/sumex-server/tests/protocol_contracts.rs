@@ -109,7 +109,7 @@ async fn mcp_2025_03_26_conformance_contract() {
     let ping_json: Value = ping_resp.json().await.expect("ping json");
     assert_eq!(ping_json["result"], json!({}));
 
-    // 4. tools/list -> exact 4 tools with object inputSchema
+    // 4. tools/list -> exact 6 tools with object inputSchema
     let list_resp = client
         .post(&mcp_url)
         .bearer_auth(token)
@@ -133,6 +133,8 @@ async fn mcp_2025_03_26_conformance_contract() {
             "get_run_status",
             "get_distilled_diagnostics",
             "get_finops",
+            "cancel_run",
+            "get_step_logs",
         ]
     );
     for t in tools {
@@ -1186,4 +1188,354 @@ export default definePipeline({
     );
     let neg_resp = call_diag(7, json!({ "run_id": run_id, "max_tokens": -1 })).await;
     assert_eq!(neg_resp["error"]["code"], -32602);
+}
+
+#[tokio::test]
+async fn issue_301_mcp_async_progress_cancel_and_step_logs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("data"))
+        .await
+        .expect("open cas");
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).expect("open audit");
+    let auth_tok = "tok-301-mcp";
+    let secret_tok = "sumex-vault-secret-301-opaque".to_string();
+    let mut vault = SecretVault::new();
+    vault.insert("CUSTOM_SECRET", secret_tok.clone());
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(auth_tok.to_string()),
+        audit,
+        None,
+        vault,
+    ));
+
+    let app = build_http_router(engine.clone(), None, None);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let mcp_url = format!("http://{addr}/mcp");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(10))
+        .build()
+        .expect("client");
+
+    let log_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mcp-301-logs",
+  steps: [
+    step("emit", {
+      command: ["sh", "-c", "printf 'line1\\nline2\\nsecret=" + "PLACEHOLDER" + "\\n'"]
+    })
+  ]
+});"#
+        .replace("PLACEHOLDER", &secret_tok);
+
+    // 1. Async submit_patch (wait_for_completion: false) returns QUEUED + events_url.
+    let async_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "wait_for_completion": false,
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": log_pipeline }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("async submit_patch")
+        .json()
+        .await
+        .expect("json");
+    let async_sc = &async_resp["result"]["structuredContent"];
+    assert_eq!(async_sc["state"], "QUEUED");
+    let async_run_id = async_sc["run_id"].as_str().expect("run_id").to_string();
+    assert_eq!(
+        async_sc["events_url"],
+        format!("/runs/{async_run_id}/events")
+    );
+    assert_eq!(async_sc["steps"], json!([]));
+    assert_eq!(async_sc["diagnostics_available"], false);
+    assert_eq!(async_sc["inline_diagnostics"], json!([]));
+    assert!(
+        engine
+            .drain_async_runs(std::time::Duration::from_secs(5))
+            .await
+    );
+    let async_done = engine.get_run(&async_run_id).await.unwrap().unwrap();
+    assert_eq!(async_done.state, "PASSED", "policy={:?}", async_done.policy);
+
+    // 2. get_step_logs redacts secrets and applies tail_lines & max_tokens.
+    let logs_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "get_step_logs",
+                "arguments": {
+                    "run_id": async_run_id,
+                    "step_id": "emit",
+                    "tail_lines": 2,
+                    "max_tokens": 20
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("get_step_logs")
+        .json()
+        .await
+        .expect("json");
+    let logs_sc = &logs_resp["result"]["structuredContent"];
+    let text = logs_sc["logs"].as_str().expect("logs string");
+    assert!(!text.contains(&secret_tok), "secret leaked: {text}");
+    assert!(text.contains("[REDACTED_BY_SUMEX]"), "{text}");
+    assert_eq!(logs_sc["total_lines"], 3);
+    assert_eq!(logs_sc["returned_lines"], 2);
+    assert_eq!(logs_sc["truncated"], true);
+
+    // 3. Invalid wait_for_completion / blank run_id / missing step return proper errors.
+    let bad_wait: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": { "repo_id": "mem", "wait_for_completion": "no" }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bad_wait["error"]["code"], -32602);
+    let blank_cancel: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": { "name": "cancel_run", "arguments": { "run_id": "   " } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(blank_cancel["error"]["code"], -32602);
+    let missing_cancel: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": { "name": "cancel_run", "arguments": { "run_id": "missing" } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(missing_cancel["result"]["isError"], true);
+    let finished_cancel: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": { "name": "cancel_run", "arguments": { "run_id": async_run_id } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        finished_cancel["result"]["structuredContent"]["cancelled"],
+        false
+    );
+
+    // 4. Streaming POST /mcp with Accept: text/event-stream and _meta.progressToken emits
+    // notifications/progress SSE events and a final JSON-RPC PASSED response.
+    let ok_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mcp-301-sse",
+  steps: [step("ok", { command: ["sh", "-c", "echo done"] })]
+});"#;
+    let sse_resp = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .header("accept", "text/event-stream")
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "_meta": { "progressToken": "prog-20" },
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": ok_pipeline }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .expect("streaming submit_patch");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+    let ctype = sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    assert!(ctype.contains("text/event-stream"), "{ctype}");
+    let body = sse_resp.text().await.expect("sse body");
+    let messages: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .collect();
+    assert!(
+        messages
+            .iter()
+            .any(|m| m["method"] == "notifications/progress"
+                && m["params"]["progressToken"] == "prog-20"),
+        "expected notifications/progress in SSE stream, got: {body}"
+    );
+    let final_msg = messages
+        .iter()
+        .find(|m| m.get("id") == Some(&json!(20)))
+        .expect("final JSON-RPC response in SSE stream");
+    assert_eq!(final_msg["result"]["structuredContent"]["state"], "PASSED");
+    assert!(
+        final_msg["result"]["structuredContent"]["virtual_tree_hash"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "expected persisted RunResult virtual_tree_hash from get_run, got {final_msg}"
+    );
+
+    // 5. Active async run cancelled via MCP cancel_run transitions to CANCELLED.
+    let slow_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "mcp-301-cancel",
+  steps: [step("slow", { command: ["sleep", "5"] })]
+});"#;
+    let slow_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 30,
+            "method": "tools/call",
+            "params": {
+                "name": "submit_patch",
+                "arguments": {
+                    "repo_id": "mem",
+                    "base_commit": "HEAD",
+                    "unified_diff": "",
+                    "wait_for_completion": false,
+                    "extra_files": [
+                        { "path": ".sumex/pipeline.ts", "op": "upsert", "content_utf8": slow_pipeline }
+                    ]
+                }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let slow_run_id = slow_resp["result"]["structuredContent"]["run_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut step_started = false;
+    if let Some((history, mut rx)) = engine.subscribe_async_run(&slow_run_id).await {
+        if history.iter().any(|ev| {
+            matches!(
+                ev.payload,
+                Some(sumex_server::engine::pb::run_event::Payload::StepStarted(_))
+            )
+        }) {
+            step_started = true;
+        } else {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while let Ok(ev) = rx.recv().await {
+                    if matches!(
+                        ev.payload,
+                        Some(sumex_server::engine::pb::run_event::Payload::StepStarted(_))
+                    ) {
+                        step_started = true;
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
+    assert!(step_started, "expected StepStarted before cancel_run");
+    let cancel_resp: Value = client
+        .post(&mcp_url)
+        .bearer_auth(auth_tok)
+        .json(&json!({
+            "jsonrpc": "2.0",
+            "id": 31,
+            "method": "tools/call",
+            "params": { "name": "cancel_run", "arguments": { "run_id": slow_run_id } }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        cancel_resp["result"]["structuredContent"]["cancelled"],
+        true
+    );
+    assert!(
+        engine
+            .drain_async_runs(std::time::Duration::from_secs(3))
+            .await
+    );
+    let slow_done = engine.get_run(&slow_run_id).await.unwrap().unwrap();
+    assert_eq!(slow_done.state, "CANCELLED");
 }

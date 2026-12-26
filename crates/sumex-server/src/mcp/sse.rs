@@ -146,6 +146,49 @@ pub(super) fn run_event_to_sse_with_bundle(
     Some((name, val.to_string()))
 }
 
+pub(super) fn run_event_to_mcp_progress(
+    ev: &crate::engine::pb::RunEvent,
+    progress_token: &Value,
+    seq: u64,
+) -> Option<Value> {
+    use crate::engine::pb::run_event::Payload;
+    let message = match ev.payload.as_ref()? {
+        Payload::StepQueued(q) => format!("step '{}' queued ({})", q.step_id, q.reason),
+        Payload::StepStarted(s) => format!("step '{}' started ({})", s.step_id, s.runner_backend),
+        Payload::StepFinished(f) => {
+            let (step_id, exit_code, duration_ms) = match f.summary.as_ref() {
+                Some(s) => (s.step_id.as_str(), s.exit_code, s.duration_ms),
+                None => ("", -1, 0),
+            };
+            format!("step '{step_id}' finished (exit={exit_code}, {duration_ms}ms)")
+        }
+        Payload::DiagnosticsReady(d) => format!("diagnostics ready for step '{}'", d.step_id),
+        Payload::PolicyEvaluated(p) => {
+            let (decision, risk) = match p.policy.as_ref() {
+                Some(pol) => (
+                    normalize_policy_decision_str(&pol.decision),
+                    pol.risk_level.as_str(),
+                ),
+                None => ("", ""),
+            };
+            format!("policy evaluated ({decision}, risk={risk})")
+        }
+        Payload::RunCompleted(c) => {
+            format!("run completed ({})", pb_run_state_str(c.final_state))
+        }
+        Payload::LogChunk(_) => return None,
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/progress",
+        "params": {
+            "progressToken": progress_token,
+            "progress": seq,
+            "message": message,
+        }
+    }))
+}
+
 pub(super) fn is_terminal_run_state(state: &str) -> bool {
     matches!(
         state,
@@ -394,5 +437,152 @@ mod tests {
         let sse_ev = run_completed_sse_event(&run);
         let dbg = format!("{sse_ev:?}");
         assert!(dbg.contains("sha256:bundle"), "missing bundle hash: {dbg}");
+    }
+
+    #[test]
+    fn issue_301_run_event_to_mcp_progress_maps_lifecycle_and_skips_log_chunks() {
+        let tok = json!("tok-301");
+        let queued = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 1,
+            payload: Some(crate::engine::pb::run_event::Payload::StepQueued(
+                crate::engine::pb::StepQueuedEvent {
+                    step_id: "test".into(),
+                    concurrency_group: "cg".into(),
+                    queue_position: 1,
+                    reason: "slot wait".into(),
+                },
+            )),
+        };
+        let p_q = run_event_to_mcp_progress(&queued, &tok, 1).unwrap();
+        assert_eq!(p_q["method"], "notifications/progress");
+        assert_eq!(p_q["params"]["progressToken"], "tok-301");
+        assert_eq!(p_q["params"]["progress"], 1);
+        assert!(
+            p_q["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("queued")
+        );
+
+        let started = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 2,
+            payload: Some(crate::engine::pb::run_event::Payload::StepStarted(
+                crate::engine::pb::StepStartedEvent {
+                    step_id: "test".into(),
+                    runner_backend: "local".into(),
+                    vm_boot_ms: 0,
+                },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&started, &tok, 2).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("started (local)")
+        );
+
+        let finished = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 3,
+            payload: Some(crate::engine::pb::run_event::Payload::StepFinished(
+                crate::engine::pb::StepFinishedEvent {
+                    summary: Some(crate::engine::pb::StepSummary {
+                        step_id: "test".into(),
+                        exit_code: 0,
+                        duration_ms: 12,
+                        ..Default::default()
+                    }),
+                },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&finished, &tok, 3).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exit=0, 12ms")
+        );
+        let finished_empty = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 3,
+            payload: Some(crate::engine::pb::run_event::Payload::StepFinished(
+                crate::engine::pb::StepFinishedEvent { summary: None },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&finished_empty, &tok, 3).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exit=-1, 0ms")
+        );
+
+        let diag = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 4,
+            payload: Some(crate::engine::pb::run_event::Payload::DiagnosticsReady(
+                crate::engine::pb::DiagnosticsReadyEvent {
+                    step_id: "test".into(),
+                    distilled_json: "{}".into(),
+                    compression_ratio: 0.9,
+                },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&diag, &tok, 4).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("diagnostics ready")
+        );
+
+        let pol = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 5,
+            payload: Some(crate::engine::pb::run_event::Payload::PolicyEvaluated(
+                crate::engine::pb::PolicyEvaluatedEvent {
+                    policy: Some(crate::engine::pb::PolicySummary {
+                        decision: "AUTOMERGE".into(),
+                        risk_level: "LOW".into(),
+                        ..Default::default()
+                    }),
+                },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&pol, &tok, 5).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("AUTO_MERGE, risk=LOW")
+        );
+
+        let done = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 6,
+            payload: Some(crate::engine::pb::run_event::Payload::RunCompleted(
+                crate::engine::pb::RunCompletedEvent {
+                    final_state: crate::engine::pb::RunState::Passed as i32,
+                    ..Default::default()
+                },
+            )),
+        };
+        assert!(
+            run_event_to_mcp_progress(&done, &tok, 6).unwrap()["params"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("PASSED")
+        );
+
+        let log_chunk = crate::engine::pb::RunEvent {
+            run_id: "r1".into(),
+            timestamp_unix_ms: 7,
+            payload: Some(crate::engine::pb::run_event::Payload::LogChunk(
+                crate::engine::pb::StepLogChunkEvent {
+                    step_id: "test".into(),
+                    is_stderr: false,
+                    chunk: b"hi".to_vec(),
+                },
+            )),
+        };
+        assert!(run_event_to_mcp_progress(&log_chunk, &tok, 7).is_none());
     }
 }

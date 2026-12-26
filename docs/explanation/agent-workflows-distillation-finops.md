@@ -16,12 +16,14 @@ Sumex treats AI coding agents as **first-class API clients**: patches are submit
 
 **MCP (Model Context Protocol)** is the standard JSON-RPC protocol allowing AI coding clients to call external tools deterministically. `sumex-server` exposes a **Streamable HTTP/SSE (Server-Sent Events)** MCP server (`protocolVersion: "2025-03-26"`) at `POST /mcp` and `GET /mcp` (protected by `Authorization: Bearer <SUMEX_AUTH_TOKEN>` when `--auth-token` is set).
 
-Instead of instructing an agent to run arbitrary shell commands, the agent invokes four structured tools (full schemas in [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md#42-exposed-mcp-tools-post-mcp)):
+Instead of instructing an agent to run arbitrary shell commands, the agent invokes six structured tools (full schemas in [CLI, Control Plane, Worker & Policy Reference](../reference/cli-server-api.md#42-exposed-mcp-tools-post-mcp)):
 
-1. **`submit_patch`:** Submits a candidate `unified_diff` plus untracked/deleted `extra_files` (`upsert` / `delete`, preserving POSIX executable `mode`) over `base_commit`. Sumex materializes a virtual workspace, enforces `PolicyEngine` (always tagging MCP calls with `actor.kind = "AGENT"` so `.sumex/` trust separation applies), runs the pipeline DAG, and returns structured step summaries, `provenance_cas_hash`, `eval_verdicts`, and inline diagnostics.
+1. **`submit_patch`:** Submits a candidate `unified_diff` plus untracked/deleted `extra_files` (`upsert` / `delete`, preserving POSIX executable `mode`) over `base_commit`. Sumex materializes a virtual workspace, enforces `PolicyEngine` (always tagging MCP calls with `actor.kind = "AGENT"` so `.sumex/` trust separation applies), runs the pipeline DAG, and returns structured step summaries, `provenance_cas_hash`, `eval_verdicts`, and inline diagnostics. Pass `wait_for_completion: false` for immediate `QUEUED` dispatch, or `Accept: text/event-stream` with `params._meta.progressToken` to stream `notifications/progress` SSE updates until completion.
 2. **`get_run_status`:** Polls step states, cache hits (`EXACT_CAS`, `AST_EARLY_CUTOFF`), `patch_to_feedback_ms`, and policy decisions for a `run_id`.
 3. **`get_distilled_diagnostics`:** Fetches compact failure diagnostics filtered by optional `step_id`, bounded globally by `max_diagnostics` (default `10`, per-step stored cap `50`), and optionally trimmed to an approximate `max_tokens` budget (tracking dropped items via `truncated_count`).
 4. **`get_finops`:** Queries persistent SQLite agent convergence, abandonment, token-savings, and compute cost metrics (`?repo_id`, `?since_ms`).
+5. **`cancel_run`:** Cooperatively cancels an active speculative or asynchronous run (or reports the terminal state if already finished).
+6. **`get_step_logs`:** Reads secret-redacted raw CAS logs for `(run_id, step_id)` sliced by optional `tail_lines` and approximate `max_tokens` (4 bytes/token).
 
 ### Zero-Friction Client Setup (`sumex init --agents`)
 
