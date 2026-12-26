@@ -1941,6 +1941,7 @@ mod issue_112_k8s_runner_tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         let err = runner.execute_step(ws_dir.path(), &step).await.unwrap_err();
         assert!(

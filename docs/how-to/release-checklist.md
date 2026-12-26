@@ -41,6 +41,8 @@ Update all manifests atomically only during the release cut commit (`#259`), the
 
 2. **Line Coverage (`>= 80%`) & Zero-Surviving-Mutant Gates (`cargo-mutants` mutation testing):**
 
+   *(In Sumex self-CI, incremental `test-mutation-diff{,-1..-5}` shards run on `pre_pr`, full-crate mutation sweeps run on a nightly `scheduled` cadence at `0 3 * * *` UTC with `cache_policy: "read_write"`, and `fuzz-scheduled` / `ossf-scorecard` run weekly at `35 14 * * 0` UTC.)*
+
    ```bash
    cargo llvm-cov --workspace --summary-only --fail-under-lines 80
    cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30

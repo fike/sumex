@@ -339,6 +339,33 @@ function __validateServices(stepId, services) {
   }
 }
 
+function __validateScheduleSpec(label, sched) {
+  if (sched === null || typeof sched !== "object" || Array.isArray(sched)) {
+    throw new Error(`${label} must be an object`);
+  }
+  if (sched.cron === undefined && sched.interval_secs === undefined) {
+    throw new Error(`${label} must specify 'cron' or 'interval_secs'`);
+  }
+  if (sched.cron !== undefined) {
+    if (typeof sched.cron !== "string" || sched.cron.trim().length === 0) {
+      throw new Error(`${label} cron expression must be a non-empty string`);
+    }
+    if (sched.cron.trim().split(/\s+/).length !== 5) {
+      throw new Error(`${label} cron expression must have 5 fields`);
+    }
+  }
+  if (sched.interval_secs !== undefined) {
+    if (
+      typeof sched.interval_secs !== "number" ||
+      !Number.isInteger(sched.interval_secs) ||
+      sched.interval_secs < 1 ||
+      sched.interval_secs > 31536000
+    ) {
+      throw new Error(`${label} interval_secs must be an integer between 1 and 31536000`);
+    }
+  }
+}
+
 function step(id, config) {
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${id}' config must be an object`);
@@ -372,6 +399,12 @@ function step(id, config) {
   if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
     throw new Error(`step '${id}' cancel_on_wave_failure must be a boolean`);
   }
+  if (config.schedule !== undefined) {
+    if (config.stage !== "scheduled") {
+      throw new Error(`step '${id}' schedule is only allowed when stage is 'scheduled'`);
+    }
+    __validateScheduleSpec(`step '${id}' schedule`, config.schedule);
+  }
   __validateServices(id, config.services);
   return Object.assign({}, config, { id: id });
 }
@@ -379,6 +412,9 @@ function step(id, config) {
 function definePipeline(config) {
   if (config !== null && typeof config === "object" && !Array.isArray(config)) {
     __validateConcurrencyLimits(config.concurrency_limits);
+    if (config.schedule !== undefined) {
+      __validateScheduleSpec("pipeline schedule", config.schedule);
+    }
   }
   return Object.assign({}, config, { schema_version: "1.0" });
 }
@@ -1222,16 +1258,16 @@ mod tests {
             );
         }
         for (sweep_id, expected_dep) in [
-            ("test-mutation-diff-crate", "test-mutation-diff"),
+            ("test-mutation-diff-crate", "test-unit"),
             ("test-mutation", "test-mutation-diff-crate"),
             ("test-mutation-core-0", "test-mutation"),
             ("test-mutation-core-3", "test-mutation-core-0"),
-            ("test-mutation-dsl", "test-mutation-diff-1"),
+            ("test-mutation-dsl", "test-unit"),
             ("test-mutation-runner-env", "test-mutation-dsl"),
             ("test-mutation-policy-1", "test-mutation-runner-env"),
             ("test-mutation-core-1", "test-mutation-policy-1"),
             ("test-mutation-core-4", "test-mutation-core-1"),
-            ("test-mutation-distill-core", "test-mutation-diff-2"),
+            ("test-mutation-distill-core", "test-unit"),
             ("test-mutation-policy-2", "test-mutation-distill-core"),
             ("test-mutation-core-2", "test-mutation-policy-2"),
             ("test-mutation-core-5", "test-mutation-core-2"),
@@ -1241,7 +1277,15 @@ mod tests {
                 .iter()
                 .find(|s| s.id == sweep_id)
                 .unwrap_or_else(|| panic!("expected step '{sweep_id}' in repo .sumex/pipeline.ts"));
-            assert_eq!(sweep_step.stage, sumex_core::Stage::PostMerge);
+            assert_eq!(sweep_step.stage, sumex_core::Stage::Scheduled);
+            assert_eq!(
+                sweep_step.schedule,
+                Some(sumex_core::ScheduleSpec {
+                    cron: Some("0 3 * * *".to_string()),
+                    interval_secs: None,
+                })
+            );
+            assert_eq!(sweep_step.cache_policy, sumex_core::CachePolicy::ReadWrite);
             assert_eq!(sweep_step.isolation, sumex_core::IsolationTier::Warm);
             assert_eq!(
                 sweep_step.depends_on,
@@ -1924,5 +1968,67 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
                 "expected SandboxError for cancel_on_wave_failure={bad}"
             );
         }
+    }
+
+    #[test]
+    fn issue_333_validates_multi_cadence_schedules_and_repo_pipeline() {
+        let valid = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "multi-cadence",
+                schedule: { cron: "35 14 * * 0" },
+                steps: [
+                    step("weekly", { stage: "scheduled", command: ["true"] }),
+                    step("nightly", { stage: "scheduled", schedule: { cron: "0 3 * * *" }, command: ["true"] }),
+                    step("hourly", { stage: "scheduled", schedule: { interval_secs: 3600 }, command: ["true"] }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(valid).unwrap();
+        assert_eq!(dag.resolved_schedule_groups().len(), 3);
+
+        for bad_step in [
+            r#"step("s", { command: ["true"], schedule: { cron: "0 3 * * *" } })"#,
+            r#"step("s", { stage: "post_merge", command: ["true"], schedule: { interval_secs: 60 } })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: null as any })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: {} })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: { cron: "" } })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: { cron: "0 3 *" } })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: { interval_secs: 0 } })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: { interval_secs: 31536001 } })"#,
+            r#"step("s", { stage: "scheduled", command: ["true"], schedule: { interval_secs: 1.5 } })"#,
+        ] {
+            let src = format!(
+                r#"
+                import {{ definePipeline, step }} from "@sumex/sdk";
+                export default definePipeline({{ name: "bad", steps: [{bad_step}] }});
+                "#
+            );
+            assert!(
+                matches!(evaluate_pipeline_ts(&src), Err(DslError::SandboxError(_))),
+                "expected SandboxError for {bad_step}"
+            );
+        }
+        let bad_top = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "bad-top",
+                schedule: { cron: "0 3 *" },
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        assert!(matches!(
+            evaluate_pipeline_ts(bad_top),
+            Err(DslError::SandboxError(_))
+        ));
+
+        // Verify the repository's own .sumex/pipeline.ts evaluates cleanly.
+        let repo_pipeline = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../.sumex/pipeline.ts"
+        ))
+        .unwrap();
+        let repo_dag = evaluate_pipeline_ts(&repo_pipeline).unwrap();
+        assert!(!repo_dag.steps.is_empty());
     }
 }

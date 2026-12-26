@@ -827,6 +827,7 @@ mod tests {
             concurrency_group: None,
             cancel_on_wave_failure: false,
             services: vec![],
+            schedule: None,
         };
         let (out, _report) = execute_in_dir_with_env_and_sandbox(
             "test_local",
