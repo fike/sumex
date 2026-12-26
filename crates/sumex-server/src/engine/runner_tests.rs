@@ -1,0 +1,1297 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use sumex_core::{QueuedPatch, SpeculativeMergeQueue};
+
+fn dummy_patch(id: &str, repo: &str, base: &str) -> QueuedPatch {
+    QueuedPatch {
+        patch_id: id.to_string(),
+        repo_id: repo.to_string(),
+        base_commit: base.to_string(),
+        unified_diff: String::new(),
+        extra_files: vec![],
+        touched_paths: vec![],
+        status: sumex_core::QueueItemStatus::Pending,
+    }
+}
+
+#[test]
+fn issue_67_runner_helper_predicates_and_policy_gates() {
+    let mut mq = SpeculativeMergeQueue::new();
+    assert!(!queue_contains_patch(&mq, "P1"));
+    let lane = ("org/repo".to_string(), "base1".to_string());
+    assert!(!lane_has_pending_entries(&mq, &lane));
+    mq.enqueue(dummy_patch("P1", "org/other", "base1"));
+    assert!(!queue_contains_patch(&mq, "P2"));
+    assert!(queue_contains_patch(&mq, "P1"));
+    assert!(!lane_has_pending_entries(&mq, &lane));
+    mq.enqueue(dummy_patch("P2", "org/repo", "base2"));
+    assert!(!lane_has_pending_entries(&mq, &lane));
+    mq.enqueue(dummy_patch("P3", "org/repo", "base1"));
+    assert!(lane_has_pending_entries(&mq, &lane));
+
+    assert!(!exceeded_respec_retries(0));
+    assert!(!exceeded_respec_retries(MAX_SPECULATION_RETRIES - 1));
+    assert!(exceeded_respec_retries(MAX_SPECULATION_RETRIES));
+    assert!(exceeded_respec_retries(MAX_SPECULATION_RETRIES + 1));
+
+    assert!(!should_wait_after_stack_conflict(0));
+    assert!(!should_wait_after_stack_conflict(1));
+    assert!(should_wait_after_stack_conflict(2));
+
+    let mk_eval = |risk: sumex_policy::RiskLevel, decision: PolicyDecision| PolicyEvaluation {
+        risk_level: risk,
+        decision,
+        violations: vec![],
+        blast_radius_score: 0.0,
+        blast_radius_contributors: vec![],
+    };
+    let floored = preserve_individual_policy_floor(
+        mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+        &mk_eval(
+            sumex_policy::RiskLevel::Medium,
+            PolicyDecision::HumanReviewRequired,
+        ),
+        true,
+    );
+    assert_eq!(floored.risk_level, sumex_policy::RiskLevel::High);
+    assert_eq!(floored.decision, PolicyDecision::HumanReviewRequired);
+
+    let keep_auto = preserve_individual_policy_floor(
+        mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+        &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+        false,
+    );
+    assert_eq!(keep_auto.risk_level, sumex_policy::RiskLevel::Low);
+    assert_eq!(keep_auto.decision, PolicyDecision::AutoMerge);
+
+    let keep_block = preserve_individual_policy_floor(
+        mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block),
+        &mk_eval(
+            sumex_policy::RiskLevel::Medium,
+            PolicyDecision::HumanReviewRequired,
+        ),
+        false,
+    );
+    assert_eq!(keep_block.decision, PolicyDecision::Block);
+
+    assert!(should_retry_after_wave_error(true, true, false));
+    assert!(!should_retry_after_wave_error(false, true, false));
+    assert!(!should_retry_after_wave_error(true, false, false));
+    assert!(!should_retry_after_wave_error(true, true, true));
+
+    assert_eq!(
+        merge_gate_receipt(&PolicyDecision::Block, &PolicyDecision::AutoMerge)
+            .unwrap()
+            .status,
+        MergeExecutionStatus::Blocked
+    );
+    assert_eq!(
+        merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::Block)
+            .unwrap()
+            .status,
+        MergeExecutionStatus::Blocked
+    );
+    assert_eq!(
+        merge_gate_receipt(
+            &PolicyDecision::HumanReviewRequired,
+            &PolicyDecision::AutoMerge
+        )
+        .unwrap()
+        .status,
+        MergeExecutionStatus::HeldForReview
+    );
+    assert_eq!(
+        merge_gate_receipt(
+            &PolicyDecision::AutoMerge,
+            &PolicyDecision::HumanReviewRequired
+        )
+        .unwrap()
+        .status,
+        MergeExecutionStatus::HeldForReview
+    );
+    assert!(merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::AutoMerge).is_none());
+}
+
+#[tokio::test]
+async fn issue_67_reject_cleanup_idempotency_and_finalize_best_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let eng = SumexEngine::new(
+        cas,
+        Arc::new(sumex_runner::LocalIsolatedRunner),
+        Some(dir.path().to_path_buf()),
+        None,
+        audit,
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+
+    let lane = ("org/repo".to_string(), "base1".to_string());
+    eng.merge_queue
+        .lock()
+        .unwrap()
+        .enqueue(dummy_patch("Q1", &lane.0, &lane.1));
+    eng.merge_coordinator.register_entry(
+        "Q1".into(),
+        MergeEntryMeta {
+            lane_key: lane.clone(),
+            apply_unified_diff: false,
+            is_agent: false,
+            base_repo: None,
+            touched_paths: vec![],
+            policy_files: vec![],
+            individual_policy: eng.policy.evaluate_patch(false, &[], "", &[]),
+            pr_number: None,
+            head_sha: None,
+            epoch_cancel_tx: None,
+        },
+    );
+    let mut not_queued = false;
+    eng.reject_and_cleanup_queue_entry("Q1", &lane, None, &mut not_queued);
+    assert!(!not_queued);
+    assert!(eng.merge_coordinator.entry_meta("Q1").is_some());
+    assert_eq!(eng.merge_queue.lock().unwrap().snapshot().0.len(), 1);
+
+    let mut queued = true;
+    eng.reject_and_cleanup_queue_entry("Q1", &lane, None, &mut queued);
+    assert!(!queued);
+    assert!(eng.merge_coordinator.entry_meta("Q1").is_none());
+    let (rem, _, rejected) = eng.merge_queue.lock().unwrap().snapshot();
+    assert!(rem.is_empty());
+    assert_eq!(rejected, vec!["Q1"]);
+
+    // apply_best_effort swallows errors only when best_effort is true.
+    assert_eq!(apply_best_effort(false, Ok(42)).unwrap(), Some(42));
+    assert!(apply_best_effort::<i32>(false, Err(anyhow::anyhow!("boom"))).is_err());
+    assert_eq!(apply_best_effort(true, Ok(42)).unwrap(), Some(42));
+    assert_eq!(
+        apply_best_effort::<i32>(true, Err(anyhow::anyhow!("boom"))).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
+    let mut step = sumex_core::StepSpec {
+        id: "test-unit".into(),
+        name: None,
+        stage: sumex_core::Stage::PrePr,
+        command: vec!["cargo".into(), "test".into()],
+        commands: vec![],
+        workdir: ".".into(),
+        depends_on: vec![],
+        inputs: vec![],
+        interface_inputs: vec![],
+        outputs: vec![],
+        env_allowlist: vec![],
+        env: std::collections::BTreeMap::new(),
+        cache_policy: sumex_core::CachePolicy::ReadWrite,
+        ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+        flakiness: sumex_core::FlakinessConfig::default(),
+        resources: sumex_core::ResourceLimits::default(),
+        distiller: sumex_core::DistillerKind::Auto,
+        isolation: sumex_core::IsolationTier::Auto,
+        concurrency_group: None,
+        cancel_on_wave_failure: false,
+        services: vec![],
+    };
+
+    assert!(compute_allow_compiler_cache_write(false, "LOW", &step));
+    assert!(compute_allow_compiler_cache_write(false, "MEDIUM", &step));
+    assert!(!compute_allow_compiler_cache_write(true, "LOW", &step));
+    assert!(!compute_allow_compiler_cache_write(false, "HIGH", &step));
+    assert!(!compute_allow_compiler_cache_write(false, "high", &step));
+
+    step.isolation = sumex_core::IsolationTier::EphemeralVm;
+    assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+
+    step.isolation = sumex_core::IsolationTier::Auto;
+    step.stage = sumex_core::Stage::Release;
+    assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+
+    step.stage = sumex_core::Stage::PrePr;
+    assert!(!compute_hydrate_cargo_target_seed(
+        false,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        false,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        false,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        false,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PrePr],
+        &step
+    ));
+    assert!(compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge, sumex_core::Stage::Release],
+        &step
+    ));
+
+    step.stage = sumex_core::Stage::PostMerge;
+    assert!(compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        false,
+        true,
+        true,
+        &[],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::Release],
+        &step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        false,
+        true,
+        true,
+        true,
+        &[],
+        &step
+    ));
+
+    let reg = crate::metrics::MetricsRegistry::new();
+    let mk_out = |hits: u64, misses: u64, outcome: Option<&str>, ms: u64| {
+        sumex_runner::StepExecutionOutput {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            duration_ms: 1,
+            vm_boot_ms: 0,
+            runner_backend: "mock".into(),
+            worker_id: None,
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+            compile_cache_seed_outcome: None,
+            compile_cache_seed_ms: 0,
+            compiler_cache_hits: hits,
+            compiler_cache_misses: misses,
+            seed_hydration_outcome: outcome.map(String::from),
+            seed_hydration_ms: ms,
+            mutant_cache_updates: Vec::new(),
+        }
+    };
+    record_step_cache_telemetry(&reg, &mk_out(0, 0, None, 0));
+    record_step_cache_telemetry(&reg, &mk_out(0, 0, Some(""), 15));
+    record_step_cache_telemetry(&reg, &mk_out(4, 1, Some("published"), 33));
+    let prom = reg.render_prometheus(&sumex_core::FinOpsSummary::default());
+    assert!(prom.contains("sumex_compiler_cache_hits_total 4"));
+    assert!(prom.contains("sumex_compiler_cache_misses_total 1"));
+    assert!(prom.contains(r#"sumex_cargo_target_seed_hydration_total{outcome="published"} 1"#));
+    assert!(prom.contains("sumex_cargo_target_seed_hydration_ms_count 1"));
+    assert!(prom.contains("sumex_cargo_target_seed_hydration_ms_sum 33"));
+}
+
+#[test]
+fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
+    let mk_eval = |risk: sumex_policy::RiskLevel,
+                   decision: PolicyDecision,
+                   violations: Vec<&str>| PolicyEvaluation {
+        risk_level: risk,
+        decision,
+        violations: violations.into_iter().map(String::from).collect(),
+        blast_radius_score: 0.0,
+        blast_radius_contributors: vec![],
+    };
+    let high_review = mk_eval(
+        sumex_policy::RiskLevel::High,
+        PolicyDecision::HumanReviewRequired,
+        vec![],
+    );
+    let high_block = mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block, vec![]);
+    let med_review = mk_eval(
+        sumex_policy::RiskLevel::Medium,
+        PolicyDecision::HumanReviewRequired,
+        vec![],
+    );
+    let low_auto = mk_eval(
+        sumex_policy::RiskLevel::Low,
+        PolicyDecision::AutoMerge,
+        vec![],
+    );
+
+    // Non-blocked authoritative trunk push with preapplied diff and no extra_files enables warm routing only.
+    assert!(compute_allow_warm_trunk_routing(
+        &high_review,
+        true,
+        true,
+        true,
+        false
+    ));
+    // Flipping any guard disables warm trunk routing so PRs, blocks, extra_files, and untrusted forks stay on Pool B.
+    assert!(!compute_allow_warm_trunk_routing(
+        &high_review,
+        false,
+        true,
+        true,
+        false
+    ));
+    assert!(!compute_allow_warm_trunk_routing(
+        &high_review,
+        true,
+        false,
+        true,
+        false
+    ));
+    assert!(!compute_allow_warm_trunk_routing(
+        &high_review,
+        true,
+        true,
+        false,
+        false
+    ));
+    assert!(!compute_allow_warm_trunk_routing(
+        &high_review,
+        true,
+        true,
+        true,
+        true
+    ));
+    assert!(!compute_allow_warm_trunk_routing(
+        &high_block,
+        true,
+        true,
+        true,
+        false
+    ));
+    for violation in [
+        "PIPELINE_MODIFIED",
+        "PIPELINE_MODIFIED_BY_AGENT",
+        "TEST_ASSERTIONS_REMOVED",
+        "TEST_ASSERTIONS_REMOVED:foo",
+        "BRANCH_DIFF_TRUNCATED_SPAN",
+        "BRANCH_DIFF_TRUNCATED_NON_ANCESTOR",
+        "BRANCH_DIFF_UNAVAILABLE",
+    ] {
+        let ev = mk_eval(
+            sumex_policy::RiskLevel::High,
+            PolicyDecision::HumanReviewRequired,
+            vec![violation],
+        );
+        assert!(
+            !compute_allow_warm_trunk_routing(&ev, true, true, true, false),
+            "expected violation {violation} to disable warm trunk routing"
+        );
+    }
+    assert!(compute_allow_warm_trunk_routing(
+        &med_review,
+        true,
+        true,
+        true,
+        false
+    ));
+    assert!(compute_allow_warm_trunk_routing(
+        &low_auto, true, true, true, false
+    ));
+
+    // HIGH risk is never downgraded to MEDIUM, so compiler cache write & seed hydration stay false for HIGH.
+    let mut pages_step = sumex_core::StepSpec {
+        id: "publish-gh-pages".into(),
+        name: None,
+        stage: sumex_core::Stage::PostMerge,
+        command: vec!["true".into()],
+        commands: vec![],
+        env: Default::default(),
+        workdir: ".".into(),
+        inputs: vec![],
+        interface_inputs: vec![],
+        outputs: vec![],
+        depends_on: vec![],
+        cache_policy: sumex_core::CachePolicy::Disabled,
+        ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+        flakiness: Default::default(),
+        distiller: sumex_core::DistillerKind::Generic,
+        resources: sumex_core::ResourceLimits::default(),
+        isolation: sumex_core::IsolationTier::Warm,
+        env_allowlist: vec![],
+        concurrency_group: None,
+        cancel_on_wave_failure: false,
+        services: vec![],
+    };
+    assert!(!compute_allow_compiler_cache_write(
+        false,
+        high_review.risk_level.as_str(),
+        &pages_step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        false,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge],
+        &pages_step
+    ));
+
+    let allow_pages =
+        compute_allow_compiler_cache_write(false, med_review.risk_level.as_str(), &pages_step);
+    assert!(allow_pages);
+    assert!(compute_hydrate_cargo_target_seed(
+        allow_pages,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge],
+        &pages_step
+    ));
+
+    pages_step.stage = sumex_core::Stage::Release;
+    assert!(!compute_allow_compiler_cache_write(
+        false,
+        med_review.risk_level.as_str(),
+        &pages_step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::Release],
+        &pages_step
+    ));
+
+    pages_step.stage = sumex_core::Stage::PostMerge;
+    pages_step.isolation = sumex_core::IsolationTier::EphemeralVm;
+    assert!(!compute_allow_compiler_cache_write(
+        false,
+        med_review.risk_level.as_str(),
+        &pages_step
+    ));
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &[sumex_core::Stage::PostMerge],
+        &pages_step
+    ));
+}
+
+#[tokio::test]
+async fn issue_300_extra_policy_violations_force_high_risk_and_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let engine = SumexEngine::new(
+        cas,
+        Arc::new(sumex_runner::LocalIsolatedRunner),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let opts = TrustedExecutionOptions {
+        extra_policy_violations: vec![
+            "BRANCH_DIFF_TRUNCATED_SPAN".into(),
+            "BRANCH_DIFF_TRUNCATED_SPAN".into(),
+        ],
+        ..Default::default()
+    };
+    let eval = engine.evaluate_patch_with_options(false, &[], "", &[], dir.path(), &opts);
+    assert_eq!(eval.risk_level, sumex_policy::RiskLevel::High);
+    assert_eq!(eval.decision, PolicyDecision::HumanReviewRequired);
+    assert_eq!(
+        eval.violations
+            .iter()
+            .filter(|v| v.as_str() == "BRANCH_DIFF_TRUNCATED_SPAN")
+            .count(),
+        1
+    );
+    assert!(!compute_allow_warm_trunk_routing(
+        &eval, true, true, true, false
+    ));
+}
+
+#[test]
+fn issue_302_compute_hydrate_skips_cargo_metadata_only_steps() {
+    let mk = |command: Vec<&str>, commands: Vec<Vec<&str>>| sumex_core::StepSpec {
+        id: "s".into(),
+        name: None,
+        stage: sumex_core::Stage::PrePr,
+        command: command.into_iter().map(String::from).collect(),
+        commands: commands
+            .into_iter()
+            .map(|c| c.into_iter().map(String::from).collect())
+            .collect(),
+        env: Default::default(),
+        workdir: ".".into(),
+        inputs: vec![],
+        interface_inputs: vec![],
+        outputs: vec![],
+        depends_on: vec![],
+        cache_policy: sumex_core::CachePolicy::Disabled,
+        ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+        flakiness: Default::default(),
+        distiller: sumex_core::DistillerKind::Generic,
+        resources: sumex_core::ResourceLimits::default(),
+        isolation: sumex_core::IsolationTier::Auto,
+        env_allowlist: vec![],
+        concurrency_group: None,
+        cancel_on_wave_failure: false,
+        services: vec![],
+    };
+    let stages = [sumex_core::Stage::PrePr, sumex_core::Stage::PostMerge];
+    for cmd in [
+        vec!["cargo", "check"],
+        vec!["cargo", "clippy"],
+        vec!["cargo", "+nightly", "check"],
+        vec!["env", "RUSTDOCFLAGS=-D warnings", "cargo", "doc"],
+        vec!["/usr/bin/cargo", "fmt", "--check"],
+        vec!["cargo", "metadata"],
+        vec!["cargo", "deny", "check"],
+        vec!["cargo", "audit"],
+        vec!["cargo", "tree"],
+    ] {
+        assert!(
+            !compute_hydrate_cargo_target_seed(
+                true,
+                true,
+                true,
+                true,
+                &stages,
+                &mk(cmd.clone(), vec![]),
+            ),
+            "metadata-only command must not hydrate seed: {cmd:?}"
+        );
+    }
+    assert!(!compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &stages,
+        &mk(
+            vec![],
+            vec![vec!["cargo", "check"], vec!["cargo", "clippy"]]
+        ),
+    ));
+    for cmd in [
+        vec!["cargo", "test"],
+        vec!["cargo", "build"],
+        vec!["true"],
+        vec![],
+    ] {
+        assert!(
+            compute_hydrate_cargo_target_seed(
+                true,
+                true,
+                true,
+                true,
+                &stages,
+                &mk(cmd.clone(), vec![]),
+            ),
+            "codegen or non-cargo command must be eligible for seed hydration: {cmd:?}"
+        );
+    }
+    assert!(compute_hydrate_cargo_target_seed(
+        true,
+        true,
+        true,
+        true,
+        &stages,
+        &mk(vec![], vec![vec!["cargo", "check"], vec!["cargo", "test"]]),
+    ));
+}
+
+#[test]
+fn issue_299_mutant_tsv_codec_and_lpt_wave_ordering() {
+    use std::collections::{BTreeMap, HashMap};
+    let k1 = "a".repeat(64);
+    let k2 = "b".repeat(64);
+    let entries = vec![
+        sumex_core::StoredMutantOutcome {
+            mutant_key: k1.clone(),
+            repo_id: "org/repo".into(),
+            outcome: "caught".into(),
+            package_name: "pkg\tone".into(),
+            mutated_file: "src/a\nb.rs".into(),
+            mutant_name: "replace x\r\nwith y".into(),
+            duration_ms: 100,
+        },
+        sumex_core::StoredMutantOutcome {
+            mutant_key: k2.clone(),
+            repo_id: "org/repo".into(),
+            outcome: "missed".into(),
+            package_name: "pkg".into(),
+            mutated_file: "src/b.rs".into(),
+            mutant_name: "skip".into(),
+            duration_ms: 100,
+        },
+        sumex_core::StoredMutantOutcome {
+            mutant_key: "BAD".into(),
+            repo_id: "org/repo".into(),
+            outcome: "caught".into(),
+            package_name: "pkg".into(),
+            mutated_file: "src/b.rs".into(),
+            mutant_name: "skip".into(),
+            duration_ms: 100,
+        },
+    ];
+    let encoded = encode_mutant_cache_seed(&entries, 1024);
+    let text = std::str::from_utf8(&encoded).unwrap();
+    assert_eq!(text.lines().count(), 1);
+    assert!(text.contains("pkg one\tsrc/a b.rs\treplace x  with y"));
+    // Exact boundary fits; smaller than single line yields empty output.
+    assert_eq!(encode_mutant_cache_seed(&entries, encoded.len()), encoded);
+    assert!(encode_mutant_cache_seed(&entries, 10).is_empty());
+
+    let mixed = format!(
+        "\n{k1}\tcaught\tpkg\tsrc/a.rs\tmut1\n{k1}\tunviable\tpkg\tsrc/a.rs\tmut1\n{k2}\tmissed\tpkg\tsrc/b.rs\tmut2\nBAD\tcaught\tpkg\tsrc/c.rs\tmut3\nshort\tline\n"
+    );
+    let decoded = decode_mutant_cache_updates(mixed.as_bytes(), "org/repo", 10);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].mutant_key, k1);
+    assert_eq!(decoded[0].outcome, "unviable");
+    assert_eq!(decoded[0].repo_id, "org/repo");
+    let dedup_cap = format!(
+        "{k1}\tcaught\tpkg\tsrc/a.rs\tmut1\n{k1}\tunviable\tpkg\tsrc/a.rs\tmut1\n{k2}\tcaught\tpkg\tsrc/b.rs\tmut2\n"
+    );
+    let capped = decode_mutant_cache_updates(dedup_cap.as_bytes(), "org/repo", 1);
+    assert_eq!(capped.len(), 1);
+    assert_eq!(capped[0].mutant_key, k1);
+    assert_eq!(capped[0].outcome, "unviable");
+    assert!(decode_mutant_cache_updates(mixed.as_bytes(), "  ", 10).is_empty());
+    assert!(decode_mutant_cache_updates(mixed.as_bytes(), "org/repo", 0).is_empty());
+
+    let mk_step = |id: &str, timeout_ms: u64| sumex_core::StepSpec {
+        id: id.into(),
+        name: None,
+        stage: sumex_core::Stage::PrePr,
+        command: vec!["true".into()],
+        commands: vec![],
+        workdir: ".".into(),
+        depends_on: vec![],
+        inputs: vec!["**/*".into()],
+        interface_inputs: vec![],
+        outputs: vec![],
+        env_allowlist: vec![],
+        env: BTreeMap::new(),
+        cache_policy: CachePolicy::Disabled,
+        ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+        flakiness: sumex_core::FlakinessConfig::default(),
+        resources: sumex_core::ResourceLimits {
+            vcpus: 1,
+            memory_mb: 128,
+            timeout_ms,
+        },
+        distiller: sumex_core::DistillerKind::Auto,
+        isolation: sumex_core::IsolationTier::Auto,
+        concurrency_group: None,
+        cancel_on_wave_failure: false,
+        services: vec![],
+    };
+    let dag = sumex_core::DagSpec {
+        schema_version: "1.0".into(),
+        name: "lpt".into(),
+        steps: vec![
+            mk_step("alpha", 1_000),
+            mk_step("beta", 5_000),
+            mk_step("gamma", 2_000),
+            mk_step("delta", 2_000),
+        ],
+        evals: vec![],
+        schedule: None,
+        concurrency_limits: BTreeMap::new(),
+    };
+    let mut history = HashMap::new();
+    history.insert("alpha".into(), 9_000);
+    history.insert("beta".into(), 500);
+    let mut wave = vec![
+        "beta".into(),
+        "gamma".into(),
+        "delta".into(),
+        "alpha".into(),
+    ];
+    sort_wave_lpt(&mut wave, &dag, &history);
+    assert_eq!(wave, vec!["alpha", "delta", "gamma", "beta"]);
+}
+
+#[tokio::test]
+async fn issue_299_early_cancel_on_wave_failure_and_sound_post_wave_mutant_commit() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path()).await.unwrap();
+    let repo_dir = tempfile::tempdir().unwrap();
+    let k_new = "c".repeat(64);
+    let tsv_line = format!("{k_new}\tcaught\tpkg\tsrc/lib.rs\tmut_c\n");
+
+    // Case 1: Wave has `mut` (cancel_on_wave_failure=true, passes & emits TSV),
+    // `unit` (fails fast), and `clippy` (cancel_on_wave_failure=false, completes cleanly).
+    // `mut` must be cancelled early when `unit` fails, `clippy` must still finish, and
+    // ZERO rows may be committed to mutant_cache.
+    let mut_seen_seed = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+    let mut_cancelled_early = Arc::new(AtomicBool::new(false));
+    struct ScriptedRunner {
+        fail_unit: bool,
+        emit_tsv: Vec<u8>,
+        mut_delay_ms: u64,
+        seen_seed: Arc<std::sync::Mutex<Vec<u8>>>,
+        saw_drop: Arc<AtomicBool>,
+        calls: Arc<AtomicUsize>,
+    }
+    struct DropFlag(Arc<AtomicBool>, bool);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for ScriptedRunner {
+        fn backend_name(&self) -> &'static str {
+            "scripted"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            step: &sumex_core::StepSpec,
+            ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match step.id.as_str() {
+                "unit" => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                    Ok(sumex_runner::StepExecutionOutput {
+                        exit_code: if self.fail_unit { 1 } else { 0 },
+                        stdout: vec![],
+                        stderr: if self.fail_unit {
+                            b"unit failed".to_vec()
+                        } else {
+                            vec![]
+                        },
+                        duration_ms: 20,
+                        vm_boot_ms: 0,
+                        runner_backend: "scripted".into(),
+                        worker_id: None,
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: None,
+                        compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: None,
+                        seed_hydration_ms: 0,
+                        mutant_cache_updates: vec![],
+                    })
+                }
+                "clippy" => {
+                    assert!(
+                        ctx.mutant_cache_seed.is_none(),
+                        "non-seed step must not receive mutant_cache_seed"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                    Ok(sumex_runner::StepExecutionOutput {
+                        exit_code: 0,
+                        stdout: b"clippy ok".to_vec(),
+                        stderr: vec![],
+                        duration_ms: 80,
+                        vm_boot_ms: 0,
+                        runner_backend: "scripted".into(),
+                        worker_id: None,
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: None,
+                        compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: None,
+                        seed_hydration_ms: 0,
+                        mutant_cache_updates: vec![],
+                    })
+                }
+                _ => {
+                    if let Some(seed) = ctx.mutant_cache_seed.as_deref() {
+                        *self.seen_seed.lock().unwrap() = seed.clone();
+                    }
+                    let mut guard = DropFlag(Arc::clone(&self.saw_drop), false);
+                    tokio::time::sleep(std::time::Duration::from_millis(self.mut_delay_ms)).await;
+                    guard.1 = true;
+                    Ok(sumex_runner::StepExecutionOutput {
+                        exit_code: 0,
+                        stdout: b"mut ok".to_vec(),
+                        stderr: vec![],
+                        duration_ms: self.mut_delay_ms,
+                        vm_boot_ms: 0,
+                        runner_backend: "scripted".into(),
+                        worker_id: None,
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: None,
+                        compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: None,
+                        seed_hydration_ms: 0,
+                        mutant_cache_updates: self.emit_tsv.clone(),
+                    })
+                }
+            }
+        }
+    }
+
+    let pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-cancel-test",
+                steps: [
+                    step("unit", { command: ["true"], cache_policy: "disabled" }),
+                    step("clippy", { command: ["true"], cache_policy: "disabled", env_allowlist: ["CARGO_TARGET_DIR"] }),
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        cancel_on_wave_failure: true,
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
+                    }),
+                ],
+            });
+        "#;
+    std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+    let make_sub = || PatchSubmission {
+        repo_id: "acme/mut".into(),
+        base_commit: "main".into(),
+        unified_diff: String::new(),
+        extra_files: vec![],
+        target_steps: vec![],
+        stages: vec![],
+        preapplied_diff: true,
+        speculative_queue: false,
+        actor: sumex_policy::AuditActor {
+            kind: "HUMAN".into(),
+            identity: "dev".into(),
+            model_name: None,
+            model_version: None,
+            session_id: None,
+            origin_ref: None,
+        },
+    };
+
+    // Run A: unit fails fast while mut sleeps 5s -> mut cancelled early, clippy finishes, 0 cache writes.
+    let engine_fail = SumexEngine::new(
+        cas.clone(),
+        Arc::new(ScriptedRunner {
+            fail_unit: true,
+            emit_tsv: tsv_line.as_bytes().to_vec(),
+            mut_delay_ms: 5_000,
+            seen_seed: Arc::clone(&mut_seen_seed),
+            saw_drop: Arc::clone(&mut_cancelled_early),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit-a.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res_fail = engine_fail
+        .execute_patch_with_options(
+            make_sub(),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_fail.state, "FAILED");
+    assert!(mut_cancelled_early.load(Ordering::SeqCst));
+    assert_eq!(
+        res_fail
+            .steps
+            .iter()
+            .find(|s| s.step_id == "mut")
+            .unwrap()
+            .state,
+        "CANCELLED"
+    );
+    assert_eq!(
+        res_fail
+            .steps
+            .iter()
+            .find(|s| s.step_id == "mut")
+            .unwrap()
+            .exit_code,
+        -1
+    );
+    assert_eq!(
+        res_fail
+            .steps
+            .iter()
+            .find(|s| s.step_id == "clippy")
+            .unwrap()
+            .state,
+        "PASSED"
+    );
+    assert!(
+        cas.list_mutant_outcomes_for_repo("acme/mut", 10)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Run B (zero poisoning!): mut finishes BEFORE unit fails -> mut PASSED with TSV updates,
+    // yet unit FAILED in the same wave, so 0 rows may be committed to mutant_cache!
+    let mut_fast_fail_sibling = SumexEngine::new(
+        cas.clone(),
+        Arc::new(ScriptedRunner {
+            fail_unit: true,
+            emit_tsv: tsv_line.as_bytes().to_vec(),
+            mut_delay_ms: 1,
+            seen_seed: Arc::clone(&mut_seen_seed),
+            saw_drop: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit-b.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res_poison = mut_fast_fail_sibling
+        .execute_patch_with_options(
+            make_sub(),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_poison.state, "FAILED");
+    assert_eq!(
+        res_poison
+            .steps
+            .iter()
+            .find(|s| s.step_id == "mut")
+            .unwrap()
+            .state,
+        "PASSED"
+    );
+    assert!(
+        cas.list_mutant_outcomes_for_repo("acme/mut", 10)
+            .await
+            .unwrap()
+            .is_empty(),
+        "failed sibling in wave must block committing mutant_cache updates"
+    );
+
+    // Run C: whole wave passes (trusted) -> commits TSV updates into mutant_cache.
+    let engine_ok = SumexEngine::new(
+        cas.clone(),
+        Arc::new(ScriptedRunner {
+            fail_unit: false,
+            emit_tsv: tsv_line.as_bytes().to_vec(),
+            mut_delay_ms: 5,
+            seen_seed: Arc::clone(&mut_seen_seed),
+            saw_drop: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit-c.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res_ok = engine_ok
+        .execute_patch_with_options(
+            make_sub(),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ok.state, "PASSED");
+    let cached = cas
+        .list_mutant_outcomes_for_repo("acme/mut", 10)
+        .await
+        .unwrap();
+    assert_eq!(cached.len(), 1);
+    assert_eq!(cached[0].mutant_key, k_new);
+
+    // Run D: high-risk Pool B isolation receives read-only seed (even when it is the sole allowlist entry) and writes 0 new rows.
+    let k_untrusted = "d".repeat(64);
+    let untrusted_tsv = format!("{k_untrusted}\tcaught\tpkg\tsrc/lib.rs\tmut_d\n");
+    let ro_pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-ro-test",
+                steps: [
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED"],
+                    }),
+                ],
+            });
+        "#;
+    std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), ro_pipeline_ts).unwrap();
+    let seen_ro = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let engine_ro = SumexEngine::new(
+        cas.clone(),
+        Arc::new(ScriptedRunner {
+            fail_unit: false,
+            emit_tsv: untrusted_tsv.into_bytes(),
+            mut_delay_ms: 5,
+            seen_seed: Arc::clone(&seen_ro),
+            saw_drop: Arc::new(AtomicBool::new(false)),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit-d.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res_ro = engine_ro
+        .execute_patch_with_options(
+            make_sub(),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                force_high_risk_isolation: true,
+                trusted_pipeline_ts: Some(ro_pipeline_ts.to_string()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_ro.state, "PASSED");
+    assert!(
+        String::from_utf8_lossy(&seen_ro.lock().unwrap()).contains(&k_new),
+        "Pool B must still receive read-only mutant_cache seed"
+    );
+    let after_ro = cas
+        .list_mutant_outcomes_for_repo("acme/mut", 10)
+        .await
+        .unwrap();
+    assert_eq!(after_ro.len(), 1);
+    assert!(!after_ro.iter().any(|e| e.mutant_key == k_untrusted));
+
+    // Run E: flaky step that passes on retry must NOT commit mutant_cache updates.
+    let k_flaky = "e".repeat(64);
+    let flaky_tsv = format!("{k_flaky}\tcaught\tpkg\tsrc/lib.rs\tmut_e\n");
+    let flaky_pipeline_ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "wave-flaky-test",
+                steps: [
+                    step("mut", {
+                        command: ["true"],
+                        cache_policy: "disabled",
+                        flakiness: { retry_on_fail: true, max_retries: 1 },
+                        env_allowlist: ["SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"],
+                    }),
+                ],
+            });
+        "#;
+    std::fs::write(
+        repo_dir.path().join(".sumex/pipeline.ts"),
+        flaky_pipeline_ts,
+    )
+    .unwrap();
+    struct FlakyMutRunner {
+        calls: AtomicUsize,
+        tsv: Vec<u8>,
+    }
+    #[async_trait::async_trait]
+    impl SandboxRunner for FlakyMutRunner {
+        fn backend_name(&self) -> &'static str {
+            "flaky"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sumex_runner::StepExecutionOutput {
+                exit_code: if n == 0 { 1 } else { 0 },
+                stdout: vec![],
+                stderr: vec![],
+                duration_ms: 5,
+                vm_boot_ms: 0,
+                runner_backend: "flaky".into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: if n == 0 { vec![] } else { self.tsv.clone() },
+            })
+        }
+    }
+    let engine_flaky = SumexEngine::new(
+        cas.clone(),
+        Arc::new(FlakyMutRunner {
+            calls: AtomicUsize::new(0),
+            tsv: flaky_tsv.into_bytes(),
+        }),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit-e.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let res_flaky = engine_flaky
+        .execute_patch_with_options(
+            make_sub(),
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res_flaky.state, "PASSED");
+    assert!(res_flaky.steps[0].flaky_detected);
+    let after_flaky = cas
+        .list_mutant_outcomes_for_repo("acme/mut", 10)
+        .await
+        .unwrap();
+    assert_eq!(after_flaky.len(), 1);
+    assert!(!after_flaky.iter().any(|e| e.mutant_key == k_flaky));
+}
+
+#[tokio::test]
+async fn issue_301_merge_cancel_receivers_honors_all_paths() {
+    let (_reg_tx0, reg_rx0) = tokio::sync::watch::channel(false);
+    let (merged0, h0) = merge_cancel_receivers(None, reg_rx0);
+    assert!(!*merged0.borrow());
+    assert!(h0.is_none());
+
+    let (_ext_tx1, ext_rx1) = tokio::sync::watch::channel(true);
+    let (_reg_tx1, reg_rx1) = tokio::sync::watch::channel(false);
+    let (merged1, h1) = merge_cancel_receivers(Some(ext_rx1), reg_rx1);
+    assert!(*merged1.borrow());
+    assert!(h1.is_none());
+
+    let (_ext_tx2, ext_rx2) = tokio::sync::watch::channel(false);
+    let (_reg_tx2, reg_rx2) = tokio::sync::watch::channel(true);
+    let (merged2, h2) = merge_cancel_receivers(Some(ext_rx2), reg_rx2);
+    assert!(*merged2.borrow());
+    assert!(h2.is_none());
+
+    let (ext_tx3, ext_rx3) = tokio::sync::watch::channel(false);
+    let (_reg_tx3, reg_rx3) = tokio::sync::watch::channel(false);
+    let (mut merged3, h3) = merge_cancel_receivers(Some(ext_rx3), reg_rx3);
+    assert!(!*merged3.borrow());
+    assert!(h3.is_some());
+    ext_tx3.send(true).unwrap();
+    merged3.changed().await.unwrap();
+    assert!(*merged3.borrow());
+    if let Some(h) = h3 {
+        let _ = h.await;
+    }
+
+    let (_ext_tx4, ext_rx4) = tokio::sync::watch::channel(false);
+    let (reg_tx4, reg_rx4) = tokio::sync::watch::channel(false);
+    let (mut merged4, h4) = merge_cancel_receivers(Some(ext_rx4), reg_rx4);
+    assert!(!*merged4.borrow());
+    assert!(h4.is_some());
+    reg_tx4.send(true).unwrap();
+    merged4.changed().await.unwrap();
+    assert!(*merged4.borrow());
+    if let Some(h) = h4 {
+        let _ = h.await;
+    }
+}
