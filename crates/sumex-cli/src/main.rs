@@ -586,20 +586,26 @@ async fn main() -> Result<()> {
         }
         Commands::Validate { file, json } => {
             let cwd = std::env::current_dir()?;
-            let repo_root = resolve_git_repo_root(&cwd);
-            let report = validate::validate_pipeline_file(&file, &repo_root);
-            if json {
-                print!("{}", validate::format_validate_json(&report)?);
-            } else {
-                print!("{}", validate::format_validate_text(&report));
-            }
-            if !report.ok {
-                std::process::exit(1);
+            let (rendered, exit_code) = run_validate_subcommand(&file, &cwd, json)?;
+            print!("{rendered}");
+            if let Some(code) = exit_code {
+                std::process::exit(code);
             }
         }
     }
 
     Ok(())
+}
+
+fn run_validate_subcommand(file: &Path, cwd: &Path, json: bool) -> Result<(String, Option<i32>)> {
+    let repo_root = resolve_git_repo_root(cwd);
+    let report = validate::validate_pipeline_file(file, &repo_root);
+    let rendered = if json {
+        validate::format_validate_json(&report)?
+    } else {
+        validate::format_validate_text(&report)
+    };
+    Ok((rendered, (!report.ok).then_some(1)))
 }
 
 #[cfg(test)]
@@ -2696,5 +2702,54 @@ mod tests {
         assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("--exact"), "unexpected stderr: {stderr}");
+    }
+
+    #[test]
+    fn issue_305_run_validate_subcommand_reports_valid_and_invalid_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sumex_dir = dir.path().join(".sumex");
+        std::fs::create_dir_all(&sumex_dir).unwrap();
+        let valid_pipeline = sumex_dir.join("pipeline.ts");
+        std::fs::write(
+            &valid_pipeline,
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "validate-subcmd-ok",
+  steps: [
+    step("check", {
+      command: ["echo", "ok"],
+      inputs: ["src/**/*.rs"],
+      timeout_ms: 300000
+    })
+  ]
+});
+"#,
+        )
+        .unwrap();
+
+        let (ok_text, ok_exit) =
+            run_validate_subcommand(&valid_pipeline, dir.path(), false).unwrap();
+        assert_eq!(ok_exit, None);
+        assert!(!ok_text.trim().is_empty(), "{ok_text}");
+
+        let (ok_json, ok_json_exit) =
+            run_validate_subcommand(&valid_pipeline, dir.path(), true).unwrap();
+        assert_eq!(ok_json_exit, None);
+        let parsed_ok: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+        assert_eq!(parsed_ok.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        let missing = dir.path().join(".sumex/missing.ts");
+        let (bad_text, bad_exit) = run_validate_subcommand(&missing, dir.path(), false).unwrap();
+        assert_eq!(bad_exit, Some(1));
+        assert!(
+            bad_text.contains("ERROR") || bad_text.to_ascii_lowercase().contains("fail"),
+            "{bad_text}"
+        );
+
+        let (bad_json, bad_json_exit) =
+            run_validate_subcommand(&missing, dir.path(), true).unwrap();
+        assert_eq!(bad_json_exit, Some(1));
+        let parsed_bad: serde_json::Value = serde_json::from_str(&bad_json).unwrap();
+        assert_eq!(parsed_bad.get("ok").and_then(|v| v.as_bool()), Some(false));
     }
 }

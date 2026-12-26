@@ -2521,4 +2521,68 @@ mod tests {
                 .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
         );
     }
+
+    #[test]
+    fn issue_305_format_diagnostics_lines_toggles_eval_verdicts_section() {
+        let diag_json = serde_json::json!({
+            "step_id": "test",
+            "tool": "cargo",
+            "diagnostics": [{"severity": "error", "message": "boom"}],
+            "truncated_count": 0
+        })
+        .to_string();
+        let theme = TuiTheme { no_color: true };
+
+        let without_evals = pb::SubmitPatchResponse {
+            state: pb::RunState::Failed as i32,
+            distilled_diagnostics_json: vec![diag_json.clone()],
+            eval_verdicts: vec![],
+            ..pb::SubmitPatchResponse::default()
+        };
+        let lines_no_evals = format_diagnostics_lines(&without_evals, StatusTone::Danger, theme);
+        let text_no_evals: String = lines_no_evals
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_no_evals.contains("boom"), "{text_no_evals}");
+        assert!(!text_no_evals.contains("Evals:"), "{text_no_evals}");
+
+        let with_evals = pb::SubmitPatchResponse {
+            state: pb::RunState::Failed as i32,
+            distilled_diagnostics_json: vec![diag_json],
+            eval_verdicts: vec![
+                pb::EvalVerdictSummary {
+                    eval_id: "ok-eval".into(),
+                    model: "m1".into(),
+                    passed: true,
+                    score: 0.95,
+                    reasoning: "all good".into(),
+                },
+                pb::EvalVerdictSummary {
+                    eval_id: "bad-eval".into(),
+                    model: "m2".into(),
+                    passed: false,
+                    score: 0.2,
+                    reasoning: "missed auth check".into(),
+                },
+            ],
+            ..pb::SubmitPatchResponse::default()
+        };
+        let lines_with_evals = format_diagnostics_lines(&with_evals, StatusTone::Danger, theme);
+        let text_with_evals: String = lines_with_evals
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_with_evals.contains("boom"), "{text_with_evals}");
+        assert!(
+            text_with_evals.contains("Evals: 1/2 passed"),
+            "{text_with_evals}"
+        );
+        assert!(
+            text_with_evals.contains("FAIL bad-eval (model=m2 score=0.20): missed auth check"),
+            "{text_with_evals}"
+        );
+    }
 }
