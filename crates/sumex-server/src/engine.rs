@@ -5829,5 +5829,16 @@ export default definePipeline({
             .unwrap()
             .unwrap();
         assert_eq!(done.state, "CANCELLED");
+
+        let after_done = engine_repo.cancel_run(&accepted.run_id).await.unwrap();
+        assert!(!after_done.cancelled);
+        assert_eq!(after_done.state, "CANCELLED");
+
+        let _direct_rx = engine_repo.register_cancellation("run-unreg-direct");
+        engine_repo.unregister_cancellation("run-unreg-direct");
+        assert!(matches!(
+            engine_repo.cancel_run("run-unreg-direct").await,
+            Err(CancelRunError::NotFound(_))
+        ));
     }
 }
