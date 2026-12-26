@@ -3,7 +3,7 @@
 # Runs incremental `cargo mutants --in-diff` over Rust changes in a diff or git working tree.
 set -euo pipefail
 
-SUMEX_MUTANTS_HELPER_VERSION="0.3.0"
+SUMEX_MUTANTS_HELPER_VERSION="0.2.0"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DIFF_FILE="${SUMEX_DIFF_FILE:-}"
 BASE_REF="${SUMEX_DIFF_BASE:-}"

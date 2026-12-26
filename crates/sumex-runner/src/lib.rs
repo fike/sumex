@@ -156,6 +156,19 @@ pub enum RunnerError {
     Firecracker(String),
     #[error("remote runner error: {0}")]
     Remote(String),
+    #[error(
+        "step queued in pool '{pool}' timed out after {timeout_ms}ms ({active_workers} active workers, {queued_steps} queued steps)"
+    )]
+    PoolQueueTimedOut {
+        pool: String,
+        timeout_ms: u64,
+        active_workers: usize,
+        queued_steps: u64,
+    },
+    #[error("pool B unavailable: {0}")]
+    PoolBUnavailable(String),
+    #[error("concurrency group queue timed out: {0}")]
+    ConcurrencyQueueTimedOut(String),
     #[error("output artifact error: {0}")]
     OutputArtifact(#[from] sumex_core::PatchError),
     #[error("kernel sandbox error: {0}")]

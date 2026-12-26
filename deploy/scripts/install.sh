@@ -9,6 +9,11 @@ INSTALL_DIR="${SUMEX_INSTALL_DIR:-}"
 TARGET="${SUMEX_TARGET:-}"
 REPO="${SUMEX_REPO:-fike/sumex}"
 BASE_URL="${SUMEX_RELEASE_BASE_URL:-}"
+VERIFY_SIGNATURE="${SUMEX_VERIFY_SIGNATURE:-0}"
+COSIGN_BIN="${SUMEX_COSIGN_BIN:-cosign}"
+COSIGN_KEY="${SUMEX_COSIGN_KEY:-}"
+COSIGN_IDENTITY_REGEXP="${SUMEX_COSIGN_IDENTITY_REGEXP:-}"
+COSIGN_OIDC_ISSUER="${SUMEX_COSIGN_OIDC_ISSUER:-https://token.actions.githubusercontent.com}"
 
 usage() {
   cat <<'EOF'
@@ -25,6 +30,12 @@ Options:
   --repo <owner/repo>             GitHub repository (default: fike/sumex; env: SUMEX_REPO)
   --base-url <https://...|file://...>
                                   Override release asset base URL; requires explicit --version (env: SUMEX_RELEASE_BASE_URL)
+  --verify-signature              Verify Cosign `.sigstore.json` bundle before extracting (env: SUMEX_VERIFY_SIGNATURE=1)
+  --cosign-bin <path>             Cosign executable path (default: cosign; env: SUMEX_COSIGN_BIN)
+  --cosign-key <path>             Cosign public key path for key-based verification (env: SUMEX_COSIGN_KEY)
+  --certificate-identity-regexp <regex>
+                                  Keyless OIDC certificate identity regexp (env: SUMEX_COSIGN_IDENTITY_REGEXP)
+  --certificate-oidc-issuer <url> Keyless OIDC issuer URL (default: https://token.actions.githubusercontent.com; env: SUMEX_COSIGN_OIDC_ISSUER)
   -h, --help                      Show this help message
 EOF
 }
@@ -59,6 +70,30 @@ while [[ $# -gt 0 ]]; do
     --base-url)
       [[ $# -ge 2 ]] || { echo "error: --base-url requires an argument" >&2; exit 1; }
       BASE_URL="$2"
+      shift 2
+      ;;
+    --verify-signature)
+      VERIFY_SIGNATURE="1"
+      shift
+      ;;
+    --cosign-bin)
+      [[ $# -ge 2 ]] || { echo "error: --cosign-bin requires an argument" >&2; exit 1; }
+      COSIGN_BIN="$2"
+      shift 2
+      ;;
+    --cosign-key)
+      [[ $# -ge 2 ]] || { echo "error: --cosign-key requires an argument" >&2; exit 1; }
+      COSIGN_KEY="$2"
+      shift 2
+      ;;
+    --certificate-identity-regexp)
+      [[ $# -ge 2 ]] || { echo "error: --certificate-identity-regexp requires an argument" >&2; exit 1; }
+      COSIGN_IDENTITY_REGEXP="$2"
+      shift 2
+      ;;
+    --certificate-oidc-issuer)
+      [[ $# -ge 2 ]] || { echo "error: --certificate-oidc-issuer requires an argument" >&2; exit 1; }
+      COSIGN_OIDC_ISSUER="$2"
       shift 2
       ;;
     -h|--help)
@@ -201,6 +236,18 @@ if [[ ! "$REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
   exit 1
 fi
 
+if [[ -z "$COSIGN_IDENTITY_REGEXP" ]]; then
+  REPO_RE="${REPO//./\\.}"
+  COSIGN_IDENTITY_REGEXP="^https://github\\.com/${REPO_RE}/\\.github/workflows/release-binaries\\.yml@refs/tags/"
+fi
+
+if [[ "$VERIFY_SIGNATURE" == "1" ]]; then
+  if [[ ! -x "$COSIGN_BIN" ]] && ! command -v "$COSIGN_BIN" >/dev/null 2>&1; then
+    echo "error: cosign binary '${COSIGN_BIN}' is required when --verify-signature is set" >&2
+    exit 1
+  fi
+fi
+
 HOST_TARGET="$(detect_target)"
 if [[ -z "$TARGET" ]]; then
   TARGET="$HOST_TARGET"
@@ -299,6 +346,39 @@ if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
   exit 1
 fi
 echo "Verified SHA-256 checksum: ${ACTUAL_SHA}"
+
+if [[ "$VERIFY_SIGNATURE" == "1" ]]; then
+  BUNDLE_NAME="${ARCHIVE}.sigstore.json"
+  BUNDLE_PATH="${TMP_DIR}/${BUNDLE_NAME}"
+  if ! fetch_asset "${EFFECTIVE_BASE_URL}/${BUNDLE_NAME}" "$BUNDLE_PATH"; then
+    echo "error: failed to fetch Cosign signature bundle ${EFFECTIVE_BASE_URL}/${BUNDLE_NAME}" >&2
+    exit 1
+  fi
+  EXPECTED_BUNDLE_SHA="$(awk -v f="$BUNDLE_NAME" '($2 == f || $2 == ("*" f) || $2 == ("./" f)) { print tolower($1); exit }' "$SUMS_PATH")"
+  if [[ -n "$EXPECTED_BUNDLE_SHA" ]]; then
+    if [[ ! "$EXPECTED_BUNDLE_SHA" =~ ^[0-9a-f]{64}$ ]]; then
+      echo "error: invalid SHA-256 digest for '${BUNDLE_NAME}' in checksum manifest" >&2
+      exit 1
+    fi
+    ACTUAL_BUNDLE_SHA="$(compute_sha256 "$BUNDLE_PATH")"
+    if [[ "$ACTUAL_BUNDLE_SHA" != "$EXPECTED_BUNDLE_SHA" ]]; then
+      echo "error: SHA-256 verification failed for ${BUNDLE_NAME} (expected ${EXPECTED_BUNDLE_SHA}, got ${ACTUAL_BUNDLE_SHA})" >&2
+      exit 1
+    fi
+  fi
+  VERIFY_ARGS=("verify-blob" "--bundle" "$BUNDLE_PATH")
+  if [[ -n "$COSIGN_KEY" ]]; then
+    VERIFY_ARGS+=("--key" "$COSIGN_KEY")
+  else
+    VERIFY_ARGS+=("--certificate-identity-regexp" "$COSIGN_IDENTITY_REGEXP" "--certificate-oidc-issuer" "$COSIGN_OIDC_ISSUER")
+  fi
+  VERIFY_ARGS+=("$ARCHIVE_PATH")
+  if ! "$COSIGN_BIN" "${VERIFY_ARGS[@]}" >/dev/null; then
+    echo "error: Cosign signature verification failed for ${ARCHIVE}" >&2
+    exit 1
+  fi
+  echo "Verified Cosign signature bundle: ${BUNDLE_NAME}"
+fi
 
 EXTRACT_DIR="${TMP_DIR}/extract"
 mkdir -p "$EXTRACT_DIR"

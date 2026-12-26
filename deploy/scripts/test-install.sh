@@ -214,7 +214,7 @@ assert slsa["predicateType"] == "https://slsa.dev/provenance/v1"
 assert len(slsa["subject"]) == 2
 PY
 
-echo "[10/10] Testing optional Cosign signing and Rekor -> RFC 3161 TSA failover..."
+echo "[10/11] Testing optional Cosign signing and Rekor -> RFC 3161 TSA failover..."
 MOCK_COSIGN="${TMP_DIR}/mock-cosign"
 cat > "$MOCK_COSIGN" <<'EOF'
 #!/usr/bin/env python3
@@ -251,5 +251,102 @@ for b in bundles:
     assert "--tlog-upload=false" in data["args"], f"missing failover flag in {b}"
     assert "--timestamp-server-url" in data["args"], f"missing TSA flag in {b}"
 PY
+
+echo "[11/11] Testing install.sh --verify-signature (keyless OIDC, --cosign-key, and fail-closed)..."
+VERIFY_LOG="${TMP_DIR}/cosign-verify.log"
+MOCK_VERIFY_COSIGN="${TMP_DIR}/mock-verify-cosign"
+cat > "$MOCK_VERIFY_COSIGN" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+log_path = os.environ.get("MOCK_VERIFY_LOG")
+if log_path:
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(args) + "\n")
+if os.environ.get("MOCK_VERIFY_FAIL") == "1":
+    sys.stderr.write("error: invalid signature\n")
+    sys.exit(1)
+EOF
+chmod 0755 "$MOCK_VERIFY_COSIGN"
+
+# Keyless OIDC verification succeeds.
+MOCK_VERIFY_LOG="$VERIFY_LOG" "$BASH_BIN" ./deploy/scripts/install.sh \
+  --base-url "file://${ROOT_DIR}/dist" \
+  --version v0.1.0-signed \
+  --verify-signature \
+  --cosign-bin "$MOCK_VERIFY_COSIGN" \
+  --install-dir "${TMP_DIR}/bin-sig-oidc" >/dev/null
+test -x "${TMP_DIR}/bin-sig-oidc/sumex"
+python3 - "$VERIFY_LOG" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    args = json.loads(fh.readline())
+assert args[0] == "verify-blob", args
+assert "--bundle" in args, args
+assert "--certificate-identity-regexp" in args, args
+assert "--certificate-oidc-issuer" in args, args
+idx = args.index("--certificate-identity-regexp")
+assert "fike/sumex" in args[idx + 1] and "release-binaries" in args[idx + 1], args
+PY
+
+# Key-based verification succeeds.
+: > "$VERIFY_LOG"
+MOCK_VERIFY_LOG="$VERIFY_LOG" "$BASH_BIN" ./deploy/scripts/install.sh \
+  --base-url "file://${ROOT_DIR}/dist" \
+  --version v0.1.0-signed \
+  --verify-signature \
+  --cosign-bin "$MOCK_VERIFY_COSIGN" \
+  --cosign-key "${TMP_DIR}/pub.key" \
+  --install-dir "${TMP_DIR}/bin-sig-key" >/dev/null
+test -x "${TMP_DIR}/bin-sig-key/sumex"
+python3 - "$VERIFY_LOG" "${TMP_DIR}/pub.key" <<'PY'
+import json, sys
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    args = json.loads(fh.readline())
+assert "--key" in args and args[args.index("--key") + 1] == sys.argv[2], args
+assert "--certificate-identity-regexp" not in args, args
+PY
+
+# Fail closed when Cosign returns non-zero (must NOT extract binary).
+if MOCK_VERIFY_FAIL=1 "$BASH_BIN" ./deploy/scripts/install.sh \
+  --base-url "file://${ROOT_DIR}/dist" \
+  --version v0.1.0-signed \
+  --verify-signature \
+  --cosign-bin "$MOCK_VERIFY_COSIGN" \
+  --install-dir "${TMP_DIR}/bin-sig-fail" >/dev/null 2>&1; then
+  echo "error: install.sh succeeded despite Cosign verification failure" >&2
+  exit 1
+fi
+if [[ -e "${TMP_DIR}/bin-sig-fail/sumex" ]]; then
+  echo "error: install.sh extracted binary despite Cosign verification failure" >&2
+  exit 1
+fi
+
+# Fail closed when .sigstore.json bundle is missing.
+mkdir -p "${TMP_DIR}/no-bundle"
+cp "${ROOT_DIR}/dist/sumex-v0.1.0-signed-"*.tar.gz "${ROOT_DIR}/dist/SHA256SUMS" "${TMP_DIR}/no-bundle/"
+if "$BASH_BIN" ./deploy/scripts/install.sh \
+  --base-url "file://${TMP_DIR}/no-bundle" \
+  --version v0.1.0-signed \
+  --verify-signature \
+  --cosign-bin "$MOCK_VERIFY_COSIGN" \
+  --install-dir "${TMP_DIR}/bin-no-bundle" >/dev/null 2>&1; then
+  echo "error: install.sh succeeded despite missing .sigstore.json bundle" >&2
+  exit 1
+fi
+
+# Fail closed when .sigstore.json bundle SHA-256 disagrees with SHA256SUMS.
+mkdir -p "${TMP_DIR}/bad-bundle"
+cp "${ROOT_DIR}/dist/sumex-v0.1.0-signed-"*.tar.gz "${ROOT_DIR}/dist/sumex-v0.1.0-signed-"*.tar.gz.sigstore.json "${ROOT_DIR}/dist/SHA256SUMS" "${TMP_DIR}/bad-bundle/"
+printf '{"tampered":true}\n' > "${TMP_DIR}/bad-bundle/"*.tar.gz.sigstore.json
+if "$BASH_BIN" ./deploy/scripts/install.sh \
+  --base-url "file://${TMP_DIR}/bad-bundle" \
+  --version v0.1.0-signed \
+  --verify-signature \
+  --cosign-bin "$MOCK_VERIFY_COSIGN" \
+  --install-dir "${TMP_DIR}/bin-bad-bundle" >/dev/null 2>&1; then
+  echo "error: install.sh succeeded despite tampered .sigstore.json bundle" >&2
+  exit 1
+fi
 
 echo "All release installer E2E checks passed."

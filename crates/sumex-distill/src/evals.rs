@@ -12,6 +12,28 @@ const MAX_EVAL_DIFF_BYTES: usize = 8000;
 const MAX_EVAL_STEP_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_EVAL_REASONING_BYTES: usize = 4096;
 
+#[derive(Debug, thiserror::Error)]
+pub enum DistillError {
+    #[error("{0}")]
+    InvalidEndpoint(String),
+    #[error("{0}")]
+    InsecureEndpoint(String),
+    #[error("eval model_profile '{profile}' is not permitted by operator allowlist")]
+    ModelNotAllowed { profile: String },
+    #[error("eval endpoint {origin} returned {status}: {snippet}")]
+    HttpStatus {
+        origin: String,
+        status: u16,
+        snippet: String,
+    },
+    #[error("eval response missing choices[0].message.content")]
+    MissingChoiceContent,
+    #[error("invalid JSON from eval endpoint {origin}: {detail}")]
+    InvalidVerdictJson { origin: String, detail: String },
+    #[error("{0}")]
+    HttpTransport(String),
+}
+
 #[derive(Clone)]
 pub struct EvalConfig {
     /// OpenAI-compatible base URL (e.g. `http://127.0.0.1:8000/v1` for local vLLM/Ollama).
@@ -77,7 +99,8 @@ impl EvalClient {
 
     pub fn try_with_timeout(config: EvalConfig, timeout: Duration) -> Result<Self> {
         validate_eval_config(&config)?;
-        let http = Self::build_http_client(timeout).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let http = Self::build_http_client(timeout)
+            .map_err(|e| anyhow::Error::new(DistillError::HttpTransport(e)))?;
         Ok(Self {
             http: Ok(http),
             config,
@@ -95,7 +118,10 @@ impl EvalClient {
         unified_diff: &str,
         step_summary_json: &str,
     ) -> Result<EvalVerdict> {
-        let http = self.http.as_ref().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let http = self
+            .http
+            .as_ref()
+            .map_err(|e| anyhow::Error::new(DistillError::HttpTransport(e.clone())))?;
         let url =
             build_eval_completions_url(&self.config.base_url, self.config.api_key.as_deref())?;
         let safe_origin = sanitize_url_origin(&url);
@@ -144,27 +170,37 @@ impl EvalClient {
             req = req.bearer_auth(key);
         }
 
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("failed to call LLM-as-a-Judge endpoint {safe_origin}"))?;
+        let resp = req.send().await.map_err(|e| {
+            anyhow::Error::new(DistillError::HttpTransport(format!(
+                "failed to call LLM-as-a-Judge endpoint {safe_origin}: {e}"
+            )))
+        })?;
         let status = resp.status();
         let raw_bytes = read_capped_response(resp, &safe_origin).await?;
         if !status.is_success() {
             let raw_text = String::from_utf8_lossy(&raw_bytes);
             let snippet_end = raw_text.floor_char_boundary(MAX_EVAL_ERROR_SNIPPET_BYTES);
-            let snippet = raw_text.get(..snippet_end).unwrap_or("");
-            anyhow::bail!("eval endpoint {safe_origin} returned {status}: {snippet}");
+            let snippet = raw_text.get(..snippet_end).unwrap_or("").to_string();
+            return Err(DistillError::HttpStatus {
+                origin: safe_origin,
+                status: status.as_u16(),
+                snippet,
+            }
+            .into());
         }
-        let val: serde_json::Value = serde_json::from_slice(&raw_bytes)
-            .with_context(|| format!("invalid JSON from eval endpoint {safe_origin}"))?;
+        let val: serde_json::Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            anyhow::Error::new(DistillError::InvalidVerdictJson {
+                origin: safe_origin.clone(),
+                detail: e.to_string(),
+            })
+        })?;
 
         let content = val
             .pointer("/choices/0/message/content")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| anyhow::anyhow!("eval response missing choices[0].message.content"))?;
+            .ok_or_else(|| anyhow::Error::new(DistillError::MissingChoiceContent))?;
 
         let unwrapped = strip_markdown_code_fence(content);
         let (passed, score, reasoning) = parse_eval_verdict_json(unwrapped);
@@ -190,7 +226,10 @@ fn resolve_allowed_model<'a>(config: &'a EvalConfig, profile_raw: &'a str) -> Re
     if config.allowed_models.iter().any(|m| m.trim() == profile) {
         return Ok(profile);
     }
-    anyhow::bail!("eval model_profile '{profile}' is not permitted by operator allowlist")
+    Err(DistillError::ModelNotAllowed {
+        profile: profile.to_string(),
+    }
+    .into())
 }
 
 fn truncate_with_notice(raw: &str, max_bytes: usize, label: &str, suffix_guidance: &str) -> String {
@@ -279,34 +318,50 @@ fn sanitize_url_origin(url: &reqwest::Url) -> String {
 
 fn build_eval_completions_url(base_url: &str, api_key: Option<&str>) -> Result<reqwest::Url> {
     let trimmed = base_url.trim();
-    anyhow::ensure!(!trimmed.is_empty(), "eval endpoint URL must not be empty");
-    let parsed_base =
-        reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid eval endpoint URL"))?;
-    anyhow::ensure!(
-        matches!(parsed_base.scheme(), "http" | "https"),
-        "unsupported eval endpoint scheme '{}': only http:// and https:// are permitted",
-        parsed_base.scheme()
-    );
-    anyhow::ensure!(parsed_base.has_host(), "eval endpoint URL missing host");
-    anyhow::ensure!(
-        parsed_base.username().is_empty() && parsed_base.password().is_none(),
-        "eval endpoint URL must not include userinfo credentials"
-    );
-    anyhow::ensure!(
-        parsed_base.query().is_none() && parsed_base.fragment().is_none(),
-        "eval endpoint URL must not include query parameters or fragments"
-    );
+    if trimmed.is_empty() {
+        return Err(
+            DistillError::InvalidEndpoint("eval endpoint URL must not be empty".into()).into(),
+        );
+    }
+    let parsed_base = reqwest::Url::parse(trimmed)
+        .map_err(|_| DistillError::InvalidEndpoint("invalid eval endpoint URL".into()))?;
+    if !matches!(parsed_base.scheme(), "http" | "https") {
+        return Err(DistillError::InvalidEndpoint(format!(
+            "unsupported eval endpoint scheme '{}': only http:// and https:// are permitted",
+            parsed_base.scheme()
+        ))
+        .into());
+    }
+    if !parsed_base.has_host() {
+        return Err(DistillError::InvalidEndpoint("eval endpoint URL missing host".into()).into());
+    }
+    if !parsed_base.username().is_empty() || parsed_base.password().is_some() {
+        return Err(DistillError::InvalidEndpoint(
+            "eval endpoint URL must not include userinfo credentials".into(),
+        )
+        .into());
+    }
+    if parsed_base.query().is_some() || parsed_base.fragment().is_some() {
+        return Err(DistillError::InvalidEndpoint(
+            "eval endpoint URL must not include query parameters or fragments".into(),
+        )
+        .into());
+    }
     let has_api_key = api_key.is_some_and(|k| !k.trim().is_empty());
     if parsed_base.scheme() == "http" && has_api_key && !is_loopback_host(parsed_base.host_str()) {
         let safe_host = sanitize_url_origin(&parsed_base);
-        anyhow::bail!(
+        return Err(DistillError::InsecureEndpoint(format!(
             "eval endpoint {safe_host} must use https:// when an API key is configured for non-loopback hosts"
-        );
+        ))
+        .into());
     }
 
     let raw_url = format!("{}/chat/completions", trimmed.trim_end_matches('/'));
-    reqwest::Url::parse(&raw_url)
-        .map_err(|_| anyhow::anyhow!("invalid eval completions endpoint URL"))
+    reqwest::Url::parse(&raw_url).map_err(|_| {
+        anyhow::Error::new(DistillError::InvalidEndpoint(
+            "invalid eval completions endpoint URL".into(),
+        ))
+    })
 }
 
 async fn read_capped_response(mut resp: reqwest::Response, safe_origin: &str) -> Result<Vec<u8>> {
@@ -1110,5 +1165,67 @@ mod tests {
             strip_markdown_code_fence("```{\"ok\":true}\n```"),
             "{\"ok\":true}"
         );
+    }
+
+    #[test]
+    fn issue_307_distill_error_typed_downcast_for_config_and_allowlist() {
+        let empty = validate_eval_config(&EvalConfig {
+            base_url: "   ".into(),
+            model: "m".into(),
+            api_key: None,
+            allowed_models: vec![],
+        })
+        .unwrap_err();
+        assert!(matches!(
+            empty.downcast_ref::<DistillError>(),
+            Some(DistillError::InvalidEndpoint(_))
+        ));
+
+        let insecure = validate_eval_config(&EvalConfig {
+            base_url: "http://eval.example.com/v1".into(),
+            model: "m".into(),
+            api_key: Some("opaque-key".into()),
+            allowed_models: vec![],
+        })
+        .unwrap_err();
+        assert!(matches!(
+            insecure.downcast_ref::<DistillError>(),
+            Some(DistillError::InsecureEndpoint(_))
+        ));
+
+        for bad_userinfo in [
+            "http://user@127.0.0.1:8000/v1",
+            "http://:secret@127.0.0.1:8000/v1",
+        ] {
+            let err = validate_eval_config(&EvalConfig {
+                base_url: bad_userinfo.into(),
+                model: "m".into(),
+                api_key: None,
+                allowed_models: vec![],
+            })
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<DistillError>(),
+                    Some(DistillError::InvalidEndpoint(_))
+                ),
+                "expected InvalidEndpoint for {bad_userinfo}, got {err}"
+            );
+        }
+
+        let disallowed = resolve_allowed_model(
+            &EvalConfig {
+                base_url: "http://127.0.0.1:8000/v1".into(),
+                model: "default".into(),
+                api_key: None,
+                allowed_models: vec!["allowed-a".into()],
+            },
+            "evil-model",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            disallowed.downcast_ref::<DistillError>(),
+            Some(DistillError::ModelNotAllowed { .. })
+        ));
     }
 }

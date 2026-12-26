@@ -4800,6 +4800,7 @@ dependencies = [
  "sumex-core",
  "sumex-diff",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "ulid",
 ]

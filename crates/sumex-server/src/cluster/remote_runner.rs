@@ -28,16 +28,28 @@ pub(super) struct ChannelCache {
     pub(super) seen_topology_version: u64,
 }
 
+pub(super) fn should_convert_to_total_queue_timeout(
+    attempt: usize,
+    queue_elapsed: Duration,
+    err: &RunnerError,
+) -> bool {
+    attempt > 1
+        && queue_elapsed > Duration::ZERO
+        && matches!(err, RunnerError::PoolQueueTimedOut { .. })
+}
+
 pub(super) fn format_queue_timeout_error(
     pool: &str,
     timeout: Duration,
     active_workers: usize,
     queued_steps: u64,
 ) -> RunnerError {
-    RunnerError::Remote(format!(
-        "step queued in pool '{pool}' timed out after {}ms ({active_workers} active workers, {queued_steps} queued steps)",
-        timeout.as_millis()
-    ))
+    RunnerError::PoolQueueTimedOut {
+        pool: pool.to_string(),
+        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+        active_workers,
+        queued_steps,
+    }
 }
 
 /// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
@@ -396,10 +408,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     lease
                 }
                 Err(err) => {
-                    if attempt > 1
-                        && queue_elapsed > Duration::ZERO
-                        && err.to_string().contains("step queued in pool")
-                    {
+                    if should_convert_to_total_queue_timeout(attempt, queue_elapsed, &err) {
                         return Err(self.total_queue_timeout_error());
                     }
                     return Err(err);
