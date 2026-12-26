@@ -321,6 +321,26 @@ fn format_cache_hit_label(cache_hit: i32, compact: bool) -> &'static str {
     }
 }
 
+fn classify_step_state(state: i32) -> StatusTone {
+    match pb::RunState::try_from(state) {
+        Ok(pb::RunState::Passed) => StatusTone::Ok,
+        Ok(pb::RunState::Running) => StatusTone::Info,
+        Ok(pb::RunState::Failed | pb::RunState::BlockedByPolicy | pb::RunState::Cancelled) => {
+            StatusTone::Danger
+        }
+        _ => StatusTone::Warn,
+    }
+}
+
+fn classify_cache_hit(cache_hit: i32) -> Option<StatusTone> {
+    match pb::CacheHitKind::try_from(cache_hit) {
+        Ok(pb::CacheHitKind::CacheHitExactCas | pb::CacheHitKind::CacheHitAstEarlyCutoff) => {
+            Some(StatusTone::Ok)
+        }
+        _ => None,
+    }
+}
+
 fn classify_policy_decision(pol: &pb::PolicySummary) -> StatusTone {
     let decision = pol.decision.trim().to_ascii_uppercase();
     match decision.as_str() {
@@ -370,6 +390,192 @@ fn format_eval_verdicts_section(verdicts: &[pb::EvalVerdictSummary]) -> String {
             "\n  FAIL {} (model={} score={:.2}): {}",
             v.eval_id, v.model, v.score, v.reasoning
         ));
+    }
+    out
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DiagAstContext {
+    #[serde(default)]
+    enclosing_symbol: Option<String>,
+    #[serde(default)]
+    snippet: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DiagCardItem {
+    #[serde(default)]
+    severity: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
+    line: Option<usize>,
+    #[serde(default)]
+    column: Option<usize>,
+    #[serde(default)]
+    ast_context: Option<DiagAstContext>,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    clean_stack_trace: Vec<String>,
+    #[serde(default)]
+    hint: Option<String>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct DiagBundle {
+    #[serde(default)]
+    step_id: String,
+    #[serde(default)]
+    diagnostics: Vec<DiagCardItem>,
+    #[serde(default)]
+    truncated_count: usize,
+}
+
+const MAX_TUI_STACK_FRAMES: usize = 5;
+
+fn diag_severity_tone(severity: &str) -> StatusTone {
+    let lower = severity.trim().to_ascii_lowercase();
+    if lower.contains("warn") {
+        StatusTone::Warn
+    } else if lower.contains("info") || lower.contains("note") {
+        StatusTone::Info
+    } else {
+        StatusTone::Danger
+    }
+}
+
+fn format_diag_location(item: &DiagCardItem) -> String {
+    let mut parts = Vec::new();
+    if let Some(file) = item.file.as_deref().filter(|s| !s.is_empty()) {
+        let mut loc = file.to_string();
+        if let Some(line) = item.line {
+            loc.push(':');
+            loc.push_str(&line.to_string());
+            if let Some(col) = item.column {
+                loc.push(':');
+                loc.push_str(&col.to_string());
+            }
+        }
+        parts.push(loc);
+    }
+    if let Some(code) = item.code.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("[{code}]"));
+    }
+    parts.join(" ")
+}
+
+fn try_format_diag_bundle(raw: &str, theme: TuiTheme) -> Option<Vec<Line<'static>>> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    if !obj
+        .get("diagnostics")
+        .is_some_and(serde_json::Value::is_array)
+    {
+        return None;
+    }
+    let bundle: DiagBundle = serde_json::from_value(val).ok()?;
+    let mut lines = Vec::new();
+    if !bundle.step_id.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!("Step: {}", bundle.step_id),
+            Style::default().add_modifier(Modifier::BOLD),
+        )));
+    }
+    if bundle.diagnostics.is_empty() && bundle.truncated_count == 0 {
+        lines.push(Line::from("  (no diagnostic items)"));
+        return Some(lines);
+    }
+    for item in &bundle.diagnostics {
+        let tone = diag_severity_tone(&item.severity);
+        let loc = format_diag_location(item);
+        let loc_empty = loc.is_empty();
+        let header_style = theme.tone_style(tone);
+        let mut header_spans = Vec::new();
+        if !loc_empty {
+            header_spans.push(Span::styled(loc, header_style));
+            if !item.message.is_empty() {
+                header_spans.push(Span::raw(" "));
+            }
+        }
+        if !item.message.is_empty() {
+            let msg_style = if loc_empty {
+                header_style
+            } else {
+                Style::default()
+            };
+            header_spans.push(Span::styled(item.message.clone(), msg_style));
+        }
+        if header_spans.is_empty() {
+            header_spans.push(Span::styled("(empty diagnostic)", header_style));
+        }
+        lines.push(Line::from(header_spans));
+
+        if let Some(ctx) = &item.ast_context {
+            if let Some(sym) = ctx.enclosing_symbol.as_deref().filter(|s| !s.is_empty()) {
+                lines.push(Line::from(format!("  in {sym}")));
+            }
+            for snippet_line in ctx.snippet.lines() {
+                lines.push(Line::from(vec![
+                    Span::styled("  │ ", theme.tone_style(StatusTone::Info)),
+                    Span::raw(snippet_line.to_string()),
+                ]));
+            }
+        }
+        for frame in item.clean_stack_trace.iter().take(MAX_TUI_STACK_FRAMES) {
+            lines.push(Line::from(format!("  at {frame}")));
+        }
+        if item.clean_stack_trace.len() > MAX_TUI_STACK_FRAMES {
+            let extra = item.clean_stack_trace.len() - MAX_TUI_STACK_FRAMES;
+            lines.push(Line::from(format!("  ... (+{extra} frame(s))")));
+        }
+        if let Some(hint) = item.hint.as_deref().filter(|s| !s.is_empty()) {
+            lines.push(Line::from(vec![
+                Span::styled("  hint: ", theme.tone_style(StatusTone::Ok)),
+                Span::raw(hint.to_string()),
+            ]));
+        }
+    }
+    if bundle.truncated_count > 0 {
+        lines.push(Line::from(format!(
+            "... (+{} additional diagnostic(s) truncated)",
+            bundle.truncated_count
+        )));
+    }
+    Some(lines)
+}
+
+fn format_diagnostics_lines(
+    resp: &pb::SubmitPatchResponse,
+    tone: StatusTone,
+    theme: TuiTheme,
+) -> Vec<Line<'static>> {
+    if resp.distilled_diagnostics_json.is_empty() {
+        return format_diagnostics_fallback(resp, tone)
+            .split('\n')
+            .map(|l| Line::from(l.to_string()))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for (idx, entry) in resp.distilled_diagnostics_json.iter().enumerate() {
+        if idx > 0 {
+            out.push(Line::from("---"));
+        }
+        if let Some(card_lines) = try_format_diag_bundle(entry, theme) {
+            out.extend(card_lines);
+        } else {
+            for raw_line in entry.split('\n') {
+                out.push(Line::from(raw_line.to_string()));
+            }
+        }
+    }
+    if !resp.eval_verdicts.is_empty() {
+        out.push(Line::from(""));
+        for eval_line in format_eval_verdicts_section(&resp.eval_verdicts).split('\n') {
+            out.push(Line::from(eval_line.to_string()));
+        }
     }
     out
 }
@@ -788,12 +994,21 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
         } else {
             format!("{} ms", s.duration_ms)
         };
+        let state_style = state.theme.tone_style(classify_step_state(s.state));
+        let cache_style = classify_cache_hit(s.cache_hit)
+            .map(|tone| state.theme.tone_style(tone))
+            .unwrap_or_default();
+        let exit_style = if s.exit_code != 0 {
+            state.theme.tone_style(StatusTone::Danger)
+        } else {
+            Style::default()
+        };
         Row::new(vec![
             Cell::from(s.step_id.clone()),
-            Cell::from(st),
-            Cell::from(ch),
+            Cell::from(Span::styled(st, state_style)),
+            Cell::from(Span::styled(ch, cache_style)),
             Cell::from(dur),
-            Cell::from(s.exit_code.to_string()),
+            Cell::from(Span::styled(s.exit_code.to_string(), exit_style)),
         ])
     });
     let (headers, widths) = if compact {
@@ -843,11 +1058,17 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     let mut table_state = TableState::default().with_offset(state.step_scroll);
     f.render_stateful_widget(table, table_area, &mut table_state);
 
-    let diag_text = format_diagnostics_fallback(resp, status_tone);
+    let diag_lines_vec = format_diagnostics_lines(resp, status_tone, state.theme);
     let diag_inner_w = diag_area.width.saturating_sub(2).max(1);
     let diag_inner_h = diag_area.height.saturating_sub(2).max(1);
     state.diag_page_step = diag_inner_h;
-    let diag_lines = count_wrapped_lines(&diag_text, diag_inner_w);
+    let diag_lines = diag_lines_vec
+        .iter()
+        .map(|l| {
+            let s: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+            count_wrapped_lines(&s, diag_inner_w)
+        })
+        .fold(0u16, u16::saturating_add);
     state.diag_max_scroll = diag_lines.saturating_sub(diag_inner_h);
     state.diag_scroll = state.diag_scroll.min(state.diag_max_scroll);
 
@@ -865,7 +1086,7 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     } else {
         format!("Distilled Diagnostics{diag_focus_mark}")
     };
-    let diag = Paragraph::new(diag_text)
+    let diag = Paragraph::new(diag_lines_vec)
         .wrap(Wrap { trim: false })
         .scroll((state.diag_scroll, 0))
         .block(Block::default().borders(Borders::ALL).title(diag_title));
@@ -2069,5 +2290,299 @@ mod tests {
             "{no_pol_empty_txt}"
         );
         assert!(!no_pol_empty_txt.contains("Bundle:"), "{no_pol_empty_txt}");
+    }
+
+    #[test]
+    fn issue_305_step_classifications_and_structured_diagnostic_cards() {
+        assert_eq!(
+            classify_step_state(pb::RunState::Passed as i32),
+            StatusTone::Ok
+        );
+        assert_eq!(
+            classify_step_state(pb::RunState::Running as i32),
+            StatusTone::Info
+        );
+        assert_eq!(
+            classify_step_state(pb::RunState::Failed as i32),
+            StatusTone::Danger
+        );
+        assert_eq!(
+            classify_step_state(pb::RunState::BlockedByPolicy as i32),
+            StatusTone::Danger
+        );
+        assert_eq!(
+            classify_step_state(pb::RunState::Cancelled as i32),
+            StatusTone::Danger
+        );
+        assert_eq!(
+            classify_step_state(pb::RunState::Queued as i32),
+            StatusTone::Warn
+        );
+        assert_eq!(classify_step_state(99), StatusTone::Warn);
+
+        assert_eq!(
+            classify_cache_hit(pb::CacheHitKind::CacheHitExactCas as i32),
+            Some(StatusTone::Ok)
+        );
+        assert_eq!(
+            classify_cache_hit(pb::CacheHitKind::CacheHitAstEarlyCutoff as i32),
+            Some(StatusTone::Ok)
+        );
+        assert_eq!(
+            classify_cache_hit(pb::CacheHitKind::CacheHitNone as i32),
+            None
+        );
+
+        assert_eq!(diag_severity_tone("warning"), StatusTone::Warn);
+        assert_eq!(diag_severity_tone("info"), StatusTone::Info);
+        assert_eq!(diag_severity_tone("note"), StatusTone::Info);
+        assert_eq!(diag_severity_tone("error"), StatusTone::Danger);
+
+        let bundle = serde_json::json!({
+            "step_id": "cargo-test",
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "code": "E0308",
+                    "file": "src/lib.rs",
+                    "line": 42,
+                    "column": 9,
+                    "message": "mismatched types",
+                    "ast_context": {
+                        "enclosing_symbol": "fn compute()",
+                        "snippet": "let x: u32 = \"nope\";\nreturn x;"
+                    },
+                    "clean_stack_trace": ["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
+                    "hint": "parse string to u32"
+                },
+                {
+                    "severity": "warning",
+                    "message": "bare warning"
+                },
+                {
+                    "severity": "error"
+                }
+            ],
+            "truncated_count": 3
+        })
+        .to_string();
+        let empty_bundle = r#"{"step_id":"lint","diagnostics":[],"truncated_count":0}"#.to_string();
+        let trunc_only_bundle =
+            r#"{"step_id":"trunc-only","diagnostics":[],"truncated_count":2}"#.to_string();
+        let five_frame_bundle = serde_json::json!({
+            "step_id": "exact-five",
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "message": "exact five frames",
+                    "clean_stack_trace": ["a1", "a2", "a3", "a4", "a5"]
+                }
+            ],
+            "truncated_count": 0
+        })
+        .to_string();
+        let no_diag_key = r#"{"ok":true}"#.to_string();
+        let plain = "raw failure line 1\nraw failure line 2".to_string();
+
+        let resp = pb::SubmitPatchResponse {
+            run_id: "r-cards".into(),
+            state: pb::RunState::Failed as i32,
+            steps: vec![
+                pb::StepSummary {
+                    step_id: "ok-step".into(),
+                    state: pb::RunState::Passed as i32,
+                    cache_hit: pb::CacheHitKind::CacheHitExactCas as i32,
+                    duration_ms: 10,
+                    exit_code: 0,
+                    ..Default::default()
+                },
+                pb::StepSummary {
+                    step_id: "fail-step".into(),
+                    state: pb::RunState::Failed as i32,
+                    cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                    duration_ms: 25,
+                    exit_code: 101,
+                    ..Default::default()
+                },
+            ],
+            distilled_diagnostics_json: vec![
+                bundle,
+                empty_bundle,
+                trunc_only_bundle,
+                five_frame_bundle,
+                no_diag_key,
+                plain,
+            ],
+            ..Default::default()
+        };
+
+        let color_lines =
+            format_diagnostics_lines(&resp, StatusTone::Danger, TuiTheme { no_color: false });
+        let joined: String = color_lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Step: cargo-test"), "{joined}");
+        assert!(
+            joined.contains("src/lib.rs:42:9 [E0308] mismatched types"),
+            "{joined}"
+        );
+        assert!(joined.contains("  in fn compute()"), "{joined}");
+        assert!(joined.contains("  │ let x: u32 = \"nope\";"), "{joined}");
+        assert!(joined.contains("  │ return x;"), "{joined}");
+        assert!(joined.contains("  at f5"), "{joined}");
+        assert!(!joined.contains("  at f6"), "{joined}");
+        assert!(joined.contains("  ... (+2 frame(s))"), "{joined}");
+        assert!(joined.contains("  hint: parse string to u32"), "{joined}");
+        assert!(joined.contains("bare warning"), "{joined}");
+        assert!(joined.contains("(empty diagnostic)"), "{joined}");
+        assert!(
+            joined.contains("... (+3 additional diagnostic(s) truncated)"),
+            "{joined}"
+        );
+        assert!(
+            joined.contains("... (+2 additional diagnostic(s) truncated)"),
+            "{joined}"
+        );
+        // Only cargo-test (3) and trunc-only (2) emit truncated counts; 0-count bundles must not.
+        assert_eq!(
+            joined.matches("additional diagnostic(s) truncated").count(),
+            2,
+            "{joined}"
+        );
+        // trunc_only_bundle has diagnostics=[] and truncated_count=2: must NOT emit "(no diagnostic items)" twice.
+        assert_eq!(
+            joined.matches("(no diagnostic items)").count(),
+            1,
+            "{joined}"
+        );
+        // five_frame_bundle has exact 5 frames: must NOT emit extra frame overflow marker beyond the 7-frame card.
+        assert_eq!(joined.matches("frame(s))").count(), 1, "{joined}");
+        assert!(joined.contains("  at a5"), "{joined}");
+        assert!(joined.contains(r#"{"ok":true}"#), "{joined}");
+        assert!(joined.contains("raw failure line 1"), "{joined}");
+        assert!(joined.contains("raw failure line 2"), "{joined}");
+        // Exact separator count: 6 entries => 5 separators (idx 1..=5, never idx 0).
+        assert_eq!(joined.matches("\n---\n").count(), 5, "{joined}");
+        assert!(!joined.starts_with("---"), "{joined}");
+
+        // Verify color vs NO_COLOR rendering on table cells (including exact Exit cell fg colors).
+        let mut term_color = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut st_color = TuiState {
+            theme: TuiTheme { no_color: false },
+            ..TuiState::default()
+        };
+        term_color
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut st_color))
+            .unwrap();
+        let buf_color = term_color.backend().buffer();
+        let has_green = buf_color.content.iter().any(|c| c.fg == Color::Green);
+        let has_red = buf_color.content.iter().any(|c| c.fg == Color::Red);
+        let has_cyan = buf_color.content.iter().any(|c| c.fg == Color::Cyan);
+        assert!(has_green && has_red && has_cyan);
+
+        let area_w = usize::from(buf_color.area.width);
+        let find_cell_fg = |row_needle: &str, col_needle: &str| -> Color {
+            for y in 0..usize::from(buf_color.area.height) {
+                let row_cells = buf_color
+                    .content
+                    .get(y * area_w..(y + 1) * area_w)
+                    .unwrap_or_default();
+                let row_text: String = row_cells.iter().map(|c| c.symbol()).collect();
+                if row_text.contains(row_needle) {
+                    let col = row_text.rfind(col_needle).expect("column text present");
+                    return row_cells.get(col).expect("cell present").fg;
+                }
+            }
+            panic!("row containing {row_needle} not found");
+        };
+        assert_eq!(find_cell_fg("ok-step", "0"), Color::Reset);
+        assert_eq!(find_cell_fg("fail-step", "101"), Color::Red);
+
+        let mut term_nc = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut st_nc = TuiState {
+            theme: TuiTheme { no_color: true },
+            ..TuiState::default()
+        };
+        term_nc
+            .draw(|f| draw_run_ui_with_state(f, &resp, &mut st_nc))
+            .unwrap();
+        let buf_nc = term_nc.backend().buffer();
+        assert!(
+            buf_nc
+                .content
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+        );
+    }
+
+    #[test]
+    fn issue_305_format_diagnostics_lines_toggles_eval_verdicts_section() {
+        let diag_json = serde_json::json!({
+            "step_id": "test",
+            "tool": "cargo",
+            "diagnostics": [{"severity": "error", "message": "boom"}],
+            "truncated_count": 0
+        })
+        .to_string();
+        let theme = TuiTheme { no_color: true };
+
+        let without_evals = pb::SubmitPatchResponse {
+            state: pb::RunState::Failed as i32,
+            distilled_diagnostics_json: vec![diag_json.clone()],
+            eval_verdicts: vec![],
+            ..pb::SubmitPatchResponse::default()
+        };
+        let lines_no_evals = format_diagnostics_lines(&without_evals, StatusTone::Danger, theme);
+        let text_no_evals: String = lines_no_evals
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_no_evals.contains("boom"), "{text_no_evals}");
+        assert!(!text_no_evals.contains("Evals:"), "{text_no_evals}");
+
+        let with_evals = pb::SubmitPatchResponse {
+            state: pb::RunState::Failed as i32,
+            distilled_diagnostics_json: vec![diag_json],
+            eval_verdicts: vec![
+                pb::EvalVerdictSummary {
+                    eval_id: "ok-eval".into(),
+                    model: "m1".into(),
+                    passed: true,
+                    score: 0.95,
+                    reasoning: "all good".into(),
+                },
+                pb::EvalVerdictSummary {
+                    eval_id: "bad-eval".into(),
+                    model: "m2".into(),
+                    passed: false,
+                    score: 0.2,
+                    reasoning: "missed auth check".into(),
+                },
+            ],
+            ..pb::SubmitPatchResponse::default()
+        };
+        let lines_with_evals = format_diagnostics_lines(&with_evals, StatusTone::Danger, theme);
+        let text_with_evals: String = lines_with_evals
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_with_evals.contains("boom"), "{text_with_evals}");
+        assert!(
+            text_with_evals.contains("Evals: 1/2 passed"),
+            "{text_with_evals}"
+        );
+        assert!(
+            text_with_evals.contains("FAIL bad-eval (model=m2 score=0.20): missed auth check"),
+            "{text_with_evals}"
+        );
     }
 }

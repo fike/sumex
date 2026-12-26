@@ -4,6 +4,7 @@ mod compiler_cache;
 mod jsonrpc;
 mod sse;
 mod tools;
+mod ui;
 
 use crate::engine::SumexEngine;
 use crate::github::GitHubPoller;
@@ -122,8 +123,14 @@ pub fn build_http_router(
         .route("/cluster/status", get(cluster_status))
         .route("/metrics", get(get_metrics_prometheus))
         .route("/finops", get(get_finops_summary))
+        .route("/runs", get(ui::list_runs_http))
         .route("/runs/{run_id}", get(get_run_http))
+        .route("/runs/{run_id}/logs", get(ui::get_run_logs_http))
         .route("/runs/{run_id}/events", get(stream_run_events_sse))
+        .route("/ui", get(ui::ui_index))
+        .route("/ui/runs/{run_id}", get(ui::ui_index_run))
+        .route("/ui/app.css", get(ui::ui_css))
+        .route("/ui/app.js", get(ui::ui_js))
         .route("/admin/gc", post(run_gc))
         .route("/admin/github/rerun", post(admin_github_rerun))
         .route("/mcp", post(handle_mcp_post).get(handle_mcp_sse))
@@ -426,11 +433,30 @@ pub(super) async fn get_finops_summary(
 pub(super) async fn get_run_http(
     State(state): State<HttpState>,
     Path(run_id): Path<String>,
-) -> Result<Json<Value>, StatusCode> {
+    headers: HeaderMap,
+) -> Response {
+    let want_html = ui::prefers_html(&headers);
     match state.engine.get_run(&run_id).await {
-        Ok(Some(run)) => Ok(Json(json!(run))),
-        Ok(None) => Err(StatusCode::NOT_FOUND),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(Some(run)) => {
+            if want_html {
+                ui::ui_index_response(StatusCode::OK, true)
+            } else {
+                let mut resp = (StatusCode::OK, Json(json!(run))).into_response();
+                resp.headers_mut().insert(
+                    axum::http::header::VARY,
+                    axum::http::HeaderValue::from_static("Accept"),
+                );
+                resp
+            }
+        }
+        Ok(None) => {
+            if want_html {
+                ui::ui_index_response(StatusCode::NOT_FOUND, true)
+            } else {
+                StatusCode::NOT_FOUND.into_response()
+            }
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
 #[derive(Debug, Deserialize)]
@@ -1219,8 +1245,14 @@ export default definePipeline({
             ("GET", "/cluster/status", None),
             ("GET", "/metrics", None),
             ("GET", "/finops", None),
+            ("GET", "/runs", None),
             ("GET", "/runs/run_missing", None),
+            ("GET", "/runs/run_missing/logs", None),
             ("GET", "/runs/run_missing/events", None),
+            ("GET", "/ui", None),
+            ("GET", "/ui/runs/run_missing", None),
+            ("GET", "/ui/app.css", None),
+            ("GET", "/ui/app.js", None),
             ("POST", "/admin/gc", None),
             ("GET", "/mcp", None),
             ("POST", "/mcp", Some("{not-json")),

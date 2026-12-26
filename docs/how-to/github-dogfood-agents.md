@@ -56,7 +56,7 @@ Once polling starts, Sumex maps repository events directly to pipeline stages in
 | **Release Tag (`v*`)** | `release` | Runs hermetic release packaging and attestation steps |
 | **Pipeline `schedule`** | `scheduled` | Triggered periodically by the background cron/interval scheduler |
 
-Inspect poller telemetry and ETag `304` hit counts (including `manual_reruns_triggered`) via `GET /github/status`. For example, Sumex runs `post_merge` in production on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
+Inspect poller telemetry and ETag `304` hit counts (including `manual_reruns_triggered`) via `GET /github/status`. When `--github-details-base-url` is configured, GitHub Check Runs link directly to `{base}/runs/{run_id}` and `{base}/runs/{run_id}#step-{step_id}`, served by the embedded, CSP-hardened, read-only Web Run Inspector UI (also reachable at `/ui` with Bearer auth). From the terminal, operators can inspect recent runs, redacted step log tails, FinOps summaries, and offline pipeline lints with `sumex runs`, `sumex logs <run_id>`, `sumex finops`, and `sumex validate`. For example, Sumex runs `post_merge` in production on its own repository to assemble `site/` + `mdBook` (`./deploy/scripts/build-site.sh` -> `.site-dist/docs/`) and publish idempotently to `gh-pages` via `./deploy/scripts/publish-gh-pages.sh`.
 
 ### Re-running CI Manually (Zero Webhooks)
 

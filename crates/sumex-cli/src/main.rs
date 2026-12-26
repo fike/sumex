@@ -2,8 +2,10 @@
 
 mod agent_pack;
 mod doctor;
+mod http_commands;
 mod output;
 mod tui;
+mod validate;
 
 use sumex_cli::import_gha;
 
@@ -153,6 +155,65 @@ enum Commands {
         #[arg(long, env = "SUMEX_HTTP_URL")]
         http_url: Option<String>,
         /// Emit structured JSON diagnostics report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch secret-redacted console log tail for a run step
+    Logs {
+        /// Run identifier returned by `sumex run` or MCP `submit_patch`
+        run_id: String,
+        /// Optional step identifier (defaults to the first failing step, or first step)
+        #[arg(long)]
+        step: Option<String>,
+        /// Maximum trailing bytes returned from the redacted step log (default 65536, max 1048576)
+        #[arg(long)]
+        tail_bytes: Option<usize>,
+        /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
+        #[arg(long, env = "SUMEX_HTTP_URL")]
+        http_url: Option<String>,
+        /// Emit structured JSON log payload
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recent speculative runs stored on `sumex-server`
+    Runs {
+        /// Filter runs by exact repository identifier
+        #[arg(long)]
+        repo: Option<String>,
+        /// Filter runs by state (case-insensitive, e.g. `PASSED`, `FAILED`)
+        #[arg(long)]
+        state: Option<String>,
+        /// Maximum number of runs to return (1..=200, default 25)
+        #[arg(long, default_value_t = 25)]
+        limit: usize,
+        /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
+        #[arg(long, env = "SUMEX_HTTP_URL")]
+        http_url: Option<String>,
+        /// Emit structured JSON run list
+        #[arg(long)]
+        json: bool,
+    },
+    /// Display persistent Agentic FinOps summary metrics from `sumex-server`
+    Finops {
+        /// Filter metrics by exact repository identifier
+        #[arg(long)]
+        repo: Option<String>,
+        /// Include only runs created at or after this Unix timestamp in milliseconds
+        #[arg(long)]
+        since_ms: Option<i64>,
+        /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
+        #[arg(long, env = "SUMEX_HTTP_URL")]
+        http_url: Option<String>,
+        /// Emit structured JSON FinOps summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Validate `.sumex/pipeline.ts` offline and lint for common DAG/cache/timeout traps
+    Validate {
+        /// Path to the pipeline TypeScript file (relative paths must stay inside the repo root)
+        #[arg(long, default_value = ".sumex/pipeline.ts")]
+        file: PathBuf,
+        /// Emit structured JSON validation report
         #[arg(long)]
         json: bool,
     },
@@ -459,9 +520,92 @@ async fn main() -> Result<()> {
                 std::process::exit(1);
             }
         }
+        Commands::Logs {
+            run_id,
+            step,
+            tail_bytes,
+            http_url,
+            json,
+        } => {
+            let base = doctor::derive_http_url(&server_url, http_url.as_deref());
+            let data = http_commands::fetch_step_logs(
+                &base,
+                auth_token.as_deref(),
+                &run_id,
+                step.as_deref(),
+                tail_bytes,
+            )
+            .await?;
+            if json {
+                print!("{}", http_commands::format_json_pretty(&data)?);
+            } else {
+                print!("{}", http_commands::format_logs_text(&data));
+            }
+        }
+        Commands::Runs {
+            repo,
+            state,
+            limit,
+            http_url,
+            json,
+        } => {
+            let base = doctor::derive_http_url(&server_url, http_url.as_deref());
+            let data = http_commands::fetch_runs(
+                &base,
+                auth_token.as_deref(),
+                repo.as_deref(),
+                state.as_deref(),
+                limit,
+            )
+            .await?;
+            if json {
+                print!("{}", http_commands::format_json_pretty(&data)?);
+            } else {
+                print!("{}", http_commands::format_runs_text(&data));
+            }
+        }
+        Commands::Finops {
+            repo,
+            since_ms,
+            http_url,
+            json,
+        } => {
+            let base = doctor::derive_http_url(&server_url, http_url.as_deref());
+            let data = http_commands::fetch_finops(
+                &base,
+                auth_token.as_deref(),
+                repo.as_deref(),
+                since_ms,
+            )
+            .await?;
+            if json {
+                print!("{}", http_commands::format_json_pretty(&data)?);
+            } else {
+                print!("{}", http_commands::format_finops_text(&data));
+            }
+        }
+        Commands::Validate { file, json } => {
+            let cwd = std::env::current_dir()?;
+            let (rendered, exit_code) = run_validate_subcommand(&file, &cwd, json)?;
+            print!("{rendered}");
+            if let Some(code) = exit_code {
+                std::process::exit(code);
+            }
+        }
     }
 
     Ok(())
+}
+
+fn run_validate_subcommand(file: &Path, cwd: &Path, json: bool) -> Result<(String, Option<i32>)> {
+    let repo_root = resolve_git_repo_root(cwd);
+    let report = validate::validate_pipeline_file(file, &repo_root);
+    let rendered = if json {
+        validate::format_validate_json(&report)?
+    } else {
+        validate::format_validate_text(&report)
+    };
+    Ok((rendered, (!report.ok).then_some(1)))
 }
 
 #[cfg(test)]
@@ -1880,6 +2024,91 @@ mod tests {
         assert!(!wait_req.speculative_queue);
         assert!(!wait_req.wait_for_completion);
 
+        let c_logs = Cli::try_parse_from([
+            "sumex",
+            "logs",
+            "run_xyz",
+            "--step",
+            "test",
+            "--tail-bytes",
+            "1024",
+            "--http-url",
+            "http://127.0.0.1:9090",
+            "--json",
+        ])
+        .unwrap();
+        match c_logs.command {
+            Commands::Logs {
+                run_id,
+                step,
+                tail_bytes,
+                http_url,
+                json,
+            } => {
+                assert_eq!(run_id, "run_xyz");
+                assert_eq!(step.as_deref(), Some("test"));
+                assert_eq!(tail_bytes, Some(1024));
+                assert_eq!(http_url.as_deref(), Some("http://127.0.0.1:9090"));
+                assert!(json);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_runs = Cli::try_parse_from([
+            "sumex", "runs", "--repo", "acme/app", "--state", "failed", "--limit", "10", "--json",
+        ])
+        .unwrap();
+        match c_runs.command {
+            Commands::Runs {
+                repo,
+                state,
+                limit,
+                json,
+                ..
+            } => {
+                assert_eq!(repo.as_deref(), Some("acme/app"));
+                assert_eq!(state.as_deref(), Some("failed"));
+                assert_eq!(limit, 10);
+                assert!(json);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_finops = Cli::try_parse_from([
+            "sumex",
+            "finops",
+            "--repo",
+            "acme/app",
+            "--since-ms",
+            "5000",
+            "--json",
+        ])
+        .unwrap();
+        match c_finops.command {
+            Commands::Finops {
+                repo,
+                since_ms,
+                json,
+                ..
+            } => {
+                assert_eq!(repo.as_deref(), Some("acme/app"));
+                assert_eq!(since_ms, Some(5000));
+                assert!(json);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
+        let c_validate =
+            Cli::try_parse_from(["sumex", "validate", "--file", ".sumex/custom.ts", "--json"])
+                .unwrap();
+        match c_validate.command {
+            Commands::Validate { file, json } => {
+                assert_eq!(file, PathBuf::from(".sumex/custom.ts"));
+                assert!(json);
+            }
+            other => panic!("unexpected command {other:?}"),
+        }
+
         // Every flag/arg across root and all subcommands must define help text.
         use clap::CommandFactory;
         let root_cmd = Cli::command();
@@ -2473,5 +2702,54 @@ mod tests {
         assert_eq!(out.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains("--exact"), "unexpected stderr: {stderr}");
+    }
+
+    #[test]
+    fn issue_305_run_validate_subcommand_reports_valid_and_invalid_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sumex_dir = dir.path().join(".sumex");
+        std::fs::create_dir_all(&sumex_dir).unwrap();
+        let valid_pipeline = sumex_dir.join("pipeline.ts");
+        std::fs::write(
+            &valid_pipeline,
+            r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "validate-subcmd-ok",
+  steps: [
+    step("check", {
+      command: ["echo", "ok"],
+      inputs: ["src/**/*.rs"],
+      timeout_ms: 300000
+    })
+  ]
+});
+"#,
+        )
+        .unwrap();
+
+        let (ok_text, ok_exit) =
+            run_validate_subcommand(&valid_pipeline, dir.path(), false).unwrap();
+        assert_eq!(ok_exit, None);
+        assert!(!ok_text.trim().is_empty(), "{ok_text}");
+
+        let (ok_json, ok_json_exit) =
+            run_validate_subcommand(&valid_pipeline, dir.path(), true).unwrap();
+        assert_eq!(ok_json_exit, None);
+        let parsed_ok: serde_json::Value = serde_json::from_str(&ok_json).unwrap();
+        assert_eq!(parsed_ok.get("ok").and_then(|v| v.as_bool()), Some(true));
+
+        let missing = dir.path().join(".sumex/missing.ts");
+        let (bad_text, bad_exit) = run_validate_subcommand(&missing, dir.path(), false).unwrap();
+        assert_eq!(bad_exit, Some(1));
+        assert!(
+            bad_text.contains("ERROR") || bad_text.to_ascii_lowercase().contains("fail"),
+            "{bad_text}"
+        );
+
+        let (bad_json, bad_json_exit) =
+            run_validate_subcommand(&missing, dir.path(), true).unwrap();
+        assert_eq!(bad_json_exit, Some(1));
+        let parsed_bad: serde_json::Value = serde_json::from_str(&bad_json).unwrap();
+        assert_eq!(parsed_bad.get("ok").and_then(|v| v.as_bool()), Some(false));
     }
 }
