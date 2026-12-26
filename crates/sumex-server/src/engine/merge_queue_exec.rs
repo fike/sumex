@@ -330,10 +330,20 @@ impl MergeExecutor for GitFastForwardMergeExecutor {
     }
 }
 
+/// Authentication strategy for [`GitHubApiMergeExecutor`].
+enum GitHubMergeAuth {
+    Pat(String),
+    App {
+        auth: crate::github::GitHubAppAuth,
+        tokens: tokio::sync::RwLock<HashMap<String, (String, u64)>>,
+        refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    },
+}
+
 /// Opt-in GitHub REST Pull Request merge executor using pinned head SHA (`sha`).
 pub struct GitHubApiMergeExecutor {
     api_base_url: String,
-    token: String,
+    auth: GitHubMergeAuth,
     merge_method: GitHubMergeMethod,
     client: reqwest::Client,
 }
@@ -379,31 +389,127 @@ fn validate_github_api_base_url(raw: &str) -> anyhow::Result<String> {
 }
 
 impl GitHubApiMergeExecutor {
+    fn build_http_client() -> anyhow::Result<reqwest::Client> {
+        Ok(reqwest::Client::builder()
+            .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
+            .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!("sumex-ci/", env!("CARGO_PKG_VERSION")))
+            .build()?)
+    }
+
     pub fn new(
         api_base_url: String,
         token: String,
         merge_method: GitHubMergeMethod,
     ) -> anyhow::Result<Self> {
         let validated_base_url = validate_github_api_base_url(&api_base_url)?;
-        let client = reqwest::Client::builder()
-            .connect_timeout(crate::http_util::DEFAULT_HTTP_CONNECT_TIMEOUT)
-            .timeout(crate::http_util::DEFAULT_HTTP_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent(concat!("sumex-ci/", env!("CARGO_PKG_VERSION")))
-            .build()?;
         Ok(Self {
             api_base_url: validated_base_url,
-            token,
+            auth: GitHubMergeAuth::Pat(token),
             merge_method,
-            client,
+            client: Self::build_http_client()?,
         })
     }
 
-    fn scrub_token(&self, text: &str) -> String {
-        if self.token.is_empty() {
+    /// Creates a merge executor authenticating via short-lived GitHub App installation tokens.
+    pub fn with_github_app(
+        api_base_url: String,
+        app_auth: crate::github::GitHubAppAuth,
+        merge_method: GitHubMergeMethod,
+    ) -> anyhow::Result<Self> {
+        let validated_base_url = validate_github_api_base_url(&api_base_url)?;
+        Ok(Self {
+            api_base_url: validated_base_url,
+            auth: GitHubMergeAuth::App {
+                auth: app_auth,
+                tokens: tokio::sync::RwLock::new(HashMap::new()),
+                refresh_locks: Mutex::new(HashMap::new()),
+            },
+            merge_method,
+            client: Self::build_http_client()?,
+        })
+    }
+
+    fn scrub_token(text: &str, token: &str) -> String {
+        if token.is_empty() {
             text.to_string()
         } else {
-            text.replace(&self.token, "[REDACTED]")
+            text.replace(token, "[REDACTED]")
+        }
+    }
+
+    fn cache_key(auth: &crate::github::GitHubAppAuth, repo: &str) -> String {
+        auth.installation_id
+            .map(|id| id.to_string())
+            .unwrap_or_else(|| repo.to_string())
+    }
+
+    fn is_token_fresh(now_ms: u64, exp_ms: u64) -> bool {
+        now_ms < exp_ms.saturating_sub(120_000)
+    }
+
+    async fn read_cached_token(
+        tokens: &tokio::sync::RwLock<HashMap<String, (String, u64)>>,
+        key: &str,
+        force_refresh: bool,
+    ) -> Option<String> {
+        if force_refresh {
+            return None;
+        }
+        let now_ms = sumex_core::cas::unix_now_ms();
+        tokens
+            .read()
+            .await
+            .get(key)
+            .filter(|(_, exp_ms)| Self::is_token_fresh(now_ms, *exp_ms))
+            .map(|(tok, _)| tok.clone())
+    }
+
+    async fn resolve_bearer_token(
+        &self,
+        repo: &str,
+        force_refresh: bool,
+    ) -> Result<String, String> {
+        match &self.auth {
+            GitHubMergeAuth::Pat(tok) => Ok(tok.clone()),
+            GitHubMergeAuth::App {
+                auth,
+                tokens,
+                refresh_locks,
+            } => {
+                let key = Self::cache_key(auth, repo);
+                if let Some(tok) = Self::read_cached_token(tokens, &key, force_refresh).await {
+                    return Ok(tok);
+                }
+                let lock = {
+                    let mut map = refresh_locks.lock().unwrap_or_else(|p| p.into_inner());
+                    map.entry(key.clone())
+                        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                        .clone()
+                };
+                let _guard = lock.lock().await;
+                if let Some(tok) = Self::read_cached_token(tokens, &key, force_refresh).await {
+                    return Ok(tok);
+                }
+                let (tok, exp_ms) = crate::github::auth::mint_installation_token(
+                    &self.client,
+                    &self.api_base_url,
+                    auth,
+                    repo,
+                )
+                .await
+                .map_err(|e| format!("{e:#}"))?;
+                tokens.write().await.insert(key, (tok.clone(), exp_ms));
+                Ok(tok)
+            }
+        }
+    }
+
+    async fn invalidate_cached_token(&self, repo: &str) {
+        if let GitHubMergeAuth::App { auth, tokens, .. } = &self.auth {
+            let key = Self::cache_key(auth, repo);
+            tokens.write().await.remove(&key);
         }
     }
 }
@@ -446,27 +552,68 @@ impl MergeExecutor for GitHubApiMergeExecutor {
             "sha": head_sha,
             "merge_method": self.merge_method.as_api_str(),
         });
-        let resp = match self
-            .client
-            .put(&url)
-            .header("Accept", "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28")
-            .bearer_auth(&self.token)
-            .json(&body)
-            .send()
-            .await
-        {
-            Ok(r) => r,
-            Err(e) => {
+        let is_app = matches!(self.auth, GitHubMergeAuth::App { .. });
+        let mut active_token = match self.resolve_bearer_token(&req.repo_id, false).await {
+            Ok(tok) => tok,
+            Err(err) => {
                 return MergeExecutionReceipt {
                     status: MergeExecutionStatus::Failed,
                     commit_oid: None,
-                    message: format!(
-                        "GitHub merge request failed: {}",
-                        self.scrub_token(&e.to_string())
-                    ),
+                    message: format!("GitHub App token mint failed: {err}"),
                 };
             }
+        };
+        let mut resp_opt = None;
+        for attempt in 0..=1 {
+            match self
+                .client
+                .put(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .bearer_auth(&active_token)
+                .json(&body)
+                .send()
+                .await
+            {
+                Ok(r)
+                    if attempt == 0
+                        && r.status() == reqwest::StatusCode::UNAUTHORIZED
+                        && is_app =>
+                {
+                    self.invalidate_cached_token(&req.repo_id).await;
+                    active_token = match self.resolve_bearer_token(&req.repo_id, true).await {
+                        Ok(tok) => tok,
+                        Err(err) => {
+                            return MergeExecutionReceipt {
+                                status: MergeExecutionStatus::Failed,
+                                commit_oid: None,
+                                message: format!("GitHub App token refresh failed: {err}"),
+                            };
+                        }
+                    };
+                }
+                Ok(r) => {
+                    resp_opt = Some(r);
+                    break;
+                }
+                Err(e) => {
+                    return MergeExecutionReceipt {
+                        status: MergeExecutionStatus::Failed,
+                        commit_oid: None,
+                        message: format!(
+                            "GitHub merge request failed: {}",
+                            Self::scrub_token(&e.to_string(), &active_token)
+                        ),
+                    };
+                }
+            }
+        }
+        let Some(resp) = resp_opt else {
+            return MergeExecutionReceipt {
+                status: MergeExecutionStatus::Failed,
+                commit_oid: None,
+                message: "GitHub merge exhausted retry attempts".to_string(),
+            };
         };
 
         let status = resp.status();
@@ -496,7 +643,7 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                     commit_oid: None,
                     message: format!(
                         "failed to parse GitHub merge response: {}",
-                        self.scrub_token(&e.to_string())
+                        Self::scrub_token(&e.to_string(), &active_token)
                     ),
                 },
             };
@@ -512,7 +659,7 @@ impl MergeExecutor for GitHubApiMergeExecutor {
             message: format!(
                 "GitHub merge returned HTTP {}: {}",
                 status.as_u16(),
-                self.scrub_token(err_text.trim())
+                Self::scrub_token(err_text.trim(), &active_token)
             ),
         }
     }
@@ -2768,5 +2915,327 @@ mod tests {
             "expected combined file-count contributor: {:?}",
             combined.blast_radius_contributors
         );
+    }
+
+    #[tokio::test]
+    async fn issue_303_github_app_merge_executor_caches_retries_401_and_redacts_tokens() {
+        use axum::routing::{get, post};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let key_out = std::process::Command::new("openssl")
+            .args([
+                "genpkey",
+                "-algorithm",
+                "RSA",
+                "-pkeyopt",
+                "rsa_keygen_bits:2048",
+            ])
+            .output()
+            .expect("openssl genpkey");
+        assert!(key_out.status.success(), "openssl failed");
+        let pem = key_out.stdout;
+
+        #[derive(Clone)]
+        struct AppMockState {
+            inst_lookups: Arc<AtomicUsize>,
+            token_mints: Arc<AtomicUsize>,
+            fail_next_merge_401: Arc<AtomicBool>,
+            fail_merge_500: Arc<AtomicBool>,
+            omit_expires_at: Arc<AtomicBool>,
+            seen_auths: Arc<Mutex<Vec<String>>>,
+        }
+
+        let tok1 = format!("ghs_{}", "a".repeat(36));
+        let tok2 = format!("ghs_{}", "b".repeat(36));
+        let tok1_mint = tok1.clone();
+        let tok2_mint = tok2.clone();
+        let tok2_err = tok2.clone();
+        let st = AppMockState {
+            inst_lookups: Arc::new(AtomicUsize::new(0)),
+            token_mints: Arc::new(AtomicUsize::new(0)),
+            fail_next_merge_401: Arc::new(AtomicBool::new(false)),
+            fail_merge_500: Arc::new(AtomicBool::new(false)),
+            omit_expires_at: Arc::new(AtomicBool::new(false)),
+            seen_auths: Arc::new(Mutex::new(Vec::new())),
+        };
+        let app = Router::new()
+            .route(
+                "/repos/fike/sumex/installation",
+                get(|State(s): State<AppMockState>| async move {
+                    s.inst_lookups.fetch_add(1, Ordering::SeqCst);
+                    (StatusCode::OK, Json(serde_json::json!({ "id": 77 })))
+                }),
+            )
+            .route(
+                "/app/installations/77/access_tokens",
+                post(move |State(s): State<AppMockState>, headers: HeaderMap| {
+                    let t1 = tok1_mint.clone();
+                    let t2 = tok2_mint.clone();
+                    async move {
+                        use base64::Engine as _;
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let jwt = auth.strip_prefix("Bearer ").unwrap_or("");
+                        let payload_b64 = jwt.split('.').nth(1).unwrap_or("");
+                        let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(payload_b64)
+                            .expect("valid base64url JWT payload");
+                        let claims: serde_json::Value =
+                            serde_json::from_slice(&payload_bytes).expect("valid JWT JSON");
+                        let now_secs = sumex_core::cas::unix_now_ms() / 1000;
+                        let iat = claims["iat"].as_u64().expect("iat");
+                        let exp = claims["exp"].as_u64().expect("exp");
+                        assert!(iat <= now_secs && exp > now_secs && exp <= now_secs + 600);
+                        assert_eq!(claims["iss"], "123");
+
+                        let n = s.token_mints.fetch_add(1, Ordering::SeqCst);
+                        let tok = if n == 0 { t1 } else { t2 };
+                        let mut body = serde_json::json!({ "token": tok });
+                        if !s.omit_expires_at.load(Ordering::SeqCst) {
+                            body["expires_at"] = serde_json::json!("2099-01-01T00:00:00Z");
+                        }
+                        (StatusCode::CREATED, Json(body))
+                    }
+                }),
+            )
+            .route(
+                "/repos/fike/sumex/pulls/10/merge",
+                put(move |State(s): State<AppMockState>, headers: HeaderMap| {
+                    let te = tok2_err.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        s.seen_auths.lock().unwrap().push(auth);
+                        if s.fail_next_merge_401.swap(false, Ordering::SeqCst) {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({ "message": "expired" })),
+                            );
+                        }
+                        if s.fail_merge_500.load(Ordering::SeqCst) {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(serde_json::json!({ "message": format!("bad token {te}") })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "sha": "e".repeat(40),
+                                "merged": true,
+                                "message": "merged"
+                            })),
+                        )
+                    }
+                }),
+            )
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let exec_auto = GitHubApiMergeExecutor::with_github_app(
+            format!("http://{addr}"),
+            crate::github::GitHubAppAuth {
+                app_id: "123".into(),
+                private_key_pem: pem.clone(),
+                installation_id: None,
+            },
+            GitHubMergeMethod::Squash,
+        )
+        .unwrap();
+        let req = MergeCommitRequest {
+            patch_id: "P10".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "2".repeat(40),
+            base_repo: None,
+            unified_diff: String::new(),
+            extra_files: vec![],
+            apply_unified_diff: false,
+            target_branch: "main".into(),
+            pr_number: Some(10),
+            head_sha: Some("1".repeat(40)),
+            virtual_tree_hash: "sha256:10".into(),
+        };
+
+        // Two merges reuse the cached installation token without extra mints.
+        assert_eq!(
+            exec_auto.execute_merge(&req).await.status,
+            MergeExecutionStatus::Merged
+        );
+        assert_eq!(
+            exec_auto.execute_merge(&req).await.status,
+            MergeExecutionStatus::Merged
+        );
+        assert_eq!(st.inst_lookups.load(Ordering::SeqCst), 1);
+        assert_eq!(st.token_mints.load(Ordering::SeqCst), 1);
+
+        // 401 invalidates cache, refreshes installation token, and succeeds on retry.
+        st.fail_next_merge_401.store(true, Ordering::SeqCst);
+        let retried = exec_auto.execute_merge(&req).await;
+        assert_eq!(retried.status, MergeExecutionStatus::Merged);
+        assert_eq!(st.token_mints.load(Ordering::SeqCst), 2);
+        let auths = st.seen_auths.lock().unwrap().clone();
+        assert_eq!(auths[0], format!("Bearer {tok1}"));
+        assert_eq!(auths[1], format!("Bearer {tok1}"));
+        assert_eq!(auths[2], format!("Bearer {tok1}"));
+        assert_eq!(auths[3], format!("Bearer {tok2}"));
+
+        // Active token is redacted from HTTP error messages.
+        st.fail_merge_500.store(true, Ordering::SeqCst);
+        let err_res = exec_auto.execute_merge(&req).await;
+        assert_eq!(err_res.status, MergeExecutionStatus::Failed);
+        assert!(!err_res.message.contains(&tok2), "{}", err_res.message);
+        assert!(
+            err_res.message.contains("[REDACTED]"),
+            "{}",
+            err_res.message
+        );
+
+        // Explicit installation_id skips /repos/{repo}/installation lookup.
+        let inst_before_explicit = st.inst_lookups.load(Ordering::SeqCst);
+        assert_eq!(inst_before_explicit, 2);
+        st.fail_merge_500.store(false, Ordering::SeqCst);
+        let pem_fallback = pem.clone();
+        let exec_explicit = GitHubApiMergeExecutor::with_github_app(
+            format!("http://{addr}"),
+            crate::github::GitHubAppAuth {
+                app_id: "123".into(),
+                private_key_pem: pem,
+                installation_id: Some(77),
+            },
+            GitHubMergeMethod::Merge,
+        )
+        .unwrap();
+        assert_eq!(
+            exec_explicit.execute_merge(&req).await.status,
+            MergeExecutionStatus::Merged
+        );
+        assert_eq!(st.inst_lookups.load(Ordering::SeqCst), inst_before_explicit);
+        assert_eq!(st.token_mints.load(Ordering::SeqCst), 3);
+
+        // Helper predicates: cache_key, token freshness boundary, force_refresh, invalidate, and fallback expiry.
+        assert_eq!(
+            GitHubApiMergeExecutor::cache_key(
+                &crate::github::GitHubAppAuth {
+                    app_id: "123".into(),
+                    private_key_pem: vec![],
+                    installation_id: None,
+                },
+                "fike/sumex",
+            ),
+            "fike/sumex"
+        );
+        assert_eq!(
+            GitHubApiMergeExecutor::cache_key(
+                &crate::github::GitHubAppAuth {
+                    app_id: "123".into(),
+                    private_key_pem: vec![],
+                    installation_id: Some(77),
+                },
+                "fike/sumex",
+            ),
+            "77"
+        );
+        assert!(!GitHubApiMergeExecutor::is_token_fresh(1_000, 121_000));
+        assert!(!GitHubApiMergeExecutor::is_token_fresh(1_000, 120_999));
+        assert!(GitHubApiMergeExecutor::is_token_fresh(1_000, 121_001));
+
+        // force_refresh=true bypasses the warm cache and mints a fresh token.
+        let forced_tok = exec_explicit
+            .resolve_bearer_token("fike/sumex", true)
+            .await
+            .unwrap();
+        assert_eq!(forced_tok, tok2);
+        assert_eq!(st.token_mints.load(Ordering::SeqCst), 4);
+        // invalidate_cached_token removes the cached entry so the next resolve mints again.
+        exec_explicit.invalidate_cached_token("fike/sumex").await;
+        if let GitHubMergeAuth::App { tokens, .. } = &exec_explicit.auth {
+            assert!(tokens.read().await.is_empty());
+        } else {
+            panic!("expected App auth");
+        }
+        // Fallback expiry when expires_at is omitted equals now + 55 minutes.
+        st.omit_expires_at.store(true, Ordering::SeqCst);
+        let before_ms = sumex_core::cas::unix_now_ms();
+        let (fallback_tok, fallback_exp_ms) = crate::github::auth::mint_installation_token(
+            &exec_explicit.client,
+            &format!("http://{addr}"),
+            &crate::github::GitHubAppAuth {
+                app_id: "123".into(),
+                private_key_pem: pem_fallback,
+                installation_id: Some(77),
+            },
+            "fike/sumex",
+        )
+        .await
+        .expect("mint fallback expiry token");
+        let after_ms = sumex_core::cas::unix_now_ms();
+        assert_eq!(fallback_tok, tok2);
+        let expected_offset = 55 * 60 * 1000;
+        assert!(
+            fallback_exp_ms >= before_ms + expected_offset
+                && fallback_exp_ms <= after_ms + expected_offset,
+            "unexpected fallback expiry {fallback_exp_ms} vs [{before_ms}, {after_ms}] + {expected_offset}"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn issue_303_build_http_client_blocks_redirects_and_sets_user_agent() {
+        let captured_ua: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let ua_state = Arc::clone(&captured_ua);
+        let app = axum::Router::new()
+            .route(
+                "/redirect",
+                axum::routing::get(move |headers: axum::http::HeaderMap| {
+                    let ua_state = Arc::clone(&ua_state);
+                    async move {
+                        let ua = headers
+                            .get(axum::http::header::USER_AGENT)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        if let Ok(mut guard) = ua_state.lock() {
+                            *guard = ua;
+                        }
+                        (
+                            axum::http::StatusCode::FOUND,
+                            [(axum::http::header::LOCATION, "/target")],
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/target",
+                axum::routing::get(|| async { axum::http::StatusCode::OK }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = GitHubApiMergeExecutor::build_http_client().unwrap();
+        let resp = client
+            .get(format!("http://{addr}/redirect"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::FOUND);
+        let got_ua = captured_ua.lock().unwrap().clone();
+        assert_eq!(
+            got_ua.as_deref(),
+            Some(concat!("sumex-ci/", env!("CARGO_PKG_VERSION")))
+        );
+
+        server.abort();
     }
 }

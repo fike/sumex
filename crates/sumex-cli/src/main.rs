@@ -105,6 +105,9 @@ enum Commands {
         /// Emit structured JSON output matching the MCP `submit_patch` schema
         #[arg(long, conflicts_with = "tui")]
         json: bool,
+        /// Enqueue patch into the OCC SpeculativeMergeQueue
+        #[arg(long)]
+        speculative_queue: bool,
     },
     /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
     ImportGha {
@@ -225,6 +228,7 @@ async fn main() -> Result<()> {
             stage,
             tui,
             json,
+            speculative_queue,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
@@ -246,7 +250,14 @@ async fn main() -> Result<()> {
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
 
             if use_tui {
-                let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, false);
+                let mut req = build_submit_patch_request_with_options(
+                    repo,
+                    patch,
+                    step,
+                    stage,
+                    false,
+                    speculative_queue,
+                );
                 attach_auth(&mut req, auth_token.as_deref())?;
                 let initial = client
                     .submit_patch(req)
@@ -278,7 +289,14 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             } else {
-                let mut req = build_submit_patch_request_with_wait(repo, patch, step, stage, true);
+                let mut req = build_submit_patch_request_with_options(
+                    repo,
+                    patch,
+                    step,
+                    stage,
+                    true,
+                    speculative_queue,
+                );
                 attach_auth(&mut req, auth_token.as_deref())?;
                 let resp = client
                     .submit_patch(req)
@@ -1205,6 +1223,24 @@ fn build_submit_patch_request_with_wait(
     stage: String,
     wait_for_completion: bool,
 ) -> Request<pb::SubmitPatchRequest> {
+    build_submit_patch_request_with_options(
+        repo_id,
+        patch,
+        target_steps,
+        stage,
+        wait_for_completion,
+        false,
+    )
+}
+
+fn build_submit_patch_request_with_options(
+    repo_id: String,
+    patch: LocalWorkspacePatch,
+    target_steps: Vec<String>,
+    stage: String,
+    wait_for_completion: bool,
+    speculative_queue: bool,
+) -> Request<pb::SubmitPatchRequest> {
     Request::new(pb::SubmitPatchRequest {
         repo_id,
         base_commit: patch.base_commit,
@@ -1220,7 +1256,7 @@ fn build_submit_patch_request_with_wait(
         }),
         target_steps,
         stage,
-        speculative_queue: false,
+        speculative_queue,
         wait_for_completion,
     })
 }
@@ -1742,12 +1778,14 @@ mod tests {
                 stage,
                 tui,
                 json,
+                speculative_queue,
             } => {
                 assert_eq!(repo_id.as_deref(), Some("fike/sumex"));
                 assert_eq!(step, vec!["check"]);
                 assert_eq!(stage, "post_merge");
                 assert!(tui);
                 assert!(!json);
+                assert!(!speculative_queue);
             }
             other => panic!("unexpected command {other:?}"),
         }
@@ -1799,6 +1837,48 @@ mod tests {
             }
             other => panic!("unexpected command {other:?}"),
         }
+
+        let c_queue = Cli::try_parse_from(["sumex", "run", "--speculative-queue"]).unwrap();
+        match c_queue.command {
+            Commands::Run {
+                speculative_queue, ..
+            } => assert!(speculative_queue),
+            other => panic!("unexpected command {other:?}"),
+        }
+        let queued_req = build_submit_patch_request_with_options(
+            "org/repo".into(),
+            LocalWorkspacePatch {
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![],
+            },
+            vec![],
+            "pre_pr".into(),
+            true,
+            true,
+        )
+        .into_inner();
+        assert!(queued_req.speculative_queue);
+
+        let wait_req = build_submit_patch_request_with_wait(
+            "org/repo".into(),
+            LocalWorkspacePatch {
+                base_commit: "abc".into(),
+                unified_diff: "diff".into(),
+                extra_files: vec![],
+            },
+            vec!["lint".into()],
+            "post_merge".into(),
+            false,
+        )
+        .into_inner();
+        assert_eq!(wait_req.repo_id, "org/repo");
+        assert_eq!(wait_req.base_commit, "abc");
+        assert_eq!(wait_req.unified_diff, "diff");
+        assert_eq!(wait_req.target_steps, vec!["lint"]);
+        assert_eq!(wait_req.stage, "post_merge");
+        assert!(!wait_req.speculative_queue);
+        assert!(!wait_req.wait_for_completion);
 
         // Every flag/arg across root and all subcommands must define help text.
         use clap::CommandFactory;
