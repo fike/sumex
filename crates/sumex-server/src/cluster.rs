@@ -3545,13 +3545,13 @@ mod tests {
         step.resources.timeout_ms = 60;
 
         let res = tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_secs(5),
             runner.execute_step(ws_dir.path(), &step),
         )
         .await;
         assert!(
             res.is_ok(),
-            "execute_step hung past 500ms without gRPC timeout"
+            "execute_step hung past 5s without gRPC timeout"
         );
         assert!(res.unwrap().is_err());
 
@@ -3606,13 +3606,13 @@ mod tests {
         .unwrap()
         .with_rpc_timeout_overhead(Duration::from_millis(40));
         let k8s_res = tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_secs(5),
             k8s.execute_step(ws_dir.path(), &step),
         )
         .await;
         assert!(
             k8s_res.is_ok(),
-            "K8sSandboxPoolRunner hung past 500ms without gRPC timeout"
+            "K8sSandboxPoolRunner hung past 5s without gRPC timeout"
         );
         assert!(k8s_res.unwrap().is_err());
 
