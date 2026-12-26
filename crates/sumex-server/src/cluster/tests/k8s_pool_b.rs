@@ -1103,3 +1103,710 @@ async fn issue_217_k8s_max_concurrent_claims_defaults_clamps_and_enforces_fifo()
         "expected task 3 to get claim-3-done, got: {err3}"
     );
 }
+
+#[tokio::test]
+async fn issue_339_pool_b_active_long_sibling_extends_wait_and_enforces_hard_cap() {
+    struct TimedWorker {
+        sleep_ms: Arc<std::sync::atomic::AtomicU64>,
+        entered: Arc<Notify>,
+    }
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for TimedWorker {
+        async fn ping(
+            &self,
+            _req: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "timed-worker".into(),
+                backend: "mock".into(),
+                kernel_release: "test".into(),
+                ready: true,
+                max_slots: 1,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            let spec: StepSpec = serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+            if spec.id.starts_with("long-") {
+                self.entered.notify_one();
+            }
+            let ms = if spec.id.starts_with("long-") {
+                self.sleep_ms.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                stdout: b"ok".to_vec(),
+                stderr: vec![],
+                duration_ms: ms,
+                vm_boot_ms: 0,
+                runner_backend: "remote:local_isolated".into(),
+                worker_id: "timed-worker".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let sleep_ms = Arc::new(std::sync::atomic::AtomicU64::new(360));
+    let entered = Arc::new(Notify::new());
+    let w_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = w_l.local_addr().unwrap().port();
+    let (sm, en) = (Arc::clone(&sleep_ms), Arc::clone(&entered));
+    let w_srv = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(
+                pb::worker_node_service_server::WorkerNodeServiceServer::new(TimedWorker {
+                    sleep_ms: sm,
+                    entered: en,
+                }),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_l))
+            .await;
+    });
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+            post(|| async { (axum::http::StatusCode::CREATED, Json(json!({}))) }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+            get(|| async {
+                Json(json!({
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": "sb-339", "podIPs": ["127.0.0.1"] }
+                    }
+                }))
+            })
+            .delete(|| async { axum::http::StatusCode::OK }),
+        );
+    let k8s_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_addr = k8s_l.local_addr().unwrap();
+    let k8s_srv = tokio::spawn(async move {
+        let _ = axum::serve(k8s_l, k8s_app).await;
+    });
+
+    let mk_runner = |queue_ms: u64, hard_cap_ms: u64| {
+        Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: format!("http://{k8s_addr}"),
+                    namespace: "ci".into(),
+                    warm_pool: "wp".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: w_port,
+                    control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                    claim_timeout: Duration::from_secs(3),
+                    worker_auth_token: None,
+                },
+                Arc::clone(&reg),
+            )
+            .unwrap()
+            .with_max_concurrent_claims(1)
+            .with_claim_queue_timeout(Duration::from_millis(queue_ms))
+            .with_active_wait_hard_cap(Duration::from_millis(hard_cap_ms)),
+        )
+    };
+    let mk_timed_step = |id: &str, timeout_ms: u64| {
+        let mut s = mk_test_step(id, vec!["true"]);
+        s.resources.timeout_ms = timeout_ms;
+        s
+    };
+    let ctx = StepDispatchContext {
+        run_id: Some("run-339-ext".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+
+    // Case A: Active explicit long sibling (timeout_ms=120_000) keeps fast sibling alive
+    // past both wait_timeout (150ms) and 2 * wait_timeout (300ms).
+    let runner_a = mk_runner(150, 1500);
+    let entered_a = entered.notified();
+    tokio::pin!(entered_a);
+    entered_a.as_mut().enable();
+    let long_a = tokio::spawn({
+        let r = Arc::clone(&runner_a);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("long-shard", 120_000), &c)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered_a)
+        .await
+        .expect("long-shard must enter worker");
+    let fast_a = runner_a
+        .execute_step_with_context(dir.path(), &mk_timed_step("fast-unit", 10_000), &ctx)
+        .await;
+    assert!(fast_a.is_ok(), "fast-unit should succeed: {fast_a:?}");
+    assert!(long_a.await.unwrap().is_ok());
+    runner_a.release_run_lease("run-339-ext").await;
+    runner_a.drain_claim_cleanups(Duration::from_secs(2)).await;
+
+    // Case B: Hard cap still fails closed when an active long sibling outruns active_wait_hard_cap.
+    sleep_ms.store(900, Ordering::Release);
+    let runner_b = mk_runner(100, 260);
+    let ctx_b = StepDispatchContext {
+        run_id: Some("run-339-cap".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let entered_b = entered.notified();
+    tokio::pin!(entered_b);
+    entered_b.as_mut().enable();
+    let long_b = tokio::spawn({
+        let r = Arc::clone(&runner_b);
+        let d = dir.path().to_path_buf();
+        let c = ctx_b.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("long-runaway", 120_000), &c)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered_b)
+        .await
+        .expect("long-runaway must enter worker");
+    let t_cap = Instant::now();
+    let cap_err = runner_b
+        .execute_step_with_context(dir.path(), &mk_timed_step("fast-capped", 10_000), &ctx_b)
+        .await
+        .unwrap_err()
+        .to_string();
+    let cap_elapsed = t_cap.elapsed();
+    assert!(
+        cap_err.contains("timed out waiting 100ms for Pool B slot"),
+        "unexpected cap error: {cap_err}"
+    );
+    assert!(
+        cap_elapsed >= Duration::from_millis(220) && cap_elapsed < Duration::from_millis(700),
+        "expected hard cap timeout near 260ms, got {cap_elapsed:?}"
+    );
+    assert!(long_b.await.unwrap().is_ok());
+
+    // Case C: No active long sibling in run fails fast at wait_timeout (100ms), not hard cap (260ms).
+    runner_b.release_run_lease("run-339-cap").await;
+    runner_b.drain_claim_cleanups(Duration::from_secs(2)).await;
+    let ctx_c = StepDispatchContext {
+        run_id: Some("run-339-idle".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let held_claim = runner_b.acquire_new_active_claim(true).await.unwrap().0;
+    let held_arc = Arc::new(held_claim);
+    let held_permit = held_arc
+        .dispatch_slots
+        .as_ref()
+        .unwrap()
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let idle_lease = Arc::new(RunSandboxLease {
+        state: std::sync::Mutex::new(RunLeaseInner {
+            active: vec![Arc::clone(&held_arc)],
+            ..Default::default()
+        }),
+        notify: Notify::new(),
+    });
+    runner_b
+        .run_leases
+        .lock()
+        .await
+        .insert("run-339-idle".into(), idle_lease);
+    let t_idle = Instant::now();
+    let idle_err = runner_b
+        .execute_step_with_context(dir.path(), &mk_timed_step("fast-stalled", 10_000), &ctx_c)
+        .await
+        .unwrap_err()
+        .to_string();
+    let idle_elapsed = t_idle.elapsed();
+    assert!(
+        idle_err.contains("timed out waiting 100ms for Pool B slot"),
+        "unexpected idle error: {idle_err}"
+    );
+    assert!(
+        idle_elapsed < Duration::from_millis(220),
+        "idle wait without active long sibling should fail near 100ms, got {idle_elapsed:?}"
+    );
+    drop(held_permit);
+    drop(held_arc);
+    runner_b.release_run_lease("run-339-idle").await;
+    runner_b.drain_claim_cleanups(Duration::from_secs(2)).await;
+    w_srv.abort();
+    k8s_srv.abort();
+}
+
+#[tokio::test]
+async fn issue_339_pool_b_short_step_fast_lane_with_starvation_free_bypass_cap() {
+    struct OrderWorker {
+        order: Arc<Mutex<Vec<String>>>,
+        holder_entered: Arc<Notify>,
+        release_holder: Arc<Notify>,
+    }
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for OrderWorker {
+        async fn ping(
+            &self,
+            _req: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "order-worker".into(),
+                backend: "mock".into(),
+                kernel_release: "test".into(),
+                ready: true,
+                max_slots: 1,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            let spec: StepSpec = serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+            self.order.lock().unwrap().push(spec.id.clone());
+            if spec.id == "holder" {
+                self.holder_entered.notify_one();
+                self.release_holder.notified().await;
+            }
+            Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                stdout: b"ok".to_vec(),
+                stderr: vec![],
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "remote:local_isolated".into(),
+                worker_id: "order-worker".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let holder_entered = Arc::new(Notify::new());
+    let release_holder = Arc::new(Notify::new());
+    let w_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = w_l.local_addr().unwrap().port();
+    let (ord, he, rh) = (
+        Arc::clone(&order),
+        Arc::clone(&holder_entered),
+        Arc::clone(&release_holder),
+    );
+    let w_srv = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(
+                pb::worker_node_service_server::WorkerNodeServiceServer::new(OrderWorker {
+                    order: ord,
+                    holder_entered: he,
+                    release_holder: rh,
+                }),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_l))
+            .await;
+    });
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+            post(|| async { (axum::http::StatusCode::CREATED, Json(json!({}))) }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+            get(|| async {
+                Json(json!({
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": "sb-order", "podIPs": ["127.0.0.1"] }
+                    }
+                }))
+            })
+            .delete(|| async { axum::http::StatusCode::OK }),
+        );
+    let k8s_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_addr = k8s_l.local_addr().unwrap();
+    let k8s_srv = tokio::spawn(async move {
+        let _ = axum::serve(k8s_l, k8s_app).await;
+    });
+
+    let runner = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: w_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(3),
+                worker_auth_token: None,
+            },
+            reg,
+        )
+        .unwrap()
+        .with_max_concurrent_claims(1)
+        .with_claim_queue_timeout(Duration::from_secs(3)),
+    );
+    let ctx = StepDispatchContext {
+        run_id: Some("run-339-order".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let mk_timed_step = |id: &str, timeout_ms: u64| {
+        let mut s = mk_test_step(id, vec!["true"]);
+        s.resources.timeout_ms = timeout_ms;
+        s
+    };
+
+    let entered = holder_entered.notified();
+    tokio::pin!(entered);
+    entered.as_mut().enable();
+    let h_holder = tokio::spawn({
+        let r = Arc::clone(&runner);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("holder", 60_000), &c)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered)
+        .await
+        .expect("holder must enter worker");
+
+    let lease = runner
+        .run_leases
+        .lock()
+        .await
+        .get("run-339-order")
+        .unwrap()
+        .clone();
+    let wait_q_len = |expected: usize| {
+        let l = Arc::clone(&lease);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if l.state.lock().unwrap().waiter_queue.len() == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for waiter_queue len == {expected}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    let mut handles = Vec::new();
+    for (expected_len, id, timeout_ms) in [
+        (1, "long-waiter", 120_000),
+        (2, "short-1", 5_000),
+        (3, "short-2", 6_000),
+        (4, "short-3", 7_000),
+    ] {
+        let r = Arc::clone(&runner);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            r.execute_step_with_context(&d, &mk_timed_step(id, timeout_ms), &c)
+                .await
+        }));
+        wait_q_len(expected_len).await;
+    }
+
+    release_holder.notify_one();
+    assert!(h_holder.await.unwrap().is_ok());
+    for h in handles {
+        assert!(h.await.unwrap().is_ok());
+    }
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["holder", "short-1", "short-2", "long-waiter", "short-3"]
+    );
+
+    runner.release_run_lease("run-339-order").await;
+    runner.drain_claim_cleanups(Duration::from_secs(2)).await;
+    w_srv.abort();
+    k8s_srv.abort();
+}
+
+#[tokio::test]
+async fn issue_339_pool_b_new_short_arrival_and_multi_slot_wakeup() {
+    struct TwoSlotWorker {
+        both_entered: Arc<Notify>,
+        entered_count: Arc<AtomicU32>,
+        release: Arc<Notify>,
+        order: Arc<Mutex<Vec<String>>>,
+    }
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for TwoSlotWorker {
+        async fn ping(
+            &self,
+            _req: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "two-slot".into(),
+                backend: "mock".into(),
+                kernel_release: "test".into(),
+                ready: true,
+                max_slots: 2,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            let spec: StepSpec = serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+            self.order.lock().unwrap().push(spec.id.clone());
+            if spec.id.starts_with("hold-")
+                && self.entered_count.fetch_add(1, Ordering::AcqRel) == 1
+            {
+                self.both_entered.notify_one();
+            }
+            if spec.id.starts_with("hold-") {
+                self.release.notified().await;
+            }
+            Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                stdout: b"ok".to_vec(),
+                stderr: vec![],
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "remote:local_isolated".into(),
+                worker_id: "two-slot".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let both_entered = Arc::new(Notify::new());
+    let entered_count = Arc::new(AtomicU32::new(0));
+    let release = Arc::new(Notify::new());
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let w_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = w_l.local_addr().unwrap().port();
+    let (be, ec, rel, ord) = (
+        Arc::clone(&both_entered),
+        Arc::clone(&entered_count),
+        Arc::clone(&release),
+        Arc::clone(&order),
+    );
+    let w_srv = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(
+                pb::worker_node_service_server::WorkerNodeServiceServer::new(TwoSlotWorker {
+                    both_entered: be,
+                    entered_count: ec,
+                    release: rel,
+                    order: ord,
+                }),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_l))
+            .await;
+    });
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+            post(|| async { (axum::http::StatusCode::CREATED, Json(json!({}))) }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+            get(|| async {
+                Json(json!({
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": "sb-two", "podIPs": ["127.0.0.1"] }
+                    }
+                }))
+            })
+            .delete(|| async { axum::http::StatusCode::OK }),
+        );
+    let k8s_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_addr = k8s_l.local_addr().unwrap();
+    let k8s_srv = tokio::spawn(async move {
+        let _ = axum::serve(k8s_l, k8s_app).await;
+    });
+
+    let runner = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: w_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(3),
+                worker_auth_token: None,
+            },
+            reg,
+        )
+        .unwrap()
+        .with_max_concurrent_claims(1)
+        .with_claim_queue_timeout(Duration::from_secs(3)),
+    );
+    let ctx = StepDispatchContext {
+        run_id: Some("run-339-two".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let mk_timed_step = |id: &str, timeout_ms: u64| {
+        let mut s = mk_test_step(id, vec!["true"]);
+        s.resources.timeout_ms = timeout_ms;
+        s
+    };
+
+    let both = both_entered.notified();
+    tokio::pin!(both);
+    both.as_mut().enable();
+    let h1 = tokio::spawn({
+        let r = Arc::clone(&runner);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("hold-1", 60_000), &c)
+                .await
+        }
+    });
+    let h2 = tokio::spawn({
+        let r = Arc::clone(&runner);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("hold-2", 60_000), &c)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), both)
+        .await
+        .expect("both hold steps must enter worker");
+
+    let lease = runner
+        .run_leases
+        .lock()
+        .await
+        .get("run-339-two")
+        .unwrap()
+        .clone();
+    let wait_q_len = |expected: usize| {
+        let l = Arc::clone(&lease);
+        async move {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if l.state.lock().unwrap().waiter_queue.len() == expected {
+                    return;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for waiter_queue len == {expected}"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    };
+
+    let q_long = tokio::spawn({
+        let r = Arc::clone(&runner);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("long-q", 120_000), &c)
+                .await
+        }
+    });
+    wait_q_len(1).await;
+    let q_short = tokio::spawn({
+        let r = Arc::clone(&runner);
+        let d = dir.path().to_path_buf();
+        let c = ctx.clone();
+        async move {
+            r.execute_step_with_context(&d, &mk_timed_step("short-q", 5_000), &c)
+                .await
+        }
+    });
+    wait_q_len(2).await;
+
+    release.notify_waiters();
+    tokio::time::timeout(Duration::from_secs(1), async {
+        assert!(h1.await.unwrap().is_ok());
+        assert!(h2.await.unwrap().is_ok());
+        assert!(q_short.await.unwrap().is_ok());
+        assert!(q_long.await.unwrap().is_ok());
+    })
+    .await
+    .expect("both queued steps must complete quickly after both slots open");
+
+    // Arriving short step when a long waiter is already queued in a lease with a free slot
+    // must enqueue, claim cleanly, wake the queued long waiter, and never deadlock.
+    {
+        let mut inner = lease.state.lock().unwrap();
+        let next_ticket = inner.next_waiter_ticket;
+        inner.next_waiter_ticket = next_ticket.saturating_add(1);
+        inner
+            .waiter_queue
+            .push_back(super::super::k8s_lease_fairness::LeaseWaiter::new(
+                next_ticket,
+                120_000,
+            ));
+    }
+    let wake_after_arrival = lease.notify.notified();
+    tokio::pin!(wake_after_arrival);
+    wake_after_arrival.as_mut().enable();
+    let arrived = tokio::time::timeout(
+        Duration::from_millis(500),
+        runner.execute_step_with_context(dir.path(), &mk_timed_step("short-arriver", 5_000), &ctx),
+    )
+    .await
+    .expect(
+        "short-arriver must acquire free slot immediately without waiting for claim_queue_timeout",
+    );
+    assert!(arrived.is_ok(), "short-arriver failed: {arrived:?}");
+    tokio::time::timeout(Duration::from_millis(500), wake_after_arrival)
+        .await
+        .expect("short-arriver must notify remaining queued waiter");
+    assert_eq!(lease.state.lock().unwrap().waiter_queue.len(), 1);
+    lease.state.lock().unwrap().waiter_queue.clear();
+
+    // Uncontended arrival on an empty waiter_queue must not allocate a waiter ticket.
+    let tickets_before = lease.state.lock().unwrap().next_waiter_ticket;
+    let uncontended = runner
+        .execute_step_with_context(dir.path(), &mk_timed_step("fast-uncontended", 5_000), &ctx)
+        .await;
+    assert!(
+        uncontended.is_ok(),
+        "fast-uncontended failed: {uncontended:?}"
+    );
+    assert_eq!(
+        lease.state.lock().unwrap().next_waiter_ticket,
+        tickets_before,
+        "empty waiter_queue must not enqueue a waiter ticket"
+    );
+
+    runner.release_run_lease("run-339-two").await;
+    runner.drain_claim_cleanups(Duration::from_secs(2)).await;
+    w_srv.abort();
+    k8s_srv.abort();
+}

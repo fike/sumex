@@ -7,6 +7,10 @@ use super::endpoint::{
     format_grpc_endpoint, format_remote_step_rpc_error, validate_k8s_api_url,
     validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
+use super::k8s_lease_fairness::{
+    LeaseWaiter, claim_waiter_ticket, compute_effective_pool_b_wait_deadline,
+    is_explicit_long_running_step, remove_waiter_ticket, select_next_waiter_ticket,
+};
 use super::manifest::{
     build_workspace_manifest, encode_mutant_cache_seed_for_rpc, encode_step_diff_for_rpc,
     write_back_outputs,
@@ -727,9 +731,22 @@ impl LeaseWaiterTicketGuard {
         }
     }
 
-    pub(super) fn clear(&mut self, inner: &mut RunLeaseInner) {
+    pub(super) fn ensure_enqueued(&mut self, inner: &mut RunLeaseInner, step_timeout_ms: u64) {
+        if self.ticket.is_none() {
+            let t = inner.next_waiter_ticket;
+            inner.next_waiter_ticket = inner.next_waiter_ticket.saturating_add(1);
+            inner
+                .waiter_queue
+                .push_back(LeaseWaiter::new(t, step_timeout_ms));
+            self.ticket = Some(t);
+        }
+    }
+
+    pub(super) fn clear(&mut self, inner: &mut RunLeaseInner) -> bool {
         if let Some(t) = self.ticket.take() {
-            inner.waiter_queue.retain(|&q| q != t);
+            claim_waiter_ticket(&mut inner.waiter_queue, t)
+        } else {
+            false
         }
     }
 }
@@ -737,8 +754,56 @@ impl LeaseWaiterTicketGuard {
 impl Drop for LeaseWaiterTicketGuard {
     fn drop(&mut self) {
         if let Some(t) = self.ticket.take() {
+            let removed = {
+                let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                remove_waiter_ticket(&mut inner.waiter_queue, t)
+            };
+            if removed {
+                self.lease.notify.notify_waiters();
+            }
+        }
+    }
+}
+
+pub(super) struct ActiveLongStepGuard {
+    lease: Arc<RunSandboxLease>,
+    entry_id: Option<u64>,
+}
+
+impl ActiveLongStepGuard {
+    pub(super) fn enter(
+        lease: Arc<RunSandboxLease>,
+        step_timeout_ms: u64,
+        wait_timeout: Duration,
+        deadline: Instant,
+    ) -> Self {
+        if !is_explicit_long_running_step(step_timeout_ms, wait_timeout) {
+            return Self {
+                lease,
+                entry_id: None,
+            };
+        }
+        let entry_id = {
+            let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+            let id = inner.next_active_long_step_id;
+            inner.next_active_long_step_id = inner.next_active_long_step_id.saturating_add(1);
+            inner.active_long_step_deadlines.push((id, deadline));
+            id
+        };
+        Self {
+            lease,
+            entry_id: Some(entry_id),
+        }
+    }
+}
+
+impl Drop for ActiveLongStepGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.entry_id.take() {
             let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
-            inner.waiter_queue.retain(|&q| q != t);
+            inner
+                .active_long_step_deadlines
+                .retain(|&(existing_id, _)| existing_id != id);
         }
     }
 }
@@ -830,7 +895,18 @@ pub(super) struct RunLeaseInner {
     pub(super) pending_claims: usize,
     pub(super) progress_epoch: u64,
     pub(super) next_waiter_ticket: u64,
-    pub(super) waiter_queue: VecDeque<u64>,
+    pub(super) waiter_queue: VecDeque<LeaseWaiter>,
+    pub(super) next_active_long_step_id: u64,
+    pub(super) active_long_step_deadlines: Vec<(u64, Instant)>,
+}
+
+impl RunLeaseInner {
+    pub(super) fn soonest_active_long_step_deadline(&self) -> Option<Instant> {
+        self.active_long_step_deadlines
+            .iter()
+            .map(|&(_, dl)| dl)
+            .min()
+    }
 }
 
 #[derive(Default)]
@@ -883,6 +959,7 @@ pub struct K8sSandboxPoolRunner {
     pub(super) claim_waiters: Arc<AtomicUsize>,
     pub(super) global_permit_notify: Arc<Notify>,
     pub(super) claim_queue_timeout: Duration,
+    pub(super) active_wait_hard_cap: Duration,
     pub(super) unreconciled_grace_timeout: Duration,
     pub(super) claims_in_flight: Arc<AtomicU64>,
     pub(super) circuit_breaker: Arc<PoolBCircuitBreaker>,
@@ -931,6 +1008,8 @@ impl K8sSandboxPoolRunner {
             claim_waiters: Arc::new(AtomicUsize::new(0)),
             global_permit_notify: Arc::new(Notify::new()),
             claim_queue_timeout: Duration::from_secs(DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS),
+            active_wait_hard_cap: MAX_EXECUTE_RPC_TIMEOUT
+                .saturating_add(Duration::from_secs(DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS)),
             unreconciled_grace_timeout: Duration::from_secs(DEFAULT_K8S_UNRECONCILED_GRACE_SECS),
             claims_in_flight: Arc::new(AtomicU64::new(0)),
             circuit_breaker: Arc::new(PoolBCircuitBreaker::new(
@@ -1141,6 +1220,12 @@ impl K8sSandboxPoolRunner {
 
     pub fn with_claim_queue_timeout(mut self, timeout: Duration) -> Self {
         self.claim_queue_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_active_wait_hard_cap(mut self, cap: Duration) -> Self {
+        self.active_wait_hard_cap = cap;
         self
     }
 
@@ -2118,6 +2203,7 @@ impl K8sSandboxPoolRunner {
             },
             Wait {
                 listen_global: bool,
+                soonest_active: Option<Instant>,
             },
         }
 
@@ -2152,28 +2238,31 @@ impl K8sSandboxPoolRunner {
             tokio::pin!(global_notified);
             global_notified.as_mut().enable();
 
-            let action = {
+            let (action, wake_waiters) = {
                 let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 if inner.released {
                     return Err(RunnerError::Remote(format!(
                         "Pool B run-scoped lease for run '{run_id}' was already released"
                     )));
                 }
-                let turn_ok = inner
-                    .waiter_queue
-                    .front()
-                    .copied()
-                    .is_none_or(|front| waiter_ticket.ticket == Some(front));
+                if !inner.waiter_queue.is_empty() {
+                    waiter_ticket.ensure_enqueued(&mut inner, step.resources.timeout_ms);
+                }
+                let turn_ok = select_next_waiter_ticket(&inner.waiter_queue)
+                    .is_none_or(|next| waiter_ticket.ticket == Some(next));
                 if turn_ok
                     && let Some((candidate, permit)) = select_claim_with_free_slot(&inner.active)
                 {
-                    waiter_ticket.clear(&mut inner);
+                    let has_more = waiter_ticket.clear(&mut inner);
                     let step_guard =
                         InFlightStepGuard::enter(Arc::clone(&candidate.in_flight_steps));
-                    AcquireAction::ProbeExisting {
-                        candidate,
-                        slot_guard: LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease)),
-                    }
+                    (
+                        AcquireAction::ProbeExisting {
+                            candidate,
+                            slot_guard: LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease)),
+                        },
+                        has_more,
+                    )
                 } else {
                     let max_for_run = self.effective_max_claims_per_run();
                     let active_len = inner.active.len();
@@ -2181,12 +2270,15 @@ impl K8sSandboxPoolRunner {
                     let total = active_len.saturating_add(pending);
                     let waiters = self.claim_waiters.load(Ordering::Acquire);
                     if turn_ok && total == 0 {
-                        waiter_ticket.clear(&mut inner);
+                        let has_more = waiter_ticket.clear(&mut inner);
                         inner.pending_claims = inner.pending_claims.saturating_add(1);
-                        AcquireAction::BootNew {
-                            pre_acquired_permit: None,
-                            pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
-                        }
+                        (
+                            AcquireAction::BootNew {
+                                pre_acquired_permit: None,
+                                pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
+                            },
+                            has_more,
+                        )
                     } else if turn_ok
                         && can_scale_out_run_lease(active_len, pending, max_for_run, waiters)
                     {
@@ -2197,39 +2289,43 @@ impl K8sSandboxPoolRunner {
                         }
                         match Arc::clone(&self.claim_semaphore).try_acquire_owned() {
                             Ok(pre_permit) => {
-                                waiter_ticket.clear(&mut inner);
+                                let has_more = waiter_ticket.clear(&mut inner);
                                 inner.pending_claims = inner.pending_claims.saturating_add(1);
-                                AcquireAction::BootNew {
-                                    pre_acquired_permit: Some(pre_permit),
-                                    pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
-                                }
+                                (
+                                    AcquireAction::BootNew {
+                                        pre_acquired_permit: Some(pre_permit),
+                                        pending_guard: PendingClaimGuard::enter(Arc::clone(&lease)),
+                                    },
+                                    has_more,
+                                )
                             }
                             Err(_) => {
-                                if waiter_ticket.ticket.is_none() {
-                                    let t = inner.next_waiter_ticket;
-                                    inner.next_waiter_ticket =
-                                        inner.next_waiter_ticket.saturating_add(1);
-                                    inner.waiter_queue.push_back(t);
-                                    waiter_ticket.ticket = Some(t);
-                                }
-                                AcquireAction::Wait {
-                                    listen_global: true,
-                                }
+                                waiter_ticket
+                                    .ensure_enqueued(&mut inner, step.resources.timeout_ms);
+                                (
+                                    AcquireAction::Wait {
+                                        listen_global: true,
+                                        soonest_active: inner.soonest_active_long_step_deadline(),
+                                    },
+                                    false,
+                                )
                             }
                         }
                     } else {
-                        if waiter_ticket.ticket.is_none() {
-                            let t = inner.next_waiter_ticket;
-                            inner.next_waiter_ticket = inner.next_waiter_ticket.saturating_add(1);
-                            inner.waiter_queue.push_back(t);
-                            waiter_ticket.ticket = Some(t);
-                        }
-                        AcquireAction::Wait {
-                            listen_global: should_listen_global_permit(total, max_for_run),
-                        }
+                        waiter_ticket.ensure_enqueued(&mut inner, step.resources.timeout_ms);
+                        (
+                            AcquireAction::Wait {
+                                listen_global: should_listen_global_permit(total, max_for_run),
+                                soonest_active: inner.soonest_active_long_step_deadline(),
+                            },
+                            false,
+                        )
                     }
                 }
             };
+            if wake_waiters {
+                lease.notify.notify_waiters();
+            }
 
             match action {
                 AcquireAction::ProbeExisting {
@@ -2307,15 +2403,28 @@ impl K8sSandboxPoolRunner {
                     lease.notify.notify_waiters();
                     break (arc, boot_ms, slot_guard);
                 }
-                AcquireAction::Wait { listen_global } => {
+                AcquireAction::Wait {
+                    listen_global,
+                    soonest_active,
+                } => {
                     let mut shutdown_rx = self.shutdown_rx.clone();
                     if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                         return Err(RunnerError::Remote(format!(
                             "server shutting down while waiting for Pool B slot for run '{run_id}'"
                         )));
                     }
-                    let effective_deadline = wait_deadline.min(hard_deadline);
-                    let Some(rem) = effective_deadline.checked_duration_since(Instant::now())
+                    let now = Instant::now();
+                    let effective_deadline = compute_effective_pool_b_wait_deadline(
+                        now,
+                        wait_start,
+                        wait_deadline,
+                        wait_timeout,
+                        soonest_active,
+                        self.active_wait_hard_cap,
+                    );
+                    let Some(rem) = effective_deadline
+                        .checked_duration_since(now)
+                        .filter(|d| !d.is_zero())
                     else {
                         return Err(RunnerError::Remote(format!(
                             "timed out waiting {}ms for Pool B slot for run '{run_id}'",
@@ -2329,12 +2438,7 @@ impl K8sSandboxPoolRunner {
                                 "server shutting down while waiting for Pool B slot for run '{run_id}'"
                             )));
                         }
-                        () = tokio::time::sleep(rem) => {
-                            return Err(RunnerError::Remote(format!(
-                                "timed out waiting {}ms for Pool B slot for run '{run_id}'",
-                                wait_timeout.as_millis()
-                            )));
-                        }
+                        () = tokio::time::sleep(rem) => {}
                         () = &mut lease_notified => {
                             let cur_epoch = lease
                                 .state
@@ -2396,6 +2500,12 @@ impl K8sSandboxPoolRunner {
             cleanup_tasks: Arc::clone(&self.cleanup_tasks),
             armed: true,
         };
+        let _active_long_guard = ActiveLongStepGuard::enter(
+            Arc::clone(&lease),
+            step.resources.timeout_ms,
+            wait_timeout,
+            Instant::now() + execute_timeout,
+        );
 
         // Release `lease.state` before dispatching the RPC so parallel steps in the same wave
         // execute concurrently up to the worker's advertised `max_slots` (and up to
@@ -2415,6 +2525,7 @@ impl K8sSandboxPoolRunner {
                 },
             )
             .await;
+        drop(_active_long_guard);
         rpc_cancel_guard.armed = false;
         drop(rpc_cancel_guard);
         if exec_res.is_err() {
