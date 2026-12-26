@@ -16,6 +16,8 @@ TWO_PHASE_MIN_TOTAL_TESTS="${SUMEX_MUTANTS_TWO_PHASE_MIN_TOTAL_TESTS:-20}"
 MUTANT_CACHE_DIR="${SUMEX_MUTANT_CACHE_DIR:-}"
 MUTANT_CACHE_SEED="${SUMEX_MUTANT_CACHE_SEED:-}"
 MUTANT_CACHE_OUT="${SUMEX_MUTANT_CACHE_OUT:-}"
+SKIP_MUTANTS_FILE=""
+REPORT_OUTCOMES_DIR=""
 ALLOW_SHARED_TARGET_JOBS="${SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS:-0}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
@@ -111,6 +113,24 @@ while [[ $# -gt 0 ]]; do
       ;;
     --mutant-cache-dir=*)
       MUTANT_CACHE_DIR="${1#--mutant-cache-dir=}"
+      shift
+      ;;
+    --skip-mutants-file)
+      require_arg "$1" "$#"
+      SKIP_MUTANTS_FILE="$2"
+      shift 2
+      ;;
+    --skip-mutants-file=*)
+      SKIP_MUTANTS_FILE="${1#--skip-mutants-file=}"
+      shift
+      ;;
+    --report-outcomes-dir)
+      require_arg "$1" "$#"
+      REPORT_OUTCOMES_DIR="$2"
+      shift 2
+      ;;
+    --report-outcomes-dir=*)
+      REPORT_OUTCOMES_DIR="${1#--report-outcomes-dir=}"
       shift
       ;;
     --list-uncached)
@@ -379,6 +399,20 @@ for _tp_var in \
   fi
 done
 
+if [[ -n "$SKIP_MUTANTS_FILE" ]]; then
+  if [[ ! -e "$SKIP_MUTANTS_FILE" || -d "$SKIP_MUTANTS_FILE" ]]; then
+    echo "error: invalid --skip-mutants-file path '${SKIP_MUTANTS_FILE}'" >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "$REPORT_OUTCOMES_DIR" ]]; then
+  if [[ ! -d "$REPORT_OUTCOMES_DIR" ]]; then
+    echo "error: invalid --report-outcomes-dir path '${REPORT_OUTCOMES_DIR}' (must be an existing directory)" >&2
+    exit 1
+  fi
+fi
+
 command -v cargo-mutants >/dev/null 2>&1 || cargo mutants --version >/dev/null 2>&1 || {
   echo "error: cargo-mutants binary is not installed" >&2
   exit 1
@@ -482,7 +516,7 @@ if [[ "$LIST_UNCACHED" -eq 0 ]]; then
     echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
     exec cargo mutants "${CMD_ARGS[@]}"
   fi
-  if [[ "$HAS_CACHE" -eq 0 && "$TWO_PHASE_ACTIVE" -eq 0 ]]; then
+  if [[ "$HAS_CACHE" -eq 0 && "$TWO_PHASE_ACTIVE" -eq 0 && -z "$SKIP_MUTANTS_FILE" && -z "$REPORT_OUTCOMES_DIR" ]]; then
     echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
     exec cargo mutants "${CMD_ARGS[@]}"
   fi
@@ -642,6 +676,10 @@ mkdir -p "${WORK_DIR}/meta" "${WORK_DIR}/seed_out/mutants.out" "${WORK_DIR}/exec
 : > "${WORK_DIR}/exec_out/mutants.out/unviable.txt"
 : > "${WORK_DIR}/new_caught.txt"
 : > "${WORK_DIR}/new_unviable.txt"
+: > "${WORK_DIR}/cached_caught.txt"
+: > "${WORK_DIR}/cached_unviable.txt"
+: > "${WORK_DIR}/skipped_mutants.txt"
+: > "${WORK_DIR}/active_mutants.txt"
 : > "${WORK_DIR}/mutant_index.tsv"
 : > "${WORK_DIR}/uncached.txt"
 
@@ -786,10 +824,40 @@ get_file_sha() {
 cargo mutants --no-shuffle --list "${TARGET_ARGS[@]+"${TARGET_ARGS[@]}"}" > "${WORK_DIR}/all_mutants.txt"
 TOTAL_COUNT="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/all_mutants.txt")"
 if (( TOTAL_COUNT == 0 )); then
+  if [[ -n "$REPORT_OUTCOMES_DIR" ]]; then
+    : > "${REPORT_OUTCOMES_DIR}/caught.txt"
+    : > "${REPORT_OUTCOMES_DIR}/unviable.txt"
+    : > "${REPORT_OUTCOMES_DIR}/missed.txt"
+    : > "${REPORT_OUTCOMES_DIR}/timeout.txt"
+  fi
   if [[ "$LIST_UNCACHED" -eq 0 ]]; then
     echo "[mutants] 0 mutants matched; skipping."
   fi
   exit 0
+fi
+
+# Partition out externally skipped mutants (e.g. uncovered diff lines) without touching cache outputs.
+SKIPPED_COUNT=0
+if [[ -n "$SKIP_MUTANTS_FILE" ]]; then
+  awk -v skip_out="${WORK_DIR}/skipped_mutants.txt" -v active_out="${WORK_DIR}/active_mutants.txt" '
+    FILENAME == ARGV[1] {
+      if (NF) skip[$0] = 1
+      next
+    }
+    NF {
+      if ($0 in skip) {
+        print $0 > skip_out
+      } else {
+        print $0 > active_out
+      }
+    }
+  ' "$SKIP_MUTANTS_FILE" "${WORK_DIR}/all_mutants.txt"
+  if [[ -s "${WORK_DIR}/skipped_mutants.txt" ]]; then
+    cat "${WORK_DIR}/skipped_mutants.txt" >> "${WORK_DIR}/seed_out/mutants.out/caught.txt"
+    SKIPPED_COUNT="$(awk 'NF { c++ } END { print c + 0 }' "${WORK_DIR}/skipped_mutants.txt")"
+  fi
+else
+  cp "${WORK_DIR}/all_mutants.txt" "${WORK_DIR}/active_mutants.txt"
 fi
 
 # Build normalized seed lookup table from SUMEX_MUTANT_CACHE_SEED (strictly caught|unviable).
@@ -851,9 +919,11 @@ while IFS= read -r spec; do
 
     if [[ "$cached_outcome" == "caught" ]]; then
       printf '%s\n' "$spec" >> "${WORK_DIR}/seed_out/mutants.out/caught.txt"
+      printf '%s\n' "$spec" >> "${WORK_DIR}/cached_caught.txt"
       HIT_COUNT=$((HIT_COUNT + 1))
     elif [[ "$cached_outcome" == "unviable" ]]; then
       printf '%s\n' "$spec" >> "${WORK_DIR}/seed_out/mutants.out/unviable.txt"
+      printf '%s\n' "$spec" >> "${WORK_DIR}/cached_unviable.txt"
       HIT_COUNT=$((HIT_COUNT + 1))
     else
       printf '%s\n' "$spec" >> "${WORK_DIR}/uncached.txt"
@@ -863,20 +933,48 @@ while IFS= read -r spec; do
     printf '%s\n' "$spec" >> "${WORK_DIR}/uncached.txt"
     UNCACHED_COUNT=$((UNCACHED_COUNT + 1))
   fi
-done < "${WORK_DIR}/all_mutants.txt"
+done < "${WORK_DIR}/active_mutants.txt"
 
 if [[ "$LIST_UNCACHED" -eq 1 ]]; then
   cat "${WORK_DIR}/uncached.txt"
   exit 0
 fi
 
+ACTIVE_TOTAL=$((TOTAL_COUNT - SKIPPED_COUNT))
 echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
 if [[ "$HAS_CACHE" -eq 1 ]]; then
-  echo "[mutants] cache: total=${TOTAL_COUNT} hit=${HIT_COUNT} uncached=${UNCACHED_COUNT}"
+  echo "[mutants] cache: total=${ACTIVE_TOTAL} hit=${HIT_COUNT} uncached=${UNCACHED_COUNT}"
 fi
 
+write_outcome_reports() {
+  [[ -n "$REPORT_OUTCOMES_DIR" ]] || return 0
+  : > "${REPORT_OUTCOMES_DIR}/caught.txt"
+  : > "${REPORT_OUTCOMES_DIR}/unviable.txt"
+  : > "${REPORT_OUTCOMES_DIR}/missed.txt"
+  : > "${REPORT_OUTCOMES_DIR}/timeout.txt"
+  append_unique_lines "${REPORT_OUTCOMES_DIR}/caught.txt" "${WORK_DIR}/cached_caught.txt"
+  append_unique_lines "${REPORT_OUTCOMES_DIR}/caught.txt" "${WORK_DIR}/new_caught.txt"
+  append_unique_lines "${REPORT_OUTCOMES_DIR}/unviable.txt" "${WORK_DIR}/cached_unviable.txt"
+  append_unique_lines "${REPORT_OUTCOMES_DIR}/unviable.txt" "${WORK_DIR}/new_unviable.txt"
+  if [[ -s "${WORK_DIR}/exec_out/mutants.out/missed.txt" && -s "${WORK_DIR}/shard_uncached.txt" ]]; then
+    awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
+      "${WORK_DIR}/shard_uncached.txt" "${WORK_DIR}/exec_out/mutants.out/missed.txt" \
+      > "${REPORT_OUTCOMES_DIR}/missed.txt"
+  fi
+  if [[ -s "${WORK_DIR}/exec_out/mutants.out/timeout.txt" && -s "${WORK_DIR}/shard_uncached.txt" ]]; then
+    awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
+      "${WORK_DIR}/shard_uncached.txt" "${WORK_DIR}/exec_out/mutants.out/timeout.txt" \
+      > "${REPORT_OUTCOMES_DIR}/timeout.txt"
+  fi
+}
+
 if (( UNCACHED_COUNT == 0 )); then
-  echo "[mutants] All ${TOTAL_COUNT} mutant(s) hit per-mutant CAS cache; skipping cargo mutants."
+  write_outcome_reports
+  if (( SKIPPED_COUNT > 0 )); then
+    echo "[mutants] All ${TOTAL_COUNT} mutant(s) skipped/cached (skipped=${SKIPPED_COUNT}, hit=${HIT_COUNT}); skipping cargo mutants."
+  else
+    echo "[mutants] All ${TOTAL_COUNT} mutant(s) hit per-mutant CAS cache; skipping cargo mutants."
+  fi
   exit 0
 fi
 
@@ -1188,5 +1286,7 @@ if [[ "$HAS_CACHE" -eq 1 ]]; then
     fi
   fi
 fi
+
+write_outcome_reports
 
 exit "$FINAL_RC"
