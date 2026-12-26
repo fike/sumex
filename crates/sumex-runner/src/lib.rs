@@ -291,6 +291,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         }
     }

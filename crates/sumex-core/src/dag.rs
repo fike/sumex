@@ -66,6 +66,8 @@ pub enum DagError {
     },
     #[error("step '{step}' depends on unknown step '{dep}'")]
     UnknownDependency { step: String, dep: String },
+    #[error("blocking step '{step}' cannot depend on non-blocking (advisory) step '{dep}'")]
+    BlockingDependsOnAdvisory { step: String, dep: String },
     #[error("step '{step}' declares interface_inputs without any depends_on upstream step")]
     InterfaceInputsWithoutDependency { step: String },
     #[error("cycle detected in pipeline DAG involving: {0:?}")]
@@ -398,8 +400,14 @@ pub struct StepSpec {
     pub concurrency_group: Option<String>,
     #[serde(default)]
     pub cancel_on_wave_failure: bool,
+    #[serde(default = "default_blocking")]
+    pub blocking: bool,
     #[serde(default)]
     pub services: Vec<ServiceSpec>,
+}
+
+fn default_blocking() -> bool {
+    true
 }
 
 fn default_workdir() -> String {
@@ -504,6 +512,7 @@ impl DagSpec {
         }
 
         let mut step_ids = HashSet::new();
+        let mut blocking_by_id = HashMap::new();
         for step in &self.steps {
             if step.id.trim().is_empty() {
                 return Err(DagError::EmptyStepId);
@@ -517,6 +526,7 @@ impl DagSpec {
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
             }
+            blocking_by_id.insert(step.id.as_str(), step.blocking);
             if let Some(ref group) = step.concurrency_group
                 && let Err(reason) = validate_concurrency_group_name(group)
             {
@@ -621,8 +631,14 @@ impl DagSpec {
                 });
             }
             for dep in &step.depends_on {
-                if !step_ids.contains(dep) {
+                let Some(&dep_blocking) = blocking_by_id.get(dep.as_str()) else {
                     return Err(DagError::UnknownDependency {
+                        step: step.id.clone(),
+                        dep: dep.clone(),
+                    });
+                };
+                if step.blocking && !dep_blocking {
+                    return Err(DagError::BlockingDependsOnAdvisory {
                         step: step.id.clone(),
                         dep: dep.clone(),
                     });
@@ -1166,6 +1182,7 @@ mod tests {
             isolation: IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         }
     }
@@ -2731,5 +2748,64 @@ mod tests {
         assert!(is_valid_k8s_storage_size("1024"));
         assert!(!is_valid_rfc1123_label(&"a".repeat(64)));
         assert!(is_valid_rfc1123_label(&"a".repeat(63)));
+    }
+
+    #[test]
+    fn issue_337_validates_blocking_defaults_and_rejects_blocking_on_advisory_dep() {
+        let raw_json = serde_json::json!({
+            "schema_version": "1.0",
+            "name": "advisory-defaults",
+            "steps": [
+                { "id": "default_step", "command": ["true"] },
+                { "id": "advisory_step", "command": ["true"], "blocking": false }
+            ]
+        });
+        let dag: DagSpec = serde_json::from_value(raw_json).unwrap();
+        assert!(dag.steps[0].blocking);
+        assert!(!dag.steps[1].blocking);
+        assert!(dag.validate_and_plan().is_ok());
+
+        // blocking -> advisory MUST fail with BlockingDependsOnAdvisory.
+        let mut bad_a = mk_step("adv", &[]);
+        bad_a.blocking = false;
+        let bad_b = mk_step("block", &["adv"]);
+        let bad_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-dep".into(),
+            steps: vec![bad_a, bad_b],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        let err = bad_dag.validate_and_plan().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                DagError::BlockingDependsOnAdvisory { step, dep }
+                    if step == "block" && dep == "adv"
+            ),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "blocking step 'block' cannot depend on non-blocking (advisory) step 'adv'"
+        );
+
+        // advisory -> blocking, advisory -> advisory, blocking -> blocking MUST pass.
+        let block_root = mk_step("root", &[]);
+        let mut adv_on_block = mk_step("adv_child", &["root"]);
+        adv_on_block.blocking = false;
+        let mut adv_on_adv = mk_step("adv_grandchild", &["adv_child"]);
+        adv_on_adv.blocking = false;
+        let block_on_block = mk_step("block_child", &["root"]);
+        let ok_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "ok-deps".into(),
+            steps: vec![block_root, adv_on_block, adv_on_adv, block_on_block],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert_eq!(ok_dag.validate_and_plan().unwrap().len(), 3);
     }
 }

@@ -477,6 +477,27 @@ pub(super) fn build_step_check_output(
     })
 }
 
+pub(super) fn is_advisory_failed_step(step: &crate::engine::RunStepResult) -> bool {
+    step.state == "ADVISORY_FAILED"
+}
+
+pub(super) fn is_blocking_failed_step(step: &crate::engine::RunStepResult) -> bool {
+    step.state != "PASSED" && step.state != "CANCELLED" && step.state != "ADVISORY_FAILED"
+}
+
+fn downgrade_advisory_annotations(annotations: &mut [serde_json::Value]) {
+    for ann in annotations {
+        if let Some(obj) = ann.as_object_mut()
+            && obj.get("annotation_level").and_then(|v| v.as_str()) == Some("failure")
+        {
+            obj.insert(
+                "annotation_level".to_string(),
+                serde_json::Value::String("warning".to_string()),
+            );
+        }
+    }
+}
+
 pub(super) fn build_step_check_output_with_redactor(
     summary: &crate::engine::pb::StepSummary,
     spec: Option<&sumex_core::StepSpec>,
@@ -486,10 +507,13 @@ pub(super) fn build_step_check_output_with_redactor(
 ) -> serde_json::Value {
     let passed = summary.state == crate::engine::pb::RunState::Passed as i32;
     let cancelled = summary.state == crate::engine::pb::RunState::Cancelled as i32;
+    let advisory_failed = summary.state == crate::engine::pb::RunState::AdvisoryFailed as i32;
     let state_label = if passed {
         "PASSED"
     } else if cancelled {
         "CANCELLED"
+    } else if advisory_failed {
+        "ADVISORY_FAILED"
     } else {
         "FAILED"
     };
@@ -512,6 +536,15 @@ pub(super) fn build_step_check_output_with_redactor(
         }
     } else if cancelled {
         "Cancelled (sibling step in wave failed)".to_string()
+    } else if advisory_failed {
+        if let Some(msg) = diag_opt.and_then(format_first_diag_summary) {
+            truncate(&format!("Advisory warning — {}", redact(&msg)), 240)
+        } else {
+            format!(
+                "Advisory warning (exit {}) in {} ms ({worker_label})",
+                summary.exit_code, summary.duration_ms
+            )
+        }
     } else if let Some(msg) = diag_opt.and_then(format_first_diag_summary) {
         truncate(&redact(&msg), 240)
     } else {
@@ -541,9 +574,18 @@ pub(super) fn build_step_check_output_with_redactor(
     let worker_label_safe = super::sticky_comment::sanitize_code_cell(&redact(worker_label));
     let cas_hash_safe = super::sticky_comment::sanitize_code_cell(&summary.raw_log_cas_hash);
     let status_badge = if passed {
-        format!("✅ `PASSED` (exit `{}`)", summary.exit_code)
+        if summary.advisory {
+            format!("✅ `PASSED` (advisory, exit `{}`)", summary.exit_code)
+        } else {
+            format!("✅ `PASSED` (exit `{}`)", summary.exit_code)
+        }
     } else if cancelled {
         format!("⚪ `{state_label}` (sibling step in wave failed)")
+    } else if advisory_failed {
+        format!(
+            "⚠️ `ADVISORY_FAILED` (non-blocking, exit `{}`)",
+            summary.exit_code
+        )
     } else {
         format!("❌ `{state_label}` (exit `{}`)", summary.exit_code)
     };
@@ -580,7 +622,9 @@ pub(super) fn build_step_check_output_with_redactor(
     if let Some(report) = diag_opt
         && !report.diagnostics.is_empty()
     {
-        let heading = if passed {
+        let heading = if advisory_failed {
+            "#### ⚠️ Distilled Advisory Findings\n\n"
+        } else if passed {
             "#### ⚠️ Distilled Findings\n\n"
         } else {
             "#### 🚨 Distilled Failure Cause\n\n"
@@ -597,7 +641,11 @@ pub(super) fn build_step_check_output_with_redactor(
         "text": truncate(&text_md, 60000),
     });
     if let Some(report) = diag_opt {
-        let anns = build_check_run_annotations_with_redactor(std::slice::from_ref(report), redact);
+        let mut anns =
+            build_check_run_annotations_with_redactor(std::slice::from_ref(report), redact);
+        if advisory_failed {
+            downgrade_advisory_annotations(&mut anns);
+        }
         if !anns.is_empty()
             && let Some(obj) = out.as_object_mut()
         {
@@ -722,7 +770,7 @@ pub(super) fn build_overall_failure_desc(res: &crate::engine::RunResult) -> Stri
             res.patch_to_feedback_ms
         );
     }
-    if let Some(fs) = res.steps.iter().find(|s| s.state != "PASSED") {
+    if let Some(fs) = res.steps.iter().find(|s| is_blocking_failed_step(s)) {
         if let Some(summary) = first_diag_summary(res, &fs.step_id) {
             return format!(
                 "[{}] {summary} ({}ms)",
@@ -809,18 +857,33 @@ pub(super) fn short_slsa_digest(digest: &str) -> String {
 pub(super) fn check_run_verdict_for_run(
     res: &crate::engine::RunResult,
 ) -> (&'static str, String, String) {
+    let advisory_warnings = res
+        .steps
+        .iter()
+        .filter(|s| is_advisory_failed_step(s))
+        .count();
+    let advisory_summary_suffix = if advisory_warnings > 0 {
+        format!(" | {advisory_warnings} advisory warning(s)")
+    } else {
+        String::new()
+    };
     if res.state == "PASSED"
         && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
     {
         let reason = human_review_reason(res);
+        let advisory_title_suffix = if advisory_warnings > 0 {
+            format!(", {advisory_warnings} advisory warning(s)")
+        } else {
+            String::new()
+        };
         return (
             "success",
             format!(
-                "Sumex CI — PASSED (Human review required, {} ms)",
+                "Sumex CI — PASSED (Human review required{advisory_title_suffix}, {} ms)",
                 res.patch_to_feedback_ms
             ),
             format!(
-                "Human review required ({reason}) | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+                "Human review required ({reason}){advisory_summary_suffix} | Blast Radius {:.2} | Run `{}` | SLSA `{}`",
                 res.policy.blast_radius_score, res.run_id, res.provenance_cas_hash
             ),
         );
@@ -831,11 +894,19 @@ pub(super) fn check_run_verdict_for_run(
         } else {
             "failure"
         };
+    let title = if res.state == "PASSED" && advisory_warnings > 0 {
+        format!(
+            "Sumex CI — PASSED ({advisory_warnings} advisory warning(s), {} ms)",
+            res.patch_to_feedback_ms
+        )
+    } else {
+        format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms)
+    };
     (
         conclusion,
-        format!("Sumex CI — {} ({} ms)", res.state, res.patch_to_feedback_ms),
+        title,
         format!(
-            "Blast Radius {:.2} | Run `{}` | SLSA `{}`",
+            "Blast Radius {:.2}{advisory_summary_suffix} | Run `{}` | SLSA `{}`",
             res.policy.blast_radius_score, res.run_id, res.provenance_cas_hash
         ),
     )
@@ -846,6 +917,16 @@ pub(super) fn commit_status_for_run(
     passed_prefix: &str,
 ) -> (&'static str, String) {
     if res.state == "PASSED" {
+        let advisory_warnings = res
+            .steps
+            .iter()
+            .filter(|s| is_advisory_failed_step(s))
+            .count();
+        let advisory_suffix = if advisory_warnings > 0 {
+            format!(", {advisory_warnings} advisory warning(s)")
+        } else {
+            String::new()
+        };
         let short_slsa = short_slsa_digest(&res.provenance_cas_hash);
         match res.policy.decision {
             sumex_policy::PolicyDecision::HumanReviewRequired => {
@@ -853,7 +934,7 @@ pub(super) fn commit_status_for_run(
                 (
                     "success",
                     format!(
-                        "{passed_prefix} in {}ms (Human review required: {reason}) | SLSA {short_slsa}",
+                        "{passed_prefix} in {}ms (Human review required: {reason}{advisory_suffix}) | SLSA {short_slsa}",
                         res.patch_to_feedback_ms
                     ),
                 )
@@ -862,7 +943,7 @@ pub(super) fn commit_status_for_run(
             sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge => (
                 "success",
                 format!(
-                    "{passed_prefix} in {}ms ({}) | SLSA {short_slsa}",
+                    "{passed_prefix} in {}ms ({}{advisory_suffix}) | SLSA {short_slsa}",
                     res.patch_to_feedback_ms,
                     res.policy.decision.as_str()
                 ),
@@ -988,7 +1069,7 @@ pub(super) fn clamp_check_run_output(mut output: serde_json::Value) -> serde_jso
     output
 }
 
-fn build_completed_step_payload(
+pub(super) fn build_completed_step_payload(
     summary: &crate::engine::pb::StepSummary,
     spec_opt: Option<&sumex_core::StepSpec>,
     diag_opt: Option<&sumex_distill::DistilledDiagnostics>,
@@ -1001,6 +1082,8 @@ fn build_completed_step_payload(
         "success"
     } else if summary.state == crate::engine::pb::RunState::Cancelled as i32 {
         "cancelled"
+    } else if summary.state == crate::engine::pb::RunState::AdvisoryFailed as i32 {
+        "neutral"
     } else {
         "failure"
     };
@@ -1209,18 +1292,24 @@ impl GitHubPoller {
             if step_check_urls.contains_key(&step.step_id) || step.state == "CANCELLED" {
                 continue;
             }
-            let st_state = if step.state == "PASSED" {
-                "success"
-            } else {
-                "failure"
-            };
-            let st_desc = if step.state == "PASSED" {
-                format!(
-                    "{} in {}ms (cache: {})",
-                    step.state, step.duration_ms, step.cache_hit
+            let (st_state, st_desc) = if step.state == "PASSED" {
+                (
+                    "success",
+                    format!(
+                        "{} in {}ms (cache: {})",
+                        step.state, step.duration_ms, step.cache_hit
+                    ),
+                )
+            } else if is_advisory_failed_step(step) {
+                (
+                    "success",
+                    format!(
+                        "ADVISORY_FAILED (non-blocking) — {}",
+                        build_step_failure_desc(res, step)
+                    ),
                 )
             } else {
-                build_step_failure_desc(res, step)
+                ("failure", build_step_failure_desc(res, step))
             };
             let _ = self
                 .post_commit_status(
@@ -2559,9 +2648,32 @@ impl GitHubPoller {
             .filter(|r| !params.posted_step_ids.contains(&r.step_id))
             .cloned()
             .collect();
-        let annotations = build_check_run_annotations_with_redactor(&remaining_diags, &|s| {
-            self.engine.redact_str(s)
-        });
+        let advisory_failed_ids: HashSet<&str> = params
+            .res
+            .steps
+            .iter()
+            .filter(|s| is_advisory_failed_step(s))
+            .map(|s| s.step_id.as_str())
+            .collect();
+        let mut annotations = Vec::new();
+        for report in &remaining_diags {
+            let mut report_anns =
+                build_check_run_annotations_with_redactor(std::slice::from_ref(report), &|s| {
+                    self.engine.redact_str(s)
+                });
+            if advisory_failed_ids.contains(report.step_id.as_str()) {
+                downgrade_advisory_annotations(&mut report_anns);
+            }
+            for ann in report_anns {
+                if annotations.len() >= 50 {
+                    break;
+                }
+                annotations.push(ann);
+            }
+            if annotations.len() >= 50 {
+                break;
+            }
+        }
         let mut output = serde_json::json!({
             "title": truncate(&title, 255),
             "summary": truncate(&summary, 60000),

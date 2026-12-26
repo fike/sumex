@@ -632,6 +632,7 @@ mod tests {
                 isolation: sumex_core::IsolationTier::Auto,
                 concurrency_group: None,
                 cancel_on_wave_failure: false,
+                blocking: true,
                 services: vec![],
             };
             let err = runner.execute_step(dir.path(), &step).await.unwrap_err();
@@ -666,6 +667,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         };
         let s_empty = build_guest_script("dGVzdA==", &step_empty_wd, &markers).unwrap();
@@ -706,6 +708,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         };
         let script = build_guest_script("dGVzdA==", &step, &m1).unwrap();
@@ -1140,6 +1143,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         };
         let markers = FramingMarkers::random();
@@ -1277,6 +1281,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         };
         step.env.insert("SAFE_VAR".into(), "it's ok".into());
@@ -1508,6 +1513,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![],
         };
         step.env.insert("PATH".into(), "/tmp/ws/bin".into());
@@ -1731,6 +1737,7 @@ mod tests {
             isolation: sumex_core::IsolationTier::Auto,
             concurrency_group: None,
             cancel_on_wave_failure: false,
+            blocking: true,
             services: vec![sumex_core::ServiceSpec {
                 name: "mock".into(),
                 kind: sumex_core::ServiceKind::Molock,

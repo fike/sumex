@@ -1955,6 +1955,7 @@ export default definePipeline({
         isolation: sumex_core::IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     };
     let drop_ctx = sumex_runner::StepDispatchContext {
@@ -2299,6 +2300,7 @@ export default definePipeline({
         flaky_detected: false,
         raw_log_cas_hash: "sha256:".to_string() + &"0".repeat(64),
         output_digests: vec![],
+        advisory: false,
         runner_backend: "local".into(),
         vm_boot_ms: 0,
         worker_id: None,
@@ -2939,6 +2941,7 @@ async fn issue_301_get_step_logs_redacts_secrets_and_cancel_run_stops_active_ste
         l1_cache_hits: 0,
         blobs_fetched: 0,
         output_digests: vec![],
+        advisory: false,
     };
     let empty_step = RunStepResult {
         step_id: "empty".into(),

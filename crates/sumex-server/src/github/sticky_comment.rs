@@ -98,20 +98,31 @@ pub(super) struct StickyRunEntry {
 pub(super) fn sticky_entry_for_run_result(res: &crate::engine::RunResult) -> StickyRunEntry {
     let short_commit = utf8_prefix(&res.base_commit, 12);
     let summary = if res.state == "PASSED" {
+        let advisory_warnings = res
+            .steps
+            .iter()
+            .filter(|s| super::checks::is_advisory_failed_step(s))
+            .count();
+        let passed_count = res.steps.iter().filter(|s| s.state == "PASSED").count();
+        let advisory_suffix = if advisory_warnings > 0 {
+            format!(", {advisory_warnings} advisory warning(s)")
+        } else {
+            String::new()
+        };
         if res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired {
             if res.policy.violations.is_empty() {
                 format!(
-                    "Human review required ({} risk)",
+                    "Human review required ({} risk){advisory_suffix}",
                     res.policy.risk_level.as_str()
                 )
             } else {
                 format!(
-                    "Human review required: {}",
+                    "Human review required: {}{advisory_suffix}",
                     res.policy.violations.join(", ")
                 )
             }
         } else {
-            format!("{} step(s) passed", res.steps.len())
+            format!("{passed_count} step(s) passed{advisory_suffix}")
         }
     } else if res.state == "BLOCKED_BY_POLICY" {
         if res.policy.violations.is_empty() {
@@ -784,8 +795,10 @@ impl GitHubPoller {
         cached_logs: &HashMap<String, String>,
         step_urls: &HashMap<String, String>,
     ) -> String {
+        let any_advisory_failed = res.steps.iter().any(super::checks::is_advisory_failed_step);
         let icon = if res.state == "PASSED"
-            && res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+            && (res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
+                || any_advisory_failed)
         {
             "⚠️"
         } else if res.state == "PASSED" {
@@ -902,7 +915,7 @@ impl GitHubPoller {
         let failed_steps: Vec<_> = res
             .steps
             .iter()
-            .filter(|s| s.state != "PASSED" && s.state != "CANCELLED")
+            .filter(|s| super::checks::is_blocking_failed_step(s))
             .collect();
         if !failed_steps.is_empty() {
             md.push_str("#### 🚨 Root Cause\n\n");
@@ -942,13 +955,14 @@ impl GitHubPoller {
             .steps
             .iter()
             .filter(|s| {
-                s.state == "PASSED"
-                    && res.diagnostics.iter().any(|r| {
-                        r.step_id == s.step_id
-                            && r.diagnostics
-                                .iter()
-                                .any(|d| !matches!(d.category.as_str(), "security" | "sarif"))
-                    })
+                super::checks::is_advisory_failed_step(s)
+                    || (s.state == "PASSED"
+                        && res.diagnostics.iter().any(|r| {
+                            r.step_id == s.step_id
+                                && r.diagnostics
+                                    .iter()
+                                    .any(|d| !matches!(d.category.as_str(), "security" | "sarif"))
+                        }))
             })
             .collect();
         if !advisory_steps.is_empty() {
@@ -961,13 +975,39 @@ impl GitHubPoller {
                     ps.exit_code,
                     ps.duration_ms
                 ));
+                let is_adv_fail = super::checks::is_advisory_failed_step(ps);
+                let mut showed_structured = false;
                 for report in res.diagnostics.iter().filter(|r| r.step_id == ps.step_id) {
-                    let mut filtered = report.clone();
-                    filtered
+                    if is_adv_fail {
+                        if append_diagnostics_markdown(&mut md, report, "  ") {
+                            showed_structured = true;
+                        }
+                    } else {
+                        let mut filtered = report.clone();
+                        filtered
+                            .diagnostics
+                            .retain(|d| !matches!(d.category.as_str(), "security" | "sarif"));
+                        if !filtered.diagnostics.is_empty()
+                            && append_diagnostics_markdown(&mut md, &filtered, "  ")
+                        {
+                            showed_structured = true;
+                        }
+                    }
+                }
+                if is_adv_fail {
+                    let has_file_loc = res
                         .diagnostics
-                        .retain(|d| !matches!(d.category.as_str(), "security" | "sarif"));
-                    if !filtered.diagnostics.is_empty() {
-                        append_diagnostics_markdown(&mut md, &filtered, "  ");
+                        .iter()
+                        .filter(|r| r.step_id == ps.step_id)
+                        .flat_map(|r| r.diagnostics.iter())
+                        .any(|d| d.file.is_some() && d.line.is_some());
+                    if (!showed_structured || !has_file_loc)
+                        && let Some(raw_log) = step_logs.get(&ps.step_id)
+                    {
+                        let tail = tail_non_empty_lines(raw_log, 25);
+                        if !tail.is_empty() {
+                            md.push_str(&format!("\n{}\n", fenced_code_block("text", &tail)));
+                        }
                     }
                 }
             }
@@ -984,6 +1024,8 @@ impl GitHubPoller {
                     "✅"
                 } else if s.state == "CANCELLED" {
                     "⚪"
+                } else if super::checks::is_advisory_failed_step(s) {
+                    "⚠️"
                 } else {
                     "❌"
                 };
@@ -993,10 +1035,13 @@ impl GitHubPoller {
                     _ => format!("`{safe_id}`"),
                 };
                 let short_hash = sanitize_code_cell(utf8_prefix(&s.raw_log_cas_hash, 19));
+                let state_cell = if s.state == "PASSED" && s.advisory {
+                    format!("{} `{}` _(advisory)_", sicon, sanitize_code_cell(&s.state))
+                } else {
+                    format!("{} `{}`", sicon, sanitize_code_cell(&s.state))
+                };
                 md.push_str(&format!(
-                    "| {step_cell} | {} `{}` | `{}` | `{} ms` | `{}` | `{}` |\n",
-                    sicon,
-                    sanitize_code_cell(&s.state),
+                    "| {step_cell} | {state_cell} | `{}` | `{} ms` | `{}` | `{}` |\n",
                     sanitize_code_cell(&s.cache_hit),
                     s.duration_ms,
                     s.exit_code,

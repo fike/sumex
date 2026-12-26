@@ -56,6 +56,7 @@ pub(super) fn mk_test_step(id: &str, cmd: Vec<&str>) -> StepSpec {
         isolation: IsolationTier::Auto,
         concurrency_group: None,
         cancel_on_wave_failure: false,
+        blocking: true,
         services: vec![],
     }
 }

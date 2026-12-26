@@ -39,6 +39,8 @@ pub(crate) struct JsonStepSummary {
     pub(crate) worker_id: Option<String>,
     pub(crate) l1_cache_hits: u64,
     pub(crate) blobs_fetched: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) advisory: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -90,6 +92,7 @@ pub(crate) fn run_state_str(state: i32) -> &'static str {
         Ok(pb::RunState::Failed) => "FAILED",
         Ok(pb::RunState::BlockedByPolicy) => "BLOCKED_BY_POLICY",
         Ok(pb::RunState::Cancelled) => "CANCELLED",
+        Ok(pb::RunState::AdvisoryFailed) => "ADVISORY_FAILED",
         Ok(pb::RunState::Unspecified) | Err(_) => "UNSPECIFIED",
     }
 }
@@ -144,6 +147,7 @@ fn convert_step(step: &pb::StepSummary) -> JsonStepSummary {
         worker_id: (!step.worker_id.is_empty()).then(|| step.worker_id.clone()),
         l1_cache_hits: step.l1_cache_hits,
         blobs_fetched: step.blobs_fetched,
+        advisory: step.advisory,
     }
 }
 
@@ -275,6 +279,34 @@ pub(crate) fn write_distilled_diagnostics(out: &mut String, diagnostics: &[Strin
     }
 }
 
+fn write_steps_summary(out: &mut String, steps: &[pb::StepSummary]) {
+    let advisory_ids: Vec<&str> = steps
+        .iter()
+        .filter(|s| s.state == pb::RunState::AdvisoryFailed as i32)
+        .map(|s| s.step_id.as_str())
+        .collect();
+    if !advisory_ids.is_empty() {
+        let _ = writeln!(
+            out,
+            "Advisory warnings: {} non-blocking step(s) failed ({})",
+            advisory_ids.len(),
+            advisory_ids.join(", ")
+        );
+    }
+    for s in steps {
+        let advisory_tag = if s.advisory { " [advisory]" } else { "" };
+        let _ = writeln!(
+            out,
+            "  - {:<16} {}{advisory_tag} | cache={} | {} ms | exit={}",
+            s.step_id,
+            run_state_str(s.state),
+            cache_hit_str(s.cache_hit),
+            s.duration_ms,
+            s.exit_code
+        );
+    }
+}
+
 pub(crate) fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -291,17 +323,7 @@ pub(crate) fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
         &resp.provenance_bundle_cas_hash,
         &resp.eval_verdicts,
     );
-    for s in &resp.steps {
-        let _ = writeln!(
-            out,
-            "  - {:<16} {} | cache={} | {} ms | exit={}",
-            s.step_id,
-            run_state_str(s.state),
-            cache_hit_str(s.cache_hit),
-            s.duration_ms,
-            s.exit_code
-        );
-    }
+    write_steps_summary(&mut out, &resp.steps);
     write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
     out
 }
@@ -321,17 +343,7 @@ pub(crate) fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
         &resp.provenance_bundle_cas_hash,
         &resp.eval_verdicts,
     );
-    for s in &resp.steps {
-        let _ = writeln!(
-            out,
-            "  - {:<16} {} | cache={} | {} ms | exit={}",
-            s.step_id,
-            run_state_str(s.state),
-            cache_hit_str(s.cache_hit),
-            s.duration_ms,
-            s.exit_code
-        );
-    }
+    write_steps_summary(&mut out, &resp.steps);
     write_distilled_diagnostics(&mut out, &resp.distilled_diagnostics_json);
     out
 }
@@ -417,6 +429,7 @@ mod tests {
             worker_id: worker_id.into(),
             l1_cache_hits: 2,
             blobs_fetched: 1,
+            advisory: false,
         }
     }
 
@@ -807,5 +820,60 @@ mod tests {
         assert!(fin_txt.contains("run_456"), "{fin_txt}");
         assert!(fin_txt.contains("PASSED"), "{fin_txt}");
         assert!(fin_txt.contains("not cancelled"), "{fin_txt}");
+    }
+
+    #[test]
+    fn issue_337_formats_advisory_steps_in_json_and_text_summaries() {
+        assert_eq!(
+            run_state_str(pb::RunState::AdvisoryFailed as i32),
+            "ADVISORY_FAILED"
+        );
+        let mut adv_step = sample_step("");
+        adv_step.step_id = "mut-adv".into();
+        adv_step.state = pb::RunState::AdvisoryFailed as i32;
+        adv_step.exit_code = 2;
+        adv_step.advisory = true;
+
+        let mut req_step = sample_step("");
+        req_step.step_id = "unit".into();
+        req_step.state = pb::RunState::Passed as i32;
+        req_step.advisory = false;
+
+        let resp = pb::SubmitPatchResponse {
+            run_id: "r-adv".into(),
+            virtual_tree_hash: "tree".into(),
+            state: pb::RunState::Passed as i32,
+            patch_to_feedback_ms: 55,
+            steps: vec![req_step.clone(), adv_step.clone()],
+            provenance_cas_hash: "sha256:p".into(),
+            ..Default::default()
+        };
+        let parsed: Value = serde_json::from_str(&format_run_json(&resp).unwrap()).unwrap();
+        assert!(parsed["steps"][0].get("advisory").is_none());
+        assert_eq!(parsed["steps"][1]["state"], "ADVISORY_FAILED");
+        assert_eq!(parsed["steps"][1]["advisory"], true);
+
+        let txt = format_run_summary(&resp);
+        assert!(
+            txt.contains("Advisory warnings: 1 non-blocking step(s) failed (mut-adv)"),
+            "{txt}"
+        );
+        assert!(txt.contains("ADVISORY_FAILED [advisory]"), "{txt}");
+        assert!(!txt.contains("unit             PASSED [advisory]"), "{txt}");
+
+        let status = pb::GetRunStatusResponse {
+            run_id: "r-adv".into(),
+            state: pb::RunState::Passed as i32,
+            patch_to_feedback_ms: 55,
+            steps: vec![req_step, adv_step],
+            provenance_cas_hash: "sha256:p".into(),
+            ..Default::default()
+        };
+        let st_txt = format_status_summary(&status);
+        assert!(
+            st_txt.contains("Advisory warnings: 1 non-blocking step(s) failed (mut-adv)"),
+            "{st_txt}"
+        );
+        assert!(st_txt.contains("ADVISORY_FAILED [advisory]"), "{st_txt}");
     }
 }

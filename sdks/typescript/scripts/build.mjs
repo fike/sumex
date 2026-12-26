@@ -299,6 +299,9 @@ function validateStepConfig(stepId, config) {
   if (config.cancel_on_wave_failure !== undefined && typeof config.cancel_on_wave_failure !== "boolean") {
     throw new Error("step '" + stepId + "' cancel_on_wave_failure must be a boolean");
   }
+  if (config.blocking !== undefined && typeof config.blocking !== "boolean") {
+    throw new Error("step '" + stepId + "' blocking must be a boolean");
+  }
   validateServices(stepId, config.services);
 }
 `;
@@ -460,6 +463,8 @@ export interface StepBaseInput {
   isolation?: IsolationTier;
   /** Optional scheduling concurrency group limiting parallel execution of heavy steps. */
   concurrency_group?: string;
+  /** Optional execution mode: when \`false\`, step failures emit advisory warnings without failing the enclosing run (defaults to \`true\`). */
+  blocking?: boolean;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
   services?: ServiceSpec[];
 }

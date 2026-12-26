@@ -112,6 +112,8 @@ export interface StepBaseInput {
   concurrency_group?: string;
   /** Optional scheduling hint: cancel this step immediately if a sibling step in the same wave fails. */
   cancel_on_wave_failure?: boolean;
+  /** Optional execution mode: when `false`, step failures emit advisory warnings without failing the enclosing run (defaults to `true`). */
+  blocking?: boolean;
   /** Optional ephemeral sidecar services started before the step and torn down afterwards. */
   services?: ServiceSpec[];
 }
@@ -456,6 +458,9 @@ function validateStepConfig(stepId: string, config: StepInput): void {
     typeof raw.cancel_on_wave_failure !== "boolean"
   ) {
     throw new Error(`step '${stepId}' cancel_on_wave_failure must be a boolean`);
+  }
+  if (raw.blocking !== undefined && typeof raw.blocking !== "boolean") {
+    throw new Error(`step '${stepId}' blocking must be a boolean`);
   }
   validateServices(stepId, raw.services);
 }
