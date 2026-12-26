@@ -821,7 +821,7 @@ export default definePipeline({
     step("test-mutation-diff", {
       concurrency_group: "mutation",
       cancel_on_wave_failure: true,
-      depends_on: ["check"],
+      depends_on: ["test-unit"],
       command: [
         "./deploy/scripts/run-mutants-diff.sh",
         "--allow-no-git",
@@ -860,7 +860,7 @@ export default definePipeline({
     step("test-mutation-diff-1", {
       concurrency_group: "mutation",
       cancel_on_wave_failure: true,
-      depends_on: ["check"],
+      depends_on: ["test-unit"],
       command: [
         "./deploy/scripts/run-mutants-diff.sh",
         "--allow-no-git",
@@ -899,7 +899,7 @@ export default definePipeline({
     step("test-mutation-diff-2", {
       concurrency_group: "mutation",
       cancel_on_wave_failure: true,
-      depends_on: ["check"],
+      depends_on: ["test-unit"],
       command: [
         "./deploy/scripts/run-mutants-diff.sh",
         "--allow-no-git",
