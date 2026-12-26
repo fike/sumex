@@ -1806,4 +1806,122 @@ export default definePipeline({
             spol.blast_radius_contributors
         );
     }
+
+    #[tokio::test]
+    async fn issue_301_grpc_cancel_run_enforces_auth_shutdown_errors_and_state_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let policy_json = serde_json::to_string(&sumex_policy::PolicyEvaluation {
+            risk_level: sumex_policy::RiskLevel::Low,
+            decision: sumex_policy::PolicyDecision::Allow,
+            violations: vec![],
+            blast_radius_score: 0.0,
+            blast_radius_contributors: vec![],
+        })
+        .unwrap();
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: "run-done-cancel".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 5,
+            policy_json,
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: "run-corrupt-cancel".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 5,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(
+            SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some("tok".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(shutdown_rx),
+        );
+        let svc = ControlPlaneService::new(Arc::clone(&engine));
+
+        let authed = |run_id: &str| {
+            let mut req = Request::new(pb::CancelRunRequest {
+                run_id: run_id.into(),
+            });
+            req.metadata_mut()
+                .insert("authorization", "Bearer tok".parse().unwrap());
+            req
+        };
+
+        // 1. Missing auth token -> Unauthenticated.
+        let err = svc
+            .cancel_run(Request::new(pb::CancelRunRequest {
+                run_id: "run-done-cancel".into(),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unauthenticated);
+
+        // 2. Blank run_id -> InvalidArgument.
+        let err = svc.cancel_run(authed("   ")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+
+        // 3. Unknown run_id -> NotFound; corrupt stored policy_json -> Internal.
+        let err = svc.cancel_run(authed("run-missing")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+        let err = svc
+            .cancel_run(authed("run-corrupt-cancel"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Internal);
+
+        // 4. Persisted completed run -> cancelled=false with mapped PASSED state.
+        let resp = svc
+            .cancel_run(authed("run-done-cancel"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.run_id, "run-done-cancel");
+        assert!(!resp.cancelled);
+        assert_eq!(resp.state, pb::RunState::Passed as i32);
+        assert!(!resp.message.is_empty());
+
+        // 5. Active in-flight run -> cancelled=true, Cancelled state, watch channel notified.
+        let cancel_rx = engine.register_cancellation("run-active-cancel");
+        let resp = svc
+            .cancel_run(authed("run-active-cancel"))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(resp.run_id, "run-active-cancel");
+        assert!(resp.cancelled);
+        assert_eq!(resp.state, pb::RunState::Cancelled as i32);
+        assert!(!resp.message.is_empty());
+        assert!(*cancel_rx.borrow());
+
+        // 6. Shutting-down engine -> Unavailable.
+        shutdown_tx.send(true).unwrap();
+        let err = svc.cancel_run(authed("run-done-cancel")).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::Unavailable);
+    }
 }
