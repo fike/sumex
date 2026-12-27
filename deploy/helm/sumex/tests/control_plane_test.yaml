@@ -296,7 +296,7 @@ tests:
                 name: pool-b-fetch
                 key: fetch-tok
 
-  - it: wires v0.3.0 provenance signing, merge queue, step queue, policy, kernel isolation, OTel, and Pool B flags
+  - it: wires v0.2.0 provenance signing, merge queue, step queue, policy, kernel isolation, OTel, HTTP allowlists, and Pool B flags
     templates:
       - templates/control-plane-deployment.yaml
     set:
@@ -309,6 +309,11 @@ tests:
       controlPlane.auth.allowedWorkerHosts:
         - 10.0.0.0/8
         - .sumex-system.svc.cluster.local
+      controlPlane.auth.httpAllowedHosts:
+        - sumex-control-plane.sumex-system.svc.cluster.local
+        - sumex.internal
+      controlPlane.auth.httpAllowedOrigins:
+        - https://sumex.internal
       controlPlane.metrics.otlpEndpoint: http://otel-collector:4318
       controlPlane.mergeQueue.depth: 6
       controlPlane.mergeQueue.autoMergeMode: github
@@ -369,6 +374,12 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--allowed-worker-hosts=10.0.0.0/8,.sumex-system.svc.cluster.local"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--http-allowed-host=sumex-control-plane.sumex-system.svc.cluster.local,sumex.internal"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--http-allowed-origin=https://sumex.internal"
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--otlp-endpoint=http://otel-collector:4318"

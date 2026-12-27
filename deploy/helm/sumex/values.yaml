@@ -50,6 +50,11 @@ controlPlane:
     workerToken: ""
     # Optional host/suffix/CIDR allowlist for RegisterWorker endpoints.
     allowedWorkerHosts: []
+    # Optional Host allowlist for non-/healthz HTTP/MCP/metrics DNS-rebinding protection
+    # (required for in-cluster Service/metrics scrapes when allowUnauthenticated is true).
+    httpAllowedHosts: []
+    # Optional Origin allowlist for non-/healthz HTTP/MCP/UI requests (loopback and same-origin allowed by default).
+    httpAllowedOrigins: []
     # Non-loopback 0.0.0.0 binds fail closed at runtime unless existingSecret/token is set
     # (or mTLS for gRPC-only) or this insecure dev-only opt-in is explicitly enabled.
     allowUnauthenticated: false

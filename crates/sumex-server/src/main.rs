@@ -155,7 +155,7 @@ struct Args {
     #[arg(long, env = "SUMEX_MAX_CONCURRENT_RUNS", default_value_t = 16)]
     max_concurrent_runs: usize,
 
-    /// Additional allowed Origin headers/hosts for `/mcp` and `/admin/gc` (repeatable or comma-separated)
+    /// Additional allowed Origin headers/hosts for non-`/healthz` HTTP routes (repeatable or comma-separated)
     #[arg(
         long = "http-allowed-origin",
         env = "SUMEX_HTTP_ALLOWED_ORIGINS",
@@ -163,7 +163,7 @@ struct Args {
     )]
     http_allowed_origins: Vec<String>,
 
-    /// Additional allowed Host headers for `/mcp` and `/admin/gc` (repeatable or comma-separated)
+    /// Additional allowed Host headers for non-`/healthz` HTTP routes (DNS-rebinding protection; repeatable or comma-separated)
     #[arg(
         long = "http-allowed-host",
         env = "SUMEX_HTTP_ALLOWED_HOSTS",
@@ -1035,7 +1035,7 @@ fn validate_listener_auth_policy(
         tracing::warn!(
             %grpc_addr,
             %http_addr,
-            "starting sumex-server on non-loopback address without --auth-token (--allow-unauthenticated is set)"
+            "starting sumex-server on non-loopback address without --auth-token (--allow-unauthenticated is set); HTTP routes still enforce Host DNS-rebinding allowlists (loopback plus any configured --http-allowed-host / SUMEX_HTTP_ALLOWED_HOSTS)"
         );
     }
     Ok(())

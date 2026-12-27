@@ -96,6 +96,8 @@
             "workerSecretKey": { "type": "string", "minLength": 1 },
             "workerToken": { "type": "string" },
             "allowedWorkerHosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "httpAllowedHosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+            "httpAllowedOrigins": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "allowUnauthenticated": { "type": "boolean" }
           }
         },

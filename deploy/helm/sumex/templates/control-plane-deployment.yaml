@@ -99,6 +99,12 @@ spec:
             {{- if .Values.controlPlane.auth.allowedWorkerHosts }}
             - "--allowed-worker-hosts={{ join "," .Values.controlPlane.auth.allowedWorkerHosts }}"
             {{- end }}
+            {{- if .Values.controlPlane.auth.httpAllowedHosts }}
+            - "--http-allowed-host={{ join "," .Values.controlPlane.auth.httpAllowedHosts }}"
+            {{- end }}
+            {{- if .Values.controlPlane.auth.httpAllowedOrigins }}
+            - "--http-allowed-origin={{ join "," .Values.controlPlane.auth.httpAllowedOrigins }}"
+            {{- end }}
             - "--local-slots={{ .Values.controlPlane.hybrid.localSlots | int64 }}"
             - "--hybrid-local-backend={{ .Values.controlPlane.hybrid.localBackend }}"
             {{- if .Values.controlPlane.hybrid.queueForAutoscaler }}
