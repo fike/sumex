@@ -49,7 +49,7 @@ Sumex combines concepts from Bazel/Nx build caching, Linux microVMs, and AI agen
 | **`Pool B`** | Single-use ephemeral Kubernetes Kata microVM Pods claimed from a warm pool (`SandboxWarmPool`) for `HIGH`-risk diffs and `release` builds | Ephemeral per-job VM (`ubuntu-latest`), booted ahead of time |
 | **`Model C`** | Scaling Pool A workers automatically based on live `queued_steps` count (`GET /cluster/status` + KEDA) | Queue-depth autoscaling (faster than reactive CPU HPA) |
 | **`SecretVault`** | **Redaction-only** log/output scrubber (`[REDACTED_BY_SUMEX]`); **never** injects secrets into build steps | Output secret masking (`::add-mask::`), *not* HashiCorp Vault |
-| **`SpeculativeMergeQueue`** | Optimistic Concurrency Control (OCC) stacked merge-queue engine (`#67` implemented on `main` for gRPC/MCP `speculative_queue: true` with opt-in `--auto-merge-mode`; GitHub Poller stacking in `#303`) | GitHub Merge Queue / Bors |
+| **`SpeculativeMergeQueue`** | Optimistic Concurrency Control (OCC) stacked merge-queue engine (`#67` & `#303` shipped in `v0.2.0` for gRPC/MCP `speculative_queue: true` and outbound `GitHubPoller` `--speculative-queue` PR stacking with opt-in `--auto-merge-mode`) | GitHub Merge Queue / Bors |
 
 ---
 
@@ -96,7 +96,7 @@ You do not need an all-or-nothing migration on day one:
 Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculative execution* exclusively for parallelizing stacked PR merges. Sumex uses the word in two distinct, complementary ways *(see [Why Speculative CI/CD & How It Is Implemented](./why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it))*:
 
 1. **Pre-Commit Patch Speculation (default for `sumex run`, `sumex watch`, MCP `submit_patch`):** Validating *what would happen if a diff were applied* (`VirtualWorkspace` + DAG + `PolicyEngine`) without creating a Git commit, branch, or push.
-2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true`):** When concurrent patches queue up (visible via `GET /queue`), the OCC merge-queue executes stacked combinations (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently via `VirtualWorkspace::materialize_stack` with opt-in `--auto-merge-mode` (`#67` implemented on `main` for gRPC/MCP; outbound GitHub Poller PR stacking is tracked in [`#303`](https://github.com/fike/sumex/issues/303)).
+2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true` or `--speculative-queue`):** When concurrent patches queue up (visible via `GET /queue`), the OCC merge-queue executes stacked combinations (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently via `VirtualWorkspace::materialize_stack` with opt-in `--auto-merge-mode`, including outbound `GitHubPoller` PR stacking ([`#67`](https://github.com/fike/sumex/issues/67), [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323), shipped in `v0.2.0`).
 
 ---
 
@@ -117,7 +117,7 @@ Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculati
 
 Continue with the first-principles primer or read the 5-chapter architecture spine in order:
 
-- **[Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md)** — Plain-English "why?" primer covering speculative execution loops (`v0.2.0` + `#67`), DAG gains, TypeScript vs. YAML, Content-Addressed Storage (`CAS`), ASTs, MicroVMs, and lesser-known tools (`oxc`, `rquickjs`, `AF_VSOCK`, `KEDA`, `cap-std`)
+- **[Why Sumex Uses Speculative CI/CD, DAGs, TypeScript, CAS, ASTs, Risk-Tiered Isolation & MicroVMs](./why-these-technologies.md)** — Plain-English "why?" primer covering speculative execution loops (`v0.2.0`: Loop 1 + Loop 2 `#67`/`#303`), DAG gains, TypeScript vs. YAML, Content-Addressed Storage (`CAS`), ASTs, MicroVMs, and lesser-known tools (`oxc`, `rquickjs`, `AF_VSOCK`, `KEDA`, `cap-std`)
 1. [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md) — `VirtualWorkspace`, `oxc` + `rquickjs` sandbox, and `SpeculativeMergeQueue`
 2. [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md) — `EXACT_CAS`, `tree-sitter` `AST_EARLY_CUTOFF` rules & fallbacks, `L1CasStore`, and `ToolchainCacheLayout`
 3. [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md) — `local`, `overlay`, `firecracker`, Tier 0 `hybrid`, Pool A, Kata Pool B, and Model C autoscaling

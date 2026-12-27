@@ -35,8 +35,8 @@ When `speculative_queue: true` is passed on gRPC `SubmitPatchRequest` or MCP `su
 | Capability | Status | Implemented vs. Remaining Boundary |
 | :--- | :--- | :--- |
 | **Loop 1: Pre-Commit / MCP Speculation** | **Shipped (`v0.2.0`)** | Full CLI (`run`/`watch`) & MCP `submit_patch`, `VirtualWorkspace`, DAG planning, `PolicyEngine`, `AST_EARLY_CUTOFF`, and distilled verdict |
-| **Loop 2a: Engine Stacked Batch Execution & Auto-Merge** | **Implemented on `main` ([`#67`](https://github.com/fike/sumex/issues/67))** | `merge_queue.rs` + `SumexEngine` execute concurrent stacked `[P1+P2]` virtual trees via `VirtualWorkspace::materialize_stack`, cascade `PassedWaitingHead` promotions, re-speculate after mid-queue ejection, and support opt-in `--auto-merge-mode` (`git-ff` / `github`) |
-| **Loop 2b: GitHub Poller PR Stacking** | **Tracked in [`#303`](https://github.com/fike/sumex/issues/303)** | Outbound `GitHubPoller` currently evaluates open PRs individually rather than enqueueing them into stacked `SpeculativeMergeQueue` lanes |
+| **Loop 2a: Engine Stacked Batch Execution & Auto-Merge** | **Shipped (`v0.2.0`, [`#67`](https://github.com/fike/sumex/issues/67))** | `merge_queue.rs` + `SumexEngine` execute concurrent stacked `[P1+P2]` virtual trees via `VirtualWorkspace::materialize_stack`, cascade `PassedWaitingHead` promotions, re-speculate after mid-queue ejection, and support opt-in `--auto-merge-mode` (`git-ff` / `github`) |
+| **Loop 2b: GitHub Poller PR Stacking** | **Shipped (`v0.2.0`, [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323))** | Outbound `GitHubPoller` supports `--speculative-queue` PR lane stacking into `SpeculativeMergeQueue` with GitHub App auto-merge |
 
 *(See [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md#4-two-speculative-modes-pre-commit-patching--speculativemergequeue-occ) for state-machine details.)*
 

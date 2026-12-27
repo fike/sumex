@@ -241,10 +241,10 @@
           <article class="calibration-plate speculative-card">
             <div class="plate-header">
               <span class="plate-title">LOOP 2 · OCC MERGE QUEUE</span>
-              <span class="plate-status">v0.3.0-READY (#67)</span>
+              <span class="plate-status">v0.2.0 SHIPPED</span>
             </div>
             <p class="speculative-body">
-              Opt-in gRPC/MCP <code>speculative_queue: true</code> groups concurrent patches on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. On <code>main</code> (ahead of <code>v0.3.0</code>), <code>SpeculativeMergeQueue</code> executes stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, supports out-of-order <code>PassedWaitingHead</code> promotions, automatically re-speculates after mid-queue ejection, and offers opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> or <code>github</code>) after combined policy re-evaluation (<a href="https://github.com/fike/sumex/issues/67">#67</a>; GitHub Poller PR stacking is tracked in <a href="https://github.com/fike/sumex/issues/303">#303</a>).
+              Opt-in gRPC/MCP <code>speculative_queue: true</code> and outbound <code>GitHubPoller</code> PR lane stacking (<code>--speculative-queue</code>) group concurrent patches on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. Shipped in <code>v0.2.0</code>, <code>SpeculativeMergeQueue</code> executes stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, supports out-of-order <code>PassedWaitingHead</code> promotions, automatically re-speculates after mid-queue ejection, and offers opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> or <code>github</code>) after combined policy re-evaluation (<a href="https://github.com/fike/sumex/issues/67">#67</a>, <a href="https://github.com/fike/sumex/issues/303">#303</a>).
             </p>
             <div class="plate-footer">
               <span>STACKED OCC EXECUTION</span>

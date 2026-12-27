@@ -63,13 +63,13 @@ Sumex uses "speculative" in two complementary loops:
 ![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](../assets/diagram-speculative-cicd.svg)
 
 1. **Pre-Commit Patch Speculation (active by default):** `sumex run`, `sumex watch`, and MCP `submit_patch` evaluate *what would happen if a diff were merged* inside an isolated `VirtualWorkspace` without creating any Git commit, branch, or push.
-2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true`):**
-   - *Design & runtime:* Traditional merge queues validate queued PRs serially (`O(N * T)`). `SpeculativeMergeQueue` (`crates/sumex-core/src/merge_queue.rs`, wired into `SumexEngine` on `main` via [`#67`](https://github.com/fike/sumex/issues/67)) composes stacked virtual trees (`[P1]`, `[P1+P2]`, `[P1..Pk]`) via `VirtualWorkspace::materialize_stack` on `(repo_id, base_commit)` lanes, cascades out-of-order `PassedWaitingHead` promotions, re-speculates downstream items on mid-queue ejection, and supports opt-in `--auto-merge-mode` (`disabled` | `git-ff` | `github`) after combined `PolicyEngine` re-evaluation. Outbound `GitHubPoller` PR stacking into `SpeculativeMergeQueue` is tracked in [`#303`](https://github.com/fike/sumex/issues/303).
+2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true` or `--speculative-queue`):**
+   - *Design & runtime:* Traditional merge queues validate queued PRs serially (`O(N * T)`). `SpeculativeMergeQueue` (`crates/sumex-core/src/merge_queue.rs`, shipped in `v0.2.0` via [`#67`](https://github.com/fike/sumex/issues/67) and [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323)) composes stacked virtual trees (`[P1]`, `[P1+P2]`, `[P1..Pk]`) via `VirtualWorkspace::materialize_stack` on `(repo_id, base_commit)` lanes, integrates outbound `GitHubPoller` PR lane stacking (`--speculative-queue`), cascades out-of-order `PassedWaitingHead` promotions, re-speculates downstream items on mid-queue ejection, and supports opt-in `--auto-merge-mode` (`disabled` | `git-ff` | `github`) after combined `PolicyEngine` re-evaluation.
 
-| Loop / Component | Implemented on `main` | Remaining Work |
+| Loop / Component | Implemented in `v0.2.0` | Remaining Work |
 | :--- | :--- | :--- |
 | **Loop 1: Pre-Commit & MCP** | `sumex run` / `watch` + MCP `submit_patch` -> `VirtualWorkspace` -> DAG + `PolicyEngine` + `AST_EARLY_CUTOFF` + SLSA JSON | — |
-| **Loop 2: `SpeculativeMergeQueue` & Engine (`#67`)** | FIFO lanes, deduplication, `VirtualWorkspace::materialize_stack`, `PassedWaitingHead` cascade, re-speculation, opt-in `--auto-merge-mode`, `GET /queue` | Outbound `GitHubPoller` PR stacking ([`#303`](https://github.com/fike/sumex/issues/303)) |
+| **Loop 2: `SpeculativeMergeQueue`, Engine & Poller (`#67`, `#303`)** | FIFO lanes, deduplication, `VirtualWorkspace::materialize_stack`, `PassedWaitingHead` cascade, re-speculation, outbound `GitHubPoller` PR stacking (`--speculative-queue`), opt-in `--auto-merge-mode`, `GET /queue` | — |
 
 ---
 
