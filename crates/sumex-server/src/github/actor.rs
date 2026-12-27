@@ -461,7 +461,7 @@ fn is_valid_commit_sha_prefix(tok: &str) -> bool {
 }
 
 pub(super) fn parse_merge_comment_command_spec(body: &str) -> Option<MergeCommentCommand> {
-    if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
+    if super::sticky_comment::is_sumex_comment_marker_body(body) {
         return None;
     }
     let mut fence: Option<(char, usize)> = None;
@@ -619,7 +619,7 @@ pub(super) enum PrCommentTrigger {
 }
 
 pub(super) fn parse_recheck_comment_command(body: &str) -> bool {
-    if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
+    if super::sticky_comment::is_sumex_comment_marker_body(body) {
         return false;
     }
     let mut fence: Option<(char, usize)> = None;
@@ -1555,6 +1555,43 @@ impl GitHubPoller {
             .await;
     }
 
+    async fn post_rejected_on_demand_feedback(&self, event: &RejectedOnDemandAudit<'_>) {
+        let short_sha = utf8_prefix(event.head_sha, 12);
+        let redacted_detail = self.engine.redact_str(event.detail);
+        let head_entry = super::sticky_comment::StickyRunEntry {
+            commit_sha: short_sha.to_string(),
+            state: "ON_DEMAND_REJECTED".to_string(),
+            policy: "BLOCK".to_string(),
+            summary: truncate(&redacted_detail, 140),
+            duration: "-".to_string(),
+            run_id: format!("ondemand-rejected-{}-{}", event.pr_number, event.comment_id),
+        };
+        let head_tag = super::sticky_comment::encode_sticky_head_tag(&head_entry);
+        let safe_commenter =
+            super::sticky_comment::sanitize_code_cell(&self.engine.redact_str(event.commenter));
+        let safe_reason = super::sticky_comment::sanitize_code_cell(event.reason_code);
+        let safe_detail =
+            super::checks::fenced_code_block("text", &truncate(&redacted_detail, 2000));
+        let body = super::sticky_comment::neutralize_sticky_markers(&format!(
+            "### ⚪ Sumex CI (On-Demand) — PR #{} (`REJECTED`)\n\n\
+             - **Commit:** `{short_sha}` | **Comment:** `#{}` | **Actor:** `{safe_commenter}` | **Reason:** `{safe_reason}`\n\n\
+             {safe_detail}\n",
+            event.pr_number, event.comment_id
+        ));
+        let md = format!(
+            "{}\n{head_tag}\n{body}",
+            super::sticky_comment::STICKY_ON_DEMAND_MARKER
+        );
+        let _ = self
+            .upsert_pr_evidence_comment_with_marker(
+                event.repo,
+                event.pr_number,
+                &md,
+                super::sticky_comment::STICKY_ON_DEMAND_MARKER,
+            )
+            .await;
+    }
+
     pub(super) async fn has_write_or_higher_permission(
         &self,
         repo: &str,
@@ -1765,13 +1802,17 @@ impl GitHubPoller {
                 pages_fetched,
             } => (items, etag, truncated, cycle_detected, pages_fetched),
         };
-        if should_cache_pr_comments_etag(comments.len(), pages_fetched, truncated, cycle_detected) {
-            if let Some(etag) = response_etag {
-                self.etags.write().await.insert(etag_key, etag);
-            }
+        let cacheable_etag = if should_cache_pr_comments_etag(
+            comments.len(),
+            pages_fetched,
+            truncated,
+            cycle_detected,
+        ) {
+            response_etag
         } else {
             self.etags.write().await.remove(&etag_key);
-        }
+            None
+        };
         let key = recheck_comment_cursor_key(repo, pr_number);
         let pending_absorb = self
             .pending_comment_absorb_heads
@@ -1789,6 +1830,9 @@ impl GitHubPoller {
                     .await;
             }
             self.pending_comment_absorb_heads.write().await.remove(&key);
+            if let Some(etag) = cacheable_etag {
+                self.etags.write().await.insert(etag_key, etag);
+            }
             return None;
         }
         let (last_recheck_id, last_merge_id, last_test_id, head_updated_at_ms) = {
@@ -1835,6 +1879,7 @@ impl GitHubPoller {
                     self.advance_handled_recheck_comment_id(repo, pr_number, c.id)
                         .await;
                 }
+                self.etags.write().await.remove(&etag_key);
                 return Some(PrCommentTrigger::Merge);
             }
             max_rejected_merge_id = max_rejected_merge_id.max(c.id);
@@ -1861,6 +1906,7 @@ impl GitHubPoller {
                     c.id.max(max_rejected_recheck_id),
                 )
                 .await;
+                self.etags.write().await.remove(&etag_key);
                 return Some(PrCommentTrigger::Recheck);
             }
             max_rejected_recheck_id = max_rejected_recheck_id.max(c.id);
@@ -1868,11 +1914,13 @@ impl GitHubPoller {
         self.advance_handled_recheck_comment_id(repo, pr_number, max_rejected_recheck_id)
             .await;
 
+        // Scan /test commands in FIFO ascending ID order so multiple commands in one poll
+        // execute sequentially without dropping earlier requests or caching the ETag prematurely.
+        let mut seen_test_ids = std::collections::HashSet::new();
+        let mut audited_untrusted_reasons = std::collections::HashSet::new();
         let mut max_seen_test_id: Option<u64> = None;
-        let mut latest_authorized_test: Option<(u64, String, super::on_demand::ParsedTestCommand)> =
-            None;
-        for c in &sorted_comments {
-            if c.id <= last_test_id {
+        for c in sorted_comments.iter().rev() {
+            if c.id <= last_test_id || !seen_test_ids.insert(c.id) {
                 continue;
             }
             let Some(parsed) = c
@@ -1891,68 +1939,85 @@ impl GitHubPoller {
                 .unwrap_or("unknown")
                 .to_string();
             if !is_trusted_recheck_commenter(c) {
-                self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
-                    repo,
-                    pr_number,
-                    head_sha,
-                    comment_id: c.id,
-                    commenter: &login,
-                    risk_level: "HIGH",
-                    reason_code: "untrusted_commenter",
-                    detail: "commenter is not a trusted OWNER/MEMBER/COLLABORATOR",
-                })
-                .await;
+                if audited_untrusted_reasons.insert("untrusted_commenter") {
+                    self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        repo,
+                        pr_number,
+                        head_sha,
+                        comment_id: c.id,
+                        commenter: &login,
+                        risk_level: "HIGH",
+                        reason_code: "untrusted_commenter",
+                        detail: "commenter is not a trusted OWNER/MEMBER/COLLABORATOR",
+                    })
+                    .await;
+                }
                 continue;
             }
             if !self
                 .has_write_or_higher_permission(repo, &login, token)
                 .await
             {
-                self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
-                    repo,
-                    pr_number,
-                    head_sha,
-                    comment_id: c.id,
-                    commenter: &login,
-                    risk_level: "HIGH",
-                    reason_code: "insufficient_collaborator_permission",
-                    detail: "commenter lacks write, maintain, or admin repository permission",
-                })
-                .await;
+                if audited_untrusted_reasons.insert("insufficient_collaborator_permission") {
+                    self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        repo,
+                        pr_number,
+                        head_sha,
+                        comment_id: c.id,
+                        commenter: &login,
+                        risk_level: "HIGH",
+                        reason_code: "insufficient_collaborator_permission",
+                        detail: "commenter lacks write, maintain, or admin repository permission",
+                    })
+                    .await;
+                }
                 continue;
             }
-            if latest_authorized_test.is_none() {
-                latest_authorized_test = Some((c.id, login, parsed));
+            match parsed {
+                super::on_demand::ParsedTestCommand::Rejected { reason } => {
+                    let event = RejectedOnDemandAudit {
+                        repo,
+                        pr_number,
+                        head_sha,
+                        comment_id: c.id,
+                        commenter: &login,
+                        risk_level: "MEDIUM",
+                        reason_code: "invalid_step_command",
+                        detail: &reason,
+                    };
+                    self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        repo: event.repo,
+                        pr_number: event.pr_number,
+                        head_sha: event.head_sha,
+                        comment_id: event.comment_id,
+                        commenter: event.commenter,
+                        risk_level: event.risk_level,
+                        reason_code: event.reason_code,
+                        detail: event.detail,
+                    })
+                    .await;
+                    self.post_rejected_on_demand_feedback(&event).await;
+                }
+                super::on_demand::ParsedTestCommand::Valid(requested_steps) => {
+                    self.advance_handled_test_comment_id(repo, pr_number, c.id)
+                        .await;
+                    self.etags.write().await.remove(&etag_key);
+                    return Some(PrCommentTrigger::OnDemandSteps(OnDemandPrRequest {
+                        comment_id: c.id,
+                        commenter: login,
+                        requested_steps,
+                    }));
+                }
             }
         }
         if let Some(max_id) = max_seen_test_id {
             self.advance_handled_test_comment_id(repo, pr_number, max_id)
                 .await;
         }
-        let (comment_id, commenter, parsed) = latest_authorized_test?;
-        match parsed {
-            super::on_demand::ParsedTestCommand::Rejected { reason } => {
-                self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
-                    repo,
-                    pr_number,
-                    head_sha,
-                    comment_id,
-                    commenter: &commenter,
-                    risk_level: "MEDIUM",
-                    reason_code: "invalid_step_command",
-                    detail: &reason,
-                })
-                .await;
-                None
-            }
-            super::on_demand::ParsedTestCommand::Valid(requested_steps) => {
-                Some(PrCommentTrigger::OnDemandSteps(OnDemandPrRequest {
-                    comment_id,
-                    commenter,
-                    requested_steps,
-                }))
-            }
+        if let Some(etag) = cacheable_etag {
+            self.etags.write().await.insert(etag_key, etag);
         }
+        None
     }
 
     /// Validates and queues a manual PR re-run, clearing circuit-breaker and seen state.
@@ -2445,13 +2510,12 @@ impl GitHubPoller {
                     "triggering manual Sumex CI re-run for PR"
                 );
             } else {
-                self.telemetry.write().await.manual_reruns_triggered += 1;
                 info!(
                     repo = %repo,
                     pr = pr.number,
                     sha = %pr.head.sha,
                     reason,
-                    "triggering on-demand PR /test step run"
+                    "evaluating on-demand PR /test step run"
                 );
             }
         }
@@ -2467,22 +2531,23 @@ impl GitHubPoller {
         if removed_exhausted {
             self.persist_cursors().await;
         }
-        let prior_attempts =
-            if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
-                if backoff.attempts >= self.max_pr_failure_attempts {
-                    return PrEvalOutcome::SkippedOrSucceeded;
-                }
-                let now_ms = unix_now_ms();
-                if is_pr_backoff_active(now_ms, backoff.next_retry_ms) {
-                    // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
-                    return PrEvalOutcome::TransientFailure;
-                }
-                backoff.attempts
-            } else {
-                0
-            };
-
         let is_on_demand = on_demand_request.is_some();
+        let prior_attempts = if is_on_demand {
+            0
+        } else if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
+            if backoff.attempts >= self.max_pr_failure_attempts {
+                return PrEvalOutcome::SkippedOrSucceeded;
+            }
+            let now_ms = unix_now_ms();
+            if is_pr_backoff_active(now_ms, backoff.next_retry_ms) {
+                // Keep pulls ETag uncached while a failed PR is cooling down so it is retried after backoff expires.
+                return PrEvalOutcome::TransientFailure;
+            }
+            backoff.attempts
+        } else {
+            0
+        };
+
         let next_attempt = prior_attempts.saturating_add(1);
         match self
             .process_pr_inner(
@@ -2535,6 +2600,16 @@ impl GitHubPoller {
             }
             Err(e) => {
                 let redacted_err = self.sanitize_error(&format!("{e:#}"), token);
+                if is_on_demand {
+                    warn!(
+                        repo = %repo,
+                        pr = pr.number,
+                        sha = %pr.head.sha,
+                        error = %redacted_err,
+                        "on-demand PR /test run failed; leaving routine failure backoff untouched"
+                    );
+                    return PrEvalOutcome::SkippedOrSucceeded;
+                }
                 let non_retryable_timeout =
                     super::checks::is_non_retryable_step_timeout(&redacted_err);
                 let attempts = {
@@ -3254,6 +3329,9 @@ impl GitHubPoller {
                     pr_number: pr.number,
                     sha: &pr.head.sha,
                     check_run_id,
+                    check_name: overall_check_name,
+                    status_context: overall_status_context,
+                    is_on_demand,
                     err: &e,
                     active_token: None,
                     attempt,
@@ -3329,6 +3407,9 @@ impl GitHubPoller {
                     pr_number: pr.number,
                     sha: &pr.head.sha,
                     check_run_id,
+                    check_name: overall_check_name,
+                    status_context: overall_status_context,
+                    is_on_demand,
                     err: &e,
                     active_token: token.as_deref(),
                     attempt,
@@ -3344,7 +3425,7 @@ impl GitHubPoller {
                 let pipeline_ts = if let Some(ref ts) = trusted_pipeline_ts {
                     ts.clone()
                 } else if untrusted_pr {
-                    self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                    let event = RejectedOnDemandAudit {
                         repo,
                         pr_number: pr.number,
                         head_sha: &pr.head.sha,
@@ -3353,14 +3434,25 @@ impl GitHubPoller {
                         risk_level: "MEDIUM",
                         reason_code: "invalid_step_target",
                         detail: "untrusted PR has no trusted base .sumex/pipeline.ts",
+                    };
+                    self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        repo: event.repo,
+                        pr_number: event.pr_number,
+                        head_sha: event.head_sha,
+                        comment_id: event.comment_id,
+                        commenter: event.commenter,
+                        risk_level: event.risk_level,
+                        reason_code: event.reason_code,
+                        detail: event.detail,
                     })
                     .await;
+                    self.post_rejected_on_demand_feedback(&event).await;
                     return Ok(());
                 } else {
                     match read_pipeline_ts_from_commit(&mirror_path, &pr.head.sha).await? {
                         Some(ts) => ts,
                         None => {
-                            self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                            let event = RejectedOnDemandAudit {
                                 repo,
                                 pr_number: pr.number,
                                 head_sha: &pr.head.sha,
@@ -3369,8 +3461,19 @@ impl GitHubPoller {
                                 risk_level: "MEDIUM",
                                 reason_code: "invalid_step_target",
                                 detail: "missing .sumex/pipeline.ts on PR commit",
+                            };
+                            self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                                repo: event.repo,
+                                pr_number: event.pr_number,
+                                head_sha: event.head_sha,
+                                comment_id: event.comment_id,
+                                commenter: event.commenter,
+                                risk_level: event.risk_level,
+                                reason_code: event.reason_code,
+                                detail: event.detail,
                             })
                             .await;
+                            self.post_rejected_on_demand_feedback(&event).await;
                             return Ok(());
                         }
                     }
@@ -3383,7 +3486,7 @@ impl GitHubPoller {
                     Ok(d) => d,
                     Err(e) => {
                         let detail = format!("invalid pipeline.ts: {e:#}");
-                        self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        let event = RejectedOnDemandAudit {
                             repo,
                             pr_number: pr.number,
                             head_sha: &pr.head.sha,
@@ -3392,8 +3495,19 @@ impl GitHubPoller {
                             risk_level: "MEDIUM",
                             reason_code: "invalid_step_target",
                             detail: &detail,
+                        };
+                        self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                            repo: event.repo,
+                            pr_number: event.pr_number,
+                            head_sha: event.head_sha,
+                            comment_id: event.comment_id,
+                            commenter: event.commenter,
+                            risk_level: event.risk_level,
+                            reason_code: event.reason_code,
+                            detail: event.detail,
                         })
                         .await;
+                        self.post_rejected_on_demand_feedback(&event).await;
                         return Ok(());
                     }
                 };
@@ -3403,7 +3517,7 @@ impl GitHubPoller {
                 ) {
                     Ok(s) => s,
                     Err(reason) => {
-                        self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                        let event = RejectedOnDemandAudit {
                             repo,
                             pr_number: pr.number,
                             head_sha: &pr.head.sha,
@@ -3412,11 +3526,23 @@ impl GitHubPoller {
                             risk_level: "MEDIUM",
                             reason_code: "invalid_step_target",
                             detail: &reason,
+                        };
+                        self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                            repo: event.repo,
+                            pr_number: event.pr_number,
+                            head_sha: event.head_sha,
+                            comment_id: event.comment_id,
+                            commenter: event.commenter,
+                            risk_level: event.risk_level,
+                            reason_code: event.reason_code,
+                            detail: event.detail,
                         })
                         .await;
+                        self.post_rejected_on_demand_feedback(&event).await;
                         return Ok(());
                     }
                 };
+                self.telemetry.write().await.manual_reruns_triggered += 1;
                 let _ = self
                     .post_commit_status(
                         repo,
@@ -3483,7 +3609,7 @@ impl GitHubPoller {
             let mut exec_fut = std::pin::pin!(self.execute_with_live_step_checks(
                 repo,
                 &pr.head.sha,
-                "Sumex CI",
+                overall_status_context,
                 &mirror_path,
                 PatchSubmission {
                     repo_id: repo.to_string(),
@@ -3558,20 +3684,41 @@ impl GitHubPoller {
                     };
 
                 // Build rich Markdown evidence (review synthesis + table + collapsible raw logs pulled from CAS)
-                let evidence_md = self
-                    .build_evidence_markdown_with_review_logs_and_urls(
-                        &res,
-                        pr.number,
-                        semantic_diff.as_ref(),
-                        &step_checks_outcome.step_logs,
-                        &step_checks_outcome.step_urls,
+                let (evidence_md, evidence_marker) = if is_on_demand {
+                    (
+                        self.build_on_demand_evidence_markdown_with_review_logs_and_urls(
+                            &res,
+                            pr.number,
+                            semantic_diff.as_ref(),
+                            &step_checks_outcome.step_logs,
+                            &step_checks_outcome.step_urls,
+                        )
+                        .await,
+                        super::sticky_comment::STICKY_ON_DEMAND_MARKER,
                     )
-                    .await;
+                } else {
+                    (
+                        self.build_evidence_markdown_with_review_logs_and_urls(
+                            &res,
+                            pr.number,
+                            semantic_diff.as_ref(),
+                            &step_checks_outcome.step_logs,
+                            &step_checks_outcome.step_urls,
+                        )
+                        .await,
+                        super::sticky_comment::STICKY_EVIDENCE_MARKER,
+                    )
+                };
 
                 // Post/update a single PR evidence comment on GitHub (zero public URL required on the runner host!)
                 // and use its GitHub html_url as `target_url` so "Details" works on every Commit Status.
                 let evidence_url = self
-                    .upsert_pr_evidence_comment(repo, pr.number, &evidence_md)
+                    .upsert_pr_evidence_comment_with_marker(
+                        repo,
+                        pr.number,
+                        &evidence_md,
+                        evidence_marker,
+                    )
                     .await
                     .ok()
                     .flatten();
@@ -3617,6 +3764,7 @@ impl GitHubPoller {
                 self.post_missing_step_commit_statuses(
                     repo,
                     &pr.head.sha,
+                    overall_status_context,
                     &res,
                     &step_checks_outcome.step_urls,
                     evidence_url.as_deref(),
@@ -3658,13 +3806,13 @@ impl GitHubPoller {
                 let shutting_down = self.engine.shutdown_rx().is_some_and(|rx| *rx.borrow());
                 let (title, summary, status_desc) = if shutting_down {
                     (
-                        format!("Sumex CI — Cancelled (PR #{})", pr.number),
+                        format!("{overall_status_context} — Cancelled (PR #{})", pr.number),
                         "Run was cancelled because the server is shutting down.",
                         format!("Cancelled on server shutdown for PR #{}", pr.number),
                     )
                 } else {
                     (
-                        format!("Sumex CI — Superseded (PR #{})", pr.number),
+                        format!("{overall_status_context} — Superseded (PR #{})", pr.number),
                         "Run was cancelled because a newer commit was pushed to this pull request.",
                         format!("Superseded by newer commit on PR #{}", pr.number),
                     )
@@ -3672,7 +3820,7 @@ impl GitHubPoller {
                 let _ = self
                     .complete_check_run(
                         repo,
-                        "Sumex CI (Checks API)",
+                        overall_check_name,
                         &pr.head.sha,
                         check_run_id,
                         "cancelled",
@@ -3683,7 +3831,14 @@ impl GitHubPoller {
                     )
                     .await;
                 let _ = self
-                    .post_commit_status(repo, &pr.head.sha, "Sumex CI", "error", &status_desc, None)
+                    .post_commit_status(
+                        repo,
+                        &pr.head.sha,
+                        overall_status_context,
+                        "error",
+                        &status_desc,
+                        None,
+                    )
                     .await;
                 return Err(e);
             }
@@ -3707,6 +3862,9 @@ impl GitHubPoller {
                     pr_number: pr.number,
                     sha: &pr.head.sha,
                     check_run_id,
+                    check_name: overall_check_name,
+                    status_context: overall_status_context,
+                    is_on_demand,
                     err: &e,
                     active_token: token.as_deref(),
                     attempt: effective_attempt,
@@ -4010,6 +4168,7 @@ impl GitHubPoller {
         self.post_missing_step_commit_statuses(
             repo,
             sha,
+            "Sumex CI",
             &res,
             &step_checks_outcome.step_urls,
             check_url,

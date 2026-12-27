@@ -18,19 +18,25 @@ pub(super) const MAX_PR_COMMENT_CHARS: usize = 65_536;
 pub(super) const MAX_STICKY_HISTORY_ENTRIES: usize = 10;
 
 pub(super) const STICKY_EVIDENCE_MARKER: &str = "<!-- sumex-ci-evidence -->";
+pub(super) const STICKY_ON_DEMAND_MARKER: &str = "<!-- sumex-ci-ondemand -->";
 pub(super) const STICKY_HEAD_PREFIX: &str = "<!-- sumex-ci-head:v1:";
 pub(super) const STICKY_HISTORY_START: &str = "<!-- sumex-ci-history:start -->";
 pub(super) const STICKY_HISTORY_END: &str = "<!-- sumex-ci-history:end -->";
 
-pub(super) fn is_sumex_authored_comment(
+pub(super) fn is_sumex_comment_marker_body(body: &str) -> bool {
+    body.contains(STICKY_EVIDENCE_MARKER) || body.contains(STICKY_ON_DEMAND_MARKER)
+}
+
+pub(super) fn is_sumex_authored_comment_with_marker(
     comment: &serde_json::Value,
     identity: Option<&SumexBotIdentity>,
     is_app_auth: bool,
+    marker: &str,
 ) -> bool {
     let Some(body) = comment.get("body").and_then(|b| b.as_str()) else {
         return false;
     };
-    if !body.contains("<!-- sumex-ci-evidence -->") {
+    if !body.contains(marker) {
         return false;
     }
     let comment_app_id = comment
@@ -78,11 +84,10 @@ pub(super) fn is_sumex_authored_comment(
 
     if is_app_auth && let Some(login) = &user_login {
         return (user_type.as_deref() == Some("bot") || login.ends_with("[bot]"))
-            && body.trim_start().starts_with("<!-- sumex-ci-evidence -->");
+            && body.trim_start().starts_with(marker);
     }
 
-    user_login.is_none()
-        || (identity.is_none() && body.trim_start().starts_with("<!-- sumex-ci-evidence -->"))
+    user_login.is_none() || (identity.is_none() && body.trim_start().starts_with(marker))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -397,6 +402,7 @@ pub(super) fn render_sticky_history_block(entries: &[StickyRunEntry]) -> String 
                 format!("⚠️ `{state}`")
             }
             "PASSED" => format!("✅ `{state}`"),
+            "CANCELLED" => format!("⚪ `{state}`"),
             "BLOCKED_BY_POLICY" => format!("🛑 `{state}`"),
             _ => format!("❌ `{state}`"),
         };
@@ -764,12 +770,32 @@ impl GitHubPoller {
         cached_logs: &HashMap<String, String>,
         step_urls: &HashMap<String, String>,
     ) -> String {
-        self.build_ref_evidence_markdown_with_review_logs_and_urls(
+        self.build_ref_evidence_markdown_inner(
             res,
             &format!("PR #{pr_number}"),
             semantic_diff,
             cached_logs,
             step_urls,
+            false,
+        )
+        .await
+    }
+
+    pub(super) async fn build_on_demand_evidence_markdown_with_review_logs_and_urls(
+        &self,
+        res: &crate::engine::RunResult,
+        pr_number: u64,
+        semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
+        cached_logs: &HashMap<String, String>,
+        step_urls: &HashMap<String, String>,
+    ) -> String {
+        self.build_ref_evidence_markdown_inner(
+            res,
+            &format!("PR #{pr_number}"),
+            semantic_diff,
+            cached_logs,
+            step_urls,
+            true,
         )
         .await
     }
@@ -795,6 +821,26 @@ impl GitHubPoller {
         cached_logs: &HashMap<String, String>,
         step_urls: &HashMap<String, String>,
     ) -> String {
+        self.build_ref_evidence_markdown_inner(
+            res,
+            ref_label,
+            semantic_diff,
+            cached_logs,
+            step_urls,
+            false,
+        )
+        .await
+    }
+
+    async fn build_ref_evidence_markdown_inner(
+        &self,
+        res: &crate::engine::RunResult,
+        ref_label: &str,
+        semantic_diff: Option<&sumex_core::SemanticDiffSummary>,
+        cached_logs: &HashMap<String, String>,
+        step_urls: &HashMap<String, String>,
+        is_on_demand: bool,
+    ) -> String {
         let any_advisory_failed = res.steps.iter().any(super::checks::is_advisory_failed_step);
         let icon = if res.state == "PASSED"
             && (res.policy.decision == sumex_policy::PolicyDecision::HumanReviewRequired
@@ -803,18 +849,27 @@ impl GitHubPoller {
             "⚠️"
         } else if res.state == "PASSED" {
             "✅"
+        } else if res.state == "CANCELLED" {
+            "⚪"
         } else {
             "❌"
         };
+        let marker = if is_on_demand {
+            STICKY_ON_DEMAND_MARKER
+        } else {
+            STICKY_EVIDENCE_MARKER
+        };
+        let heading = if is_on_demand {
+            "Sumex CI (On-Demand)"
+        } else {
+            "Sumex CI"
+        };
         let mut head_entry = sticky_entry_for_run_result(res);
         head_entry.summary = self.engine.redact_str(&head_entry.summary);
-        let head_prefix = format!(
-            "{STICKY_EVIDENCE_MARKER}\n{}\n",
-            encode_sticky_head_tag(&head_entry)
-        );
+        let head_prefix = format!("{marker}\n{}\n", encode_sticky_head_tag(&head_entry));
         let mut md = String::new();
         md.push_str(&format!(
-            "### {icon} Sumex CI — {ref_label} (`{}`)\n\n",
+            "### {icon} {heading} — {ref_label} (`{}`)\n\n",
             res.state
         ));
         md.push_str(&format!(
@@ -1083,11 +1138,28 @@ impl GitHubPoller {
         format!("{head_prefix}{}", neutralize_sticky_markers(&md))
     }
 
+    #[cfg(test)]
     pub(super) async fn upsert_pr_evidence_comment(
         &self,
         repo: &str,
         pr_number: u64,
         body_md: &str,
+    ) -> Result<Option<String>> {
+        self.upsert_pr_evidence_comment_with_marker(
+            repo,
+            pr_number,
+            body_md,
+            STICKY_EVIDENCE_MARKER,
+        )
+        .await
+    }
+
+    pub(super) async fn upsert_pr_evidence_comment_with_marker(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        body_md: &str,
+        marker: &str,
     ) -> Result<Option<String>> {
         if self.config.dry_run_status {
             return Ok(None);
@@ -1120,10 +1192,12 @@ impl GitHubPoller {
             Ok(PaginatedFetch::Items {
                 items: comments, ..
             }) => {
+                let advance_recheck = marker == STICKY_EVIDENCE_MARKER;
                 let mut max_trusted_recheck_id = 0u64;
                 for c in comments {
-                    if let Ok(parsed) =
-                        serde_json::from_value::<super::api::GhIssueComment>(c.clone())
+                    if advance_recheck
+                        && let Ok(parsed) =
+                            serde_json::from_value::<super::api::GhIssueComment>(c.clone())
                         && super::actor::is_trusted_recheck_commenter(&parsed)
                         && parsed
                             .body
@@ -1133,7 +1207,12 @@ impl GitHubPoller {
                         max_trusted_recheck_id = max_trusted_recheck_id.max(parsed.id);
                     }
                     if existing_comment.is_none()
-                        && is_sumex_authored_comment(&c, identity.as_ref(), is_app_auth)
+                        && is_sumex_authored_comment_with_marker(
+                            &c,
+                            identity.as_ref(),
+                            is_app_auth,
+                            marker,
+                        )
                         && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
                     {
                         let old_body = c
@@ -1144,8 +1223,14 @@ impl GitHubPoller {
                         existing_comment = Some((cid, old_body));
                     }
                 }
-                self.advance_handled_recheck_comment_id(repo, pr_number, max_trusted_recheck_id)
+                if advance_recheck {
+                    self.advance_handled_recheck_comment_id(
+                        repo,
+                        pr_number,
+                        max_trusted_recheck_id,
+                    )
                     .await;
+                }
             }
             Ok(PaginatedFetch::NotFound | PaginatedFetch::NotModified) => {}
             Err(err) => {

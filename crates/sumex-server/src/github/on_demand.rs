@@ -26,7 +26,7 @@ pub(super) struct UnhandledTestComments {
 }
 
 pub(super) fn parse_test_comment_command(body: &str) -> Option<ParsedTestCommand> {
-    if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
+    if super::sticky_comment::is_sumex_comment_marker_body(body) {
         return None;
     }
     let mut fence: Option<(char, usize)> = None;
@@ -143,6 +143,14 @@ pub(super) fn collect_unhandled_test_comments(
     out
 }
 
+pub(super) fn is_pr_on_demand_stage_allowed(stage: Stage, on_demand: bool) -> bool {
+    match stage {
+        Stage::PrePr => true,
+        Stage::Scheduled | Stage::Eval => on_demand,
+        Stage::PostMerge | Stage::Release => false,
+    }
+}
+
 pub(super) fn resolve_on_demand_target_steps(
     dag: &DagSpec,
     requested_steps: &[String],
@@ -160,7 +168,7 @@ pub(super) fn resolve_on_demand_target_steps(
         let Some(spec) = dag.step_by_id(id) else {
             return Err(format!("unknown step '{id}'"));
         };
-        if !spec.on_demand && spec.stage != Stage::PrePr {
+        if !is_pr_on_demand_stage_allowed(spec.stage, spec.on_demand) {
             return Err(format!(
                 "step '{id}' (stage '{}') is not eligible for PR /test execution",
                 spec.stage.as_str()
@@ -170,7 +178,19 @@ pub(super) fn resolve_on_demand_target_steps(
     let waves = dag
         .plan_for_step_ids(requested_steps)
         .map_err(|e| format!("failed planning /test steps: {e}"))?;
-    Ok(waves.into_iter().flatten().collect())
+    let planned: Vec<String> = waves.into_iter().flatten().collect();
+    for id in &planned {
+        let Some(spec) = dag.step_by_id(id) else {
+            return Err(format!("unknown transitive step '{id}'"));
+        };
+        if matches!(spec.stage, Stage::PostMerge | Stage::Release) {
+            return Err(format!(
+                "transitive dependency '{id}' (stage '{}') is not eligible for PR /test execution",
+                spec.stage.as_str()
+            ));
+        }
+    }
+    Ok(planned)
 }
 
 #[cfg(test)]
@@ -201,6 +221,10 @@ mod tests {
         assert_eq!(parse_test_comment_command("/testing foo"), None);
         assert_eq!(
             parse_test_comment_command("<!-- sumex-ci-evidence -->\n/test deep-fuzz"),
+            None
+        );
+        assert_eq!(
+            parse_test_comment_command("<!-- sumex-ci-ondemand -->\n/test deep-fuzz"),
             None
         );
         assert_eq!(parse_test_comment_command("> /test deep-fuzz"), None);
@@ -369,6 +393,63 @@ mod tests {
         assert_eq!(
             resolve_on_demand_target_steps(&dag, &["unit".into()]).unwrap(),
             vec!["prep", "unit"]
+        );
+    }
+
+    #[test]
+    fn issue_360_stage_truth_table_and_transitive_stage_boundaries() {
+        for (stage, on_demand, expected) in [
+            (Stage::PrePr, false, true),
+            (Stage::PrePr, true, true),
+            (Stage::Scheduled, false, false),
+            (Stage::Scheduled, true, true),
+            (Stage::Eval, false, false),
+            (Stage::Eval, true, true),
+            (Stage::PostMerge, false, false),
+            (Stage::PostMerge, true, false),
+            (Stage::Release, false, false),
+            (Stage::Release, true, false),
+        ] {
+            assert_eq!(
+                is_pr_on_demand_stage_allowed(stage, on_demand),
+                expected,
+                "unexpected result for ({stage:?}, on_demand={on_demand})"
+            );
+        }
+
+        let ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "transitive-boundaries",
+                steps: [
+                    step("pm-base", { command: ["true"], stage: "post_merge" }),
+                    step("rel-base", { command: ["true"], stage: "release" }),
+                    step("sched-base", { command: ["true"], stage: "scheduled" }),
+                    step("eval-opt", { command: ["true"], stage: "eval", on_demand: true }),
+                    step("pm-opt", { command: ["true"], stage: "post_merge", on_demand: true }),
+                    step("rel-opt", { command: ["true"], stage: "release", on_demand: true }),
+                    step("pre-via-pm", { command: ["true"], stage: "pre_pr", on_demand: true, depends_on: ["pm-base"] }),
+                    step("pre-via-rel", { command: ["true"], stage: "pre_pr", on_demand: true, depends_on: ["rel-base"] }),
+                    step("pre-via-sched", { command: ["true"], stage: "pre_pr", on_demand: true, depends_on: ["sched-base"] }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ts).unwrap();
+
+        assert_eq!(
+            resolve_on_demand_target_steps(&dag, &["eval-opt".into()]).unwrap(),
+            vec!["eval-opt"]
+        );
+        assert!(resolve_on_demand_target_steps(&dag, &["pm-opt".into()]).is_err());
+        assert!(resolve_on_demand_target_steps(&dag, &["rel-opt".into()]).is_err());
+        let pm_err = resolve_on_demand_target_steps(&dag, &["pre-via-pm".into()]).unwrap_err();
+        assert!(pm_err.contains("pm-base") && pm_err.contains("post_merge"));
+        let rel_err = resolve_on_demand_target_steps(&dag, &["pre-via-rel".into()]).unwrap_err();
+        assert!(rel_err.contains("rel-base") && rel_err.contains("release"));
+        // Scheduled non-on-demand transitive dependency remains allowed when requested step is pre_pr/on_demand.
+        assert_eq!(
+            resolve_on_demand_target_steps(&dag, &["pre-via-sched".into()]).unwrap(),
+            vec!["sched-base", "pre-via-sched"]
         );
     }
 }

@@ -797,21 +797,18 @@ impl DagSpec {
     }
 
     /// Plans parallel execution waves filtered to `stages` plus their transitive dependencies.
-    /// When `stages` is empty, returns all validated waves.
+    /// When `stages` is empty, returns all non-on-demand steps and their transitive dependencies.
     pub fn plan_for_stages(&self, stages: &[Stage]) -> Result<Vec<Vec<String>>, DagError> {
         let waves = self.validate_and_plan()?;
-        if stages.is_empty() {
-            return Ok(waves);
-        }
 
         let mut needed: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = self
             .steps
             .iter()
-            .filter(|s| stages.contains(&s.stage) && !s.on_demand)
+            .filter(|s| !s.on_demand && (stages.is_empty() || stages.contains(&s.stage)))
             .map(|s| s.id.clone())
             .collect();
-        if stages.contains(&Stage::Eval) {
+        if stages.is_empty() || stages.contains(&Stage::Eval) {
             for eval in &self.evals {
                 queue.extend(eval.depends_on.iter().cloned());
             }
@@ -837,18 +834,20 @@ impl DagSpec {
             .collect())
     }
 
-    /// Groups `Stage::Scheduled` steps by canonical schedule cadence (`"default"` first when present).
-    /// When no `Stage::Scheduled` steps exist, preserves legacy top-level `schedule` with empty `step_ids`.
+    /// Groups non-on-demand `Stage::Scheduled` steps by canonical schedule cadence (`"default"` first when present).
+    /// When no `Stage::Scheduled` steps exist at all, preserves legacy top-level `schedule` with empty `step_ids`.
     pub fn resolved_schedule_groups(&self) -> Vec<ResolvedScheduleGroup> {
+        let has_any_scheduled_step = self.steps.iter().any(|s| s.stage == Stage::Scheduled);
         let scheduled_steps: Vec<&StepSpec> = self
             .steps
             .iter()
-            .filter(|s| s.stage == Stage::Scheduled)
+            .filter(|s| s.stage == Stage::Scheduled && !s.on_demand)
             .collect();
         let top_key = self.schedule.as_ref().and_then(ScheduleSpec::canonical_key);
 
         if scheduled_steps.is_empty() {
-            if let Some(ref top) = self.schedule
+            if !has_any_scheduled_step
+                && let Some(ref top) = self.schedule
                 && top_key.is_some()
             {
                 return vec![ResolvedScheduleGroup {
@@ -3370,6 +3369,86 @@ mod tests {
         assert_eq!(
             dep_err.to_string(),
             "non-on-demand step 'req' cannot depend on on-demand step 'opt'"
+        );
+    }
+
+    #[test]
+    fn issue_360_on_demand_excluded_from_all_stages_and_schedule_groups() {
+        let mut prep = mk_step("prep", &[]);
+        prep.stage = Stage::PrePr;
+        let mut sched_regular = mk_step("sched-regular", &["prep"]);
+        sched_regular.stage = Stage::Scheduled;
+        sched_regular.schedule = Some(ScheduleSpec {
+            cron: Some("0 3 * * *".into()),
+            interval_secs: None,
+        });
+        let mut sched_opt = mk_step("sched-opt", &["prep"]);
+        sched_opt.stage = Stage::Scheduled;
+        sched_opt.on_demand = true;
+        sched_opt.schedule = Some(ScheduleSpec {
+            cron: Some("0 4 * * *".into()),
+            interval_secs: None,
+        });
+        let mut sched_opt_inherit = mk_step("sched-opt-inherit", &[]);
+        sched_opt_inherit.stage = Stage::Scheduled;
+        sched_opt_inherit.on_demand = true;
+
+        let mixed = DagSpec {
+            schema_version: "1.0".into(),
+            name: "mixed-on-demand".into(),
+            steps: vec![
+                prep.clone(),
+                sched_regular,
+                sched_opt.clone(),
+                sched_opt_inherit.clone(),
+            ],
+            evals: vec![],
+            schedule: Some(ScheduleSpec {
+                cron: Some("0 2 * * *".into()),
+                interval_secs: None,
+            }),
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert_eq!(
+            mixed.plan_for_stages(&[]).unwrap(),
+            vec![vec!["prep"], vec!["sched-regular"]]
+        );
+        let groups = mixed.resolved_schedule_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].group_id, "cron:0 3 * * *");
+        assert_eq!(groups[0].step_ids, vec!["sched-regular"]);
+
+        // On-demand-only scheduled step with top-level schedule must NOT emit legacy empty default group.
+        let opt_only_with_top = DagSpec {
+            schema_version: "1.0".into(),
+            name: "opt-only-top".into(),
+            steps: vec![prep.clone(), sched_opt.clone(), sched_opt_inherit],
+            evals: vec![],
+            schedule: Some(ScheduleSpec {
+                cron: Some("0 2 * * *".into()),
+                interval_secs: None,
+            }),
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(opt_only_with_top.resolved_schedule_groups().is_empty());
+        assert_eq!(
+            opt_only_with_top.plan_for_stages(&[]).unwrap(),
+            vec![vec!["prep"]]
+        );
+
+        // On-demand-only scheduled step without top-level schedule must yield zero groups.
+        let opt_only_no_top = DagSpec {
+            schema_version: "1.0".into(),
+            name: "opt-only-no-top".into(),
+            steps: vec![prep, sched_opt],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(opt_only_no_top.resolved_schedule_groups().is_empty());
+        assert_eq!(
+            opt_only_no_top.plan_for_stages(&[]).unwrap(),
+            vec![vec!["prep"]]
         );
     }
 

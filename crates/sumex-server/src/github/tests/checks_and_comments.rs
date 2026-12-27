@@ -5179,3 +5179,281 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
     );
     assert!(!findings_c.contains("```text"), "{findings_c}");
 }
+
+#[tokio::test]
+async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
+    use super::checks::{build_runner_error_markdown_for_context, check_run_verdict_for_run};
+    use super::sticky_comment::{
+        STICKY_EVIDENCE_MARKER, STICKY_ON_DEMAND_MARKER, StickyRunEntry,
+        is_sumex_authored_comment_with_marker, is_sumex_comment_marker_body,
+        render_sticky_history_block,
+    };
+    use axum::{Router, http::StatusCode, routing::post};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    let posted_statuses: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let ps_clone = posted_statuses.clone();
+    let app = Router::new().route(
+        "/repos/acme/lbl/statuses/{sha}",
+        post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+            let ps = ps_clone.clone();
+            async move {
+                if let Some(ctx) = v.get("context").and_then(|c| c.as_str()) {
+                    ps.lock().await.push(ctx.to_string());
+                }
+                (StatusCode::CREATED, "{}".to_string())
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let empty_hash = cas.put_blob(b"   \n").await.unwrap();
+    let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let engine = Arc::new(crate::engine::SumexEngine::new(
+        cas,
+        Arc::new(sumex_runner::LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        sumex_policy::SecretVault::new(),
+    ));
+    let poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/lbl".into()],
+            token: Some("pat_lbl".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: dir.path().to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine,
+    );
+
+    assert_eq!(
+        poller.read_clean_cas_log(&empty_hash).await,
+        "(empty output)"
+    );
+
+    let cancelled_res = crate::engine::RunResult {
+        run_id: "r-cancel".into(),
+        repo_id: "acme/lbl".into(),
+        base_commit: "abcdef0123456789".into(),
+        virtual_tree_hash: "vt-hash".into(),
+        state: "CANCELLED".into(),
+        policy: sumex_policy::PolicyEvaluation {
+            decision: sumex_policy::PolicyDecision::Allow,
+            risk_level: sumex_policy::RiskLevel::Low,
+            blast_radius_score: 0.1,
+            blast_radius_contributors: vec![],
+            violations: vec![],
+        },
+        provenance_cas_hash: "slsa-hash".into(),
+        provenance_bundle_cas_hash: None,
+        patch_to_feedback_ms: 42,
+        steps: vec![crate::engine::RunStepResult {
+            step_id: "unit".into(),
+            state: "FAILED".into(),
+            cache_hit: "MISS".into(),
+            duration_ms: 10,
+            exit_code: 1,
+            flaky_detected: false,
+            raw_log_cas_hash: empty_hash,
+            runner_backend: "local".into(),
+            vm_boot_ms: 0,
+            worker_id: None,
+            l1_cache_hits: 0,
+            blobs_fetched: 0,
+            output_digests: vec![],
+            advisory: false,
+        }],
+        diagnostics: vec![],
+        eval_verdicts: vec![],
+    };
+    let (conclusion, _, _) = check_run_verdict_for_run(&cancelled_res);
+    assert_eq!(conclusion, "cancelled");
+
+    let hist = render_sticky_history_block(&[StickyRunEntry {
+        commit_sha: "abcdef012345".into(),
+        state: "CANCELLED".into(),
+        policy: "ALLOW".into(),
+        summary: "cancelled".into(),
+        duration: "42 ms".into(),
+        run_id: "r-cancel".into(),
+    }]);
+    assert!(hist.contains("⚪ `CANCELLED`"), "{hist}");
+
+    let cancel_md = poller
+        .build_ref_evidence_markdown(&cancelled_res, "PR #5")
+        .await;
+    assert!(
+        cancel_md.contains("### ⚪ Sumex CI — PR #5 (`CANCELLED`)"),
+        "{cancel_md}"
+    );
+    assert!(cancel_md.starts_with(STICKY_EVIDENCE_MARKER));
+
+    let od_md = poller
+        .build_on_demand_evidence_markdown_with_review_logs_and_urls(
+            &cancelled_res,
+            5,
+            None,
+            &HashMap::new(),
+            &HashMap::new(),
+        )
+        .await;
+    assert!(od_md.starts_with(STICKY_ON_DEMAND_MARKER), "{od_md}");
+    assert!(
+        od_md.contains("Sumex CI (On-Demand) — PR #5 (`CANCELLED`)"),
+        "{od_md}"
+    );
+
+    let err_od = build_runner_error_markdown_for_context(5, "abcdef012345", "boom", 3, 3, true);
+    assert!(err_od.starts_with(STICKY_ON_DEMAND_MARKER));
+    assert!(err_od.contains("Sumex CI (On-Demand) — PR #5 (`RUNNER_ERROR`)"));
+    assert!(!err_od.contains("Circuit Breaker Open"));
+
+    assert!(is_sumex_comment_marker_body(STICKY_EVIDENCE_MARKER));
+    assert!(is_sumex_comment_marker_body(STICKY_ON_DEMAND_MARKER));
+    assert!(!is_sumex_comment_marker_body("plain comment"));
+    assert!(!parse_recheck_comment_command(&format!(
+        "{STICKY_ON_DEMAND_MARKER}\n/recheck"
+    )));
+    assert!(
+        parse_merge_comment_command_spec(&format!("{STICKY_ON_DEMAND_MARKER}\n/merge")).is_none()
+    );
+
+    let od_comment = serde_json::json!({
+        "id": 1,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
+        "user": { "login": "sumex[bot]", "type": "Bot" }
+    });
+    assert!(is_sumex_authored_comment_with_marker(
+        &od_comment,
+        None,
+        true,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    assert!(!is_sumex_authored_comment_with_marker(
+        &od_comment,
+        None,
+        true,
+        STICKY_EVIDENCE_MARKER
+    ));
+    let bot_type_only = serde_json::json!({
+        "id": 2,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
+        "user": { "login": "sumex-custom", "type": "Bot" }
+    });
+    assert!(is_sumex_authored_comment_with_marker(
+        &bot_type_only,
+        None,
+        true,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    let bot_suffix_only = serde_json::json!({
+        "id": 3,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
+        "user": { "login": "sumex[bot]", "type": "User" }
+    });
+    assert!(is_sumex_authored_comment_with_marker(
+        &bot_suffix_only,
+        None,
+        true,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    let bot_non_prefix_marker = serde_json::json!({
+        "id": 6,
+        "body": format!("prefix\n{STICKY_ON_DEMAND_MARKER}"),
+        "user": { "login": "sumex[bot]", "type": "Bot" }
+    });
+    assert!(!is_sumex_authored_comment_with_marker(
+        &bot_non_prefix_marker,
+        None,
+        true,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    let spoofed_non_bot = serde_json::json!({
+        "id": 4,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nspoof"),
+        "user": { "login": "other-user", "type": "User" }
+    });
+    let real_identity = super::auth::SumexBotIdentity {
+        app_id: Some(123),
+        logins: vec!["real-bot[bot]".into()],
+    };
+    assert!(!is_sumex_authored_comment_with_marker(
+        &spoofed_non_bot,
+        Some(&real_identity),
+        false,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    assert!(!is_sumex_authored_comment_with_marker(
+        &serde_json::json!({
+            "id": 5,
+            "body": format!("prefix\n{STICKY_ON_DEMAND_MARKER}"),
+            "user": { "login": "other-user", "type": "User" }
+        }),
+        None,
+        false,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    let dry_poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/lbl".into()],
+            token: Some("pat_lbl".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: dir.path().to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors-dry"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: true,
+        },
+        poller.engine.clone(),
+    );
+    assert_eq!(
+        dry_poller
+            .upsert_pr_evidence_comment_with_marker(
+                "acme/lbl",
+                5,
+                &format!("{STICKY_ON_DEMAND_MARKER}\nnoop"),
+                STICKY_ON_DEMAND_MARKER,
+            )
+            .await
+            .unwrap(),
+        None
+    );
+
+    let empty_urls = HashMap::new();
+    poller
+        .post_missing_step_commit_statuses(
+            "acme/lbl",
+            "abcdef0123456789",
+            "Sumex CI (On-Demand)",
+            &cancelled_res,
+            &empty_urls,
+            None,
+        )
+        .await;
+    assert_eq!(
+        posted_statuses.lock().await.as_slice(),
+        &["Sumex CI (On-Demand) / unit".to_string()]
+    );
+
+    srv.abort();
+}

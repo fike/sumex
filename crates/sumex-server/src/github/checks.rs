@@ -5,7 +5,9 @@ use super::api::parse_next_link;
 use super::git_mirror::{
     load_planned_steps_for_commit, load_planned_steps_from_ts, validate_repo_slug,
 };
-use super::sticky_comment::{STICKY_EVIDENCE_MARKER, StickyRunEntry, encode_sticky_head_tag};
+use super::sticky_comment::{
+    STICKY_EVIDENCE_MARKER, STICKY_ON_DEMAND_MARKER, StickyRunEntry, encode_sticky_head_tag,
+};
 use crate::engine::{PatchSubmission, TrustedExecutionOptions};
 use anyhow::Result;
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -690,12 +692,24 @@ pub(super) fn should_ignore_step_queued(
     started_steps.contains(step_id) || completed_steps.contains(step_id)
 }
 
+#[cfg(test)]
 pub(super) fn build_runner_error_markdown_with_attempts(
     pr_number: u64,
     sha: &str,
     full_err: &str,
     attempt: u32,
     max_attempts: u32,
+) -> String {
+    build_runner_error_markdown_for_context(pr_number, sha, full_err, attempt, max_attempts, false)
+}
+
+pub(super) fn build_runner_error_markdown_for_context(
+    pr_number: u64,
+    sha: &str,
+    full_err: &str,
+    attempt: u32,
+    max_attempts: u32,
+    is_on_demand: bool,
 ) -> String {
     let short_sha = utf8_prefix(sha, 12);
     let summary_line = full_err
@@ -717,19 +731,29 @@ pub(super) fn build_runner_error_markdown_with_attempts(
     let fenced_err = fenced_code_block("text", &bounded_err);
     let category = classify_runner_error(full_err);
     let hint = runner_error_remediation_hint_for_error(category, full_err);
-    let circuit_note = if max_attempts > 0 && attempt >= max_attempts {
+    let marker = if is_on_demand {
+        STICKY_ON_DEMAND_MARKER
+    } else {
+        STICKY_EVIDENCE_MARKER
+    };
+    let heading = if is_on_demand {
+        "Sumex CI (On-Demand)"
+    } else {
+        "Sumex CI"
+    };
+    let circuit_note = if !is_on_demand && max_attempts > 0 && attempt >= max_attempts {
         format!(
             "\n\n> **Circuit Breaker Open:** Automatic retries are exhausted ({attempt}/{max_attempts}) for commit `{short_sha}`. Click **Re-run** in GitHub Checks, comment `/recheck` (trusted maintainer), call `POST /admin/github/rerun`, or push a new commit to re-run CI after resolving the underlying issue."
         )
-    } else if max_attempts > 0 && attempt > 0 {
+    } else if !is_on_demand && max_attempts > 0 && attempt > 0 {
         format!("\n\n- **Attempt:** `{attempt}/{max_attempts}`")
     } else {
         String::new()
     };
     format!(
-        "{STICKY_EVIDENCE_MARKER}\n\
+        "{marker}\n\
          {head_tag}\n\
-         ### ❌ Sumex CI — PR #{pr_number} (`RUNNER_ERROR`)\n\n\
+         ### ❌ {heading} — PR #{pr_number} (`RUNNER_ERROR`)\n\n\
          - **Commit:** `{short_sha}`\n\n\
          #### 🚨 Root Cause\n\n\
          {fenced_err}\n\n\
@@ -888,12 +912,13 @@ pub(super) fn check_run_verdict_for_run(
             ),
         );
     }
-    let conclusion =
-        if res.state == "PASSED" && res.policy.decision != sumex_policy::PolicyDecision::Block {
-            "success"
-        } else {
-            "failure"
-        };
+    let conclusion = if res.state == "CANCELLED" {
+        "cancelled"
+    } else if res.state == "PASSED" && res.policy.decision != sumex_policy::PolicyDecision::Block {
+        "success"
+    } else {
+        "failure"
+    };
     let title = if res.state == "PASSED" && advisory_warnings > 0 {
         format!(
             "Sumex CI — PASSED ({advisory_warnings} advisory warning(s), {} ms)",
@@ -1111,6 +1136,9 @@ pub(super) struct RunnerErrorReport<'a> {
     pub(super) pr_number: u64,
     pub(super) sha: &'a str,
     pub(super) check_run_id: Option<u64>,
+    pub(super) check_name: &'a str,
+    pub(super) status_context: &'a str,
+    pub(super) is_on_demand: bool,
     pub(super) err: &'a anyhow::Error,
     pub(super) active_token: Option<&'a str>,
     pub(super) attempt: u32,
@@ -1131,27 +1159,40 @@ impl GitHubPoller {
         self.engine
             .metrics
             .record_runner_error(err_pool, err_reason);
-        let md = build_runner_error_markdown_with_attempts(
+        let md = build_runner_error_markdown_for_context(
             report.pr_number,
             report.sha,
             &full_err,
             report.attempt,
             report.max_attempts,
+            report.is_on_demand,
         );
+        let marker = if report.is_on_demand {
+            STICKY_ON_DEMAND_MARKER
+        } else {
+            STICKY_EVIDENCE_MARKER
+        };
         let evidence_url = self
-            .upsert_pr_evidence_comment(report.repo, report.pr_number, &md)
+            .upsert_pr_evidence_comment_with_marker(report.repo, report.pr_number, &md, marker)
             .await
             .ok()
             .flatten();
 
-        let exhausted = report.max_attempts > 0 && report.attempt >= report.max_attempts;
+        let exhausted = !report.is_on_demand
+            && report.max_attempts > 0
+            && report.attempt >= report.max_attempts;
+        let heading = if report.is_on_demand {
+            "Sumex CI (On-Demand)"
+        } else {
+            "Sumex CI"
+        };
         let title = if exhausted {
             format!(
-                "Sumex CI — Runner Error (PR #{}, retries exhausted {}/{})",
+                "{heading} — Runner Error (PR #{}, retries exhausted {}/{})",
                 report.pr_number, report.attempt, report.max_attempts
             )
         } else {
-            format!("Sumex CI — Runner Error (PR #{})", report.pr_number)
+            format!("{heading} — Runner Error (PR #{})", report.pr_number)
         };
         let summary = if exhausted {
             format!(
@@ -1165,7 +1206,7 @@ impl GitHubPoller {
         let _ = self
             .complete_check_run(
                 report.repo,
-                "Sumex CI (Checks API)",
+                report.check_name,
                 report.sha,
                 report.check_run_id,
                 "failure",
@@ -1186,7 +1227,7 @@ impl GitHubPoller {
             .post_commit_status(
                 report.repo,
                 report.sha,
-                "Sumex CI",
+                report.status_context,
                 "error",
                 &truncate(&format!("{status_prefix}: {full_err}"), 138),
                 evidence_url.as_deref(),
@@ -1271,7 +1312,7 @@ impl GitHubPoller {
             Ok(bytes) => {
                 let raw = strip_ansi_codes(String::from_utf8_lossy(&bytes).trim());
                 if raw.trim().is_empty() {
-                    "(empty output — exit 0)".to_string()
+                    "(empty output)".to_string()
                 } else {
                     self.engine.redact_str(&raw)
                 }
@@ -1284,6 +1325,7 @@ impl GitHubPoller {
         &self,
         repo: &str,
         sha: &str,
+        check_prefix: &str,
         res: &crate::engine::RunResult,
         step_check_urls: &HashMap<String, String>,
         fallback_url: Option<&str>,
@@ -1315,7 +1357,7 @@ impl GitHubPoller {
                 .post_commit_status(
                     repo,
                     sha,
-                    &format!("Sumex CI / {}", step.step_id),
+                    &format!("{check_prefix} / {}", step.step_id),
                     st_state,
                     &truncate(&st_desc, 138),
                     fallback_url,

@@ -4617,11 +4617,15 @@ export default definePipeline({
     poller.poll_repo("acme/od").await.unwrap();
     let evals = poller.telemetry.read().await.evaluated_prs.clone();
     assert_eq!(evals.len(), 2);
-    // Poll 4 (/test release-pub, later rejected against DAG) and Poll 5 (/test deep-fuzz) both entered on-demand dispatch.
-    assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 2);
+    // Poll 4 (/test release-pub) was rejected before DAG dispatch, so only Poll 5 (/test deep-fuzz) incremented manual_reruns_triggered.
+    assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 1);
     let checks_p5 = st.posted_checks.lock().await.clone();
     assert!(checks_p5.iter().any(|c| c == "Sumex CI (On-Demand)"));
-    assert!(checks_p5.iter().any(|c| c == "Sumex CI / deep-fuzz"));
+    assert!(
+        checks_p5
+            .iter()
+            .any(|c| c == "Sumex CI (On-Demand) / deep-fuzz")
+    );
     assert!(!checks_p5.iter().any(|c| c == "Sumex CI / unit"));
     let od_run = cas.get_run(&evals[1].run_id).await.unwrap().unwrap();
     assert_eq!(od_run.state, "PASSED");
@@ -5674,21 +5678,30 @@ export default definePipeline({
             .contains_key("acme/r357#1")
     );
 
-    // 3. /test login normalization: non-empty login preserved; blank login -> "unknown".
-    st.comments.lock().await.extend([
-        serde_json::json!({
-            "id": 30,
-            "body": "/test ok",
-            "author_association": "CONTRIBUTOR",
-            "user": { "login": "ext_user", "type": "User" }
-        }),
-        serde_json::json!({
-            "id": 31,
-            "body": "/test ok",
-            "author_association": "CONTRIBUTOR",
-            "user": { "login": "   ", "type": "User" }
-        }),
-    ]);
+    // 3. /test login normalization across ticks: non-empty login preserved; blank login -> "unknown".
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 30,
+        "body": "/test ok",
+        "author_association": "CONTRIBUTOR",
+        "user": { "login": "ext_user", "type": "User" }
+    }));
+    assert!(
+        pat_poller
+            .check_pr_comment_commands("acme/r357", 1, &sha_b, None)
+            .await
+            .is_none()
+    );
+    pat_poller
+        .etags
+        .write()
+        .await
+        .remove("pr-comments:acme/r357:1");
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 31,
+        "body": "/test ok",
+        "author_association": "CONTRIBUTOR",
+        "user": { "login": "   ", "type": "User" }
+    }));
     assert!(
         pat_poller
             .check_pr_comment_commands("acme/r357", 1, &sha_b, None)
@@ -5763,6 +5776,606 @@ export default definePipeline({
             .is_err()
     );
     assert_eq!(st.perm_hits.load(Ordering::SeqCst), 2);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_360_on_demand_lifecycle_isolation_fifo_feedback_and_labels() {
+    use super::sticky_comment::{STICKY_EVIDENCE_MARKER, STICKY_ON_DEMAND_MARKER};
+    use axum::{
+        Router,
+        extract::{Path as AxumPath, State},
+        http::{HeaderMap, StatusCode},
+        routing::{get, patch, post},
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::Mutex;
+
+    let dir = tempfile::tempdir().unwrap();
+    let repos_root = dir.path().join("repos");
+    let bare_repo = repos_root.join("acme/od360.git");
+    std::fs::create_dir_all(&bare_repo).unwrap();
+    let work_repo = dir.path().join("work");
+    std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+
+    let run_git = |cwd: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(&bare_repo, &["init", "--bare", "-b", "main"]);
+    run_git(&work_repo, &["init", "-b", "main"]);
+    run_git(&work_repo, &["config", "user.email", "test@sumex.local"]);
+    run_git(&work_repo, &["config", "user.name", "Sumex Test"]);
+    std::fs::write(
+        work_repo.join(".sumex/pipeline.ts"),
+        r#"
+        import { definePipeline, step } from "@sumex/sdk";
+        export default definePipeline({
+            name: "od360",
+            steps: [
+                step("prep", { command: ["true"], stage: "pre_pr" }),
+                step("unit", { command: ["true"], stage: "pre_pr", depends_on: ["prep"] }),
+                step("step-a", { command: ["true"], stage: "pre_pr", on_demand: true, depends_on: ["prep"] }),
+                step("step-b", { command: ["true"], stage: "pre_pr", on_demand: true, depends_on: ["prep"] }),
+                step("release-pub", { command: ["true"], stage: "release" }),
+            ],
+        });
+        "#,
+    )
+    .unwrap();
+    run_git(&work_repo, &["add", "."]);
+    run_git(&work_repo, &["commit", "-m", "init"]);
+    let head_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+    run_git(
+        &work_repo,
+        &["remote", "add", "origin", &bare_repo.to_string_lossy()],
+    );
+    run_git(&work_repo, &["push", "origin", "main"]);
+
+    type RecordedCommentWrites = Arc<Mutex<Vec<(String, Option<u64>, String)>>>;
+
+    #[derive(Clone)]
+    struct Od360State {
+        head_sha: String,
+        comments: Arc<Mutex<Vec<serde_json::Value>>>,
+        comments_etag: Arc<Mutex<String>>,
+        posted_comments: RecordedCommentWrites,
+        posted_checks: Arc<Mutex<Vec<String>>>,
+        posted_statuses: Arc<Mutex<Vec<(String, String)>>>,
+        next_check_id: Arc<AtomicU64>,
+        next_comment_id: Arc<AtomicU64>,
+        comment_gets: Arc<AtomicU64>,
+    }
+    let st = Od360State {
+        head_sha: head_sha.clone(),
+        comments: Arc::new(Mutex::new(Vec::new())),
+        comments_etag: Arc::new(Mutex::new("\"cm-1\"".into())),
+        posted_comments: Arc::new(Mutex::new(Vec::new())),
+        posted_checks: Arc::new(Mutex::new(Vec::new())),
+        posted_statuses: Arc::new(Mutex::new(Vec::new())),
+        next_check_id: Arc::new(AtomicU64::new(100)),
+        next_comment_id: Arc::new(AtomicU64::new(900)),
+        comment_gets: Arc::new(AtomicU64::new(0)),
+    };
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/od360/pulls",
+            get(|State(st): State<Od360State>| async move {
+                let body = serde_json::json!([{
+                    "number": 11,
+                    "title": "issue 360 PR",
+                    "state": "open",
+                    "author_association": "OWNER",
+                    "user": { "login": "fike", "type": "User" },
+                    "head": { "sha": st.head_sha, "ref": "feat", "repo": { "full_name": "acme/od360" } },
+                    "base": { "sha": st.head_sha, "ref": "main", "repo": { "full_name": "acme/od360" } }
+                }])
+                .to_string();
+                (StatusCode::OK, HeaderMap::new(), body)
+            }),
+        )
+        .route(
+            "/repos/acme/od360/issues/11/comments",
+            get(|State(st): State<Od360State>, headers: HeaderMap| async move {
+                st.comment_gets.fetch_add(1, Ordering::SeqCst);
+                let etag = st.comments_etag.lock().await.clone();
+                if headers.get("if-none-match").and_then(|v| v.to_str().ok()) == Some(etag.as_str())
+                {
+                    return (StatusCode::NOT_MODIFIED, HeaderMap::new(), String::new());
+                }
+                let mut h = HeaderMap::new();
+                h.insert("etag", etag.parse().unwrap());
+                let body = serde_json::Value::Array(st.comments.lock().await.clone()).to_string();
+                (StatusCode::OK, h, body)
+            })
+            .post(|State(st): State<Od360State>, axum::Json(v): axum::Json<serde_json::Value>| async move {
+                let id = st.next_comment_id.fetch_add(1, Ordering::SeqCst);
+                let body = v["body"].as_str().unwrap_or_default().to_string();
+                st.posted_comments.lock().await.push(("POST".into(), Some(id), body.clone()));
+                st.comments.lock().await.push(serde_json::json!({
+                    "id": id,
+                    "body": body,
+                    "user": { "login": "sumex[bot]", "type": "Bot" }
+                }));
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/od360/pull/11#issuecomment-{id}") }).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/od360/issues/comments/{id}",
+            patch(|State(st): State<Od360State>, AxumPath(id): AxumPath<u64>, axum::Json(v): axum::Json<serde_json::Value>| async move {
+                let body = v["body"].as_str().unwrap_or_default().to_string();
+                st.posted_comments.lock().await.push(("PATCH".into(), Some(id), body.clone()));
+                for c in st.comments.lock().await.iter_mut() {
+                    if c.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                        c["body"] = serde_json::Value::String(body.clone());
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/od360/pull/11#issuecomment-{id}") }).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/od360/collaborators/{login}/permission",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "permission": "admin", "role_name": "admin" }).to_string(),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/od360/statuses/{sha}",
+            post(|State(st): State<Od360State>, axum::Json(v): axum::Json<serde_json::Value>| async move {
+                st.posted_statuses.lock().await.push((
+                    v["context"].as_str().unwrap_or_default().to_string(),
+                    v["state"].as_str().unwrap_or_default().to_string(),
+                ));
+                (StatusCode::CREATED, "{}".to_string())
+            }),
+        )
+        .route(
+            "/repos/acme/od360/check-runs",
+            post(|State(st): State<Od360State>, axum::Json(v): axum::Json<serde_json::Value>| async move {
+                if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                    st.posted_checks.lock().await.push(name.to_string());
+                }
+                let id = st.next_check_id.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::CREATED,
+                    serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/od360/runs/{id}") }).to_string(),
+                )
+            })
+            .get(|| async move {
+                (StatusCode::OK, serde_json::json!({ "check_runs": [] }).to_string())
+            }),
+        )
+        .route(
+            "/repos/acme/od360/check-runs/{id}",
+            patch(|AxumPath(id): AxumPath<u64>, axum::Json(_): axum::Json<serde_json::Value>| async move {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "id": id, "html_url": format!("https://github.com/acme/od360/runs/{id}") }).to_string(),
+                )
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let audit = AuditLog::open(audit_path.clone()).unwrap();
+    let engine = Arc::new(SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/od360".into()],
+            token: Some("pat_od360".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine.clone(),
+    )
+    .with_recheck_comments(true)
+    .with_per_step_checks(true);
+
+    // Poll 1: routine pre_pr creates routine sticky comment + checks.
+    poller.poll_repo("acme/od360").await.unwrap();
+    let routine_comment_id = {
+        let posted = st.posted_comments.lock().await;
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].2.starts_with(STICKY_EVIDENCE_MARKER));
+        posted[0].1.unwrap()
+    };
+    st.posted_comments.lock().await.clear();
+    st.posted_checks.lock().await.clear();
+    st.posted_statuses.lock().await.clear();
+
+    // Simulate open circuit breaker / active backoff in pr_failures.
+    let fail_key = ("acme/od360".to_string(), 11u64, head_sha.clone());
+    poller.pr_failures.write().await.insert(
+        fail_key.clone(),
+        PrFailureBackoff {
+            attempts: poller.max_pr_failure_attempts,
+            next_retry_ms: u64::MAX / 2,
+        },
+    );
+
+    // Poll 2: trusted OWNER requests rejected release-pub -> bypasses backoff, posts feedback on ON_DEMAND marker,
+    // does NOT increment manual_reruns_triggered, does NOT touch routine comment/checks/pr_failures.
+    *st.comments_etag.lock().await = "\"cm-2\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 10,
+        "body": "/test release-pub",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 0);
+    assert!(st.posted_checks.lock().await.is_empty());
+    assert!(st.posted_statuses.lock().await.is_empty());
+    let od_reject_comment_id = {
+        let posted = st.posted_comments.lock().await;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0, "POST");
+        assert_ne!(posted[0].1, Some(routine_comment_id));
+        assert!(posted[0].2.starts_with(STICKY_ON_DEMAND_MARKER));
+        assert!(posted[0].2.contains("REJECTED") && posted[0].2.contains("release-pub"));
+        posted[0].1.unwrap()
+    };
+    assert_eq!(
+        poller
+            .pr_failures
+            .read()
+            .await
+            .get(&fail_key)
+            .map(|b| b.attempts),
+        Some(poller.max_pr_failure_attempts)
+    );
+    st.posted_comments.lock().await.clear();
+
+    // Poll 3: 3 untrusted CONTRIBUTOR /test comments -> coalesced to 1 audit entry, zero GitHub comments.
+    *st.comments_etag.lock().await = "\"cm-3\"".into();
+    for id in [11u64, 12, 13] {
+        st.comments.lock().await.push(serde_json::json!({
+            "id": id,
+            "body": "/test step-a",
+            "author_association": "CONTRIBUTOR",
+            "user": { "login": "spammer", "type": "User" }
+        }));
+    }
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert!(st.posted_comments.lock().await.is_empty());
+    let untrusted_lines = std::fs::read_to_string(&audit_path)
+        .unwrap()
+        .lines()
+        .filter(|l| l.contains("untrusted_commenter"))
+        .count();
+    assert_eq!(
+        untrusted_lines, 1,
+        "untrusted spam must coalesce to 1 audit entry per tick"
+    );
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_test_comment_id
+            .get("acme/od360#11")
+            .copied(),
+        Some(13)
+    );
+
+    // Poll 4 & 5: two trusted /test comments in ONE poll -> FIFO execution, ETag cleared until drained,
+    // routine checks/status/comment untouched, circuit breaker STILL open and bypassed for both.
+    *st.comments_etag.lock().await = "\"cm-4\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 14,
+        "body": "/test step-a",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 15,
+        "body": "/test step-b",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_test_comment_id
+            .get("acme/od360#11")
+            .copied(),
+        Some(14)
+    );
+    assert!(
+        !poller
+            .etags
+            .read()
+            .await
+            .contains_key("pr-comments:acme/od360:11"),
+        "ETag must not be cached while another /test comment remains"
+    );
+    assert!(
+        st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .any(|c| c == "Sumex CI (On-Demand) / step-a")
+    );
+    assert!(
+        !st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .any(|c| c == "Sumex CI (On-Demand) / step-b")
+    );
+    assert!(
+        !st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .any(|c| c == "Sumex CI / unit")
+    );
+    assert!(
+        st.posted_statuses
+            .lock()
+            .await
+            .iter()
+            .all(|(ctx, _)| ctx.starts_with("Sumex CI (On-Demand)"))
+    );
+    {
+        let posted = st.posted_comments.lock().await;
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].0, "PATCH");
+        assert_eq!(posted[0].1, Some(od_reject_comment_id));
+        assert!(posted[0].2.starts_with(STICKY_ON_DEMAND_MARKER));
+    }
+    st.posted_comments.lock().await.clear();
+    st.posted_checks.lock().await.clear();
+    st.posted_statuses.lock().await.clear();
+
+    // Poll 5 picks up comment 15 automatically even though comments ETag did not change.
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_test_comment_id
+            .get("acme/od360#11")
+            .copied(),
+        Some(15)
+    );
+    assert!(
+        st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .any(|c| c == "Sumex CI (On-Demand) / step-b")
+    );
+    assert_eq!(poller.telemetry.read().await.manual_reruns_triggered, 2);
+    assert_eq!(
+        poller
+            .pr_failures
+            .read()
+            .await
+            .get(&fail_key)
+            .map(|b| b.attempts),
+        Some(poller.max_pr_failure_attempts)
+    );
+
+    // Poll 6: after draining, ETag is cached again.
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert_eq!(
+        poller
+            .etags
+            .read()
+            .await
+            .get("pr-comments:acme/od360:11")
+            .map(String::as_str),
+        Some("\"cm-4\"")
+    );
+
+    // Poll 7 & 8: /recheck and /test in the same poll -> /recheck clears ETag so /test runs next poll.
+    st.posted_comments.lock().await.clear();
+    st.posted_checks.lock().await.clear();
+    st.posted_statuses.lock().await.clear();
+    *st.comments_etag.lock().await = "\"cm-5\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 20,
+        "body": "/recheck",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 21,
+        "body": "/test step-a",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert!(
+        st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .any(|c| c == "Sumex CI / unit")
+    );
+    assert!(
+        !poller
+            .etags
+            .read()
+            .await
+            .contains_key("pr-comments:acme/od360:11"),
+        "ETag must not be cached when /recheck leaves /test pending"
+    );
+    st.posted_checks.lock().await.clear();
+    st.posted_statuses.lock().await.clear();
+    poller.poll_repo("acme/od360").await.unwrap();
+    assert!(
+        st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .any(|c| c == "Sumex CI (On-Demand) / step-a")
+    );
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_recheck_comment_id
+            .get("acme/od360#11")
+            .copied(),
+        Some(20)
+    );
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_test_comment_id
+            .get("acme/od360#11")
+            .copied(),
+        Some(21)
+    );
+
+    // On-demand upsert must NOT advance handled_recheck_comment_id.
+    *st.comments_etag.lock().await = "\"cm-6\"".into();
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 30,
+        "body": "/recheck",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    poller
+        .upsert_pr_evidence_comment_with_marker(
+            "acme/od360",
+            11,
+            &format!("{STICKY_ON_DEMAND_MARKER}\nupdate"),
+            STICKY_ON_DEMAND_MARKER,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        poller
+            .cursors
+            .read()
+            .await
+            .handled_recheck_comment_id
+            .get("acme/od360#11")
+            .copied(),
+        Some(20)
+    );
+
+    // On-demand runner error must leave routine Sumex CI checks/statuses and pr_failures untouched.
+    let broken_poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/od360".into()],
+            token: Some("pat_od360".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: dir
+                .path()
+                .join("nonexistent-repos")
+                .to_string_lossy()
+                .to_string(),
+            mirrors_dir: dir.path().join("broken-mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine,
+    )
+    .with_recheck_comments(true)
+    .with_per_step_checks(true);
+    broken_poller
+        .seen_shas
+        .write()
+        .await
+        .insert(("acme/od360".into(), head_sha.clone()));
+    broken_poller.cursors.write().await.seen_pr_keys.insert((
+        "acme/od360".into(),
+        11,
+        head_sha.clone(),
+        head_sha.clone(),
+    ));
+    broken_poller
+        .advance_handled_recheck_comment_id("acme/od360", 11, 30)
+        .await;
+    broken_poller
+        .advance_handled_test_comment_id("acme/od360", 11, 21)
+        .await;
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 31,
+        "body": "/test step-a",
+        "author_association": "OWNER",
+        "user": { "login": "fike", "type": "User" }
+    }));
+    st.posted_checks.lock().await.clear();
+    st.posted_statuses.lock().await.clear();
+    broken_poller.poll_repo("acme/od360").await.unwrap();
+    assert!(broken_poller.pr_failures.read().await.is_empty());
+    assert!(
+        st.posted_statuses
+            .lock()
+            .await
+            .iter()
+            .all(|(ctx, _)| ctx == "Sumex CI (On-Demand)"),
+        "on-demand runner error must not touch routine Sumex CI status: {:?}",
+        *st.posted_statuses.lock().await
+    );
+    assert!(
+        st.posted_checks
+            .lock()
+            .await
+            .iter()
+            .all(|c| c == "Sumex CI (On-Demand)"),
+        "on-demand runner error must not touch routine Sumex CI check: {:?}",
+        *st.posted_checks.lock().await
+    );
 
     srv.abort();
 }
