@@ -164,10 +164,10 @@ pub(super) struct GhIssueEvent {
     pub(super) actor: Option<GhUser>,
 }
 
-pub(super) fn is_valid_github_username(username: &str) -> bool {
-    !username.is_empty()
-        && username.len() <= 64
-        && username
+pub(super) fn is_valid_github_login(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 64
+        && login
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
@@ -939,11 +939,11 @@ impl GitHubPoller {
     pub(super) async fn fetch_collaborator_permission(
         &self,
         repo: &str,
-        username: &str,
+        login: &str,
         token: Option<&str>,
     ) -> Result<Option<bool>> {
         validate_repo_slug(repo)?;
-        if !is_valid_github_username(username) {
+        if !is_valid_github_login(login) {
             return Ok(None);
         }
         self.ensure_rate_limit_ok().await?;
@@ -951,7 +951,7 @@ impl GitHubPoller {
             "{}/repos/{}/collaborators/{}/permission",
             self.config.api_base_url.trim_end_matches('/'),
             repo,
-            username
+            login
         );
         let (resp, active_token) = self
             .send_github_request_with_401_retry(repo, reqwest::Method::GET, &url, token)

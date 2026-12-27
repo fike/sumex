@@ -1558,10 +1558,10 @@ impl GitHubPoller {
     pub(super) async fn has_write_or_higher_permission(
         &self,
         repo: &str,
-        username: &str,
+        actor_login: &str,
         token: Option<&str>,
     ) -> bool {
-        let login = username.trim();
+        let login = actor_login.trim();
         if login.is_empty() {
             return false;
         }

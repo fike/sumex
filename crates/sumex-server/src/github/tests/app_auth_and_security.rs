@@ -4674,18 +4674,18 @@ export default definePipeline({
 #[test]
 fn issue_357_unit_helpers_permissions_etag_sha_binding_and_label_actor() {
     use super::api::{
-        GhIssueEvent, encode_github_label_segment, is_valid_github_username,
+        GhIssueEvent, encode_github_label_segment, is_valid_github_login,
         is_write_or_higher_permission,
     };
 
-    // Username validation
-    assert!(is_valid_github_username("octocat"));
-    assert!(is_valid_github_username("team-user_1"));
-    assert!(!is_valid_github_username(""));
-    assert!(!is_valid_github_username("a/b"));
-    assert!(!is_valid_github_username(".."));
-    assert!(!is_valid_github_username("foo%20bar"));
-    assert!(!is_valid_github_username(&"a".repeat(65)));
+    // Login validation
+    assert!(is_valid_github_login("octocat"));
+    assert!(is_valid_github_login("team-user_1"));
+    assert!(!is_valid_github_login(""));
+    assert!(!is_valid_github_login("a/b"));
+    assert!(!is_valid_github_login(".."));
+    assert!(!is_valid_github_login("foo%20bar"));
+    assert!(!is_valid_github_login(&"a".repeat(65)));
 
     // Label segment encoding
     assert_eq!(encode_github_label_segment(""), None);
