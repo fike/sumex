@@ -1132,22 +1132,62 @@ mod tests {
             .spawn()
             .expect("spawn same-UID helper");
         let helper_pid = helper.id();
-        let _guard = ChildKillGuard(Some(helper));
+        let mut guard = ChildKillGuard(Some(helper));
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "helper exited unexpectedly before /proc probe"
+        );
 
         let helper_env_path = format!("/proc/{helper_pid}/environ");
         let mut parent_saw_sentinel = false;
+        let mut env_blocked_by_outer = false;
         for _ in 0..20 {
-            if let Ok(bytes) = std::fs::read(&helper_env_path)
-                && String::from_utf8_lossy(&bytes).contains(&sentinel)
-            {
-                parent_saw_sentinel = true;
-                break;
+            match std::fs::read(&helper_env_path) {
+                Ok(bytes) => {
+                    if String::from_utf8_lossy(&bytes).contains(&sentinel) {
+                        parent_saw_sentinel = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    env_blocked_by_outer = true;
+                    break;
+                }
+                Err(_) => {}
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert!(
-            parent_saw_sentinel,
-            "unconfined test process should be able to read same-UID child {helper_env_path}"
+            parent_saw_sentinel || env_blocked_by_outer,
+            "unconfined test process should read same-UID child {helper_env_path} unless blocked by outer sandbox"
+        );
+
+        let helper_cmdline_path = format!("/proc/{helper_pid}/cmdline");
+        let mut parent_saw_cmdline = false;
+        let mut cmdline_blocked_by_outer = false;
+        for _ in 0..20 {
+            match std::fs::read(&helper_cmdline_path) {
+                Ok(bytes) => {
+                    if String::from_utf8_lossy(&bytes).contains("sleep") {
+                        parent_saw_cmdline = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    cmdline_blocked_by_outer = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            parent_saw_cmdline || cmdline_blocked_by_outer,
+            "unconfined test process should read same-UID child {helper_cmdline_path} unless blocked by outer sandbox"
+        );
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "helper exited unexpectedly after /proc probe"
         );
 
         let ws = tempfile::tempdir().unwrap();
@@ -1243,6 +1283,19 @@ mod tests {
             grand_stderr.contains("Permission denied"),
             "stderr={grand_stderr}"
         );
+
+        // 4. Sibling `/proc/<helper_pid>/cmdline` (readable under container AppArmor ptrace rules)
+        // must also be blocked by our Landlock ruleset.
+        let cmdline_step = mk_step("proc-cmdline", vec![vec!["cat", &helper_cmdline_path]]);
+        let cmdline_out = runner.execute_step(ws.path(), &cmdline_step).await.unwrap();
+        let cmdline_stdout = String::from_utf8_lossy(&cmdline_out.stdout);
+        let cmdline_stderr = String::from_utf8_lossy(&cmdline_out.stderr);
+        assert_ne!(cmdline_out.exit_code, 0);
+        assert!(!cmdline_stdout.contains("sleep"));
+        assert!(
+            cmdline_stderr.contains("Permission denied"),
+            "stderr={cmdline_stderr}"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -1298,22 +1351,62 @@ mod tests {
         }
         let helper = helper_cmd.spawn().expect("spawn sandboxed helper");
         let helper_pid = helper.id();
-        let _guard = ChildKillGuard(Some(helper));
+        let mut guard = ChildKillGuard(Some(helper));
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "helper exited unexpectedly before /proc probe"
+        );
 
         let helper_env_path = format!("/proc/{helper_pid}/environ");
         let mut parent_saw_sentinel = false;
+        let mut env_blocked_by_outer = false;
         for _ in 0..20 {
-            if let Ok(bytes) = std::fs::read(&helper_env_path)
-                && String::from_utf8_lossy(&bytes).contains(&sentinel)
-            {
-                parent_saw_sentinel = true;
-                break;
+            match std::fs::read(&helper_env_path) {
+                Ok(bytes) => {
+                    if String::from_utf8_lossy(&bytes).contains(&sentinel) {
+                        parent_saw_sentinel = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    env_blocked_by_outer = true;
+                    break;
+                }
+                Err(_) => {}
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            parent_saw_sentinel,
-            "parent should observe helper env at {helper_env_path}"
+            parent_saw_sentinel || env_blocked_by_outer,
+            "parent should observe helper env at {helper_env_path} unless blocked by outer sandbox"
+        );
+
+        let helper_cmdline_path = format!("/proc/{helper_pid}/cmdline");
+        let mut parent_saw_cmdline = false;
+        let mut cmdline_blocked_by_outer = false;
+        for _ in 0..20 {
+            match std::fs::read(&helper_cmdline_path) {
+                Ok(bytes) => {
+                    if String::from_utf8_lossy(&bytes).contains("sleep") {
+                        parent_saw_cmdline = true;
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    cmdline_blocked_by_outer = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            parent_saw_cmdline || cmdline_blocked_by_outer,
+            "parent should observe helper cmdline at {helper_cmdline_path} unless blocked by outer sandbox"
+        );
+        assert!(
+            guard.0.as_mut().unwrap().try_wait().unwrap().is_none(),
+            "helper exited unexpectedly after /proc probe"
         );
 
         let mut reader_cmd = std::process::Command::new("cat");
@@ -1330,5 +1423,27 @@ mod tests {
         assert!(!stdout.contains(&sentinel));
         assert!(!stderr.contains(&sentinel));
         assert!(stderr.contains("Permission denied"), "stderr={stderr}");
+
+        let mut cmdline_reader_cmd = std::process::Command::new("cat");
+        cmdline_reader_cmd.arg(&helper_cmdline_path);
+        let sb_cmdline_reader = Arc::clone(&sandbox);
+        // SAFETY: `apply_in_pre_exec` performs only async-signal-safe syscalls.
+        unsafe {
+            cmdline_reader_cmd.pre_exec(move || sb_cmdline_reader.apply_in_pre_exec());
+        }
+        let cmdline_out = cmdline_reader_cmd
+            .output()
+            .expect("spawn third sandboxed child");
+        let cmdline_stdout = String::from_utf8_lossy(&cmdline_out.stdout);
+        let cmdline_stderr = String::from_utf8_lossy(&cmdline_out.stderr);
+        assert!(
+            !cmdline_out.status.success(),
+            "child 3 must not read child 1 cmdline"
+        );
+        assert!(!cmdline_stdout.contains("sleep"));
+        assert!(
+            cmdline_stderr.contains("Permission denied"),
+            "stderr={cmdline_stderr}"
+        );
     }
 }
