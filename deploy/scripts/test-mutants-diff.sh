@@ -1344,19 +1344,18 @@ if [[ "$u1" -ne 0 ]]; then
   echo "error: expected 0 uncached mutants right after warm run, got ${u1}" >&2
   exit 1
 fi
+# Verify --features alt and --no-default-features do not hit default cache entry.
+u3="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --features alt --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
+u4="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --no-default-features --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
+if [[ "$u3" -eq 0 || "$u4" -eq 0 ]]; then
+  echo "error: expected --features alt (u3=${u3}) and --no-default-features (u4=${u4}) to miss default cache entry" >&2
+  exit 1
+fi
 # Changing embedded .scm asset must invalidate the cache key.
 printf '(identifier) @id\n(string_literal) @str\n' > "${ASSET_REPO}/src/query.scm"
 u2="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
 if [[ "$u2" -eq 0 ]]; then
   echo "error: expected .scm asset edit to invalidate mutant cache key" >&2
-  exit 1
-fi
-# Warm cache again, then verify --features alt and --no-default-features do not hit default cache entry.
-(cd "$ASSET_REPO" && "$WRAPPER" --mutant-cache-dir "$ASSET_CACHE_DIR" --test-tool cargo -j 1 --timeout 30 --package asset-cache-fixture >/dev/null)
-u3="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --features alt --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
-u4="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --no-default-features --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
-if [[ "$u3" -eq 0 || "$u4" -eq 0 ]]; then
-  echo "error: expected --features alt (u3=${u3}) and --no-default-features (u4=${u4}) to miss default cache entry" >&2
   exit 1
 fi
 

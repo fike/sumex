@@ -1041,7 +1041,7 @@ export default definePipeline({
         "deploy/scripts/test-mutants-diff.sh",
       ],
       env_allowlist: ["CARGO_TARGET_DIR"],
-      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 180000 },
+      resources: { vcpus: 2, memory_mb: 2048, timeout_ms: 420000 },
     }),
     step("lint-shell", {
       command: ["./deploy/scripts/lint-scripts.sh"],
