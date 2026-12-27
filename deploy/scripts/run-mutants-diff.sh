@@ -22,6 +22,7 @@ BUILD_TIMEOUT=""
 MIN_MUTANTS_PER_SHARD=""
 SHARD=""
 PACKAGES=()
+FILES=()
 CARGO_TEST_ARGS=()
 MANIFEST_PATH=""
 LIST_ONLY=0
@@ -53,6 +54,7 @@ Options:
                           Collapse --shard K/N when total diff mutants is small (default: 8)
   --shard <K/N>           Run only shard K of N (passed through to cargo mutants)
   --package, -p <CRATE>   Limit mutation testing to specific package (repeatable)
+  --file, -f <GLOB>       Limit mutation testing to matching file globs (repeatable)
   --cargo-test-arg <ARG>  Pass an extra argument to cargo test/nextest (repeatable)
   --manifest-path <PATH>  Path to Cargo.toml (implies no --workspace flag)
   --list-only             List mutants matched by the diff without running tests
@@ -217,6 +219,24 @@ while [[ $# -gt 0 ]]; do
       PACKAGES+=("$2")
       NO_WORKSPACE=1
       shift 2
+      ;;
+    --file|-f)
+      require_arg "$1" "$#"
+      if [[ -z "$2" ]]; then
+        echo "error: ${1} requires a non-empty glob" >&2
+        exit 1
+      fi
+      FILES+=("$2")
+      shift 2
+      ;;
+    --file=*)
+      _fval="${1#--file=}"
+      if [[ -z "$_fval" ]]; then
+        echo "error: --file requires a non-empty glob" >&2
+        exit 1
+      fi
+      FILES+=("$_fval")
+      shift
       ;;
     --cargo-test-arg)
       require_arg "$1" "$#"
@@ -1770,9 +1790,16 @@ if [[ -n "$EFFECTIVE_COVERAGE" || -n "$BASELINE_FILE" ]]; then
       LIST_JSON_CMD+=(-p "$pkg")
     done
   fi
+  for _fglob in "${FILES[@]+"${FILES[@]}"}"; do
+    LIST_JSON_CMD+=(-f "$_fglob")
+  done
   DIFF_MUTANTS_JSON="${TMP_DIR}/diff_mutants.json"
   DIFF_MUTANTS_TSV="${TMP_DIR}/diff_mutants.tsv"
   cargo "${LIST_JSON_CMD[@]}" > "$DIFF_MUTANTS_JSON"
+  if [[ ! -s "$DIFF_MUTANTS_JSON" ]]; then
+    echo "[mutants-diff] Diff matches 0 mutants; skipping cargo mutants."
+    exit 0
+  fi
   parse_mutants_list_json "$DIFF_MUTANTS_JSON" "$DIFF_MUTANTS_TSV"
   TOTAL_MUTANTS="$(awk 'NF { c++ } END { print c + 0 }' "$DIFF_MUTANTS_TSV")"
   if (( TOTAL_MUTANTS == 0 )); then
@@ -1865,6 +1892,9 @@ if [[ -n "$EFFECTIVE_COVERAGE" || -n "$BASELINE_FILE" ]]; then
         FULL_LIST_CMD+=(-p "$pkg")
       done
     fi
+    for _fglob in "${FILES[@]+"${FILES[@]}"}"; do
+      FULL_LIST_CMD+=(-f "$_fglob")
+    done
     FULL_MUTANTS_JSON="${TMP_DIR}/full_mutants.json"
     FULL_MUTANTS_TSV="${TMP_DIR}/full_mutants.tsv"
     cargo "${FULL_LIST_CMD[@]}" > "$FULL_MUTANTS_JSON"
@@ -1918,6 +1948,9 @@ if [[ "$LIST_ONLY" -eq 0 ]]; then
         LIST_CMD+=(-p "$pkg")
       done
     fi
+    for _fglob in "${FILES[@]+"${FILES[@]}"}"; do
+      LIST_CMD+=(-f "$_fglob")
+    done
     LIST_OUTPUT="$(cargo "${LIST_CMD[@]}")"
     TOTAL_MUTANTS="$(printf '%s\n' "$LIST_OUTPUT" | awk 'NF { c++ } END { print c + 0 }')"
     if (( TOTAL_MUTANTS == 0 )); then
@@ -1942,6 +1975,9 @@ if [[ "$LIST_ONLY" -eq 0 ]]; then
         UNCACHED_CMD+=(-p "$pkg")
       done
     fi
+    for _fglob in "${FILES[@]+"${FILES[@]}"}"; do
+      UNCACHED_CMD+=(-f "$_fglob")
+    done
     for arg in "${CARGO_TEST_ARGS[@]+"${CARGO_TEST_ARGS[@]}"}"; do
       UNCACHED_CMD+=(--cargo-test-arg="$arg")
     done
@@ -2032,6 +2068,9 @@ else
     CMD+=(-p "$pkg")
   done
 fi
+for _fglob in "${FILES[@]+"${FILES[@]}"}"; do
+  CMD+=(-f "$_fglob")
+done
 
 if [[ "$LIST_ONLY" -eq 1 ]]; then
   CMD+=(--list)

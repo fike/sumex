@@ -1399,4 +1399,93 @@ if [[ -s "$FAIL_SKIP_OUT" ]]; then
   cat "$FAIL_SKIP_OUT" >&2
   exit 1
 fi
+
+# 13. Repeatable --file / -f glob filtering in run-mutants-diff.sh (with and without --coverage).
+FILE_FILTER_REPO="${TMP_DIR}/file-filter-ws"
+mkdir -p "${FILE_FILTER_REPO}/src"
+cat > "${FILE_FILTER_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "file-filter-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "${FILE_FILTER_REPO}/src/other.rs" <<'EOF'
+pub fn other_fn(x: i32) -> i32 {
+    x + 2
+}
+EOF
+cat > "${FILE_FILTER_REPO}/src/lib.rs" <<'EOF'
+pub mod other;
+
+pub fn target_fn(x: i32) -> i32 {
+    x + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_filter() {
+        assert_eq!(target_fn(3), 4);
+        assert_eq!(other::other_fn(3), 5);
+    }
+}
+EOF
+cat > "${FILE_FILTER_REPO}/changes.diff" <<'EOF'
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,4 @@
+ pub mod other;
+ 
+ pub fn target_fn(x: i32) -> i32 {
+-    x
++    x + 1
+ }
+diff --git a/src/other.rs b/src/other.rs
+--- a/src/other.rs
++++ b/src/other.rs
+@@ -1,3 +1,3 @@
+ pub fn other_fn(x: i32) -> i32 {
+-    x
++    x + 2
+ }
+EOF
+cat > "${FILE_FILTER_REPO}/lcov.info" <<'EOF'
+TN:
+SF:src/lib.rs
+DA:3,1
+DA:4,1
+end_of_record
+SF:src/other.rs
+DA:1,1
+DA:2,1
+end_of_record
+EOF
+ff_list="$(cd "$FILE_FILTER_REPO" && "$RUNNER" --diff-file changes.diff --allow-no-git --list-only --file 'src/lib.rs')"
+if ! grep -q "src/lib.rs" <<< "$ff_list" || grep -q "src/other.rs" <<< "$ff_list"; then
+  echo "error: expected --file 'src/lib.rs' to include only src/lib.rs mutants, got:" >&2
+  echo "$ff_list" >&2
+  exit 1
+fi
+ff_none="$(cd "$FILE_FILTER_REPO" && "$RUNNER" --diff-file changes.diff --allow-no-git -f 'src/missing.rs')"
+if ! grep -q "Diff matches 0 mutants" <<< "$ff_none"; then
+  echo "error: expected unmatched -f to skip with 0 mutants, got: ${ff_none}" >&2
+  exit 1
+fi
+ff_none_cov="$(cd "$FILE_FILTER_REPO" && "$RUNNER" --diff-file changes.diff --allow-no-git --coverage lcov.info --file='src/missing.rs')"
+if ! grep -q "Diff matches 0 mutants" <<< "$ff_none_cov"; then
+  echo "error: expected unmatched --file with --coverage to skip with 0 mutants, got: ${ff_none_cov}" >&2
+  exit 1
+fi
+ff_empty_err=""
+if ff_empty_err="$(cd "$FILE_FILTER_REPO" && "$RUNNER" --diff-file changes.diff --allow-no-git --file= 2>&1)"; then
+  echo "error: expected empty --file= to fail" >&2
+  exit 1
+fi
+if ! grep -q "non-empty glob" <<< "$ff_empty_err"; then
+  echo "error: expected non-empty glob message for empty --file=, got: ${ff_empty_err}" >&2
+  exit 1
+fi
 echo "All run-mutants-diff.sh checks passed."

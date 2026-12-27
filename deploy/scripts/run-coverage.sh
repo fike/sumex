@@ -7,7 +7,34 @@ set -euo pipefail
 
 TEST_TOOL="${SUMEX_COV_TEST_TOOL:-auto}"
 USE_LLD="${SUMEX_COV_USE_LLD:-auto}"
+LCOV_OUT="${SUMEX_COV_LCOV_OUT:-}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
+
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lcov-out)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "error: --lcov-out requires a non-empty path" >&2
+        exit 1
+      fi
+      LCOV_OUT="$2"
+      shift 2
+      ;;
+    --lcov-out=*)
+      LCOV_OUT="${1#--lcov-out=}"
+      if [[ -z "$LCOV_OUT" ]]; then
+        echo "error: --lcov-out requires a non-empty path" >&2
+        exit 1
+      fi
+      shift
+      ;;
+    *)
+      EXTRA_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
 
 case "$TEST_TOOL" in
   auto|cargo|nextest)
@@ -72,7 +99,19 @@ if [[ "$USE_LLD" != "0" && "$(uname -s)" == "Linux" ]]; then
 fi
 
 echo "[coverage] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG}"
+COV_CMD=(cargo llvm-cov)
 if [[ "$EFFECTIVE_TOOL" == "nextest" ]]; then
-  exec cargo llvm-cov nextest --workspace --summary-only --fail-under-lines 80 "$@"
+  COV_CMD+=(nextest)
 fi
-exec cargo llvm-cov --workspace --summary-only --fail-under-lines 80 "$@"
+COV_CMD+=(--workspace --summary-only --fail-under-lines 80 "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}")
+if [[ -z "$LCOV_OUT" ]]; then
+  exec "${COV_CMD[@]}"
+fi
+"${COV_CMD[@]}"
+mkdir -p "$(dirname "$LCOV_OUT")"
+cargo llvm-cov report --lcov --output-path "$LCOV_OUT"
+if [[ ! -s "$LCOV_OUT" ]]; then
+  echo "error: generated LCOV report is missing or empty: ${LCOV_OUT}" >&2
+  exit 1
+fi
+echo "[coverage] wrote LCOV report to ${LCOV_OUT}"

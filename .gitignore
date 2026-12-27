@@ -14,3 +14,4 @@ mutants.out/
 mutants.out.old/
 *.sarif
 /.site-dist/
+.sumex-coverage/
