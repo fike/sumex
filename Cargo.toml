@@ -61,12 +61,12 @@ ulid = "3.0"
 zeroize = "1.9"
 
 # DSL (TypeScript -> JS -> Sandbox)
-oxc_allocator = "=0.163.0"
-oxc_parser = "=0.163.0"
-oxc_semantic = "=0.163.0"
-oxc_transformer = "=0.163.0"
-oxc_codegen = "=0.163.0"
-oxc_span = "=0.163.0"
+oxc_allocator = "=0.164.0"
+oxc_parser = "=0.164.0"
+oxc_semantic = "=0.164.0"
+oxc_transformer = "=0.164.0"
+oxc_codegen = "=0.164.0"
+oxc_span = "=0.164.0"
 rquickjs = "0.15.0"
 
 # Errors, Logging & Telemetry

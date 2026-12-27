@@ -2,7 +2,7 @@
 
 use oxc_allocator::Allocator;
 use oxc_codegen::Codegen;
-use oxc_parser::Parser;
+use oxc_parser::{ParseOptions, Parser};
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{GetSpan, SourceType};
 use oxc_transformer::{TransformOptions, Transformer};
@@ -646,7 +646,12 @@ fn resolve_named_import_key(
 
 fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
     let allocator = Allocator::default();
-    let parser_ret = Parser::new(&allocator, js, SourceType::mjs()).parse();
+    let parser_ret = Parser::new(&allocator, js, SourceType::mjs())
+        .with_options(ParseOptions {
+            build_module_record: true,
+            ..ParseOptions::default()
+        })
+        .parse();
     if !parser_ret.diagnostics.is_empty() {
         let msgs: Vec<String> = parser_ret
             .diagnostics
@@ -656,7 +661,11 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
         return Err(DslError::ParseError(msgs.join("; ")));
     }
 
-    let module_record = &parser_ret.module_record;
+    let Some(module_record) = parser_ret.module_record.as_ref() else {
+        return Err(DslError::ParseError(
+            "parser did not produce module record".to_string(),
+        ));
+    };
     if !module_record.dynamic_imports.is_empty() {
         return Err(DslError::SandboxError(
             "dynamic import() is not permitted in pipeline".to_string(),
