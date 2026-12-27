@@ -8996,6 +8996,16 @@ async fn issue_359_pool_b_deadlock_handoff_half_open_and_multislot_cleanup() {
         active_long_at_ping.load(Ordering::SeqCst) >= 1,
         "ActiveLongStepGuard must be entered before probe_existing_claim_ping"
     );
+    {
+        let inner = l_b.state.lock().unwrap();
+        assert!(
+            inner
+                .active_long_step_deadlines
+                .iter()
+                .any(|&(_, dl)| dl > Instant::now()),
+            "ProbeExisting ActiveLongStepGuard deadline must be in the future (Instant::now() + execute_timeout)"
+        );
+    }
     s2_gate.notify_one();
     assert_eq!(h_l2.await.unwrap().unwrap().exit_code, 0);
     assert_eq!(
