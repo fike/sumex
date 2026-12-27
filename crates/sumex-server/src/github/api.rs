@@ -74,6 +74,8 @@ pub(super) struct GhPullRequest {
     #[serde(default)]
     pub(super) author_association: Option<String>,
     #[serde(default)]
+    pub(super) updated_at: Option<String>,
+    #[serde(default)]
     pub(super) labels: Vec<GhLabel>,
 }
 
@@ -140,6 +142,71 @@ pub(super) struct GhIssueComment {
     pub(super) user: Option<GhUser>,
     #[serde(default)]
     pub(super) performed_via_github_app: Option<serde_json::Value>,
+    #[serde(default)]
+    pub(super) created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhCollaboratorPermission {
+    #[serde(default)]
+    pub(super) permission: Option<String>,
+    #[serde(default)]
+    pub(super) role_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(super) struct GhIssueEvent {
+    #[serde(default)]
+    pub(super) event: String,
+    #[serde(default)]
+    pub(super) label: Option<GhLabel>,
+    #[serde(default)]
+    pub(super) actor: Option<GhUser>,
+}
+
+pub(super) fn is_valid_github_username(username: &str) -> bool {
+    !username.is_empty()
+        && username.len() <= 64
+        && username
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub(super) fn is_write_or_higher_permission(
+    permission: Option<&str>,
+    role_name: Option<&str>,
+) -> bool {
+    if let Some(role) = role_name
+        && matches!(
+            role.trim().to_ascii_lowercase().as_str(),
+            "read" | "triage" | "none"
+        )
+    {
+        return false;
+    }
+    permission.is_some_and(|perm| {
+        matches!(
+            perm.trim().to_ascii_lowercase().as_str(),
+            "admin" | "maintain" | "write"
+        )
+    })
+}
+
+pub(super) fn encode_github_label_segment(label: &str) -> Option<String> {
+    if label.is_empty() || label.len() > 100 || label == "." || label == ".." {
+        return None;
+    }
+    let mut out = String::with_capacity(label.len() + 4);
+    for b in label.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+            out.push(b as char);
+        } else if b == b':' {
+            out.push_str("%3A");
+        } else {
+            return None;
+        }
+    }
+    Some(out)
 }
 
 pub(super) enum PaginatedFetch<T> {
@@ -150,6 +217,7 @@ pub(super) enum PaginatedFetch<T> {
         etag: Option<String>,
         truncated: bool,
         cycle_detected: bool,
+        pages_fetched: usize,
     },
 }
 
@@ -575,6 +643,7 @@ impl GitHubPoller {
             etag: page1_etag,
             truncated,
             cycle_detected,
+            pages_fetched: page,
         })
     }
 
@@ -828,5 +897,166 @@ impl GitHubPoller {
             .filter(|suite| suite.app.as_ref().is_some_and(|a| a.id == app_id))
             .collect();
         Ok(Some(matching))
+    }
+
+    async fn send_github_request_with_401_retry(
+        &self,
+        repo: &str,
+        method: reqwest::Method,
+        url: &str,
+        token: Option<&str>,
+    ) -> Result<(reqwest::Response, Option<String>)> {
+        let mut active_token = token.map(String::from);
+        for attempt in 0..2usize {
+            let mut req = self
+                .http_client()?
+                .request(method.clone(), url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = active_token.as_deref() {
+                req = req.bearer_auth(tok);
+            }
+            let resp = req
+                .send()
+                .await
+                .with_context(|| format!("GitHub API {method} {url} failed"))?;
+            if resp.status() == StatusCode::UNAUTHORIZED
+                && self.config.app_auth.is_some()
+                && attempt == 0
+            {
+                self.invalidate_auth_token(repo).await;
+                active_token = self.resolve_auth_token(repo).await?;
+                continue;
+            }
+            return Ok((resp, active_token));
+        }
+        unreachable!("bounded 2-attempt loop always returns on attempt 1")
+    }
+
+    /// Queries GitHub collaborator permission level (`write`, `maintain`, or `admin`).
+    /// Returns `Ok(Some(bool))` on HTTP 200, `Ok(None)` on 403/404/422 (fail closed),
+    /// and `Err` on transient network or 5xx errors so callers avoid caching outages.
+    pub(super) async fn fetch_collaborator_permission(
+        &self,
+        repo: &str,
+        username: &str,
+        token: Option<&str>,
+    ) -> Result<Option<bool>> {
+        validate_repo_slug(repo)?;
+        if !is_valid_github_username(username) {
+            return Ok(None);
+        }
+        self.ensure_rate_limit_ok().await?;
+        let url = format!(
+            "{}/repos/{}/collaborators/{}/permission",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            username
+        );
+        let (resp, active_token) = self
+            .send_github_request_with_401_retry(repo, reqwest::Method::GET, &url, token)
+            .await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if matches!(
+            status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY
+        ) {
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let raw_body =
+                crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                    .await
+                    .unwrap_or_default();
+            self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+                .await;
+            let body = self.sanitize_error(&raw_body, active_token.as_deref());
+            return Err(GitHubApiError::HttpStatus { url, status, body }.into());
+        }
+        self.record_rate_limit(status, &headers).await;
+        let parsed: GhCollaboratorPermission =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await?;
+        Ok(Some(is_write_or_higher_permission(
+            parsed.permission.as_deref(),
+            parsed.role_name.as_deref(),
+        )))
+    }
+
+    /// Removes a label from a pull request unless `dry_run_status` is enabled.
+    pub(super) async fn remove_pr_label(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        label: &str,
+        token: Option<&str>,
+    ) -> Result<()> {
+        if self.config.dry_run_status {
+            return Ok(());
+        }
+        validate_repo_slug(repo)?;
+        let Some(encoded_label) = encode_github_label_segment(label) else {
+            anyhow::bail!("unsafe GitHub label segment '{label}'");
+        };
+        self.ensure_rate_limit_ok().await?;
+        let url = format!(
+            "{}/repos/{}/issues/{}/labels/{}",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            pr_number,
+            encoded_label
+        );
+        let (resp, active_token) = self
+            .send_github_request_with_401_retry(repo, reqwest::Method::DELETE, &url, token)
+            .await?;
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        if matches!(
+            status,
+            StatusCode::OK | StatusCode::NO_CONTENT | StatusCode::NOT_FOUND
+        ) {
+            self.record_rate_limit(status, &headers).await;
+            return Ok(());
+        }
+        let raw_body =
+            crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+        self.record_rate_limit_with_body(status, &headers, Some(&raw_body))
+            .await;
+        let body = self.sanitize_error(&raw_body, active_token.as_deref());
+        Err(GitHubApiError::HttpStatus { url, status, body }.into())
+    }
+
+    /// Fetches issue events for a pull request to verify who applied `sumex:queue`.
+    pub(super) async fn fetch_pr_issue_events(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        token: Option<&str>,
+    ) -> Result<Vec<GhIssueEvent>> {
+        validate_repo_slug(repo)?;
+        let url = format!(
+            "{}/repos/{}/issues/{}/events?per_page=100",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            pr_number
+        );
+        match self
+            .fetch_paginated_json_with_401_retry::<GhIssueEvent>(
+                repo, &url, token, None, true, false,
+            )
+            .await?
+        {
+            PaginatedFetch::Items { items, .. } => Ok(items),
+            PaginatedFetch::NotFound | PaginatedFetch::NotModified => Ok(Vec::new()),
+        }
     }
 }

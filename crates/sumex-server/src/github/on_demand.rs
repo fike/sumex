@@ -2,7 +2,9 @@
 
 //! Parser and DAG eligibility validator for trusted PR `/test <step-id>` commands.
 
+#[cfg(test)]
 use super::actor::is_trusted_recheck_commenter;
+#[cfg(test)]
 use super::api::GhIssueComment;
 use std::collections::HashSet;
 use sumex_core::{DagSpec, Stage, dag::validate_identifier};
@@ -15,6 +17,7 @@ pub(super) enum ParsedTestCommand {
     Rejected { reason: String },
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct UnhandledTestComments {
     pub(super) untrusted: Vec<(u64, String)>,
@@ -106,6 +109,7 @@ fn parse_step_id_list(raw_args: &str) -> ParsedTestCommand {
     ParsedTestCommand::Valid(steps)
 }
 
+#[cfg(test)]
 pub(super) fn collect_unhandled_test_comments(
     comments: &[GhIssueComment],
     last_handled_id: u64,
@@ -185,6 +189,7 @@ mod tests {
             }),
             author_association: Some(assoc.into()),
             performed_via_github_app: None,
+            created_at: None,
         }
     }
 

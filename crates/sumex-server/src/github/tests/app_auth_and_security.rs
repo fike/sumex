@@ -363,6 +363,7 @@ fn classify_untrusted_pr_detects_cross_repo_deleted_fork_and_author_association(
             }),
             user: None,
             author_association: assoc.map(String::from),
+            updated_at: None,
             labels: vec![],
         };
 
@@ -2664,6 +2665,15 @@ export default definePipeline({
             }),
         )
         .route(
+            "/repos/acme/rc/collaborators/{username}/permission",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "permission": "write", "role_name": "write" })),
+                )
+            }),
+        )
+        .route(
             "/repos/acme/rc/check-runs",
             post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
         )
@@ -3090,6 +3100,7 @@ async fn issue_261_mutant_killers_401_rate_limit_etag_truncation_and_request_pr_
                 base: None,
                 user: None,
                 author_association: None,
+                updated_at: None,
                 labels: vec![],
             },
             GhPullRequest {
@@ -3103,6 +3114,7 @@ async fn issue_261_mutant_killers_401_rate_limit_etag_truncation_and_request_pr_
                 base: None,
                 user: None,
                 author_association: None,
+                updated_at: None,
                 labels: vec![],
             },
         ],
@@ -4455,6 +4467,15 @@ export default definePipeline({
             }),
         )
         .route(
+            "/repos/acme/od/collaborators/{username}/permission",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    serde_json::json!({ "permission": "admin", "role_name": "admin" }).to_string(),
+                )
+            }),
+        )
+        .route(
             "/repos/acme/od/statuses/{sha}",
             post(|axum::Json(_): axum::Json<serde_json::Value>| async move {
                 (StatusCode::CREATED, "{}".to_string())
@@ -4648,4 +4669,1100 @@ export default definePipeline({
         !state_path.exists(),
         "cursor state must not rewrite when test comment_id == prev"
     );
+}
+
+#[test]
+fn issue_357_unit_helpers_permissions_etag_sha_binding_and_label_actor() {
+    use super::api::{
+        GhIssueEvent, encode_github_label_segment, is_valid_github_username,
+        is_write_or_higher_permission,
+    };
+
+    // Username validation
+    assert!(is_valid_github_username("octocat"));
+    assert!(is_valid_github_username("team-user_1"));
+    assert!(!is_valid_github_username(""));
+    assert!(!is_valid_github_username("a/b"));
+    assert!(!is_valid_github_username(".."));
+    assert!(!is_valid_github_username("foo%20bar"));
+    assert!(!is_valid_github_username(&"a".repeat(65)));
+
+    // Label segment encoding
+    assert_eq!(encode_github_label_segment(""), None);
+    assert_eq!(encode_github_label_segment("."), None);
+    assert_eq!(encode_github_label_segment(".."), None);
+    assert_eq!(encode_github_label_segment("bad/label"), None);
+    let len_100 = "a".repeat(100);
+    assert_eq!(encode_github_label_segment(&len_100), Some(len_100));
+    assert_eq!(encode_github_label_segment(&"a".repeat(101)), None);
+    assert_eq!(
+        encode_github_label_segment("sumex:queue"),
+        Some("sumex%3Aqueue".into())
+    );
+
+    // Collaborator permission classification (read/triage/none fail closed)
+    assert!(is_write_or_higher_permission(Some("admin"), Some("admin")));
+    assert!(is_write_or_higher_permission(
+        Some("maintain"),
+        Some("maintain")
+    ));
+    assert!(is_write_or_higher_permission(Some("write"), Some("write")));
+    assert!(is_write_or_higher_permission(Some("write"), None));
+    assert!(!is_write_or_higher_permission(Some("read"), Some("read")));
+    assert!(!is_write_or_higher_permission(
+        Some("write"),
+        Some("triage")
+    ));
+    assert!(!is_write_or_higher_permission(Some("write"), Some("read")));
+    assert!(!is_write_or_higher_permission(Some("write"), Some("none")));
+    assert!(!is_write_or_higher_permission(Some("none"), None));
+    assert!(!is_write_or_higher_permission(None, None));
+
+    // Page-1 ETag caching rule (must NOT cache when >= 100 comments or > 1 page)
+    assert!(should_cache_pr_comments_etag(99, 1, false, false));
+    assert!(!should_cache_pr_comments_etag(100, 1, false, false));
+    assert!(!should_cache_pr_comments_etag(105, 2, false, false));
+    assert!(!should_cache_pr_comments_etag(10, 2, false, false));
+    assert!(!should_cache_pr_comments_etag(10, 1, true, false));
+    assert!(!should_cache_pr_comments_etag(10, 1, false, true));
+
+    // /merge command parsing with optional commit SHA prefix
+    assert_eq!(
+        parse_merge_comment_command_spec("/merge"),
+        Some(MergeCommentCommand {
+            target_sha_prefix: None
+        })
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec("/merge AbCd123"),
+        Some(MergeCommentCommand {
+            target_sha_prefix: Some("abcd123".into())
+        })
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec("/sumex merge 1234567890"),
+        Some(MergeCommentCommand {
+            target_sha_prefix: Some("1234567890".into())
+        })
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec("/sumex queue 1234567"),
+        Some(MergeCommentCommand {
+            target_sha_prefix: Some("1234567".into())
+        })
+    );
+    assert_eq!(parse_merge_comment_command_spec("/merge 123456"), None);
+    assert_eq!(parse_merge_comment_command_spec("/merge nothex1"), None);
+    assert_eq!(parse_merge_comment_command_spec("/sumex rerun"), None);
+    assert_eq!(parse_merge_comment_command_spec("/other merge"), None);
+    assert_eq!(
+        parse_merge_comment_command_spec("/other merge 1234567"),
+        None
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec("/sumex other 1234567"),
+        None
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec("/sumex merge 123456"),
+        None
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec("/sumex merge zzzzzzz"),
+        None
+    );
+    assert_eq!(
+        parse_merge_comment_command_spec(&format!("/merge {}", "a".repeat(41))),
+        None
+    );
+
+    // Commit SHA and timestamp binding
+    let head_a = "aaaaaaa111111111111111111111111111111111";
+    let head_b = "bbbbbbb222222222222222222222222222222222";
+    let bare_cmd = MergeCommentCommand {
+        target_sha_prefix: None,
+    };
+    let sha_a_cmd = MergeCommentCommand {
+        target_sha_prefix: Some("aaaaaaa".into()),
+    };
+    let t1_ms = parse_rfc3339_utc_ms("2026-12-27T10:00:00Z").unwrap();
+    assert!(merge_comment_matches_head(
+        &bare_cmd,
+        head_a,
+        Some("2026-12-27T10:00:00Z"),
+        Some(t1_ms)
+    ));
+    assert!(!merge_comment_matches_head(
+        &bare_cmd,
+        head_a,
+        Some("2026-12-27T09:59:59Z"),
+        Some(t1_ms)
+    ));
+    assert!(merge_comment_matches_head(&sha_a_cmd, head_a, None, None));
+    assert!(!merge_comment_matches_head(&sha_a_cmd, head_b, None, None));
+
+    // Queue label actor resolution
+    let mk_ev = |event: &str, label: &str, login: &str, u_type: &str| GhIssueEvent {
+        event: event.into(),
+        label: Some(GhLabel { name: label.into() }),
+        actor: Some(GhUser {
+            login: login.into(),
+            user_type: Some(u_type.into()),
+        }),
+    };
+    let evs = vec![
+        mk_ev("labeled", "sumex:queue", "triage_user", "User"),
+        mk_ev("unlabeled", "sumex:queue", "maintainer", "User"),
+        mk_ev("labeled", "other", "someone", "User"),
+    ];
+    assert_eq!(latest_queue_label_actor(&evs), None);
+    let mut evs2 = evs.clone();
+    evs2.push(mk_ev("labeled", "sumex:queue", "bot[bot]", "Bot"));
+    assert_eq!(latest_queue_label_actor(&evs2), None);
+    evs2.push(mk_ev("labeled", "sumex:queue", "", "User"));
+    assert_eq!(latest_queue_label_actor(&evs2), None);
+    evs2.push(mk_ev("labeled", "sumex:queue", "ci[bot]", "User"));
+    assert_eq!(latest_queue_label_actor(&evs2), None);
+    evs2.push(mk_ev("labeled", "sumex:queue", "ci-user", "Bot"));
+    assert_eq!(latest_queue_label_actor(&evs2), None);
+    evs2.push(mk_ev("labeled", "SUMEX:QUEUE", "writer", "User"));
+    assert_eq!(latest_queue_label_actor(&evs2), Some("writer".into()));
+
+    // Permission cache TTL boundary and bounded eviction
+    assert!(is_collaborator_perm_cache_fresh(
+        COLLABORATOR_PERMISSION_CACHE_TTL_MS - 1,
+        0
+    ));
+    assert!(!is_collaborator_perm_cache_fresh(
+        COLLABORATOR_PERMISSION_CACHE_TTL_MS,
+        0
+    ));
+    assert!(!is_collaborator_perm_cache_fresh(
+        COLLABORATOR_PERMISSION_CACHE_TTL_MS + 1,
+        0
+    ));
+    let mut perm_cache = HashMap::new();
+    insert_collaborator_perm_cache(&mut perm_cache, ("r".into(), "u1".into()), (true, 10), 2);
+    insert_collaborator_perm_cache(&mut perm_cache, ("r".into(), "u2".into()), (false, 20), 2);
+    // Updating existing key at capacity must NOT evict the other key.
+    insert_collaborator_perm_cache(&mut perm_cache, ("r".into(), "u1".into()), (true, 30), 2);
+    assert_eq!(perm_cache.len(), 2);
+    assert!(perm_cache.contains_key(&("r".into(), "u2".into())));
+    // Inserting a new key at capacity evicts the oldest timestamp (u2 at ts=20).
+    insert_collaborator_perm_cache(&mut perm_cache, ("r".into(), "u3".into()), (true, 40), 2);
+    assert_eq!(perm_cache.len(), 2);
+    assert!(!perm_cache.contains_key(&("r".into(), "u2".into())));
+    assert!(perm_cache.contains_key(&("r".into(), "u1".into())));
+    assert!(perm_cache.contains_key(&("r".into(), "u3".into())));
+
+    // Queue label removal truth tables
+    use sumex_policy::PolicyDecision;
+    assert!(!should_remove_queue_label_on_run_result(
+        false,
+        "FAILED",
+        &PolicyDecision::HumanReviewRequired
+    ));
+    assert!(!should_remove_queue_label_on_run_result(
+        true,
+        "PASSED",
+        &PolicyDecision::AutoMerge
+    ));
+    assert!(should_remove_queue_label_on_run_result(
+        true,
+        "FAILED",
+        &PolicyDecision::AutoMerge
+    ));
+    assert!(should_remove_queue_label_on_run_result(
+        true,
+        "PASSED",
+        &PolicyDecision::HumanReviewRequired
+    ));
+    assert!(should_remove_queue_label_on_run_result(
+        true,
+        "FAILED",
+        &PolicyDecision::Block
+    ));
+    assert!(!should_remove_queue_label_on_error(false, false));
+    assert!(!should_remove_queue_label_on_error(false, true));
+    assert!(!should_remove_queue_label_on_error(true, true));
+    assert!(should_remove_queue_label_on_error(true, false));
+}
+
+#[tokio::test]
+async fn issue_357_rejects_read_triage_stale_merge_persistent_queue_and_105_comment_etag() {
+    use axum::extract::{Path as AxumPath, Query};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repos_root = dir.path().join("repos");
+    let repo_dir = repos_root.join("acme/sec357");
+    std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+    std::fs::write(
+        repo_dir.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sec357",
+  steps: [step("ok", { stage: "pre_pr", inputs: ["README.md"], command: ["true"] })]
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo_dir.join("README.md"), "v1\n").unwrap();
+    let git_ok = |args: &[&str]| {
+        assert!(
+            hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git_ok(&["init", "-q", "-b", "main"]);
+    git_ok(&["config", "user.email", "ci@example.test"]);
+    git_ok(&["config", "user.name", "CI"]);
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-q", "-m", "commit A"]);
+    let sha_a = String::from_utf8_lossy(
+        &hermetic_git()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    #[derive(Clone)]
+    struct St357 {
+        head_sha: Arc<Mutex<String>>,
+        base_sha: String,
+        pr_updated_at: Arc<Mutex<String>>,
+        has_queue_label: Arc<AtomicBool>,
+        label_actor: Arc<Mutex<String>>,
+        removed_labels: Arc<Mutex<Vec<String>>>,
+        comments: Arc<Mutex<Vec<serde_json::Value>>>,
+        perm_hits: Arc<AtomicUsize>,
+        merged_shas: Arc<Mutex<Vec<String>>>,
+        paginate_105: Arc<AtomicBool>,
+    }
+
+    let st = St357 {
+        head_sha: Arc::new(Mutex::new(sha_a.clone())),
+        base_sha: sha_a.clone(),
+        pr_updated_at: Arc::new(Mutex::new("2026-12-27T10:00:00Z".into())),
+        has_queue_label: Arc::new(AtomicBool::new(false)),
+        label_actor: Arc::new(Mutex::new("triage_u".into())),
+        removed_labels: Arc::new(Mutex::new(Vec::new())),
+        comments: Arc::new(Mutex::new(Vec::new())),
+        perm_hits: Arc::new(AtomicUsize::new(0)),
+        merged_shas: Arc::new(Mutex::new(Vec::new())),
+        paginate_105: Arc::new(AtomicBool::new(false)),
+    };
+
+    let addr_holder: Arc<std::sync::OnceLock<std::net::SocketAddr>> =
+        Arc::new(std::sync::OnceLock::new());
+    let addr_ref = Arc::clone(&addr_holder);
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/sec357/pulls",
+            get(|State(s): State<St357>| async move {
+                let sha = s.head_sha.lock().await.clone();
+                let updated_at = s.pr_updated_at.lock().await.clone();
+                let labels = if s.has_queue_label.load(Ordering::SeqCst) {
+                    serde_json::json!([{ "name": "sumex:queue" }])
+                } else {
+                    serde_json::json!([])
+                };
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!([{
+                        "number": 1,
+                        "title": "PR 357",
+                        "head": { "sha": sha, "ref": "feat/357", "repo": { "full_name": "acme/sec357" } },
+                        "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/sec357" } },
+                        "user": { "login": "writer_u", "type": "User" },
+                        "author_association": "OWNER",
+                        "updated_at": updated_at,
+                        "labels": labels
+                    }])),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sec357/collaborators/{user}/permission",
+            get(
+                |State(s): State<St357>, AxumPath(user): AxumPath<String>| async move {
+                    s.perm_hits.fetch_add(1, Ordering::SeqCst);
+                    let (perm, role) = match user.as_str() {
+                        "writer_u" => ("write", "write"),
+                        "admin_u" => ("admin", "admin"),
+                        "triage_u" => ("read", "triage"),
+                        "read_u" => ("read", "read"),
+                        _ => ("none", "none"),
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "permission": perm, "role_name": role })),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/sec357/issues/1/events",
+            get(|State(s): State<St357>| async move {
+                let actor = s.label_actor.lock().await.clone();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!([{
+                        "event": "labeled",
+                        "label": { "name": "sumex:queue" },
+                        "actor": { "login": actor, "type": "User" }
+                    }])),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sec357/issues/1/labels/{label}",
+            axum::routing::delete(
+                |State(s): State<St357>, AxumPath(label): AxumPath<String>| async move {
+                    s.removed_labels.lock().await.push(label);
+                    s.has_queue_label.store(false, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/sec357/issues/1/comments",
+            get(
+                move |State(s): State<St357>,
+                      headers: HeaderMap,
+                      Query(q): Query<HashMap<String, String>>| {
+                    let addr_ref = Arc::clone(&addr_ref);
+                    async move {
+                        if s.paginate_105.load(Ordering::SeqCst) {
+                            let page = q.get("page").and_then(|p| p.parse::<usize>().ok()).unwrap_or(1);
+                            let all = s.comments.lock().await.clone();
+                            if page == 1 {
+                                if headers.get("if-none-match").and_then(|v| v.to_str().ok())
+                                    == Some("\"p1-static\"")
+                                {
+                                    // Simulate GitHub returning 304 forever on unchanged Page 1.
+                                    return StatusCode::NOT_MODIFIED.into_response();
+                                }
+                                let p1: Vec<_> = all.iter().take(100).cloned().collect();
+                                let mut resp = Json(p1).into_response();
+                                resp.headers_mut()
+                                    .insert("etag", "\"p1-static\"".parse().unwrap());
+                                let addr = addr_ref.get().unwrap();
+                                resp.headers_mut().insert(
+                                    "link",
+                                    format!(
+                                        "<http://{addr}/repos/acme/sec357/issues/1/comments?per_page=100&page=2>; rel=\"next\""
+                                    )
+                                    .parse()
+                                    .unwrap(),
+                                );
+                                return resp;
+                            }
+                            let p2: Vec<_> = all.iter().skip(100).cloned().collect();
+                            return Json(p2).into_response();
+                        }
+                        let body = s.comments.lock().await.clone();
+                        Json(body).into_response()
+                    }
+                },
+            )
+            .post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 9999, "html_url": "https://example.test/c/9999" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sec357/check-runs",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/cr/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sec357/check-runs/{id}",
+            patch(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/cr/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sec357/commits/{sha}/check-runs",
+            get(|| async { (StatusCode::OK, Json(serde_json::json!({ "check_runs": [] }))) }),
+        )
+        .route(
+            "/repos/acme/sec357/commits/{sha}/statuses",
+            post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+        )
+        .route(
+            "/repos/acme/sec357/pulls/1/merge",
+            axum::routing::put(
+                |State(s): State<St357>, Json(b): Json<serde_json::Value>| async move {
+                    let sha = b["sha"].as_str().unwrap_or("").to_string();
+                    s.merged_shas.lock().await.push(sha);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "sha": "f".repeat(40), "merged": true, "message": "ok" })),
+                    )
+                },
+            ),
+        )
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _ = addr_holder.set(addr);
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(data_dir.path().join("cas")).await.unwrap();
+    let audit_path = data_dir.path().join("audit.jsonl");
+    let audit = AuditLog::open(&audit_path).unwrap();
+    let merge_exec = Arc::new(
+        crate::engine::GitHubApiMergeExecutor::new(
+            format!("http://{addr}"),
+            format!("pat_{}", "m".repeat(20)),
+            crate::engine::GitHubMergeMethod::Squash,
+        )
+        .unwrap(),
+    );
+    let engine = Arc::new(
+        SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_merge_queue_config(crate::engine::MergeQueueConfig {
+            auto_merge_mode: crate::engine::AutoMergeMode::GitHubApi,
+            ..Default::default()
+        })
+        .with_merge_executor(merge_exec),
+    );
+    let poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/sec357".into()],
+            token: Some(format!("pat_{}", "t".repeat(20))),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: data_dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine,
+    )
+    .with_recheck_comments(true);
+
+    // 1. Triage user applies sumex:queue -> rejected, NOT merged, label removed.
+    st.has_queue_label.store(true, Ordering::SeqCst);
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert!(st.merged_shas.lock().await.is_empty());
+    assert!(
+        st.removed_labels
+            .lock()
+            .await
+            .iter()
+            .any(|l| l == "sumex:queue")
+    );
+    st.removed_labels.lock().await.clear();
+
+    // 2. Read & Triage COLLABORATORs rejected on /merge, /recheck, and /test (with HIGH audit entry).
+    st.comments.lock().await.extend([
+        serde_json::json!({ "id": 10, "body": "/merge", "author_association": "COLLABORATOR", "user": { "login": "read_u", "type": "User" }, "created_at": "2026-12-27T10:01:00Z" }),
+        serde_json::json!({ "id": 11, "body": "/recheck", "author_association": "MEMBER", "user": { "login": "triage_u", "type": "User" }, "created_at": "2026-12-27T10:01:01Z" }),
+        serde_json::json!({ "id": 12, "body": "/test ok", "author_association": "COLLABORATOR", "user": { "login": "triage_u", "type": "User" }, "created_at": "2026-12-27T10:01:02Z" }),
+    ]);
+    let evals_before = poller.telemetry.read().await.evaluated_prs.len();
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert_eq!(
+        poller.telemetry.read().await.evaluated_prs.len(),
+        evals_before
+    );
+    assert!(st.merged_shas.lock().await.is_empty());
+    let audit_txt = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audit_txt.contains("insufficient_collaborator_permission"),
+        "expected insufficient_collaborator_permission audit entry: {audit_txt}"
+    );
+
+    // Permission response is cached within TTL (triage_u queried once across label + recheck + test).
+    let hits_before = st.perm_hits.load(Ordering::SeqCst);
+    assert!(
+        poller
+            .has_write_or_higher_permission("acme/sec357", "writer_u", None)
+            .await
+    );
+    assert!(
+        poller
+            .has_write_or_higher_permission("acme/sec357", "writer_u", None)
+            .await
+    );
+    assert_eq!(st.perm_hits.load(Ordering::SeqCst), hits_before + 1);
+
+    // 3. Stale /merge posted on commit A + new commit B pushed BEFORE next poll -> absorbed & NOT merged;
+    //    stale created_at and wrong SHA prefix rejected; matching SHA prefix merges commit B.
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 20,
+        "body": "/merge",
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" },
+        "created_at": "2026-12-27T10:02:00Z"
+    }));
+    std::fs::write(repo_dir.join("README.md"), "v2\n").unwrap();
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-q", "-m", "commit B"]);
+    let sha_b = String::from_utf8_lossy(
+        &hermetic_git()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    *st.head_sha.lock().await = sha_b.clone();
+    *st.pr_updated_at.lock().await = "2026-12-27T10:05:00Z".into();
+    // Persistent sumex:queue left on PR from commit A (even from admin_u) must be removed on commit B.
+    *st.label_actor.lock().await = "admin_u".into();
+    st.has_queue_label.store(true, Ordering::SeqCst);
+
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert!(st.merged_shas.lock().await.is_empty());
+    assert!(
+        st.removed_labels
+            .lock()
+            .await
+            .iter()
+            .any(|l| l == "sumex:queue"),
+        "stale sumex:queue must be removed when commit B arrives"
+    );
+    // Tick 2 on commit B must NOT merge B from stale comment 20.
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert!(st.merged_shas.lock().await.is_empty());
+
+    // Wrong SHA prefix and stale created_at rejected.
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 21,
+        "body": format!("/merge {}", sha_a.get(..7).unwrap()),
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" },
+        "created_at": "2026-12-27T10:06:00Z"
+    }));
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 22,
+        "body": "/merge",
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" },
+        "created_at": "2026-12-27T10:04:00Z"
+    }));
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert!(st.merged_shas.lock().await.is_empty());
+
+    // Matching /merge <short-sha-B> executes merge.
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 23,
+        "body": format!("/merge {}", sha_b.get(..7).unwrap()),
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" },
+        "created_at": "2026-12-27T10:07:00Z"
+    }));
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert_eq!(*st.merged_shas.lock().await, vec![sha_b.clone()]);
+
+    // 4. 105-comment PR pagination: Page-1 ETag "p1-static" MUST NOT be cached; comment #106 observed!
+    {
+        let mut c = st.comments.lock().await;
+        c.clear();
+        for id in 100..205u64 {
+            c.push(serde_json::json!({
+                "id": id,
+                "body": "chatter",
+                "author_association": "NONE",
+                "user": { "login": "ext", "type": "User" },
+                "created_at": "2026-12-27T10:08:00Z"
+            }));
+        }
+    }
+    st.paginate_105.store(true, Ordering::SeqCst);
+    poller.etags.write().await.clear();
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert!(
+        !poller
+            .etags
+            .read()
+            .await
+            .contains_key("pr-comments:acme/sec357:1"),
+        "page-1 ETag must not be cached when comments.len() >= 100"
+    );
+
+    // Append comment #106 (/recheck) on Page 2 -> next poll must NOT send If-None-Match and must run recheck!
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 206,
+        "body": "/recheck",
+        "author_association": "OWNER",
+        "user": { "login": "admin_u", "type": "User" },
+        "created_at": "2026-12-27T10:09:00Z"
+    }));
+    let before_recheck = poller.telemetry.read().await.manual_reruns_triggered;
+    poller.poll_repo("acme/sec357").await.unwrap();
+    assert_eq!(
+        poller.telemetry.read().await.manual_reruns_triggered,
+        before_recheck + 1,
+        "comment #106 on page 2 must be observed without Page-1 ETag 304 blindness"
+    );
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_357_absorb_pending_login_norm_queue_removal_and_401_retry() {
+    use axum::extract::Path as AxumPath;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repos_root = dir.path().join("repos");
+    let repo_dir = repos_root.join("acme/r357");
+    std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+    std::fs::write(
+        repo_dir.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "r357",
+  steps: [step("ok", { stage: "pre_pr", inputs: ["README.md"], command: ["true"] })]
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(repo_dir.join("README.md"), "a\n").unwrap();
+    let git_ok = |args: &[&str]| {
+        assert!(
+            hermetic_git()
+                .args(args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git_ok(&["init", "-q", "-b", "main"]);
+    git_ok(&["config", "user.email", "ci@example.test"]);
+    git_ok(&["config", "user.name", "CI"]);
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-q", "-m", "base"]);
+    let base_sha = String::from_utf8_lossy(
+        &hermetic_git()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    // Commit B modifies .sumex/pipeline.ts so policy triggers HUMAN_REVIEW_REQUIRED.
+    std::fs::write(
+        repo_dir.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "r357-mod",
+  steps: [step("ok", { stage: "pre_pr", inputs: ["README.md"], command: ["true"] })]
+});
+"#,
+    )
+    .unwrap();
+    git_ok(&["add", "."]);
+    git_ok(&["commit", "-q", "-m", "mod pipeline"]);
+    let sha_b = String::from_utf8_lossy(
+        &hermetic_git()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    #[derive(Clone)]
+    struct St2 {
+        head_sha: Arc<Mutex<String>>,
+        base_sha: String,
+        has_queue_label: Arc<AtomicBool>,
+        removed_labels: Arc<Mutex<Vec<String>>>,
+        comments: Arc<Mutex<Vec<serde_json::Value>>>,
+        merged_count: Arc<AtomicUsize>,
+        perm_mode: Arc<AtomicUsize>,
+        perm_hits: Arc<AtomicUsize>,
+    }
+
+    let st = St2 {
+        head_sha: Arc::new(Mutex::new(base_sha.clone())),
+        base_sha: base_sha.clone(),
+        has_queue_label: Arc::new(AtomicBool::new(false)),
+        removed_labels: Arc::new(Mutex::new(Vec::new())),
+        comments: Arc::new(Mutex::new(Vec::new())),
+        merged_count: Arc::new(AtomicUsize::new(0)),
+        perm_mode: Arc::new(AtomicUsize::new(0)),
+        perm_hits: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let app = Router::new()
+        .route(
+            "/app/installations/888/access_tokens",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({
+                        "token": format!("ghs_{}", "r".repeat(24)),
+                        "expires_at": "2099-01-01T00:00:00Z"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/pulls",
+            get(|State(s): State<St2>| async move {
+                let sha = s.head_sha.lock().await.clone();
+                let labels = if s.has_queue_label.load(Ordering::SeqCst) {
+                    serde_json::json!([{ "name": "sumex:queue" }])
+                } else {
+                    serde_json::json!([])
+                };
+                // Omit `updated_at` intentionally so stale /merge blocking depends solely on cursor absorption.
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!([{
+                        "number": 1,
+                        "title": "PR r357",
+                        "head": { "sha": sha, "ref": "feat/r357", "repo": { "full_name": "acme/r357" } },
+                        "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/r357" } },
+                        "user": { "login": "writer_u", "type": "User" },
+                        "author_association": "OWNER",
+                        "labels": labels
+                    }])),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/collaborators/{user}/permission",
+            get(|State(s): State<St2>, AxumPath(_user): AxumPath<String>| async move {
+                let hit = s.perm_hits.fetch_add(1, Ordering::SeqCst);
+                let mode = s.perm_mode.load(Ordering::SeqCst);
+                if (mode == 1 && hit == 0) || mode == 2 {
+                    return (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "message": "bad token" })),
+                    );
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "permission": "write", "role_name": "write" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/issues/1/events",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!([{
+                        "event": "labeled",
+                        "label": { "name": "sumex:queue" },
+                        "actor": { "login": "writer_u", "type": "User" }
+                    }])),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/issues/1/labels/{label}",
+            axum::routing::delete(
+                |State(s): State<St2>, AxumPath(label): AxumPath<String>| async move {
+                    s.removed_labels.lock().await.push(label);
+                    s.has_queue_label.store(false, Ordering::SeqCst);
+                    StatusCode::NO_CONTENT
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/r357/issues/1/comments",
+            get(|State(s): State<St2>| async move {
+                Json(s.comments.lock().await.clone()).into_response()
+            })
+            .post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 9999, "html_url": "https://example.test/c/9999" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/check-runs",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/cr/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/check-runs/{id}",
+            patch(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/cr/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/r357/commits/{sha}/check-runs",
+            get(|| async { (StatusCode::OK, Json(serde_json::json!({ "check_runs": [] }))) }),
+        )
+        .route(
+            "/repos/acme/r357/commits/{sha}/statuses",
+            post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+        )
+        .route(
+            "/repos/acme/r357/pulls/1/merge",
+            axum::routing::put(|State(s): State<St2>| async move {
+                s.merged_count.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "sha": "f".repeat(40), "merged": true, "message": "ok" })),
+                )
+            }),
+        )
+        .with_state(st.clone());
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(data_dir.path().join("cas")).await.unwrap();
+    let audit_path = data_dir.path().join("audit.jsonl");
+    let audit = AuditLog::open(&audit_path).unwrap();
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let pat_poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/r357".into()],
+            token: Some(format!("pat_{}", "p".repeat(20))),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: data_dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine.clone(),
+    )
+    .with_recheck_comments(true);
+
+    // 1. Unseen head absorption WITHOUT updated_at/created_at timestamps:
+    //    /merge posted before unseen commit B is absorbed on tick 1 so tick 2 never merges B.
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 10,
+        "body": "/merge",
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" }
+    }));
+    *st.head_sha.lock().await = sha_b.clone();
+    // Commit B edits .sumex/pipeline.ts with sumex:queue -> HUMAN_REVIEW_REQUIRED removes label!
+    st.has_queue_label.store(true, Ordering::SeqCst);
+    pat_poller.poll_repo("acme/r357").await.unwrap();
+    assert_eq!(st.merged_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        pat_poller
+            .cursors
+            .read()
+            .await
+            .handled_merge_comment_id
+            .get("acme/r357#1")
+            .copied(),
+        Some(10),
+        "unseen head B must absorb pre-existing /merge comment id 10"
+    );
+    assert!(
+        st.removed_labels
+            .lock()
+            .await
+            .iter()
+            .any(|l| l == "sumex:queue"),
+        "sumex:queue must be removed when run decision is HUMAN_REVIEW_REQUIRED"
+    );
+    pat_poller.poll_repo("acme/r357").await.unwrap();
+    assert_eq!(
+        pat_poller.telemetry.read().await.manual_reruns_triggered,
+        0,
+        "stale /merge without timestamps must not trigger rerun after unseen head B"
+    );
+
+    // 2. pending_comment_absorb_heads mismatch still processes /recheck; exact match absorbs & returns None.
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 20,
+        "body": "/recheck",
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" }
+    }));
+    pat_poller
+        .pending_comment_absorb_heads
+        .write()
+        .await
+        .insert("acme/r357#1".into(), "other_sha".into());
+    assert!(matches!(
+        pat_poller
+            .check_pr_comment_commands("acme/r357", 1, &sha_b, None)
+            .await,
+        Some(PrCommentTrigger::Recheck)
+    ));
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 21,
+        "body": "/recheck",
+        "author_association": "OWNER",
+        "user": { "login": "writer_u", "type": "User" }
+    }));
+    pat_poller
+        .pending_comment_absorb_heads
+        .write()
+        .await
+        .insert("acme/r357#1".into(), sha_b.clone());
+    assert!(
+        pat_poller
+            .check_pr_comment_commands("acme/r357", 1, &sha_b, None)
+            .await
+            .is_none()
+    );
+    assert!(
+        !pat_poller
+            .pending_comment_absorb_heads
+            .read()
+            .await
+            .contains_key("acme/r357#1")
+    );
+
+    // 3. /test login normalization: non-empty login preserved; blank login -> "unknown".
+    st.comments.lock().await.extend([
+        serde_json::json!({
+            "id": 30,
+            "body": "/test ok",
+            "author_association": "CONTRIBUTOR",
+            "user": { "login": "ext_user", "type": "User" }
+        }),
+        serde_json::json!({
+            "id": 31,
+            "body": "/test ok",
+            "author_association": "CONTRIBUTOR",
+            "user": { "login": "   ", "type": "User" }
+        }),
+    ]);
+    assert!(
+        pat_poller
+            .check_pr_comment_commands("acme/r357", 1, &sha_b, None)
+            .await
+            .is_none()
+    );
+    let audit_txt = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(
+        audit_txt.contains("ext_user"),
+        "expected ext_user in audit log: {audit_txt}"
+    );
+    assert!(
+        audit_txt.contains("unknown"),
+        "expected blank login normalized to unknown in audit log: {audit_txt}"
+    );
+
+    // 4. send_github_request_with_401_retry:
+    //    - PAT poller (app_auth=None): single 401 -> 1 hit, Err.
+    st.perm_mode.store(2, Ordering::SeqCst);
+    st.perm_hits.store(0, Ordering::SeqCst);
+    assert!(
+        pat_poller
+            .fetch_collaborator_permission("acme/r357", "writer_u", Some("stale"))
+            .await
+            .is_err()
+    );
+    assert_eq!(st.perm_hits.load(Ordering::SeqCst), 1);
+
+    //    - GitHub App poller: transient 401 then 200 -> 2 hits, Ok(Some(true)).
+    let key_out = std::process::Command::new("openssl")
+        .args(["genrsa", "2048"])
+        .output()
+        .expect("openssl genrsa");
+    assert!(key_out.status.success());
+    let app_poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/r357".into()],
+            token: None,
+            app_auth: Some(GitHubAppAuth {
+                app_id: "777".into(),
+                private_key_pem: key_out.stdout,
+                installation_id: Some(888),
+            }),
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: data_dir.path().join("mirrors-app"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine,
+    );
+    st.perm_mode.store(1, Ordering::SeqCst);
+    st.perm_hits.store(0, Ordering::SeqCst);
+    assert_eq!(
+        app_poller
+            .fetch_collaborator_permission("acme/r357", "writer_u", Some("stale"))
+            .await
+            .unwrap(),
+        Some(true)
+    );
+    assert_eq!(st.perm_hits.load(Ordering::SeqCst), 2);
+
+    //    - GitHub App poller: persistent 401 -> bounded to 2 hits, Err.
+    st.perm_mode.store(2, Ordering::SeqCst);
+    st.perm_hits.store(0, Ordering::SeqCst);
+    assert!(
+        app_poller
+            .fetch_collaborator_permission("acme/r357", "writer_u", Some("stale"))
+            .await
+            .is_err()
+    );
+    assert_eq!(st.perm_hits.load(Ordering::SeqCst), 2);
+
+    srv.abort();
 }

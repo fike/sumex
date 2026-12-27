@@ -488,6 +488,7 @@ export default definePipeline({
         }),
         user: None,
         author_association: None,
+        updated_at: None,
         labels: vec![],
     };
     assert_eq!(
@@ -514,6 +515,7 @@ export default definePipeline({
         }),
         user: None,
         author_association: None,
+        updated_at: None,
         labels: vec![],
     };
     let diff = poller
@@ -543,6 +545,7 @@ export default definePipeline({
         }),
         user: None,
         author_association: None,
+        updated_at: None,
         labels: vec![],
     };
     let diff2 = poller
@@ -567,6 +570,7 @@ export default definePipeline({
         }),
         user: None,
         author_association: None,
+        updated_at: None,
         labels: vec![],
     };
     assert!(
@@ -3630,6 +3634,29 @@ export default definePipeline({
             post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
         )
         .route(
+            "/repos/acme/app/collaborators/{username}/permission",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "permission": "admin", "role_name": "admin" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/app/issues/{num}/events",
+            get(|axum::extract::Path(num): axum::extract::Path<u64>| async move {
+                let actor = if num == 1 { "alice" } else { "bob" };
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!([{
+                        "event": "labeled",
+                        "label": { "name": "sumex:queue" },
+                        "actor": { "login": actor, "type": "User" }
+                    }])),
+                )
+            }),
+        )
+        .route(
             "/repos/acme/app/issues/{num}/comments",
             get(
                 |State(s): State<GhMockState>,
@@ -3982,6 +4009,15 @@ async fn issue_352_pending_merge_comment_recovers_after_restart_and_prunes_on_ne
         .route(
             "/repos/acme/app/commits/{sha}/statuses",
             post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+        )
+        .route(
+            "/repos/acme/app/collaborators/{username}/permission",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "permission": "admin", "role_name": "admin" })),
+                )
+            }),
         )
         .route(
             "/repos/acme/app/issues/1/comments",

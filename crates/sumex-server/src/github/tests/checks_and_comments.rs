@@ -4541,6 +4541,7 @@ fn issue_303_queue_label_merge_command_and_status_renderers() {
         }),
         user: None,
         author_association: None,
+        updated_at: None,
         labels: label_names
             .iter()
             .map(|n| GhLabel {
@@ -4579,6 +4580,7 @@ fn issue_303_queue_label_merge_command_and_status_renderers() {
                 user_type: Some("User".into()),
             }),
             performed_via_github_app: None,
+            created_at: None,
         },
         GhIssueComment {
             id: 20,
@@ -4589,6 +4591,7 @@ fn issue_303_queue_label_merge_command_and_status_renderers() {
                 user_type: Some("User".into()),
             }),
             performed_via_github_app: None,
+            created_at: None,
         },
         GhIssueComment {
             id: 30,
@@ -4599,6 +4602,7 @@ fn issue_303_queue_label_merge_command_and_status_renderers() {
                 user_type: Some("Bot".into()),
             }),
             performed_via_github_app: None,
+            created_at: None,
         },
     ];
     assert_eq!(latest_trusted_merge_comment_id(&comments, 0), Some(20));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::api::{
-    GhBranchInfo, GhCheckSuite, GhIssueComment, GhPullRequest, GhTagInfo, GhUser,
+    GhBranchInfo, GhCheckSuite, GhIssueComment, GhIssueEvent, GhPullRequest, GhTagInfo, GhUser,
     MAX_RATE_LIMIT_BACKOFF_MS, PaginatedFetch, parse_rfc3339_utc_ms,
 };
 use super::checks::{truncate, utf8_prefix};
@@ -439,9 +439,30 @@ pub(super) fn pr_has_queue_label(pr: &GhPullRequest) -> bool {
         .any(|l| l.name.trim().eq_ignore_ascii_case("sumex:queue"))
 }
 
-pub(super) fn parse_merge_comment_command(body: &str) -> bool {
+pub(super) const PR_COMMENTS_PER_PAGE: usize = 100;
+pub(super) const COLLABORATOR_PERMISSION_CACHE_TTL_MS: u64 = 300_000;
+
+pub(super) fn should_cache_pr_comments_etag(
+    comments_len: usize,
+    pages_fetched: usize,
+    truncated: bool,
+    cycle_detected: bool,
+) -> bool {
+    !truncated && !cycle_detected && pages_fetched <= 1 && comments_len < PR_COMMENTS_PER_PAGE
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct MergeCommentCommand {
+    pub(super) target_sha_prefix: Option<String>,
+}
+
+fn is_valid_commit_sha_prefix(tok: &str) -> bool {
+    (7..=40).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(super) fn parse_merge_comment_command_spec(body: &str) -> Option<MergeCommentCommand> {
     if body.contains(super::sticky_comment::STICKY_EVIDENCE_MARKER) {
-        return false;
+        return None;
     }
     let mut fence: Option<(char, usize)> = None;
     for raw_line in body.lines() {
@@ -470,16 +491,94 @@ pub(super) fn parse_merge_comment_command(body: &str) -> bool {
             .map(|tok| tok.to_ascii_lowercase())
             .collect();
         match tokens.as_slice() {
-            [cmd] if cmd == "/merge" => return true,
+            [cmd] if cmd == "/merge" => {
+                return Some(MergeCommentCommand {
+                    target_sha_prefix: None,
+                });
+            }
+            [cmd, sha] if cmd == "/merge" && is_valid_commit_sha_prefix(sha) => {
+                return Some(MergeCommentCommand {
+                    target_sha_prefix: Some(sha.clone()),
+                });
+            }
             [cmd, arg] if cmd == "/sumex" && matches!(arg.as_str(), "merge" | "queue") => {
-                return true;
+                return Some(MergeCommentCommand {
+                    target_sha_prefix: None,
+                });
+            }
+            [cmd, arg, sha]
+                if cmd == "/sumex"
+                    && matches!(arg.as_str(), "merge" | "queue")
+                    && is_valid_commit_sha_prefix(sha) =>
+            {
+                return Some(MergeCommentCommand {
+                    target_sha_prefix: Some(sha.clone()),
+                });
             }
             _ => {}
         }
     }
-    false
+    None
 }
 
+#[cfg(test)]
+pub(super) fn parse_merge_comment_command(body: &str) -> bool {
+    parse_merge_comment_command_spec(body).is_some()
+}
+
+pub(super) fn merge_comment_matches_head(
+    cmd: &MergeCommentCommand,
+    head_sha: &str,
+    comment_created_at: Option<&str>,
+    head_updated_at_ms: Option<u64>,
+) -> bool {
+    if let Some(ref prefix) = cmd.target_sha_prefix
+        && !head_sha.to_ascii_lowercase().starts_with(prefix)
+    {
+        return false;
+    }
+    if let (Some(created_raw), Some(head_ms)) = (comment_created_at, head_updated_at_ms)
+        && let Some(comment_ms) = parse_rfc3339_utc_ms(created_raw)
+        && comment_ms < head_ms
+    {
+        return false;
+    }
+    true
+}
+
+pub(super) fn latest_queue_label_actor(events: &[GhIssueEvent]) -> Option<String> {
+    let mut actor_login: Option<String> = None;
+    for ev in events {
+        let is_queue_label = ev
+            .label
+            .as_ref()
+            .is_some_and(|l| l.name.trim().eq_ignore_ascii_case("sumex:queue"));
+        if !is_queue_label {
+            continue;
+        }
+        match ev.event.trim().to_ascii_lowercase().as_str() {
+            "labeled" => {
+                let candidate = ev.actor.as_ref().and_then(|u| {
+                    let login = u.login.trim();
+                    let is_bot = login.is_empty()
+                        || login.to_ascii_lowercase().ends_with("[bot]")
+                        || u.user_type
+                            .as_deref()
+                            .is_some_and(|t| t.trim().eq_ignore_ascii_case("bot"));
+                    (!is_bot).then(|| login.to_string())
+                });
+                actor_login = candidate;
+            }
+            "unlabeled" => {
+                actor_login = None;
+            }
+            _ => {}
+        }
+    }
+    actor_login
+}
+
+#[cfg(test)]
 pub(super) fn latest_trusted_merge_comment_id(
     comments: &[GhIssueComment],
     last_handled_id: u64,
@@ -587,6 +686,7 @@ pub(super) fn is_trusted_recheck_commenter(comment: &GhIssueComment) -> bool {
         .is_some_and(|assoc| matches!(assoc.as_str(), "OWNER" | "MEMBER" | "COLLABORATOR"))
 }
 
+#[cfg(test)]
 pub(super) fn latest_trusted_recheck_comment_id(
     comments: &[GhIssueComment],
     last_handled_id: u64,
@@ -787,6 +887,43 @@ pub(super) fn record_pending_merge_pr(pending: &mut Vec<String>, key: String, ca
         let excess = pending.len().saturating_sub(cap);
         pending.drain(..excess);
     }
+}
+
+pub(super) fn is_collaborator_perm_cache_fresh(now_ms: u64, cached_at_ms: u64) -> bool {
+    now_ms.saturating_sub(cached_at_ms) < COLLABORATOR_PERMISSION_CACHE_TTL_MS
+}
+
+pub(super) fn insert_collaborator_perm_cache(
+    cache: &mut HashMap<(String, String), (bool, u64)>,
+    key: (String, String),
+    val: (bool, u64),
+    max_entries: usize,
+) {
+    if cache.len() >= max_entries
+        && !cache.contains_key(&key)
+        && let Some(oldest) = cache
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| k.clone())
+    {
+        cache.remove(&oldest);
+    }
+    cache.insert(key, val);
+}
+
+pub(super) fn should_remove_queue_label_on_run_result(
+    has_queue_label: bool,
+    state: &str,
+    decision: &sumex_policy::PolicyDecision,
+) -> bool {
+    has_queue_label && (state != "PASSED" || *decision != sumex_policy::PolicyDecision::AutoMerge)
+}
+
+pub(super) fn should_remove_queue_label_on_error(
+    has_queue_label: bool,
+    is_overloaded: bool,
+) -> bool {
+    !is_overloaded && has_queue_label
 }
 
 impl GitHubPoller {
@@ -1418,6 +1555,164 @@ impl GitHubPoller {
             .await;
     }
 
+    pub(super) async fn has_write_or_higher_permission(
+        &self,
+        repo: &str,
+        username: &str,
+        token: Option<&str>,
+    ) -> bool {
+        let login = username.trim();
+        if login.is_empty() {
+            return false;
+        }
+        let cache_key = (repo.to_string(), login.to_ascii_lowercase());
+        let now_ms = unix_now_ms();
+        if let Some(&(allowed, cached_at_ms)) =
+            self.collaborator_permissions.read().await.get(&cache_key)
+            && is_collaborator_perm_cache_fresh(now_ms, cached_at_ms)
+        {
+            return allowed;
+        }
+        match self.fetch_collaborator_permission(repo, login, token).await {
+            Ok(Some(allowed)) => {
+                let mut cache = self.collaborator_permissions.write().await;
+                insert_collaborator_perm_cache(
+                    &mut cache,
+                    cache_key,
+                    (allowed, now_ms),
+                    MAX_CURSOR_ENTRIES,
+                );
+                allowed
+            }
+            Ok(None) => false,
+            Err(e) => {
+                let redacted = self.sanitize_error(&format!("{e:#}"), token);
+                warn!(
+                    repo = %repo,
+                    user = %login,
+                    error = %redacted,
+                    "failed verifying GitHub collaborator permission; failing closed"
+                );
+                false
+            }
+        }
+    }
+
+    async fn absorb_preexisting_pr_comment_cursors(
+        &self,
+        repo: &str,
+        pr_number: u64,
+        head_sha: &str,
+        token: Option<&str>,
+    ) {
+        let key = recheck_comment_cursor_key(repo, pr_number);
+        let url = format!(
+            "{}/repos/{}/issues/{}/comments?per_page=100",
+            self.config.api_base_url.trim_end_matches('/'),
+            repo,
+            pr_number
+        );
+        match self
+            .fetch_paginated_json_with_401_retry::<GhIssueComment>(
+                repo, &url, token, None, true, false,
+            )
+            .await
+        {
+            Ok(PaginatedFetch::Items { items, .. }) => {
+                if let Some(max_id) = items.iter().map(|c| c.id).max() {
+                    self.advance_handled_merge_comment_id(repo, pr_number, max_id)
+                        .await;
+                    self.advance_handled_recheck_comment_id(repo, pr_number, max_id)
+                        .await;
+                    self.advance_handled_test_comment_id(repo, pr_number, max_id)
+                        .await;
+                }
+                self.pending_comment_absorb_heads.write().await.remove(&key);
+            }
+            Ok(PaginatedFetch::NotFound | PaginatedFetch::NotModified) => {
+                self.pending_comment_absorb_heads.write().await.remove(&key);
+            }
+            Err(e) => {
+                let redacted = self.sanitize_error(&format!("{e:#}"), token);
+                warn!(
+                    repo = %repo,
+                    pr = pr_number,
+                    sha = %head_sha,
+                    error = %redacted,
+                    "failed absorbing pre-existing PR comments for new head SHA; deferring fail-closed"
+                );
+                self.pending_comment_absorb_heads
+                    .write()
+                    .await
+                    .insert(key, head_sha.to_string());
+            }
+        }
+    }
+
+    async fn resolve_effective_queue_label(
+        &self,
+        repo: &str,
+        pr: &GhPullRequest,
+        token: Option<&str>,
+    ) -> bool {
+        if self.speculative_queue {
+            return true;
+        }
+        if !pr_has_queue_label(pr) {
+            return false;
+        }
+        let pr_key = recheck_comment_cursor_key(repo, pr.number);
+        let prev_head = self
+            .cursors
+            .read()
+            .await
+            .last_seen_pr_head
+            .get(&pr_key)
+            .cloned();
+        if prev_head.as_deref().is_some_and(|p| p != pr.head.sha) {
+            warn!(
+                repo = %repo,
+                pr = pr.number,
+                prev_sha = %prev_head.as_deref().unwrap_or(""),
+                new_sha = %pr.head.sha,
+                "stale sumex:queue label detected on new commit; removing without re-enqueueing"
+            );
+            let _ = self
+                .remove_pr_label(repo, pr.number, "sumex:queue", token)
+                .await;
+            return false;
+        }
+        let events = match self.fetch_pr_issue_events(repo, pr.number, token).await {
+            Ok(ev) => ev,
+            Err(e) => {
+                let redacted = self.sanitize_error(&format!("{e:#}"), token);
+                warn!(
+                    repo = %repo,
+                    pr = pr.number,
+                    error = %redacted,
+                    "failed fetching PR issue events to verify sumex:queue actor; failing closed"
+                );
+                return false;
+            }
+        };
+        if let Some(actor) = latest_queue_label_actor(&events)
+            && self
+                .has_write_or_higher_permission(repo, &actor, token)
+                .await
+        {
+            return true;
+        }
+        warn!(
+            repo = %repo,
+            pr = pr.number,
+            "sumex:queue label was not applied by a write/maintain/admin collaborator; removing"
+        );
+        let _ = self
+            .remove_pr_label(repo, pr.number, "sumex:queue", token)
+            .await;
+        false
+    }
+
     pub(super) async fn check_pr_comment_commands(
         &self,
         repo: &str,
@@ -1460,16 +1755,17 @@ impl GitHubPoller {
                 return None;
             }
         };
-        let (comments, response_etag, truncated, cycle_detected) = match fetched {
+        let (comments, response_etag, truncated, cycle_detected, pages_fetched) = match fetched {
             PaginatedFetch::NotModified | PaginatedFetch::NotFound => return None,
             PaginatedFetch::Items {
                 items,
                 etag,
                 truncated,
                 cycle_detected,
-            } => (items, etag, truncated, cycle_detected),
+                pages_fetched,
+            } => (items, etag, truncated, cycle_detected, pages_fetched),
         };
-        if !truncated && !cycle_detected {
+        if should_cache_pr_comments_etag(comments.len(), pages_fetched, truncated, cycle_detected) {
             if let Some(etag) = response_etag {
                 self.etags.write().await.insert(etag_key, etag);
             }
@@ -1477,7 +1773,25 @@ impl GitHubPoller {
             self.etags.write().await.remove(&etag_key);
         }
         let key = recheck_comment_cursor_key(repo, pr_number);
-        let (last_recheck_id, last_merge_id, last_test_id) = {
+        let pending_absorb = self
+            .pending_comment_absorb_heads
+            .read()
+            .await
+            .get(&key)
+            .is_some_and(|s| s == head_sha);
+        if pending_absorb {
+            if let Some(max_id) = comments.iter().map(|c| c.id).max() {
+                self.advance_handled_merge_comment_id(repo, pr_number, max_id)
+                    .await;
+                self.advance_handled_recheck_comment_id(repo, pr_number, max_id)
+                    .await;
+                self.advance_handled_test_comment_id(repo, pr_number, max_id)
+                    .await;
+            }
+            self.pending_comment_absorb_heads.write().await.remove(&key);
+            return None;
+        }
+        let (last_recheck_id, last_merge_id, last_test_id, head_updated_at_ms) = {
             let cur = self.cursors.read().await;
             (
                 cur.handled_recheck_comment_id
@@ -1486,43 +1800,136 @@ impl GitHubPoller {
                     .unwrap_or(0),
                 cur.handled_merge_comment_id.get(&key).copied().unwrap_or(0),
                 cur.handled_test_comment_id.get(&key).copied().unwrap_or(0),
+                cur.pr_head_updated_at_ms.get(&key).copied(),
             )
         };
-        let merge_id = latest_trusted_merge_comment_id(&comments, last_merge_id);
-        let recheck_id = latest_trusted_recheck_comment_id(&comments, last_recheck_id);
-        if let Some(cid) = merge_id {
-            self.advance_handled_merge_comment_id(repo, pr_number, cid)
-                .await;
-            if recheck_id == Some(cid) {
-                self.advance_handled_recheck_comment_id(repo, pr_number, cid)
-                    .await;
+        let mut sorted_comments: Vec<&GhIssueComment> = comments.iter().collect();
+        sorted_comments.sort_by_key(|c| std::cmp::Reverse(c.id));
+
+        let mut max_rejected_merge_id = 0u64;
+        for c in &sorted_comments {
+            if c.id <= last_merge_id || !is_trusted_recheck_commenter(c) {
+                continue;
             }
-            return Some(PrCommentTrigger::Merge);
-        }
-        if let Some(comment_id) = recheck_id {
-            self.advance_handled_recheck_comment_id(repo, pr_number, comment_id)
+            let Some(cmd) = c.body.as_deref().and_then(parse_merge_comment_command_spec) else {
+                continue;
+            };
+            let login = c.user.as_ref().map(|u| u.login.trim()).unwrap_or_default();
+            let allowed = self
+                .has_write_or_higher_permission(repo, login, token)
                 .await;
-            return Some(PrCommentTrigger::Recheck);
-        }
-        let unhandled = super::on_demand::collect_unhandled_test_comments(&comments, last_test_id);
-        for (cid, login) in unhandled.untrusted {
-            self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
-                repo,
-                pr_number,
+            let matches_head = merge_comment_matches_head(
+                &cmd,
                 head_sha,
-                comment_id: cid,
-                commenter: &login,
-                risk_level: "HIGH",
-                reason_code: "untrusted_commenter",
-                detail: "commenter is not a trusted OWNER/MEMBER/COLLABORATOR",
-            })
-            .await;
+                c.created_at.as_deref(),
+                head_updated_at_ms,
+            );
+            if allowed && matches_head {
+                self.advance_handled_merge_comment_id(
+                    repo,
+                    pr_number,
+                    c.id.max(max_rejected_merge_id),
+                )
+                .await;
+                if c.body.as_deref().is_some_and(parse_recheck_comment_command) {
+                    self.advance_handled_recheck_comment_id(repo, pr_number, c.id)
+                        .await;
+                }
+                return Some(PrCommentTrigger::Merge);
+            }
+            max_rejected_merge_id = max_rejected_merge_id.max(c.id);
         }
-        if let Some(max_id) = unhandled.max_seen_id {
+        self.advance_handled_merge_comment_id(repo, pr_number, max_rejected_merge_id)
+            .await;
+
+        let mut max_rejected_recheck_id = 0u64;
+        for c in &sorted_comments {
+            if c.id <= last_recheck_id || !is_trusted_recheck_commenter(c) {
+                continue;
+            }
+            if !c.body.as_deref().is_some_and(parse_recheck_comment_command) {
+                continue;
+            }
+            let login = c.user.as_ref().map(|u| u.login.trim()).unwrap_or_default();
+            if self
+                .has_write_or_higher_permission(repo, login, token)
+                .await
+            {
+                self.advance_handled_recheck_comment_id(
+                    repo,
+                    pr_number,
+                    c.id.max(max_rejected_recheck_id),
+                )
+                .await;
+                return Some(PrCommentTrigger::Recheck);
+            }
+            max_rejected_recheck_id = max_rejected_recheck_id.max(c.id);
+        }
+        self.advance_handled_recheck_comment_id(repo, pr_number, max_rejected_recheck_id)
+            .await;
+
+        let mut max_seen_test_id: Option<u64> = None;
+        let mut latest_authorized_test: Option<(u64, String, super::on_demand::ParsedTestCommand)> =
+            None;
+        for c in &sorted_comments {
+            if c.id <= last_test_id {
+                continue;
+            }
+            let Some(parsed) = c
+                .body
+                .as_deref()
+                .and_then(super::on_demand::parse_test_comment_command)
+            else {
+                continue;
+            };
+            max_seen_test_id = Some(max_seen_test_id.map_or(c.id, |m| m.max(c.id)));
+            let login = c
+                .user
+                .as_ref()
+                .map(|u| u.login.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_string();
+            if !is_trusted_recheck_commenter(c) {
+                self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                    repo,
+                    pr_number,
+                    head_sha,
+                    comment_id: c.id,
+                    commenter: &login,
+                    risk_level: "HIGH",
+                    reason_code: "untrusted_commenter",
+                    detail: "commenter is not a trusted OWNER/MEMBER/COLLABORATOR",
+                })
+                .await;
+                continue;
+            }
+            if !self
+                .has_write_or_higher_permission(repo, &login, token)
+                .await
+            {
+                self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
+                    repo,
+                    pr_number,
+                    head_sha,
+                    comment_id: c.id,
+                    commenter: &login,
+                    risk_level: "HIGH",
+                    reason_code: "insufficient_collaborator_permission",
+                    detail: "commenter lacks write, maintain, or admin repository permission",
+                })
+                .await;
+                continue;
+            }
+            if latest_authorized_test.is_none() {
+                latest_authorized_test = Some((c.id, login, parsed));
+            }
+        }
+        if let Some(max_id) = max_seen_test_id {
             self.advance_handled_test_comment_id(repo, pr_number, max_id)
                 .await;
         }
-        let (comment_id, commenter, parsed) = unhandled.latest_trusted?;
+        let (comment_id, commenter, parsed) = latest_authorized_test?;
         match parsed {
             super::on_demand::ParsedTestCommand::Rejected { reason } => {
                 self.audit_rejected_on_demand_command(RejectedOnDemandAudit {
@@ -1843,6 +2250,7 @@ impl GitHubPoller {
                 etag,
                 truncated,
                 cycle_detected: _,
+                pages_fetched: _,
             } => {
                 self.open_prs_cache
                     .write()
@@ -1915,7 +2323,29 @@ impl GitHubPoller {
                 }
             }
         };
-        let label_or_global_queue = self.speculative_queue || pr_has_queue_label(&pr);
+        let label_or_global_queue = self.resolve_effective_queue_label(repo, &pr, token).await;
+        if !already_seen {
+            let pr_key = recheck_comment_cursor_key(repo, pr.number);
+            let head_ts = pr.updated_at.as_deref().and_then(parse_rfc3339_utc_ms);
+            {
+                let mut cur = self.cursors.write().await;
+                cur.last_seen_pr_head.insert_bounded(
+                    pr_key.clone(),
+                    pr.head.sha.clone(),
+                    MAX_CURSOR_ENTRIES,
+                );
+                if let Some(ts) = head_ts {
+                    insert_cursor_u64(&mut cur.pr_head_updated_at_ms, pr_key, ts);
+                } else {
+                    cur.pr_head_updated_at_ms.remove(&pr_key);
+                }
+            }
+            self.persist_cursors().await;
+            if self.recheck_comments {
+                self.absorb_preexisting_pr_comment_cursors(repo, pr.number, &pr.head.sha, token)
+                    .await;
+            }
+        }
         let already_queued = self
             .cursors
             .read()
@@ -2465,6 +2895,7 @@ impl GitHubPoller {
                 etag,
                 truncated,
                 cycle_detected,
+                pages_fetched: _,
             } => (items, etag, truncated, cycle_detected),
         };
 
@@ -3198,11 +3629,21 @@ impl GitHubPoller {
                         pr_number: pr.number,
                         head_sha: pr.head.sha.clone(),
                         run_id: res.run_id,
-                        state: res.state,
+                        state: res.state.clone(),
                         latency_ms: res.patch_to_feedback_ms,
                     },
                     MAX_TELEMETRY_RECORDS,
                 );
+
+                if should_remove_queue_label_on_run_result(
+                    pr_has_queue_label(pr),
+                    &res.state,
+                    &res.policy.decision,
+                ) {
+                    let _ = self
+                        .remove_pr_label(repo, pr.number, "sumex:queue", token.as_deref())
+                        .await;
+                }
 
                 super::checks::check_terminal_delivery_status(
                     self.config.dry_run_status,
@@ -3246,6 +3687,14 @@ impl GitHubPoller {
                 return Err(e);
             }
             Err(e) => {
+                if should_remove_queue_label_on_error(
+                    pr_has_queue_label(pr),
+                    crate::engine::is_overloaded_error(&e),
+                ) {
+                    let _ = self
+                        .remove_pr_label(repo, pr.number, "sumex:queue", token.as_deref())
+                        .await;
+                }
                 let effective_attempt =
                     if super::checks::is_non_retryable_step_timeout(&format!("{e:#}")) {
                         self.max_pr_failure_attempts

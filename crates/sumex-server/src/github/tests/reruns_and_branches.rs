@@ -2215,6 +2215,7 @@ export default definePipeline({
         }),
         user: None,
         author_association: Some("OWNER".into()),
+        updated_at: None,
         labels: vec![],
     };
     let pr1 = mk_pr(&sha1);
@@ -2631,6 +2632,7 @@ fn issue_261_pure_helpers_recheck_parser_trust_check_suite_and_cursor_isolation(
             user_type: user_type.map(String::from),
         }),
         performed_via_github_app: via_app.then(|| serde_json::json!({ "id": 99 })),
+        created_at: None,
     };
     for assoc in ["OWNER", "member", " Collaborator "] {
         assert!(
@@ -2961,6 +2963,7 @@ fn issue_261_pure_helpers_recheck_parser_trust_check_suite_and_cursor_isolation(
         base: None,
         user: None,
         author_association: None,
+        updated_at: None,
         labels: vec![],
     }];
     let mut etags = HashMap::new();
@@ -3913,6 +3916,7 @@ export default definePipeline({
         }),
         user: None,
         author_association: Some("OWNER".into()),
+        updated_at: None,
         labels: vec![],
     };
     let sp_task = {

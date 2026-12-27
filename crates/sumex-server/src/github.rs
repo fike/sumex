@@ -101,11 +101,15 @@ pub(in crate::github) struct PollerCursorState {
     #[serde(default)]
     pub(in crate::github) handled_test_comment_id: HashMap<String, u64>,
     #[serde(default)]
-    pub(in crate::github) pending_merge_prs: Vec<String>,
+    pub(in crate::github) last_seen_pr_head: BoundedCursorMap<String, String>,
+    #[serde(default)]
+    pub(in crate::github) pr_head_updated_at_ms: HashMap<String, u64>,
     #[serde(default)]
     pub(in crate::github) exhausted_pr_failures: Vec<((String, u64, String), PrFailureBackoff)>,
     #[serde(default)]
     pub(in crate::github) exhausted_ref_failures: Vec<((String, String), PrFailureBackoff)>,
+    #[serde(default)]
+    pub(in crate::github) pending_merge_prs: Vec<String>,
 }
 
 pub(in crate::github) struct ActivePrRun {
@@ -143,6 +147,8 @@ pub struct GitHubPoller {
     pub(in crate::github) max_concurrent_pr_polls: usize,
     pub(in crate::github) supersede_watch_interval: Option<Duration>,
     pub(in crate::github) default_branches: RwLock<HashMap<String, (String, u64)>>,
+    pub(in crate::github) collaborator_permissions: RwLock<HashMap<(String, String), (bool, u64)>>,
+    pub(in crate::github) pending_comment_absorb_heads: RwLock<HashMap<String, String>>,
     pub(in crate::github) installation_tokens: RwLock<HashMap<String, CachedInstallationToken>>,
     pub(in crate::github) token_refresh_locks:
         std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -253,6 +259,8 @@ impl GitHubPoller {
             max_concurrent_pr_polls: actor::DEFAULT_MAX_CONCURRENT_PR_POLLS,
             supersede_watch_interval: default_supersede_interval,
             default_branches: RwLock::new(HashMap::new()),
+            collaborator_permissions: RwLock::new(HashMap::new()),
+            pending_comment_absorb_heads: RwLock::new(HashMap::new()),
             installation_tokens: RwLock::new(HashMap::new()),
             token_refresh_locks: std::sync::Mutex::new(HashMap::new()),
             auth_identity: RwLock::new(None),
