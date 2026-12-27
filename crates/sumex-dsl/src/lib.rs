@@ -1242,20 +1242,90 @@ mod tests {
                 .any(|p| p == ".sumex/pipeline.ts"),
             "test-mutation-dsl must not include '.sumex/pipeline.ts' in interface_inputs"
         );
-        for diff_id in [
+        let test_cov = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "test-coverage")
+            .expect("expected step 'test-coverage' in repo .sumex/pipeline.ts");
+        assert!(
+            test_cov
+                .outputs
+                .iter()
+                .any(|o| o == ".sumex-coverage/lcov.info"),
+            "test-coverage must declare '.sumex-coverage/lcov.info' in outputs"
+        );
+        assert!(
+            test_cov
+                .command
+                .windows(2)
+                .any(|w| w[0] == "--lcov-out" && w[1] == ".sumex-coverage/lcov.info"),
+            "test-coverage must pass '--lcov-out .sumex-coverage/lcov.info'"
+        );
+        let security_globs = [
+            "crates/sumex-diff/src/**/*.rs",
+            "crates/sumex-policy/src/**/*.rs",
+            "crates/sumex-dsl/src/**/*.rs",
+            "crates/sumex-runner/src/sandbox/**/*.rs",
+            "crates/sumex-server/src/engine/auth.rs",
+        ];
+        for (idx, diff_id) in [
             "test-mutation-diff",
             "test-mutation-diff-1",
             "test-mutation-diff-2",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             let diff_step = dag
                 .steps
                 .iter()
-                .find(|s| s.id == diff_id)
+                .find(|s| s.id == *diff_id)
                 .unwrap_or_else(|| panic!("expected step '{diff_id}' in repo .sumex/pipeline.ts"));
             assert_eq!(diff_step.stage, sumex_core::Stage::PrePr);
+            assert!(diff_step.blocking, "step '{diff_id}' must be blocking");
+            assert!(
+                !diff_step.on_demand,
+                "step '{diff_id}' must run automatically on pre_pr"
+            );
+            assert_eq!(
+                diff_step.depends_on,
+                vec!["test-unit".to_string(), "test-coverage".to_string()],
+                "step '{diff_id}' must depend on test-unit and test-coverage"
+            );
+            assert!(
+                diff_step
+                    .inputs
+                    .iter()
+                    .any(|p| p == ".sumex-coverage/lcov.info"),
+                "step '{diff_id}' must include '.sumex-coverage/lcov.info' in inputs"
+            );
             assert!(
                 !diff_step.command.iter().any(|arg| arg == "-p"),
-                "step '{diff_id}' must cover the full workspace without '-p' crate filters"
+                "step '{diff_id}' must keep workspace mode without '-p' crate filters"
+            );
+            assert!(
+                diff_step
+                    .command
+                    .windows(2)
+                    .any(|w| w[0] == "--coverage" && w[1] == ".sumex-coverage/lcov.info"),
+                "step '{diff_id}' must pass '--coverage .sumex-coverage/lcov.info'"
+            );
+            for glob in security_globs {
+                assert!(
+                    diff_step
+                        .command
+                        .windows(2)
+                        .any(|w| w[0] == "--file" && w[1] == glob),
+                    "step '{diff_id}' must pass '--file {glob}'"
+                );
+            }
+            let expected_shard = format!("{idx}/3");
+            assert!(
+                diff_step
+                    .command
+                    .windows(2)
+                    .any(|w| w[0] == "--shard" && w[1] == expected_shard),
+                "step '{diff_id}' must pass '--shard {expected_shard}'"
             );
             assert!(
                 diff_step
@@ -1272,20 +1342,90 @@ mod tests {
                 "step '{diff_id}' must pass '--cargo-test-arg=--bins'"
             );
         }
+        for removed_id in [
+            "test-mutation-diff-3",
+            "test-mutation-diff-4",
+            "test-mutation-diff-5",
+        ] {
+            assert!(
+                !dag.steps.iter().any(|s| s.id == removed_id),
+                "routine pre_pr shard '{removed_id}' should be removed under 3-shard security-first gating"
+            );
+        }
+        for (idx, full_id) in [
+            "test-mutation-diff-full-0",
+            "test-mutation-diff-full-1",
+            "test-mutation-diff-full-2",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let full_step = dag
+                .steps
+                .iter()
+                .find(|s| s.id == *full_id)
+                .unwrap_or_else(|| panic!("expected step '{full_id}' in repo .sumex/pipeline.ts"));
+            assert_eq!(full_step.stage, sumex_core::Stage::PrePr);
+            assert!(full_step.on_demand, "step '{full_id}' must be on_demand");
+            assert_eq!(
+                full_step.depends_on,
+                vec!["test-unit".to_string(), "test-coverage".to_string()]
+            );
+            assert!(
+                full_step
+                    .inputs
+                    .iter()
+                    .any(|p| p == ".sumex-coverage/lcov.info")
+            );
+            assert!(full_step.inputs.iter().any(|p| p == "fuzz/corpus/**/*"));
+            assert!(
+                !full_step
+                    .command
+                    .iter()
+                    .any(|a| a == "-p" || a == "-f" || a == "--file"),
+                "on-demand step '{full_id}' must cover the full workspace without '-p' or '--file' filters"
+            );
+            let expected_shard = format!("{idx}/3");
+            assert!(
+                full_step
+                    .command
+                    .windows(2)
+                    .any(|w| w[0] == "--shard" && w[1] == expected_shard)
+            );
+        }
+        let full_agg = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "test-mutation-diff-full")
+            .expect("expected step 'test-mutation-diff-full'");
+        assert_eq!(full_agg.stage, sumex_core::Stage::PrePr);
+        assert!(full_agg.on_demand);
+        assert_eq!(
+            full_agg.depends_on,
+            vec![
+                "test-mutation-diff-full-0".to_string(),
+                "test-mutation-diff-full-1".to_string(),
+                "test-mutation-diff-full-2".to_string(),
+            ]
+        );
         for (sweep_id, expected_dep) in [
             ("test-mutation-diff-crate", "test-unit"),
             ("test-mutation", "test-mutation-diff-crate"),
             ("test-mutation-core-0", "test-mutation"),
             ("test-mutation-core-3", "test-mutation-core-0"),
+            ("test-mutation-runner-sandbox", "test-mutation-core-3"),
+            ("test-mutation-runner-seed", "test-mutation-runner-sandbox"),
             ("test-mutation-dsl", "test-unit"),
             ("test-mutation-runner-env", "test-mutation-dsl"),
             ("test-mutation-policy-1", "test-mutation-runner-env"),
             ("test-mutation-core-1", "test-mutation-policy-1"),
             ("test-mutation-core-4", "test-mutation-core-1"),
+            ("test-mutation-distill-parsers", "test-mutation-core-4"),
             ("test-mutation-distill-core", "test-unit"),
             ("test-mutation-policy-2", "test-mutation-distill-core"),
             ("test-mutation-core-2", "test-mutation-policy-2"),
             ("test-mutation-core-5", "test-mutation-core-2"),
+            ("test-mutation-server-engine", "test-mutation-core-5"),
         ] {
             let sweep_step = dag
                 .steps

@@ -240,6 +240,7 @@ Worker images `sumex-worker:*-rust` and `sumex-worker:*-polyglot` ship two versi
 | `--build-timeout <SECS>` | *(unset)* | Bounds per-mutant compile time (recommended: `600`) |
 | `-j, --jobs <N>` (`SUMEX_MUTANTS_JOBS`) | `4` (`sumex-mutants-diff`) | Automatically clamped to `1` whenever `CARGO_TARGET_DIR` is set to avoid Cargo target lock contention; budgets `CARGO_BUILD_JOBS = cpus / jobs` when `jobs > 1` |
 | `--diff-file <PATH>` (`SUMEX_DIFF_FILE`) / `--allow-no-git` | `SUMEX_DIFF_FILE` / off | Executes `--in-diff` against materialized `VirtualWorkspace` diffs without requiring `.git` |
+| `--file, -f <GLOB>` | *(unset)* | Repeatable file-glob filter passed to `cargo mutants` while keeping `--workspace` active (for security-first `pre_pr` scoping) |
 | `--version` | — | Prints `sumex-mutants 0.2.0` or `sumex-mutants-diff 0.2.0` and exits `0` |
 
 Both helpers also export `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0` and enable `clang` + `ld.lld` linking on Linux when `RUSTFLAGS` is unset.
