@@ -229,6 +229,74 @@ with open(bundle, "w", encoding="utf-8") as fh:
 EOF
 chmod 0755 "$MOCK_COSIGN"
 
+MOCK_COSIGN_V3="${TMP_DIR}/mock-cosign-v3"
+cat > "$MOCK_COSIGN_V3" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+if "--help" in args:
+    print("  --use-signing-config  Use signing config (default true)")
+    sys.exit(0)
+bundle = args[args.index("--bundle") + 1]
+uses_custom_url = any(
+    flag in args for flag in ("--timestamp-server-url", "--rekor-url", "--tlog-upload=false")
+)
+if uses_custom_url and "--use-signing-config=false" not in args:
+    sys.stderr.write("error during command execution: cannot specify service URLs and use signing config\n")
+    sys.exit(1)
+if os.environ.get("MOCK_FAIL_REKOR") == "1" and "--tlog-upload=false" not in args:
+    sys.stderr.write("error: Rekor returned 503 Service Unavailable\n")
+    sys.exit(1)
+with open(bundle, "w", encoding="utf-8") as fh:
+    json.dump({"mock": "v3", "args": args}, fh)
+EOF
+chmod 0755 "$MOCK_COSIGN_V3"
+
+# Cosign v3 Case 1: default keyless (no --tsa-url) relies on built-in signing config.
+"$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-signed-v3 \
+  --sign --cosign-bin "$MOCK_COSIGN_V3" >/dev/null
+python3 - "${ROOT_DIR}/dist" <<'PY'
+import glob, json, os, sys
+bundles = glob.glob(os.path.join(sys.argv[1], "sumex-v0.1.0-signed-v3-*.sigstore.json"))
+assert len(bundles) == 3, f"expected 3 v3 default bundles, got {bundles}"
+for b in bundles:
+    with open(b, "r", encoding="utf-8") as fh:
+        args = json.load(fh)["args"]
+    assert "--timestamp-server-url" not in args, f"unexpected --timestamp-server-url in {b}: {args}"
+    assert "--rekor-url" not in args, f"unexpected --rekor-url in {b}: {args}"
+PY
+
+# Cosign v3 Case 2: explicit --tsa-url disables signing config cleanly.
+"$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-signed-v3 \
+  --sign --cosign-bin "$MOCK_COSIGN_V3" \
+  --tsa-url "https://timestamp.sigstore.dev/api/v1/timestamp" >/dev/null
+python3 - "${ROOT_DIR}/dist" <<'PY'
+import glob, json, os, sys
+bundles = glob.glob(os.path.join(sys.argv[1], "sumex-v0.1.0-signed-v3-*.sigstore.json"))
+assert len(bundles) == 3, f"expected 3 v3 explicit-tsa bundles, got {bundles}"
+for b in bundles:
+    with open(b, "r", encoding="utf-8") as fh:
+        args = json.load(fh)["args"]
+    assert "--timestamp-server-url" in args, f"missing --timestamp-server-url in {b}: {args}"
+    assert "--use-signing-config=false" in args, f"missing --use-signing-config=false in {b}: {args}"
+PY
+
+# Cosign v3 Case 3: Rekor -> RFC 3161 TSA failover with default TSA URL passes --use-signing-config=false.
+MOCK_FAIL_REKOR=1 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-signed-v3 \
+  --sign --cosign-bin "$MOCK_COSIGN_V3" >/dev/null
+python3 - "${ROOT_DIR}/dist" <<'PY'
+import glob, json, os, sys
+bundles = glob.glob(os.path.join(sys.argv[1], "sumex-v0.1.0-signed-v3-*.sigstore.json"))
+assert len(bundles) == 3, f"expected 3 v3 failover bundles, got {bundles}"
+for b in bundles:
+    with open(b, "r", encoding="utf-8") as fh:
+        args = json.load(fh)["args"]
+    assert "--tlog-upload=false" in args, f"missing --tlog-upload=false in {b}: {args}"
+    assert "--timestamp-server-url" in args, f"missing --timestamp-server-url in {b}: {args}"
+    assert "--use-signing-config=false" in args, f"missing --use-signing-config=false in {b}: {args}"
+PY
+rm -f "${ROOT_DIR}/dist/sumex-v0.1.0-signed-v3-"*
+
 "$BASH_BIN" ./deploy/scripts/package-release.sh v0.1.0-signed \
   --sign --cosign-bin "$MOCK_COSIGN" \
   --tsa-url "https://timestamp.sigstore.dev/api/v1/timestamp" >/dev/null

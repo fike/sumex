@@ -188,8 +188,13 @@ jobs:
           registry-url: https://registry.npmjs.org
 
       - name: Test and publish @sumex/sdk with provenance
+        working-directory: sdks/typescript
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
-          npm --prefix sdks/typescript test
-          npm --prefix sdks/typescript publish --provenance --access public
+          npm test
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "NPM_TOKEN secret is not configured; skipping npm publish (SDK tests passed)."
+            exit 0
+          fi
+          npm publish --provenance --access public

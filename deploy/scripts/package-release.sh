@@ -32,6 +32,10 @@ SIGN_RELEASE="${SUMEX_SIGN_RELEASE:-0}"
 NO_SBOM="${SUMEX_NO_SBOM:-0}"
 COSIGN_BIN="${SUMEX_COSIGN_BIN:-cosign}"
 COSIGN_KEY="${SUMEX_COSIGN_KEY:-}"
+EXPLICIT_TSA_URL="0"
+if [ -n "${SUMEX_TSA_URL:-}" ]; then
+  EXPLICIT_TSA_URL="1"
+fi
 TSA_URL="${SUMEX_TSA_URL:-$DEFAULT_TSA_URL}"
 REKOR_URL="${SUMEX_REKOR_URL:-}"
 ARG_VERSION=""
@@ -73,6 +77,7 @@ while [ "$#" -gt 0 ]; do
     --tsa-url)
       require_opt_value "$1" "${2:-}"
       TSA_URL="$2"
+      EXPLICIT_TSA_URL="1"
       shift 2
       ;;
     --rekor-url)
@@ -393,20 +398,37 @@ with open(out_path, "w", encoding="utf-8", newline="\n") as fh:
     fh.write("\n")
 PY
 
+COSIGN_HAS_USE_SIGNING_CONFIG="0"
+detect_cosign_signing_config_flag() {
+  local help_out
+  help_out="$("$COSIGN_BIN" sign-blob --help 2>&1 || true)"
+  if grep -q -- "--use-signing-config" <<< "$help_out"; then
+    COSIGN_HAS_USE_SIGNING_CONFIG="1"
+  else
+    COSIGN_HAS_USE_SIGNING_CONFIG="0"
+  fi
+}
+
 sign_asset() {
   local asset="$1"
   local bundle="${asset}.sigstore.json"
   local err_file
   err_file="$(mktemp)"
+  local has_custom_urls="0"
   local -a args=("sign-blob" "--yes" "--bundle" "$bundle")
   if [ -z "$COSIGN_KEY" ]; then
     args+=("--new-bundle-format")
   fi
   if [ -n "$REKOR_URL" ]; then
     args+=("--rekor-url" "$REKOR_URL")
+    has_custom_urls="1"
   fi
-  if [ -n "$TSA_URL" ]; then
+  if [ "$EXPLICIT_TSA_URL" = "1" ] && [ -n "$TSA_URL" ]; then
     args+=("--timestamp-server-url" "$TSA_URL")
+    has_custom_urls="1"
+  fi
+  if [ "$has_custom_urls" = "1" ] && [ "$COSIGN_HAS_USE_SIGNING_CONFIG" = "1" ]; then
+    args+=("--use-signing-config=false")
   fi
   if [ -n "$COSIGN_KEY" ]; then
     args+=("--key" "$COSIGN_KEY")
@@ -422,6 +444,9 @@ sign_asset() {
     echo "warning: Rekor signing failed for $(basename "$asset"); retrying with RFC 3161 TSA failover (${TSA_URL})" >&2
     rm -f "$bundle" "$err_file"
     local -a retry_args=("sign-blob" "--yes" "--bundle" "$bundle" "--tlog-upload=false" "--timestamp-server-url" "$TSA_URL")
+    if [ "$COSIGN_HAS_USE_SIGNING_CONFIG" = "1" ]; then
+      retry_args+=("--use-signing-config=false")
+    fi
     if [ -n "$COSIGN_KEY" ]; then
       retry_args+=("--key" "$COSIGN_KEY")
     fi
@@ -440,6 +465,7 @@ if [ "$SIGN_RELEASE" = "1" ]; then
     echo "error: cosign binary '${COSIGN_BIN}' not found or not executable" >&2
     exit 1
   fi
+  detect_cosign_signing_config_flag
   sign_asset "$TARBALL"
   sign_asset "$SLSA_FILE"
   if [ "$NO_SBOM" != "1" ]; then
