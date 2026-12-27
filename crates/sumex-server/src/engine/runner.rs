@@ -167,6 +167,24 @@ pub(crate) fn collect_effective_run_stages(
 pub(crate) fn strict_slsa_required(fail_closed: bool, will_sign: bool) -> bool {
     fail_closed && will_sign
 }
+pub(crate) fn is_provenance_signing_authorized(
+    allow_provenance_signing: bool,
+    force_high_risk_isolation: bool,
+    preapplied_diff: bool,
+    extra_files_empty: bool,
+    policy_decision: &sumex_policy::PolicyDecision,
+    resolved_git_commit: Option<&str>,
+) -> bool {
+    allow_provenance_signing
+        && !force_high_risk_isolation
+        && preapplied_diff
+        && extra_files_empty
+        && !matches!(
+            policy_decision,
+            sumex_policy::PolicyDecision::HumanReviewRequired | sumex_policy::PolicyDecision::Block
+        )
+        && resolved_git_commit.is_some()
+}
 pub(crate) fn build_slsa_statement_for_run(
     input: &SlsaProvenanceInput<'_>,
     fail_closed: bool,
@@ -1865,23 +1883,27 @@ impl SumexEngine {
                 } else {
                     "PASSED"
                 };
-                self.finalize_terminal_run(TerminalRunInput {
-                    run_id: &run_id,
-                    sub: &sub,
-                    tx,
-                    observer: observer.as_ref(),
-                    virtual_tree_hash: &ws.virtual_tree_hash,
-                    final_state,
-                    patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
-                    policy_eval,
-                    steps: outcome.step_results,
-                    diagnostics: outcome.diagnostics,
-                    eval_verdicts: outcome.eval_verdicts,
-                    dag: Some(&outcome.dag),
-                    pipeline_sha256: outcome.pipeline_sha256.as_deref(),
-                    head_sha: options.head_sha.as_deref(),
-                    best_effort: false,
-                })
+                self.finalize_terminal_run_with_signing(
+                    TerminalRunInput {
+                        run_id: &run_id,
+                        sub: &sub,
+                        tx,
+                        observer: observer.as_ref(),
+                        virtual_tree_hash: &ws.virtual_tree_hash,
+                        final_state,
+                        patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
+                        policy_eval,
+                        steps: outcome.step_results,
+                        diagnostics: outcome.diagnostics,
+                        eval_verdicts: outcome.eval_verdicts,
+                        dag: Some(&outcome.dag),
+                        pipeline_sha256: outcome.pipeline_sha256.as_deref(),
+                        head_sha: options.head_sha.as_deref(),
+                        best_effort: false,
+                    },
+                    options.allow_provenance_signing,
+                    options.force_high_risk_isolation,
+                )
                 .await
             }
             Err(wave_err) => {
@@ -1916,6 +1938,16 @@ impl SumexEngine {
     }
 
     async fn finalize_terminal_run(&self, input: TerminalRunInput<'_>) -> Result<RunResult> {
+        self.finalize_terminal_run_with_signing(input, false, false)
+            .await
+    }
+
+    async fn finalize_terminal_run_with_signing(
+        &self,
+        input: TerminalRunInput<'_>,
+        allow_provenance_signing: bool,
+        force_high_risk_isolation: bool,
+    ) -> Result<RunResult> {
         let TerminalRunInput {
             run_id,
             sub,
@@ -1944,6 +1976,8 @@ impl SumexEngine {
                 dag,
                 pipeline_sha256,
                 head_sha,
+                allow_provenance_signing,
+                force_high_risk_isolation,
             })
             .await;
         let (provenance_cas_hash, provenance_bundle_cas_hash) =
@@ -3179,6 +3213,8 @@ impl SumexEngine {
             dag,
             pipeline_sha256,
             head_sha,
+            allow_provenance_signing,
+            force_high_risk_isolation,
         } = input;
         let resolved_git_commit = head_sha.filter(|s| is_immutable_git_commit(s));
         let now = unix_now_ms();
@@ -3211,11 +3247,20 @@ impl SumexEngine {
             policy_summary: Some(&policy_summary),
             stages: &stage_labels,
         };
-        let will_sign = crate::provenance::should_sign_run(
-            &self.provenance_signing,
-            &effective_stages,
-            run_state,
+        let signing_authorized = is_provenance_signing_authorized(
+            allow_provenance_signing,
+            force_high_risk_isolation,
+            sub.preapplied_diff,
+            sub.extra_files.is_empty(),
+            &policy_eval.decision,
+            resolved_git_commit,
         );
+        let will_sign = signing_authorized
+            && crate::provenance::should_sign_run(
+                &self.provenance_signing,
+                &effective_stages,
+                run_state,
+            );
         let slsa = build_slsa_statement_for_run(
             &slsa_input,
             strict_slsa_required(self.provenance_signing.fail_closed, will_sign),

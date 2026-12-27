@@ -2080,17 +2080,15 @@ export default definePipeline({
     })
   ]
 });"#;
+    let base_repo = dir.path().join("base-repo");
+    std::fs::create_dir_all(base_repo.join(".sumex")).unwrap();
+    std::fs::write(base_repo.join(".sumex/pipeline.ts"), pipeline.as_bytes()).unwrap();
     let commit_sha = "a1".repeat(20);
     let mk_sub = |stage: Stage, base_commit: &str| PatchSubmission {
         repo_id: "fike/sumex".into(),
         base_commit: base_commit.to_string(),
         unified_diff: String::new(),
-        extra_files: vec![sumex_core::FileDelta {
-            path: ".sumex/pipeline.ts".into(),
-            op: sumex_core::FileDeltaOp::Upsert,
-            content: pipeline.as_bytes().to_vec(),
-            mode: None,
-        }],
+        extra_files: vec![],
         actor: AuditActor {
             kind: "HUMAN".into(),
             identity: "fike".into(),
@@ -2104,10 +2102,20 @@ export default definePipeline({
         speculative_queue: false,
         preapplied_diff: true,
     };
+    let mk_auth_opts = |head_sha: &str| TrustedExecutionOptions {
+        trusted_base_repo: Some(base_repo.clone()),
+        head_sha: Some(head_sha.to_string()),
+        allow_provenance_signing: true,
+        ..TrustedExecutionOptions::default()
+    };
 
-    // 1. pre_pr skips signing even when mode is enabled.
+    // 1. pre_pr skips signing even when mode and allow_provenance_signing are enabled.
     let pre_pr_res = engine
-        .execute_patch(mk_sub(Stage::PrePr, &commit_sha))
+        .execute_patch_with_options(
+            mk_sub(Stage::PrePr, &commit_sha),
+            mk_auth_opts(&commit_sha),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(pre_pr_res.state, "PASSED");
@@ -2117,10 +2125,7 @@ export default definePipeline({
     let rel_res = engine
         .execute_patch_with_options(
             mk_sub(Stage::Release, "HEAD"),
-            TrustedExecutionOptions {
-                head_sha: Some(commit_sha.clone()),
-                ..TrustedExecutionOptions::default()
-            },
+            mk_auth_opts(&commit_sha),
             None,
         )
         .await
@@ -2164,26 +2169,27 @@ export default definePipeline({
     );
     assert_eq!(
         slsa_val["predicate"]["buildDefinition"]["externalParameters"]["policy"]["decision"],
-        "HUMAN_REVIEW_REQUIRED"
+        "AUTO_MERGE"
     );
     assert_eq!(
         slsa_val["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["gitCommit"],
         commit_sha
     );
 
-    // Second release run hits EXACT_CAS on emit-cached and still binds both output digests.
+    // Second release run with non-immutable head_sha skips signing and omits gitCommit digest.
     let rel_res_cached = engine
         .execute_patch_with_options(
             mk_sub(Stage::Release, "HEAD"),
-            TrustedExecutionOptions {
-                head_sha: Some("not-a-commit".into()),
-                ..TrustedExecutionOptions::default()
-            },
+            mk_auth_opts("not-a-commit"),
             None,
         )
         .await
         .unwrap();
     assert_eq!(rel_res_cached.state, "PASSED");
+    assert!(
+        rel_res_cached.provenance_bundle_cas_hash.is_none(),
+        "non-immutable head_sha must skip provenance signing"
+    );
     let cached_step = rel_res_cached
         .steps
         .iter()
@@ -2250,7 +2256,11 @@ export default definePipeline({
         ..signing_cfg.clone()
     });
     let open_res = fail_open_eng
-        .execute_patch(mk_sub(Stage::Release, &commit_sha))
+        .execute_patch_with_options(
+            mk_sub(Stage::Release, &commit_sha),
+            mk_auth_opts(&commit_sha),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(open_res.state, "PASSED");
@@ -2271,7 +2281,11 @@ export default definePipeline({
         ..signing_cfg
     });
     let closed_err = fail_closed_eng
-        .execute_patch(mk_sub(Stage::Release, &commit_sha))
+        .execute_patch_with_options(
+            mk_sub(Stage::Release, &commit_sha),
+            mk_auth_opts(&commit_sha),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -2388,23 +2402,31 @@ export default definePipeline({
         fail_closed: true,
         ..crate::provenance::ProvenanceSigningConfig::default()
     });
+    let base_repo = dir.path().join("base-repo");
+    std::fs::create_dir_all(base_repo.join(".sumex")).unwrap();
+    std::fs::write(base_repo.join(".sumex/pipeline.ts"), pipeline.as_bytes()).unwrap();
+    let commit_sha = "b2".repeat(20);
     let err = engine
-        .execute_patch(PatchSubmission {
-            repo_id: "fike/sumex".into(),
-            base_commit: "HEAD".into(),
-            unified_diff: String::new(),
-            extra_files: vec![sumex_core::FileDelta {
-                path: ".sumex/pipeline.ts".into(),
-                op: sumex_core::FileDeltaOp::Upsert,
-                content: pipeline.as_bytes().to_vec(),
-                mode: None,
-            }],
-            actor,
-            target_steps: vec![],
-            stages: vec![],
-            speculative_queue: false,
-            preapplied_diff: false,
-        })
+        .execute_patch_with_options(
+            PatchSubmission {
+                repo_id: "fike/sumex".into(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![],
+                actor,
+                target_steps: vec![],
+                stages: vec![],
+                speculative_queue: false,
+                preapplied_diff: true,
+            },
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(base_repo),
+                head_sha: Some(commit_sha),
+                allow_provenance_signing: true,
+                ..TrustedExecutionOptions::default()
+            },
+            None,
+        )
         .await
         .unwrap_err();
     let err_msg = format!("{err:#}");
@@ -3298,4 +3320,254 @@ async fn issue_355_verify_compiler_cache_bearer_dedicated_and_legacy_modes() {
             .is_none()
     );
     assert!(ws_eng.verify_compiler_cache_bearer(None).is_none());
+}
+
+#[tokio::test]
+async fn issue_356_provenance_signing_authorization_matrix_and_rejections() {
+    use sumex_policy::PolicyDecision;
+
+    let sha = "c3".repeat(20);
+    // 1. Full truth table for is_provenance_signing_authorized.
+    assert!(runner::is_provenance_signing_authorized(
+        true,
+        false,
+        true,
+        true,
+        &PolicyDecision::AutoMerge,
+        Some(&sha),
+    ));
+    assert!(runner::is_provenance_signing_authorized(
+        true,
+        false,
+        true,
+        true,
+        &PolicyDecision::Allow,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        false,
+        false,
+        true,
+        true,
+        &PolicyDecision::AutoMerge,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        true,
+        true,
+        true,
+        true,
+        &PolicyDecision::AutoMerge,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        true,
+        false,
+        false,
+        true,
+        &PolicyDecision::AutoMerge,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        true,
+        false,
+        true,
+        false,
+        &PolicyDecision::AutoMerge,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        true,
+        false,
+        true,
+        true,
+        &PolicyDecision::HumanReviewRequired,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        true,
+        false,
+        true,
+        true,
+        &PolicyDecision::Block,
+        Some(&sha),
+    ));
+    assert!(!runner::is_provenance_signing_authorized(
+        true,
+        false,
+        true,
+        true,
+        &PolicyDecision::AutoMerge,
+        None,
+    ));
+
+    // 2. Integration: fail_closed=true with a cosign binary that always fails proves cosign is
+    // NEVER invoked for speculative/unauthorized runs.
+    let dir = tempfile::tempdir().unwrap();
+    let base_repo = dir.path().join("base");
+    std::fs::create_dir_all(base_repo.join(".sumex")).unwrap();
+    let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "no-spec-sign",
+  steps: [
+    step("rel", { stage: "release", inputs: [".sumex/pipeline.ts"], command: ["true"] })
+  ]
+});"#;
+    std::fs::write(base_repo.join(".sumex/pipeline.ts"), pipeline).unwrap();
+    std::fs::write(base_repo.join("README.md"), "hello\n").unwrap();
+
+    let python_bin = if std::path::Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let boom_cosign = dir.path().join("boom-cosign");
+    std::fs::write(
+        &boom_cosign,
+        format!(
+            "#!{python_bin}\nimport sys\nsys.stderr.write('should-not-run\\n')\nsys.exit(99)\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&boom_cosign, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let engine = SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    )
+    .with_provenance_signing(crate::provenance::ProvenanceSigningConfig {
+        mode: crate::provenance::ProvenanceSigningMode::CosignKeyless,
+        cosign_bin: boom_cosign,
+        stages: vec![Stage::PostMerge, Stage::Release],
+        fail_closed: true,
+        ..crate::provenance::ProvenanceSigningConfig::default()
+    });
+
+    let actor = AuditActor {
+        kind: "AGENT".into(),
+        identity: "mcp-client".into(),
+        model_name: None,
+        model_version: None,
+        session_id: None,
+        origin_ref: None,
+    };
+
+    // Speculative MCP/gRPC execute_patch (allow_provenance_signing=false) passes without signing.
+    let spec_res = engine
+        .execute_patch_with_options(
+            PatchSubmission {
+                repo_id: "fike/sumex".into(),
+                base_commit: sha.clone(),
+                unified_diff: String::new(),
+                extra_files: vec![],
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::Release],
+                speculative_queue: false,
+                preapplied_diff: true,
+            },
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(base_repo.clone()),
+                head_sha: Some(sha.clone()),
+                allow_provenance_signing: false,
+                ..TrustedExecutionOptions::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(spec_res.state, "PASSED");
+    assert!(spec_res.provenance_bundle_cas_hash.is_none());
+
+    // Even with allow_provenance_signing=true, each violated invariant blocks signing.
+    let cases = vec![
+        (
+            "force_high_risk_isolation",
+            true,
+            true,
+            vec![],
+            String::new(),
+            Some(sha.clone()),
+        ),
+        (
+            "preapplied_diff_false",
+            false,
+            false,
+            vec![],
+            String::new(),
+            Some(sha.clone()),
+        ),
+        (
+            "non_empty_extra_files",
+            false,
+            true,
+            vec![sumex_core::FileDelta {
+                path: "notes.txt".into(),
+                op: sumex_core::FileDeltaOp::Upsert,
+                content: b"extra".to_vec(),
+                mode: None,
+            }],
+            String::new(),
+            Some(sha.clone()),
+        ),
+        (
+            "human_review_pipeline_diff",
+            false,
+            true,
+            vec![],
+            "diff --git a/.sumex/pipeline.ts b/.sumex/pipeline.ts\n--- a/.sumex/pipeline.ts\n+++ b/.sumex/pipeline.ts\n@@ -2,3 +2,3 @@\n export default definePipeline({\n-  name: \"no-spec-sign\",\n+  name: \"no-spec-sign-mod\",\n   steps: [\n".to_string(),
+            Some(sha.clone()),
+        ),
+        (
+            "missing_head_sha",
+            false,
+            true,
+            vec![],
+            String::new(),
+            None,
+        ),
+    ];
+
+    for (label, force_iso, preapplied, extra_files, diff, head_sha) in cases {
+        let res = engine
+            .execute_patch_with_options(
+                PatchSubmission {
+                    repo_id: "fike/sumex".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: diff,
+                    extra_files,
+                    actor: actor.clone(),
+                    target_steps: vec![],
+                    stages: vec![Stage::Release],
+                    speculative_queue: false,
+                    preapplied_diff: preapplied,
+                },
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(base_repo.clone()),
+                    trusted_pipeline_ts: force_iso.then(|| pipeline.to_string()),
+                    force_high_risk_isolation: force_iso,
+                    head_sha,
+                    allow_provenance_signing: true,
+                    ..TrustedExecutionOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("case '{label}' must not invoke cosign: {e:#}"));
+        assert!(
+            res.provenance_bundle_cas_hash.is_none(),
+            "case '{label}' must skip provenance signing"
+        );
+    }
 }

@@ -3074,6 +3074,7 @@ impl GitHubPoller {
                     pr_number: Some(pr.number),
                     head_sha: Some(pr.head.sha.clone()),
                     authoritative_trunk_push: false,
+                    allow_provenance_signing: false,
                     extra_policy_violations: vec![],
                 },
             ));
@@ -3453,7 +3454,9 @@ impl GitHubPoller {
                 },
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
+                    head_sha: Some(sha.to_string()),
                     authoritative_trunk_push: true,
+                    allow_provenance_signing: true,
                     extra_policy_violations,
                     cancel_rx,
                     ..Default::default()
@@ -3683,10 +3686,12 @@ impl GitHubPoller {
                     target_steps: vec![],
                     stages: vec![Stage::Release],
                     speculative_queue: false,
-                    preapplied_diff: false,
+                    preapplied_diff: true,
                 },
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
+                    head_sha: Some(sha.to_string()),
+                    allow_provenance_signing: true,
                     cancel_rx,
                     ..Default::default()
                 },

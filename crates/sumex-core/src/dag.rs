@@ -697,8 +697,15 @@ impl DagSpec {
                 });
             }
             for dep in &eval.depends_on {
-                if !step_ids.contains(dep) {
+                let Some(&(dep_blocking, _dep_on_demand)) = step_flags_by_id.get(dep.as_str())
+                else {
                     return Err(DagError::UnknownDependency {
+                        step: eval.id.clone(),
+                        dep: dep.clone(),
+                    });
+                };
+                if eval.blocking && !dep_blocking {
+                    return Err(DagError::BlockingDependsOnAdvisory {
                         step: eval.id.clone(),
                         dep: dep.clone(),
                     });
@@ -3364,5 +3371,76 @@ mod tests {
             dep_err.to_string(),
             "non-on-demand step 'req' cannot depend on on-demand step 'opt'"
         );
+    }
+
+    #[test]
+    fn issue_356_blocking_eval_cannot_depend_on_advisory_step() {
+        let mut adv_step = mk_step("adv", &[]);
+        adv_step.blocking = false;
+        let block_step = mk_step("blk", &[]);
+
+        let mk_eval = |id: &str, dep: &str, blocking: bool| EvalSpec {
+            id: id.into(),
+            depends_on: vec![dep.into()],
+            model_profile: "default".into(),
+            rubric: "Check quality".into(),
+            blocking,
+        };
+
+        // 1. Blocking eval -> advisory step MUST fail with BlockingDependsOnAdvisory.
+        let bad_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "bad-eval-dep".into(),
+            steps: vec![adv_step.clone(), block_step.clone()],
+            evals: vec![mk_eval("eval-gate", "adv", true)],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        let err = bad_dag.validate_and_plan().unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                DagError::BlockingDependsOnAdvisory { step, dep }
+                    if step == "eval-gate" && dep == "adv"
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. Advisory eval -> advisory step MUST succeed.
+        let ok_adv_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "ok-adv-eval".into(),
+            steps: vec![adv_step.clone(), block_step.clone()],
+            evals: vec![mk_eval("eval-adv", "adv", false)],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(ok_adv_dag.validate_and_plan().is_ok());
+
+        // 3. Blocking eval -> blocking step MUST succeed.
+        let ok_blk_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "ok-blk-eval".into(),
+            steps: vec![adv_step.clone(), block_step.clone()],
+            evals: vec![mk_eval("eval-blk", "blk", true)],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(ok_blk_dag.validate_and_plan().is_ok());
+
+        // 4. Eval -> unknown step MUST fail with UnknownDependency.
+        let unk_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "unk-eval-dep".into(),
+            steps: vec![adv_step, block_step],
+            evals: vec![mk_eval("eval-unk", "missing", true)],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(matches!(
+            unk_dag.validate_and_plan().unwrap_err(),
+            DagError::UnknownDependency { step, dep }
+                if step == "eval-unk" && dep == "missing"
+        ));
     }
 }

@@ -92,6 +92,8 @@ pub(super) struct ProvenanceAuditInput<'a> {
     pub(super) dag: Option<&'a sumex_core::DagSpec>,
     pub(super) pipeline_sha256: Option<&'a str>,
     pub(super) head_sha: Option<&'a str>,
+    pub(super) allow_provenance_signing: bool,
+    pub(super) force_high_risk_isolation: bool,
 }
 
 pub(super) struct DagRunInput<'a> {

@@ -6275,3 +6275,173 @@ async fn issue_304_actor_helpers_guards_ref_rerun_isolation_and_rate_limit_gates
     assert_eq!(tags_calls.load(Ordering::SeqCst), 1);
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_356_branch_push_and_release_tag_sign_provenance_with_git_commit() {
+    use axum::routing::{get, patch, post};
+
+    let dir = tempfile::tempdir().unwrap();
+    let repos_root = dir.path().join("repos");
+    let repo_dir = repos_root.join("acme/sign356");
+    std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+    std::fs::write(
+        repo_dir.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "sign356",
+  steps: [
+    step("pm", { stage: "post_merge", inputs: [".sumex/pipeline.ts"], command: ["true"] }),
+    step("rel", { stage: "release", inputs: [".sumex/pipeline.ts"], command: ["true"] })
+  ]
+});
+"#,
+    )
+    .unwrap();
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["config", "user.email", "ci@example.test"],
+        vec!["config", "user.name", "CI"],
+        vec!["add", "."],
+        vec!["commit", "-q", "-m", "init"],
+    ] {
+        assert!(
+            hermetic_git()
+                .args(&args)
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let sha = String::from_utf8_lossy(
+        &hermetic_git()
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let python_bin = if std::path::Path::new("/usr/bin/python3").exists() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let mock_cosign = dir.path().join("mock-cosign");
+    std::fs::write(
+        &mock_cosign,
+        format!(
+            "#!{python_bin}\nimport json, sys\nargs = sys.argv[1:]\nb = args[args.index('--bundle') + 1]\nwith open(b, 'w', encoding='utf-8') as f:\n    json.dump({{'signed': True}}, f)\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&mock_cosign, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let app = Router::new()
+        .route(
+            "/repos/acme/sign356/check-runs",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/c/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sign356/check-runs/{id}",
+            patch(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/c/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sign356/commits/{sha}/check-runs",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "check_runs": [] })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/sign356/commits/{sha}/statuses",
+            post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let engine = Arc::new(
+        SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_provenance_signing(crate::provenance::ProvenanceSigningConfig {
+            mode: crate::provenance::ProvenanceSigningMode::CosignKeyless,
+            cosign_bin: mock_cosign,
+            stages: vec![sumex_core::Stage::PostMerge, sumex_core::Stage::Release],
+            fail_closed: true,
+            ..crate::provenance::ProvenanceSigningConfig::default()
+        }),
+    );
+    let poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/sign356".into()],
+            token: Some(format!("pat_{}", "s".repeat(20))),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{addr}"),
+            git_clone_base_url: repos_root.to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine.clone(),
+    );
+
+    poller
+        .process_branch_push_with_cancel("acme/sign356", "main", &sha, None, None)
+        .await
+        .unwrap();
+    poller
+        .process_release_tag_with_cancel("acme/sign356", "v1.0.0", &sha, None)
+        .await
+        .unwrap();
+
+    let events = poller.telemetry.read().await.evaluated_events.clone();
+    assert_eq!(events.len(), 2, "expected branch + tag events: {events:?}");
+    for ev in &events {
+        assert_eq!(ev.state, "PASSED", "event={ev:?}");
+        let run = engine.get_run(&ev.run_id).await.unwrap().unwrap();
+        assert!(
+            run.provenance_bundle_cas_hash.is_some(),
+            "authoritative {} run must carry Cosign bundle",
+            ev.kind
+        );
+        let stmt_bytes = cas.get_blob(&run.provenance_cas_hash).await.unwrap();
+        let stmt: serde_json::Value = serde_json::from_slice(&stmt_bytes).unwrap();
+        assert_eq!(
+            stmt["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["gitCommit"],
+            sha
+        );
+    }
+    srv.abort();
+}

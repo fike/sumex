@@ -75,6 +75,7 @@ pub(crate) struct TrustedExecutionOptions {
     pub pr_number: Option<u64>,
     pub head_sha: Option<String>,
     pub authoritative_trunk_push: bool,
+    pub allow_provenance_signing: bool,
     pub extra_policy_violations: Vec<String>,
 }
 
