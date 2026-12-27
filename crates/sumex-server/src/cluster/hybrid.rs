@@ -361,7 +361,7 @@ impl HybridSpilloverRunner {
             {
                 Ok(out) => out,
                 Err(err) => {
-                    let _ = tokio::task::spawn_blocking(move || drop(overlay)).await;
+                    let _ = overlay.unmount_async().await;
                     drop(permit);
                     return Err(err);
                 }
@@ -370,12 +370,13 @@ impl HybridSpilloverRunner {
             let outputs = step.outputs.clone();
             let exit_code = out.exit_code;
             tokio::task::spawn_blocking(move || -> Result<(), RunnerError> {
+                let mut overlay = overlay;
                 let collected = if exit_code == 0 && !outputs.is_empty() {
                     sumex_core::patch::collect_declared_output_files(&overlay.merged_dir, &outputs)?
                 } else {
                     Vec::new()
                 };
-                drop(overlay);
+                let _ = overlay.unmount();
                 if !collected.is_empty() {
                     sumex_core::patch::write_declared_outputs(&ws_root, &collected)?;
                 }

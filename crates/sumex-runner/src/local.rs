@@ -601,7 +601,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
         let out = match step_res {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || drop(overlay)).await;
+                let _ = overlay.unmount_async().await;
                 return Err(err);
             }
         };
@@ -708,7 +708,7 @@ impl SandboxRunner for EnvOverlayRunner {
         let out = match step_res {
             Ok(out) => out,
             Err(err) => {
-                let _ = tokio::task::spawn_blocking(move || drop(overlay)).await;
+                let _ = overlay.unmount_async().await;
                 return Err(err);
             }
         };
@@ -767,7 +767,7 @@ async fn maybe_hydrate_after_step(
 }
 
 pub(super) fn sync_overlay_declared_outputs(
-    overlay: OverlayMount,
+    mut overlay: OverlayMount,
     workspace_root: &Path,
     outputs: &[String],
     exit_code: i32,
@@ -777,7 +777,7 @@ pub(super) fn sync_overlay_declared_outputs(
     } else {
         Vec::new()
     };
-    drop(overlay);
+    let _ = overlay.unmount();
     if !collected.is_empty() {
         sumex_core::patch::write_declared_outputs(workspace_root, &collected)?;
     }

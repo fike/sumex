@@ -208,7 +208,12 @@ pub(super) async fn restore_cached_outputs(
             }
         }
     }
-    sumex_core::patch::write_declared_outputs(ws_root, &restored)?;
+    let ws_root_buf = ws_root.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        sumex_core::patch::write_declared_outputs(&ws_root_buf, &restored)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("write declared outputs task panicked: {e}"))??;
     Ok(true)
 }
 
@@ -220,7 +225,13 @@ pub(super) async fn collect_and_store_outputs(
     if outputs.is_empty() {
         return Ok(Vec::new());
     }
-    let collected = sumex_core::patch::collect_declared_output_files(ws_root, outputs)?;
+    let ws_root_buf = ws_root.to_path_buf();
+    let outputs_owned = outputs.to_vec();
+    let collected = tokio::task::spawn_blocking(move || {
+        sumex_core::patch::collect_declared_output_files(&ws_root_buf, &outputs_owned)
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("collect declared outputs task panicked: {e}"))??;
     let mut cached_outputs = Vec::with_capacity(collected.len());
     for out in collected {
         let cas_hash = cas.put_blob(&out.bytes).await?;

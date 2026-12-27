@@ -3571,3 +3571,452 @@ export default definePipeline({
         );
     }
 }
+
+#[tokio::test]
+async fn issue_361_ready_queue_abort_drain_and_local_full_scan_serialization() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+
+    // 1. Exhaustive 8-case truth table for should_defer_full_scan_until_in_flight_drains.
+    for req_scan in [false, true] {
+        for isolates in [false, true] {
+            for has_in_flight in [false, true] {
+                assert_eq!(
+                    runner::should_defer_full_scan_until_in_flight_drains(
+                        req_scan,
+                        isolates,
+                        has_in_flight
+                    ),
+                    req_scan && !isolates && has_in_flight,
+                    "({req_scan}, {isolates}, {has_in_flight})"
+                );
+            }
+        }
+    }
+
+    let test_actor = AuditActor {
+        kind: "HUMAN".into(),
+        identity: "alice".into(),
+        model_name: None,
+        model_version: None,
+        session_id: None,
+        origin_ref: None,
+    };
+
+    // 2. Abort drain: ready-batch compute_ast_action_key failure must abort and fully drain in_flight siblings.
+    struct ActiveGuard(Arc<AtomicUsize>);
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    struct AbortDrainRunner {
+        active_tasks: Arc<AtomicUsize>,
+        slow_started: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait]
+    impl SandboxRunner for AbortDrainRunner {
+        fn backend_name(&self) -> &'static str {
+            "mock_abort_drain"
+        }
+        fn isolates_workspace(&self) -> bool {
+            true
+        }
+        async fn execute_step(
+            &self,
+            _ws: &std::path::Path,
+            _step: &sumex_core::StepSpec,
+        ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            ws: &std::path::Path,
+            step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+            match step.id.as_str() {
+                "slow_sibling" => {
+                    self.active_tasks.fetch_add(1, Ordering::SeqCst);
+                    let _guard = ActiveGuard(Arc::clone(&self.active_tasks));
+                    self.slow_started.notify_one();
+                    std::future::pending::<()>().await;
+                    unreachable!()
+                }
+                "fast_setup" => {
+                    self.slow_started.notified().await;
+                    std::fs::remove_file(ws.join("src/lib.rs")).unwrap();
+                    Ok(StepExecutionOutput {
+                        exit_code: 0,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        duration_ms: 1,
+                        vm_boot_ms: 0,
+                        runner_backend: "mock_abort_drain".into(),
+                        worker_id: None,
+                        l1_cache_hits: 0,
+                        blobs_fetched: 0,
+                        compile_cache_seed_outcome: None,
+                        compile_cache_seed_ms: 0,
+                        compiler_cache_hits: 0,
+                        compiler_cache_misses: 0,
+                        seed_hydration_outcome: None,
+                        seed_hydration_ms: 0,
+                        mutant_cache_updates: Vec::new(),
+                    })
+                }
+                other => panic!("unexpected step '{other}'"),
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("abort-repo");
+    std::fs::create_dir_all(repo_dir.join("src")).unwrap();
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn api() -> u8 { 1 }\n").unwrap();
+    std::fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let abort_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "abort-drain",
+  steps: [
+    step("slow_sibling", { command: ["true"], cache_policy: "disabled" }),
+    step("fast_setup", { command: ["true"], inputs: ["src/lib.rs"], cache_policy: "disabled" }),
+    step("ast_child", {
+      depends_on: ["fast_setup"],
+      command: ["true"],
+      inputs: ["src/main.rs"],
+      interface_inputs: ["src/lib.rs"],
+      ast_early_cutoff: { enabled: true, languages: ["rust"] },
+      cache_policy: "read_only"
+    })
+  ]
+});"#;
+    std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+    std::fs::write(repo_dir.join(".sumex/pipeline.ts"), abort_pipeline).unwrap();
+
+    let active_tasks = Arc::new(AtomicUsize::new(0));
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let cas = CasStore::open(dir.path().join("cas-abort")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit-abort.jsonl")).unwrap();
+    let engine_abort = SumexEngine::new(
+        cas,
+        Arc::new(AbortDrainRunner {
+            active_tasks: Arc::clone(&active_tasks),
+            slow_started,
+        }),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    );
+    let err = engine_abort
+        .execute_patch_with_options(
+            PatchSubmission {
+                repo_id: repo_dir.to_string_lossy().into_owned(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![
+                    sumex_core::FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: abort_pipeline.as_bytes().to_vec(),
+                        mode: None,
+                    },
+                    sumex_core::FileDelta {
+                        path: "src/lib.rs".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: b"pub fn api() -> u8 { 1 }\n".to_vec(),
+                        mode: None,
+                    },
+                    sumex_core::FileDelta {
+                        path: "src/main.rs".into(),
+                        op: sumex_core::FileDeltaOp::Upsert,
+                        content: b"fn main() {}\n".to_vec(),
+                        mode: None,
+                    },
+                ],
+                actor: test_actor.clone(),
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: false,
+            },
+            TrustedExecutionOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("deleted upstream AST input must fail ready-batch");
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("No such file") || err_msg.contains("not found"),
+        "expected compute_ast_action_key NotFound error, got: {err_msg}"
+    );
+    assert!(
+        active_tasks.load(Ordering::SeqCst) == 0,
+        "in_flight slow_sibling must be aborted and drained before returning error: {err_msg}"
+    );
+
+    // 3. Local FullScan drain: non-isolating runner must wait for in-flight siblings before FullScan.
+    struct LocalScanRunner {
+        b_active: Arc<AtomicBool>,
+        b_started: Arc<tokio::sync::Notify>,
+        child_saw_clean: Arc<AtomicBool>,
+    }
+    #[async_trait]
+    impl SandboxRunner for LocalScanRunner {
+        fn backend_name(&self) -> &'static str {
+            "mock_local_scan"
+        }
+        fn isolates_workspace(&self) -> bool {
+            false
+        }
+        async fn execute_step(
+            &self,
+            _ws: &std::path::Path,
+            _step: &sumex_core::StepSpec,
+        ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            ws: &std::path::Path,
+            step: &sumex_core::StepSpec,
+            ctx: &StepDispatchContext,
+        ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+            match step.id.as_str() {
+                "slow_b" => {
+                    self.b_active.store(true, Ordering::SeqCst);
+                    self.b_started.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+                    std::fs::write(ws.join("b.txt"), "from-b\n").unwrap();
+                    self.b_active.store(false, Ordering::SeqCst);
+                }
+                "fast_a" => {
+                    self.b_started.notified().await;
+                    std::fs::write(ws.join("a.txt"), "from-a\n").unwrap();
+                }
+                "child_c" => {
+                    assert!(
+                        !self.b_active.load(Ordering::SeqCst),
+                        "FullScan must drain slow_b before launching child_c"
+                    );
+                    assert!(
+                        ctx.file_hashes.contains_key("b.txt"),
+                        "FullScan after drain must observe b.txt written by slow_b"
+                    );
+                    self.child_saw_clean.store(true, Ordering::SeqCst);
+                }
+                other => panic!("unexpected step '{other}'"),
+            }
+            Ok(StepExecutionOutput {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "mock_local_scan".into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            })
+        }
+    }
+
+    let scan_repo = dir.path().join("scan-repo");
+    std::fs::create_dir_all(scan_repo.join(".sumex")).unwrap();
+    let scan_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "local-scan-drain",
+  steps: [
+    step("slow_b", { command: ["true"], cache_policy: "disabled" }),
+    step("fast_a", { command: ["true"], cache_policy: "disabled" }),
+    step("child_c", {
+      depends_on: ["fast_a"],
+      command: ["true"],
+      inputs: ["a.txt", "b.txt"],
+      cache_policy: "disabled"
+    })
+  ]
+});"#;
+    std::fs::write(scan_repo.join(".sumex/pipeline.ts"), scan_pipeline).unwrap();
+
+    let b_active = Arc::new(AtomicBool::new(false));
+    let b_started = Arc::new(tokio::sync::Notify::new());
+    let child_saw_clean = Arc::new(AtomicBool::new(false));
+    let cas_scan = CasStore::open(dir.path().join("cas-scan")).await.unwrap();
+    let audit_scan = AuditLog::open(dir.path().join("audit-scan.jsonl")).unwrap();
+    let engine_scan = SumexEngine::new(
+        cas_scan,
+        Arc::new(LocalScanRunner {
+            b_active,
+            b_started,
+            child_saw_clean: Arc::clone(&child_saw_clean),
+        }),
+        None,
+        None,
+        audit_scan,
+        None,
+        SecretVault::new(),
+    );
+    let scan_res = engine_scan
+        .execute_patch_with_options(
+            PatchSubmission {
+                repo_id: scan_repo.to_string_lossy().into_owned(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: scan_pipeline.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor: test_actor,
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: false,
+            },
+            TrustedExecutionOptions::default(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(scan_res.state, "PASSED");
+    assert!(child_saw_clean.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn issue_361_isolated_retry_skips_output_collection_on_failed_attempt() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use sumex_runner::{RunnerError, SandboxRunner, StepDispatchContext, StepExecutionOutput};
+
+    struct FlakyOversizedOutputRunner {
+        attempts: Arc<AtomicUsize>,
+    }
+    #[async_trait]
+    impl SandboxRunner for FlakyOversizedOutputRunner {
+        fn backend_name(&self) -> &'static str {
+            "mock_flaky_oversized_output"
+        }
+        fn isolates_workspace(&self) -> bool {
+            true
+        }
+        async fn execute_step(
+            &self,
+            _ws: &std::path::Path,
+            _step: &sumex_core::StepSpec,
+        ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            ws: &std::path::Path,
+            _step: &sumex_core::StepSpec,
+            _ctx: &StepDispatchContext,
+        ) -> std::result::Result<StepExecutionOutput, RunnerError> {
+            let n = self.attempts.fetch_add(1, Ordering::SeqCst);
+            let out_path = ws.join("out.txt");
+            let exit_code = if n == 0 {
+                let f = std::fs::File::create(&out_path).unwrap();
+                f.set_len(sumex_core::patch::DEFAULT_MAX_OUTPUT_FILE_BYTES + 1)
+                    .unwrap();
+                1
+            } else {
+                let _ = std::fs::remove_file(&out_path);
+                std::fs::write(&out_path, b"clean-ok\n").unwrap();
+                0
+            };
+            Ok(StepExecutionOutput {
+                exit_code,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "mock_flaky_oversized_output".into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "flaky-output",
+  steps: [
+    step("flaky_out", {
+      command: ["true"],
+      outputs: ["out.txt"],
+      flakiness: { retry_on_fail: true, max_retries: 1 },
+      cache_policy: "disabled"
+    })
+  ]
+});"#;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let engine = SumexEngine::new(
+        cas,
+        Arc::new(FlakyOversizedOutputRunner {
+            attempts: Arc::clone(&attempts),
+        }),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    );
+    let res = engine
+        .execute_patch_with_options(
+            PatchSubmission {
+                repo_id: repo_dir.to_string_lossy().into_owned(),
+                base_commit: "HEAD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipeline.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor: AuditActor {
+                    kind: "HUMAN".into(),
+                    identity: "alice".into(),
+                    model_name: None,
+                    model_version: None,
+                    session_id: None,
+                    origin_ref: None,
+                },
+                target_steps: vec![],
+                stages: vec![Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: false,
+            },
+            TrustedExecutionOptions::default(),
+            None,
+        )
+        .await
+        .expect("failed attempt oversized output must not abort retry");
+    assert_eq!(res.state, "PASSED");
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert!(res.steps[0].flaky_detected);
+}

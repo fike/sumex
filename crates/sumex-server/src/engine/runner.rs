@@ -67,6 +67,14 @@ pub(super) fn step_mutated_in_place(retry_enabled: bool, isolates_workspace: boo
     !retry_enabled && !isolates_workspace
 }
 
+pub(super) fn should_defer_full_scan_until_in_flight_drains(
+    requires_full_scan: bool,
+    isolates_workspace: bool,
+    has_in_flight: bool,
+) -> bool {
+    requires_full_scan && !isolates_workspace && has_in_flight
+}
+
 pub(super) fn should_compute_ast_action_key(
     cache_policy: &CachePolicy,
     ast_enabled: bool,
@@ -2196,13 +2204,20 @@ impl SumexEngine {
         let observer = &observer_owned;
         let options = cancel_rx_run.clone();
 
-        loop {
+        'dag_loop: loop {
             if !any_failed {
                 loop {
                     if cancel_rx_run.as_ref().is_some_and(|rx| *rx.borrow()) {
                         runner_err = Some(anyhow::Error::new(RunCancelledError {
                             reason: "run superseded before starting next ready step".to_string(),
                         }));
+                        break 'dag_loop;
+                    }
+                    if should_defer_full_scan_until_in_flight_drains(
+                        wave_requires_full_scan,
+                        self.runner.isolates_workspace(),
+                        !in_flight.is_empty(),
+                    ) {
                         break;
                     }
                     let batch = scheduler.take_ready_batch();
@@ -2212,25 +2227,26 @@ impl SumexEngine {
                     match classify_wave_index_action(wave_requires_full_scan, &wave_dirty_paths) {
                         WaveIndexAction::FullScan => {
                             let ws_root = ws.root.clone();
-                            file_index = tokio::task::spawn_blocking(move || {
+                            let scan_res = tokio::task::spawn_blocking(move || {
                                 sumex_core::WorkspaceFileIndex::scan(&ws_root)
                             })
                             .await
-                            .context("workspace index scan task panicked")
-                            .map_err(|err| WaveFailure {
-                                err,
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?
-                            .map_err(|e| WaveFailure {
-                                err: anyhow::Error::from(e),
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?;
-                            wave_requires_full_scan = false;
-                            wave_dirty_paths.clear();
+                            .context("workspace index scan task panicked");
+                            match scan_res {
+                                Ok(Ok(idx)) => {
+                                    file_index = idx;
+                                    wave_requires_full_scan = false;
+                                    wave_dirty_paths.clear();
+                                }
+                                Ok(Err(e)) => {
+                                    runner_err = Some(anyhow::Error::from(e));
+                                    break 'dag_loop;
+                                }
+                                Err(err) => {
+                                    runner_err = Some(err);
+                                    break 'dag_loop;
+                                }
+                            }
                         }
                         WaveIndexAction::IncrementalRefresh => {
                             let mut dirty = std::mem::take(&mut wave_dirty_paths);
@@ -2238,24 +2254,25 @@ impl SumexEngine {
                             dirty.dedup();
                             let mut idx = file_index;
                             let ws_root = ws.root.clone();
-                            file_index = tokio::task::spawn_blocking(move || {
+                            let refresh_res = tokio::task::spawn_blocking(move || {
                                 idx.refresh_paths(&ws_root, &dirty)?;
                                 Ok::<_, std::io::Error>(idx)
                             })
                             .await
-                            .context("workspace index refresh task panicked")
-                            .map_err(|err| WaveFailure {
-                                err,
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?
-                            .map_err(|e| WaveFailure {
-                                err: anyhow::Error::from(e),
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?;
+                            .context("workspace index refresh task panicked");
+                            match refresh_res {
+                                Ok(Ok(idx)) => {
+                                    file_index = idx;
+                                }
+                                Ok(Err(e)) => {
+                                    runner_err = Some(anyhow::Error::from(e));
+                                    break 'dag_loop;
+                                }
+                                Err(err) => {
+                                    runner_err = Some(err);
+                                    break 'dag_loop;
+                                }
+                            }
                         }
                         WaveIndexAction::Reuse => {}
                     }
@@ -2264,7 +2281,7 @@ impl SumexEngine {
                             runner_err = Some(anyhow::anyhow!(
                                 "ready-queue scheduler yielded unknown step '{step_id}'"
                             ));
-                            break;
+                            break 'dag_loop;
                         };
                         let upstream_inputs = dag.upstream_interface_inputs(&step.id);
                         let step_allows_diff = step
@@ -2303,14 +2320,13 @@ impl SumexEngine {
                             platform: &action_platform,
                             services: &step.services,
                         };
-                        let action_key = file_index
-                            .compute_scoped_action_key(&key_inputs)
-                            .map_err(|e| WaveFailure {
-                                err: anyhow::Error::from(e),
-                                step_results: step_results.clone(),
-                                diagnostics: all_diagnostics.clone(),
-                                dag: Some(Box::new(dag.clone())),
-                            })?;
+                        let action_key = match file_index.compute_scoped_action_key(&key_inputs) {
+                            Ok(k) => k,
+                            Err(e) => {
+                                runner_err = Some(anyhow::Error::from(e));
+                                break 'dag_loop;
+                            }
+                        };
                         let all_deps_passed = !step.depends_on.is_empty()
                             && dag
                                 .transitive_dependencies(&step.id)
@@ -2321,18 +2337,56 @@ impl SumexEngine {
                             step.ast_early_cutoff.enabled,
                             all_deps_passed,
                         ) {
-                            file_index
-                                .compute_ast_action_key(
-                                    &ws.root,
-                                    &key_inputs,
-                                    &step.ast_early_cutoff.languages,
-                                )
-                                .map_err(|e| WaveFailure {
-                                    err: anyhow::Error::from(e),
-                                    step_results: step_results.clone(),
-                                    diagnostics: all_diagnostics.clone(),
-                                    dag: Some(Box::new(dag.clone())),
-                                })?
+                            let mut idx = file_index;
+                            let ws_root_ast = ws.root.clone();
+                            let repo_id_ast = sub.repo_id.clone();
+                            let step_ast = step.clone();
+                            let upstream_ast = upstream_inputs.clone();
+                            let resolved_env_ast = resolved_env.clone();
+                            let static_env_ast = static_env.clone();
+                            let backend_ast = self.runner.backend_name();
+                            let platform_ast = action_platform.clone();
+                            let ast_res = tokio::task::spawn_blocking(move || {
+                                let inputs_ast = sumex_core::ActionKeyInputs {
+                                    repo_id: &repo_id_ast,
+                                    step_id: &step_ast.id,
+                                    command: &step_ast.command,
+                                    commands: &step_ast.commands,
+                                    workdir: &step_ast.workdir,
+                                    self_inputs: &step_ast.inputs,
+                                    upstream_inputs: &upstream_ast,
+                                    outputs: &step_ast.outputs,
+                                    env_vars: &resolved_env_ast,
+                                    static_env: &static_env_ast,
+                                    distiller: step_ast.distiller.as_str(),
+                                    isolation: step_ast.isolation.as_str(),
+                                    runner_backend: backend_ast,
+                                    platform: &platform_ast,
+                                    services: &step_ast.services,
+                                };
+                                let key_res = idx.compute_ast_action_key(
+                                    &ws_root_ast,
+                                    &inputs_ast,
+                                    &step_ast.ast_early_cutoff.languages,
+                                );
+                                (idx, key_res)
+                            })
+                            .await
+                            .context("AST action key task panicked");
+                            match ast_res {
+                                Ok((idx, Ok(key_opt))) => {
+                                    file_index = idx;
+                                    key_opt
+                                }
+                                Ok((_idx, Err(e))) => {
+                                    runner_err = Some(anyhow::Error::from(e));
+                                    break 'dag_loop;
+                                }
+                                Err(err) => {
+                                    runner_err = Some(err);
+                                    break 'dag_loop;
+                                }
+                            }
                         } else {
                             None
                         };
@@ -2341,113 +2395,117 @@ impl SumexEngine {
                         // Only cache/replay passing (exit_code == 0) outcomes so transient or pre-fix failures
                         // cannot poison subsequent runs across identical step inputs.
                         if step.cache_policy != CachePolicy::Disabled {
-                            let cached_hit = if let Some(c) = self
-                                .cas
-                                .get_action_cache(&action_key)
-                                .await
-                                .map_err(|err| WaveFailure {
-                                    err,
-                                    step_results: step_results.clone(),
-                                    diagnostics: all_diagnostics.clone(),
-                                    dag: Some(Box::new(dag.clone())),
-                                })?
-                                .filter(|c| c.exit_code == 0)
-                            {
-                                Some((c, "EXACT_CAS"))
-                            } else if let Some(ref ast_key) = ast_action_key {
-                                self.cas
-                                    .get_action_cache(ast_key)
-                                    .await
-                                    .map_err(|err| WaveFailure {
-                                        err,
-                                        step_results: step_results.clone(),
-                                        diagnostics: all_diagnostics.clone(),
-                                        dag: Some(Box::new(dag.clone())),
-                                    })?
-                                    .filter(|c| c.exit_code == 0)
-                                    .map(|c| (c, "AST_EARLY_CUTOFF"))
-                            } else {
-                                None
+                            let cached_hit = match self.cas.get_action_cache(&action_key).await {
+                                Ok(Some(c)) if c.exit_code == 0 => Some((c, "EXACT_CAS")),
+                                Ok(_) => {
+                                    if let Some(ref ast_key) = ast_action_key {
+                                        match self.cas.get_action_cache(ast_key).await {
+                                            Ok(opt) => opt
+                                                .filter(|c| c.exit_code == 0)
+                                                .map(|c| (c, "AST_EARLY_CUTOFF")),
+                                            Err(err) => {
+                                                runner_err = Some(err);
+                                                break 'dag_loop;
+                                            }
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                }
+                                Err(err) => {
+                                    runner_err = Some(err);
+                                    break 'dag_loop;
+                                }
                             };
 
-                            if let Some((cached, hit_kind)) = cached_hit
-                                && restore_cached_outputs(&self.cas, &ws.root, &cached.outputs)
-                                    .await
-                                    .map_err(|err| WaveFailure {
-                                        err,
-                                        step_results: step_results.clone(),
-                                        diagnostics: all_diagnostics.clone(),
-                                        dag: Some(Box::new(dag.clone())),
-                                    })?
-                            {
-                                wave_dirty_paths
-                                    .extend(cached.outputs.iter().map(|o| o.path.clone()));
-                                passed_steps.insert(step.id.clone());
-                                let output_digests = cached
-                                    .outputs
-                                    .iter()
-                                    .map(|o| SlsaArtifactDigest {
-                                        name: format!("step/{}/{}", step.id, o.path),
-                                        sha256: o.cas_hash.clone(),
-                                    })
-                                    .collect();
-                                let summary = RunStepResult {
-                                    step_id: step.id.clone(),
-                                    state: "PASSED".to_string(),
-                                    cache_hit: hit_kind.to_string(),
-                                    duration_ms: 0,
-                                    exit_code: cached.exit_code,
-                                    flaky_detected: false,
-                                    raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
-                                    runner_backend: "cas_cache".to_string(),
-                                    vm_boot_ms: 0,
-                                    worker_id: None,
-                                    l1_cache_hits: 0,
-                                    blobs_fetched: 0,
-                                    output_digests,
-                                    advisory: !step.blocking,
-                                };
-                                if let Some(dj) = &cached.distilled_json
-                                    && let Ok(diag) =
-                                        serde_json::from_str::<DistilledDiagnostics>(dj)
+                            if let Some((cached, hit_kind)) = cached_hit {
+                                let restored = match restore_cached_outputs(
+                                    &self.cas,
+                                    &ws.root,
+                                    &cached.outputs,
+                                )
+                                .await
                                 {
+                                    Ok(ok) => ok,
+                                    Err(err) => {
+                                        runner_err = Some(err);
+                                        break 'dag_loop;
+                                    }
+                                };
+                                if restored {
+                                    wave_dirty_paths
+                                        .extend(cached.outputs.iter().map(|o| o.path.clone()));
+                                    passed_steps.insert(step.id.clone());
+                                    let output_digests = cached
+                                        .outputs
+                                        .iter()
+                                        .map(|o| SlsaArtifactDigest {
+                                            name: format!("step/{}/{}", step.id, o.path),
+                                            sha256: o.cas_hash.clone(),
+                                        })
+                                        .collect();
+                                    let summary = RunStepResult {
+                                        step_id: step.id.clone(),
+                                        state: "PASSED".to_string(),
+                                        cache_hit: hit_kind.to_string(),
+                                        duration_ms: 0,
+                                        exit_code: cached.exit_code,
+                                        flaky_detected: false,
+                                        raw_log_cas_hash: cached.raw_log_cas_hash.clone(),
+                                        runner_backend: "cas_cache".to_string(),
+                                        vm_boot_ms: 0,
+                                        worker_id: None,
+                                        l1_cache_hits: 0,
+                                        blobs_fetched: 0,
+                                        output_digests,
+                                        advisory: !step.blocking,
+                                    };
+                                    if let Some(dj) = &cached.distilled_json
+                                        && let Ok(diag) =
+                                            serde_json::from_str::<DistilledDiagnostics>(dj)
+                                    {
+                                        emit_run_event(
+                                            tx,
+                                            observer.as_ref(),
+                                            pb::RunEvent {
+                                                run_id: run_id.clone(),
+                                                timestamp_unix_ms: unix_now_ms(),
+                                                payload: Some(
+                                                    pb::run_event::Payload::DiagnosticsReady(
+                                                        pb::DiagnosticsReadyEvent {
+                                                            step_id: step.id.clone(),
+                                                            distilled_json: dj.clone(),
+                                                            compression_ratio: diag
+                                                                .compression
+                                                                .compression_ratio,
+                                                        },
+                                                    ),
+                                                ),
+                                            },
+                                        );
+                                        all_diagnostics.push(diag);
+                                    }
                                     emit_run_event(
                                         tx,
                                         observer.as_ref(),
                                         pb::RunEvent {
                                             run_id: run_id.clone(),
                                             timestamp_unix_ms: unix_now_ms(),
-                                            payload: Some(
-                                                pb::run_event::Payload::DiagnosticsReady(
-                                                    pb::DiagnosticsReadyEvent {
-                                                        step_id: step.id.clone(),
-                                                        distilled_json: dj.clone(),
-                                                        compression_ratio: diag
-                                                            .compression
-                                                            .compression_ratio,
-                                                    },
-                                                ),
-                                            ),
+                                            payload: Some(pb::run_event::Payload::StepFinished(
+                                                pb::StepFinishedEvent {
+                                                    summary: Some(step_to_pb(&summary)),
+                                                },
+                                            )),
                                         },
                                     );
-                                    all_diagnostics.push(diag);
+                                    step_results.push(summary);
+                                    scheduler.on_step_passed(
+                                        &step.id,
+                                        &dag,
+                                        &step_duration_estimates,
+                                    );
+                                    continue;
                                 }
-                                emit_run_event(
-                                    tx,
-                                    observer.as_ref(),
-                                    pb::RunEvent {
-                                        run_id: run_id.clone(),
-                                        timestamp_unix_ms: unix_now_ms(),
-                                        payload: Some(pb::run_event::Payload::StepFinished(
-                                            pb::StepFinishedEvent {
-                                                summary: Some(step_to_pb(&summary)),
-                                            },
-                                        )),
-                                    },
-                                );
-                                step_results.push(summary);
-                                scheduler.on_step_passed(&step.id, &dag, &step_duration_estimates);
-                                continue;
                             }
                         }
 
@@ -2649,27 +2707,59 @@ impl SumexEngine {
                             let out = tokio::select! {
                                 biased;
                                 () = wait_for_shutdown(&mut ctx.cancel_rx) => {
+                                    if let Some(ov) = overlay {
+                                        let _ = ov.unmount_async().await;
+                                    }
                                     return Err(anyhow::Error::new(RunCancelledError {
                                         reason: format!("run cancelled during step '{}'", ctx.step.id),
                                     }));
                                 }
                                 () = wait_for_shutdown(&mut ctx.wave_fail_rx) => {
-                                    drop(overlay);
+                                    if let Some(ov) = overlay {
+                                        let _ = ov.unmount_async().await;
+                                    }
                                     return Ok(IsolatedAttemptOutcome::WaveCancelled);
                                 }
                                 res = ctx.runner.execute_step_with_context(exec_root, ctx.step, ctx.dispatch_ctx) => {
-                                    res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(ctx.secrets, ctx.runtime_secrets, &e.to_string())))?
+                                    match res {
+                                        Ok(out) => out,
+                                        Err(e) => {
+                                            if let Some(ov) = overlay {
+                                                let _ = ov.unmount_async().await;
+                                            }
+                                            return Err(anyhow::anyhow!(
+                                                "{}",
+                                                redact_str_dual(
+                                                    ctx.secrets,
+                                                    ctx.runtime_secrets,
+                                                    &e.to_string()
+                                                )
+                                            ));
+                                        }
+                                    }
                                 }
                             };
-                            let collected = if out.exit_code == 0 {
-                                sumex_core::patch::collect_declared_output_files(
-                                    exec_root,
-                                    &ctx.step.outputs,
-                                )?
+                            let collected = if out.exit_code == 0 && !ctx.step.outputs.is_empty() {
+                                let exec_root_buf = exec_root.to_path_buf();
+                                let outputs_owned = ctx.step.outputs.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = sumex_core::patch::collect_declared_output_files(
+                                        &exec_root_buf,
+                                        &outputs_owned,
+                                    );
+                                    if let Some(mut ov) = overlay {
+                                        let _ = ov.unmount();
+                                    }
+                                    res
+                                })
+                                .await
+                                .context("collect isolated outputs task panicked")??
                             } else {
+                                if let Some(ov) = overlay {
+                                    let _ = ov.unmount_async().await;
+                                }
                                 Vec::new()
                             };
-                            drop(overlay);
                             Ok(IsolatedAttemptOutcome::Completed(Box::new(out), collected))
                         }
 
@@ -2793,7 +2883,12 @@ impl SumexEngine {
                         if let Some(collected) = winning_outputs
                             && !collected.is_empty()
                         {
-                            sumex_core::patch::write_declared_outputs(&ws_root, &collected)?;
+                            let ws_root_out = ws_root.clone();
+                            tokio::task::spawn_blocking(move || {
+                                sumex_core::patch::write_declared_outputs(&ws_root_out, &collected)
+                            })
+                            .await
+                            .context("write isolated declared outputs task panicked")??;
                         }
                         chosen_exec.duration_ms = total_duration_ms;
                         chosen_exec.vm_boot_ms = total_vm_boot_ms;
@@ -2871,20 +2966,32 @@ impl SumexEngine {
                         !passed || step.distiller == sumex_core::DistillerKind::Sarif;
 
                     if should_distill {
-                        let diag_ws =
-                            sumex_runner::resolve_contained_workdir(&ws_root, &step.workdir)
-                                .unwrap_or_else(|_| ws_root.clone());
-                        let mut diag = distill_output(&DistillRequest {
-                            run_id: &run_id_c,
-                            step_id: &step.id,
-                            kind: &step.distiller,
-                            raw_stdout: &clean_stdout,
-                            raw_stderr: &clean_stderr,
-                            raw_log_cas_hash: &raw_log_hash,
-                            workspace_root: Some(&diag_ws),
-                            max_diagnostics: DEFAULT_STEP_STORED_MAX_DIAGNOSTICS,
-                            max_tokens: None,
-                        });
+                        let ws_root_distill = ws_root.clone();
+                        let workdir_distill = step.workdir.clone();
+                        let run_id_distill = run_id_c.clone();
+                        let step_id_distill = step.id.clone();
+                        let distiller_kind = step.distiller;
+                        let raw_log_hash_distill = raw_log_hash.clone();
+                        let mut diag = tokio::task::spawn_blocking(move || {
+                            let diag_ws = sumex_runner::resolve_contained_workdir(
+                                &ws_root_distill,
+                                &workdir_distill,
+                            )
+                            .unwrap_or(ws_root_distill);
+                            distill_output(&DistillRequest {
+                                run_id: &run_id_distill,
+                                step_id: &step_id_distill,
+                                kind: &distiller_kind,
+                                raw_stdout: &clean_stdout,
+                                raw_stderr: &clean_stderr,
+                                raw_log_cas_hash: &raw_log_hash_distill,
+                                workspace_root: Some(&diag_ws),
+                                max_diagnostics: DEFAULT_STEP_STORED_MAX_DIAGNOSTICS,
+                                max_tokens: None,
+                            })
+                        })
+                        .await
+                        .context("distill_output task panicked")?;
                         let trimmed_wd = step.workdir.trim();
                         diag.workdir =
                             (!trimmed_wd.is_empty() && trimmed_wd != "." && trimmed_wd != "./")

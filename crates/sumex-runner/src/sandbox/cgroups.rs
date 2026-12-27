@@ -428,17 +428,31 @@ fn kill_cgroup_processes(step_dir: &Path) {
 }
 
 #[cfg(target_os = "linux")]
+fn cleanup_cgroup_dir_sync(step_dir: &Path) {
+    for _ in 0..20 {
+        kill_cgroup_processes(step_dir);
+        if std::fs::remove_dir(step_dir).is_ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl Drop for CgroupV2Guard {
     fn drop(&mut self) {
         if !self.remove_on_drop {
             return;
         }
-        for _ in 0..20 {
-            kill_cgroup_processes(&self.step_dir);
-            if std::fs::remove_dir(&self.step_dir).is_ok() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        self.remove_on_drop = false;
+        let step_dir = std::mem::take(&mut self.step_dir);
+        if step_dir.as_os_str().is_empty() {
+            return;
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || cleanup_cgroup_dir_sync(&step_dir));
+        } else {
+            cleanup_cgroup_dir_sync(&step_dir);
         }
     }
 }
@@ -779,6 +793,39 @@ mod tests {
         assert!(
             !retry_dir.exists(),
             "cleanup_async must yield on current_thread runtime until blocker clears"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn issue_361_cgroup_drop_offloads_off_current_thread_worker() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        let root = root_tmp.path();
+        let procs_file = root.join("cgroup.procs");
+        std::fs::write(&procs_file, "").unwrap();
+
+        let dir = root.join("drop-offload-cg");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "hold").unwrap();
+        let guard = CgroupV2Guard::from_test_file_with_cleanup(dir.clone(), &procs_file, true);
+
+        let blocker_bg = blocker.clone();
+        let unblocker = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            std::fs::remove_file(&blocker_bg).unwrap();
+        });
+        drop(guard);
+        unblocker.await.unwrap();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while dir.exists() && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            !dir.exists(),
+            "offloaded CgroupV2Guard::drop must remove cgroup dir without blocking current_thread worker"
         );
     }
 }

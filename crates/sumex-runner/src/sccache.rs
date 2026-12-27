@@ -375,19 +375,53 @@ struct PersistentSccacheDaemon {
     last_reported: SccacheStats,
 }
 
-impl PersistentSccacheDaemon {
-    fn is_healthy(&mut self) -> bool {
-        if !matches!(self.child.try_wait(), Ok(None)) {
+const SCCACHE_HEALTH_MAX_ATTEMPTS: usize = 3;
+const SCCACHE_HEALTH_CONNECT_TIMEOUT: Duration = Duration::from_millis(150);
+const SCCACHE_HEALTH_RETRY_DELAY: Duration = Duration::from_millis(25);
+
+async fn probe_sccache_socket_with_retries(
+    sock_path: &Path,
+    attempts: usize,
+    connect_timeout: Duration,
+    retry_delay: Duration,
+    mut is_alive: impl FnMut() -> bool,
+) -> bool {
+    let max_attempts = attempts.max(1);
+    for attempt in 0..max_attempts {
+        if !is_alive() {
             return false;
         }
         #[cfg(unix)]
-        {
-            std::os::unix::net::UnixStream::connect(&self.sock_path).is_ok()
-        }
+        let ok = matches!(
+            tokio::time::timeout(connect_timeout, tokio::net::UnixStream::connect(sock_path)).await,
+            Ok(Ok(_))
+        );
         #[cfg(not(unix))]
-        {
-            self.sock_path.exists()
+        let ok = {
+            let _ = connect_timeout;
+            sock_path.exists()
+        };
+        if ok {
+            return true;
         }
+        if attempt + 1 < max_attempts {
+            tokio::time::sleep(retry_delay).await;
+        }
+    }
+    false
+}
+
+impl PersistentSccacheDaemon {
+    async fn is_healthy(&mut self) -> bool {
+        let child = &mut self.child;
+        probe_sccache_socket_with_retries(
+            &self.sock_path,
+            SCCACHE_HEALTH_MAX_ATTEMPTS,
+            SCCACHE_HEALTH_CONNECT_TIMEOUT,
+            SCCACHE_HEALTH_RETRY_DELAY,
+            || matches!(child.try_wait(), Ok(None)),
+        )
+        .await
     }
 }
 
@@ -419,7 +453,7 @@ impl SccacheDaemonPool {
         };
         let mut guard = slot.lock().await;
         if let Some(daemon) = guard.as_mut() {
-            if daemon.bin == bin_path && daemon.is_healthy() {
+            if daemon.bin == bin_path && daemon.is_healthy().await {
                 return Some((daemon.bin.clone(), daemon.sock_path.clone()));
             }
             #[cfg(unix)]
@@ -696,7 +730,12 @@ async fn spawn_sccache_daemon(
     let deadline = Instant::now() + SCCACHE_START_TIMEOUT;
     loop {
         #[cfg(unix)]
-        let ready = std::os::unix::net::UnixStream::connect(sock_path).is_ok();
+        let ready = tokio::time::timeout(
+            Duration::from_millis(100),
+            tokio::net::UnixStream::connect(sock_path),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok());
         #[cfg(not(unix))]
         let ready = sock_path.exists();
         if ready {
@@ -1651,5 +1690,120 @@ exit 0
         assert_eq!(ro_lines.len(), 1, "RO daemon must stay isolated");
         // Drop cleans up persistent daemon process groups automatically.
         drop(persistent_runner);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_361_sccache_health_probe_retries_transient_blip_and_detects_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok_sock = dir.path().join("ok.sock");
+        let _ok_listener = tokio::net::UnixListener::bind(&ok_sock).unwrap();
+
+        // 1. Immediate healthy connect.
+        assert!(
+            probe_sccache_socket_with_retries(
+                &ok_sock,
+                3,
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+                || true,
+            )
+            .await
+        );
+
+        // 2. Dead child short-circuits immediately even when socket exists.
+        let mut alive_calls = 0usize;
+        assert!(
+            !probe_sccache_socket_with_retries(
+                &ok_sock,
+                3,
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+                || {
+                    alive_calls += 1;
+                    false
+                },
+            )
+            .await
+        );
+        assert_eq!(alive_calls, 1);
+
+        // 3. Transient blip recovers when listener binds before retries exhaust.
+        let delayed_sock = dir.path().join("delayed.sock");
+        let delayed_bg = delayed_sock.clone();
+        let binder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::net::UnixListener::bind(&delayed_bg).unwrap()
+        });
+        assert!(
+            probe_sccache_socket_with_retries(
+                &delayed_sock,
+                6,
+                Duration::from_millis(100),
+                Duration::from_millis(20),
+                || true,
+            )
+            .await
+        );
+        let _kept_delayed = binder.await.unwrap();
+
+        // 4. Exhausted retries return false on unbound socket without sleeping after the final attempt.
+        let missing_sock = dir.path().join("missing.sock");
+        let start_one = Instant::now();
+        assert!(
+            !probe_sccache_socket_with_retries(
+                &missing_sock,
+                1,
+                Duration::from_millis(50),
+                Duration::from_millis(150),
+                || true,
+            )
+            .await
+        );
+        assert!(
+            start_one.elapsed() < Duration::from_millis(100),
+            "single-attempt probe must not sleep after the final failed attempt"
+        );
+        assert!(
+            !probe_sccache_socket_with_retries(
+                &missing_sock,
+                2,
+                Duration::from_millis(50),
+                Duration::from_millis(5),
+                || true,
+            )
+            .await
+        );
+
+        // 5. Direct PersistentSccacheDaemon::is_healthy().await on live vs exited child.
+        let daemon_sock_dir = tempfile::tempdir().unwrap();
+        let daemon_sock = daemon_sock_dir.path().join("d.sock");
+        let live_child = Command::new("sleep").arg("30").spawn().unwrap();
+        let pg_guard = crate::process::ProcessGroupGuard::new(live_child.id());
+        let mut live_daemon = PersistentSccacheDaemon {
+            bin: PathBuf::from("sccache"),
+            _sock_dir: daemon_sock_dir,
+            sock_path: daemon_sock.clone(),
+            path_env: None,
+            pg_guard,
+            child: live_child,
+            last_reported: SccacheStats::default(),
+        };
+        let d_bg = daemon_sock.clone();
+        let d_binder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::net::UnixListener::bind(&d_bg).unwrap()
+        });
+        assert!(
+            live_daemon.is_healthy().await,
+            "live daemon must survive transient socket connect blip"
+        );
+        let _d_listener = d_binder.await.unwrap();
+        let _ = live_daemon.child.kill().await;
+        let _ = live_daemon.child.wait().await;
+        assert!(
+            !live_daemon.is_healthy().await,
+            "exited daemon must report unhealthy"
+        );
     }
 }

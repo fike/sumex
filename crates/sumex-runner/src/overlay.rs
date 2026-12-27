@@ -356,6 +356,28 @@ fn unmount_overlay_with(
     }
 }
 
+fn cleanup_overlay_parts(
+    backend: OverlayBackend,
+    merged_dir: &Path,
+    work_root: Option<TempDir>,
+    sleep_on_retry: bool,
+    run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
+) -> bool {
+    let unmounted = unmount_overlay_with(backend, merged_dir, sleep_on_retry, run_cmd);
+    if unmounted {
+        drop(work_root);
+    } else if let Some(work_root) = work_root {
+        let kept = work_root.keep();
+        warn!(
+            merged_dir = %merged_dir.display(),
+            work_root = %kept.display(),
+            backend = ?backend,
+            "overlay unmount failed; preserving work_root to avoid deleting mounted lowerdir"
+        );
+    }
+    unmounted
+}
+
 impl OverlayMount {
     /// Explicitly unmounts this overlay and cleans up its temporary work root.
     /// Returns `true` when unmounted cleanly (or already copy-fallback), `false` if unmount failed.
@@ -363,32 +385,59 @@ impl OverlayMount {
         self.cleanup_with(true, run_unmount_command)
     }
 
+    /// Asynchronously unmounts this overlay on Tokio's blocking thread pool.
+    pub async fn unmount_async(mut self) -> bool {
+        tokio::task::spawn_blocking(move || self.unmount())
+            .await
+            .unwrap_or(false)
+    }
+
     fn cleanup_with(
         &mut self,
         sleep_on_retry: bool,
         run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
     ) -> bool {
-        let unmounted =
-            unmount_overlay_with(self.backend, &self.merged_dir, sleep_on_retry, run_cmd);
+        let unmounted = cleanup_overlay_parts(
+            self.backend,
+            &self.merged_dir,
+            self._work_root.take(),
+            sleep_on_retry,
+            run_cmd,
+        );
         if unmounted {
             self.backend = OverlayBackend::CopyFallback;
-            drop(self._work_root.take());
-        } else if let Some(work_root) = self._work_root.take() {
-            let kept = work_root.keep();
-            warn!(
-                merged_dir = %self.merged_dir.display(),
-                work_root = %kept.display(),
-                backend = ?self.backend,
-                "overlay unmount failed; preserving work_root to avoid deleting mounted lowerdir"
-            );
         }
         unmounted
     }
 }
 
+fn should_skip_overlay_drop(backend: OverlayBackend, has_work_root: bool) -> bool {
+    backend == OverlayBackend::CopyFallback && !has_work_root
+}
+
 impl Drop for OverlayMount {
     fn drop(&mut self) {
-        let _ = self.cleanup_with(true, run_unmount_command);
+        if should_skip_overlay_drop(self.backend, self._work_root.is_some()) {
+            return;
+        }
+        let backend = self.backend;
+        let work_root = self._work_root.take();
+        let merged_dir = std::mem::take(&mut self.merged_dir);
+        self.backend = OverlayBackend::CopyFallback;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = cleanup_overlay_parts(
+                    backend,
+                    &merged_dir,
+                    work_root,
+                    true,
+                    run_unmount_command,
+                );
+            });
+        } else {
+            let _ =
+                cleanup_overlay_parts(backend, &merged_dir, work_root, true, run_unmount_command);
+        }
     }
 }
 
@@ -762,5 +811,66 @@ mod tests {
         std::fs::create_dir_all(&cur).unwrap();
         let deep_err = OverlayMount::copy_fallback(deep_ws.path()).unwrap_err();
         assert_eq!(deep_err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn issue_361_overlay_unmount_async_and_drop_offloads_on_tokio_runtime() {
+        let base = TempDir::new().unwrap();
+        std::fs::write(base.path().join("f.txt"), "ok").unwrap();
+
+        let ov_async = OverlayMount::copy_fallback(base.path()).unwrap();
+        let merged_async = ov_async.merged_dir.clone();
+        assert!(ov_async.unmount_async().await);
+        assert!(!merged_async.exists());
+
+        let ov_drop = OverlayMount::copy_fallback(base.path()).unwrap();
+        let merged_drop = ov_drop.merged_dir.clone();
+        drop(ov_drop);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while merged_drop.exists() && Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            !merged_drop.exists(),
+            "offloaded OverlayMount::drop must clean up its temporary directory"
+        );
+
+        assert!(should_skip_overlay_drop(
+            OverlayBackend::CopyFallback,
+            false
+        ));
+        assert!(!should_skip_overlay_drop(
+            OverlayBackend::CopyFallback,
+            true
+        ));
+        assert!(!should_skip_overlay_drop(
+            OverlayBackend::FuseOverlayfs,
+            false
+        ));
+        assert!(!should_skip_overlay_drop(
+            OverlayBackend::FuseOverlayfs,
+            true
+        ));
+
+        // Dropping an unmounted FuseOverlayfs whose unmount fails must invoke cleanup_overlay_parts
+        // and preserve work_root on disk (rather than letting TempDir::drop delete it).
+        let kept_root = TempDir::new().unwrap();
+        let kept_path = kept_root.path().to_path_buf();
+        let missing_merged = kept_path.join("not-mounted");
+        let fake_mount = OverlayMount {
+            _work_root: Some(kept_root),
+            merged_dir: missing_merged,
+            backend: OverlayBackend::FuseOverlayfs,
+        };
+        drop(fake_mount);
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        // Wait briefly for the offloaded spawn_blocking cleanup to finish (if still running).
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            kept_path.exists() && Instant::now() < wait_deadline,
+            "failed FuseOverlayfs drop must preserve work_root instead of deleting it"
+        );
+        let _ = std::fs::remove_dir_all(&kept_path);
     }
 }

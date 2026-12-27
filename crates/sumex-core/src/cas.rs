@@ -864,45 +864,58 @@ impl CasStore {
     }
 
     /// Inserts validated per-mutant cache entries (`"caught"` or `"unviable"` only) inside a
-    /// single transaction. Entries with invalid keys, empty `repo_id`, or non-cacheable outcomes
-    /// (`"missed"`, `"timeout"`, etc.) are skipped silently.
+    /// single `BEGIN IMMEDIATE` transaction. Entries with invalid keys, empty `repo_id`, or
+    /// non-cacheable outcomes (`"missed"`, `"timeout"`, etc.) are skipped silently.
     pub async fn put_mutant_outcomes(&self, entries: &[StoredMutantOutcome]) -> Result<usize> {
         if entries.is_empty() {
             return Ok(0);
         }
         let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
-        let mut tx = self.pool.begin().await?;
-        let mut inserted = 0usize;
-        for entry in entries {
-            if !is_valid_mutant_key(&entry.mutant_key)
-                || !is_cacheable_mutant_outcome(&entry.outcome)
-                || entry.repo_id.trim().is_empty()
-            {
-                continue;
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let res = async {
+            let mut inserted = 0usize;
+            for entry in entries {
+                if !is_valid_mutant_key(&entry.mutant_key)
+                    || !is_cacheable_mutant_outcome(&entry.outcome)
+                    || entry.repo_id.trim().is_empty()
+                {
+                    continue;
+                }
+                let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+                sqlx::query(
+                    r#"
+                    INSERT OR REPLACE INTO mutant_cache (
+                        mutant_key, repo_id, outcome, package_name, mutated_file,
+                        mutant_name, duration_ms, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    "#,
+                )
+                .bind(&entry.mutant_key)
+                .bind(&entry.repo_id)
+                .bind(&entry.outcome)
+                .bind(&entry.package_name)
+                .bind(&entry.mutated_file)
+                .bind(&entry.mutant_name)
+                .bind(duration_i64)
+                .bind(now_ms)
+                .execute(&mut *conn)
+                .await?;
+                inserted += 1;
             }
-            let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
-            sqlx::query(
-                r#"
-                INSERT OR REPLACE INTO mutant_cache (
-                    mutant_key, repo_id, outcome, package_name, mutated_file,
-                    mutant_name, duration_ms, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                "#,
-            )
-            .bind(&entry.mutant_key)
-            .bind(&entry.repo_id)
-            .bind(&entry.outcome)
-            .bind(&entry.package_name)
-            .bind(&entry.mutated_file)
-            .bind(&entry.mutant_name)
-            .bind(duration_i64)
-            .bind(now_ms)
-            .execute(&mut *tx)
-            .await?;
-            inserted += 1;
+            Ok::<usize, anyhow::Error>(inserted)
         }
-        tx.commit().await?;
-        Ok(inserted)
+        .await;
+        match res {
+            Ok(inserted) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                Ok(inserted)
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                Err(err)
+            }
+        }
     }
 
     /// Fetches cached per-mutant outcomes for the requested `keys` in parameterized chunks.
@@ -1478,16 +1491,30 @@ impl CasStore {
         })
     }
 
-    /// Stores a remote `sccache` artifact in CAS blobs and indexes it in `compiler_cache`.
+    /// Stores a remote `sccache` artifact in CAS blobs and indexes it in `compiler_cache`,
+    /// holding an active-run guard across blob write/dedup and SQLite indexing so concurrent GC
+    /// cannot unlink a deduplicated blob before the index row is committed.
     pub async fn put_compiler_cache_entry(
         &self,
         cache_key: &str,
         bytes: &[u8],
     ) -> Result<CompilerCacheMeta> {
+        self.put_compiler_cache_entry_with_hook(cache_key, bytes, std::future::ready(()))
+            .await
+    }
+
+    async fn put_compiler_cache_entry_with_hook<F: std::future::Future<Output = ()>>(
+        &self,
+        cache_key: &str,
+        bytes: &[u8],
+        after_put_blob: F,
+    ) -> Result<CompilerCacheMeta> {
         if !is_valid_compiler_cache_key(cache_key) {
             anyhow::bail!("invalid compiler cache key");
         }
+        let active_guard = self.enter_active_run();
         let cas_hash = self.put_blob(bytes).await?;
+        after_put_blob.await;
         let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
         let size_bytes = bytes.len() as u64;
         sqlx::query(
@@ -1507,6 +1534,7 @@ impl CasStore {
         .bind(now_ms)
         .execute(&self.pool)
         .await?;
+        drop(active_guard);
         Ok(CompilerCacheMeta {
             cache_key: cache_key.to_string(),
             cas_hash,
@@ -1637,45 +1665,57 @@ impl CasStore {
         let max_age_ms = opts.max_age_secs.saturating_mul(1_000);
         let cutoff_ms = i64::try_from(now_ms.saturating_sub(max_age_ms)).unwrap_or(i64::MAX);
 
-        let mut tx = self.pool.begin().await?;
-        let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
-            .bind(cutoff_ms)
-            .execute(&mut *tx)
-            .await?;
-        let mut removed_cache_entries = res.rows_affected();
-        let removed_compiler_cache =
-            sqlx::query("DELETE FROM compiler_cache WHERE last_accessed_at < ?")
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let gc_delete_res = async {
+            let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
                 .bind(cutoff_ms)
-                .execute(&mut *tx)
+                .execute(&mut *conn)
+                .await?;
+            let mut removed_cache_entries = res.rows_affected();
+            let removed_compiler_cache =
+                sqlx::query("DELETE FROM compiler_cache WHERE last_accessed_at < ?")
+                    .bind(cutoff_ms)
+                    .execute(&mut *conn)
+                    .await?
+                    .rows_affected();
+            removed_cache_entries = removed_cache_entries.saturating_add(removed_compiler_cache);
+
+            sqlx::query("DELETE FROM mutant_cache WHERE created_at < ?")
+                .bind(cutoff_ms)
+                .execute(&mut *conn)
+                .await?;
+
+            let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
+                let runs_cutoff_ms =
+                    i64::try_from(now_ms.saturating_sub(runs_max_age_secs.saturating_mul(1_000)))
+                        .unwrap_or(i64::MAX);
+                sqlx::query(
+                    "DELETE FROM runs WHERE created_at < ? AND state != 'QUEUED' AND state != 'RUNNING'",
+                )
+                .bind(runs_cutoff_ms)
+                .execute(&mut *conn)
                 .await?
-                .rows_affected();
-        removed_cache_entries = removed_cache_entries.saturating_add(removed_compiler_cache);
-
-        sqlx::query("DELETE FROM mutant_cache WHERE created_at < ?")
-            .bind(cutoff_ms)
-            .execute(&mut *tx)
-            .await?;
-
-        let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
-            let runs_cutoff_ms =
-                i64::try_from(now_ms.saturating_sub(runs_max_age_secs.saturating_mul(1_000)))
-                    .unwrap_or(i64::MAX);
-            sqlx::query(
-                "DELETE FROM runs WHERE created_at < ? AND state != 'QUEUED' AND state != 'RUNNING'",
-            )
-            .bind(runs_cutoff_ms)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        } else {
-            0
+                .rows_affected()
+            } else {
+                0
+            };
+            Ok::<(u64, u64), anyhow::Error>((removed_cache_entries, removed_runs))
+        }
+        .await;
+        let (removed_cache_entries, removed_runs) = match gc_delete_res {
+            Ok(counts) => {
+                sqlx::query("COMMIT").execute(&mut *conn).await?;
+                counts
+            }
+            Err(err) => {
+                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                return Err(err);
+            }
         };
 
-        let live_hashes = {
-            tx.commit().await?;
-            let mut read_conn = self.pool.acquire().await?;
-            gc_collect_live_hashes_paged(&mut read_conn, GC_PAGE_SIZE).await?
-        };
+        let live_hashes = gc_collect_live_hashes_paged(&mut conn, GC_PAGE_SIZE).await?;
+        drop(conn);
 
         on_snapshot.await;
 
@@ -5077,5 +5117,86 @@ mod tests {
             read_big.downcast_ref::<CasError>(),
             Some(CasError::BlobTooLarge { max_bytes: 4, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn issue_361_put_compiler_cache_entry_protected_from_concurrent_gc_and_immediate_writes()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let payload = b"issue-361-dedup-compiler-artifact";
+        let blob_hash = cas.put_blob(payload).await.unwrap();
+        let digest = Sha256Digest::parse(&blob_hash).unwrap();
+        let obj_path = cas.objects_dir.join(digest.relative_object_path());
+        let backdate = std::time::SystemTime::now() - std::time::Duration::from_secs(7_200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&obj_path)
+            .unwrap()
+            .set_modified(backdate)
+            .unwrap();
+
+        let cas_for_gc = cas.clone();
+        let meta = cas
+            .put_compiler_cache_entry_with_hook("a/b/dedup-race", payload, async move {
+                let stats = cas_for_gc
+                    .gc_with_options(GcOptions {
+                        max_age_secs: 0,
+                        min_blob_age_secs: 0,
+                        runs_max_age_secs: None,
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    stats.removed_blobs, 0,
+                    "active_guard must protect deduplicated blob from concurrent GC"
+                );
+            })
+            .await
+            .unwrap();
+        assert_eq!(meta.cas_hash, blob_hash);
+        let (_, stored) = cas
+            .get_compiler_cache_entry("a/b/dedup-race")
+            .await
+            .unwrap()
+            .expect("indexed compiler_cache entry and blob must both exist");
+        assert_eq!(stored, payload);
+
+        // Concurrent writers using BEGIN IMMEDIATE must complete cleanly without SQLITE_BUSY.
+        let mut tasks = Vec::new();
+        for i in 0..6u64 {
+            let cas_w = cas.clone();
+            tasks.push(tokio::spawn(async move {
+                let key = format!("a/b/concurrent-{i}");
+                let body = format!("artifact-{i}");
+                cas_w
+                    .put_compiler_cache_entry(&key, body.as_bytes())
+                    .await
+                    .unwrap();
+                cas_w
+                    .put_mutant_outcomes(&[StoredMutantOutcome {
+                        mutant_key: format!("sha256:{i:064x}"),
+                        repo_id: "acme/app".into(),
+                        outcome: "caught".into(),
+                        package_name: "pkg".into(),
+                        mutated_file: "src/lib.rs".into(),
+                        mutant_name: format!("mut_{i}"),
+                        duration_ms: i,
+                    }])
+                    .await
+                    .unwrap();
+                cas_w
+                    .gc_with_options(GcOptions {
+                        max_age_secs: 3600,
+                        min_blob_age_secs: 3600,
+                        runs_max_age_secs: None,
+                    })
+                    .await
+                    .unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
     }
 }

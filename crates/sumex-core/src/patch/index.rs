@@ -50,10 +50,19 @@ pub struct WorkspaceFileIndex {
     ast_cache: BTreeMap<PathBuf, String>,
 }
 
+fn ignore_vanished_io_err<T>(res: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 impl WorkspaceFileIndex {
     /// Walks `root` once (pruning only depth-1 `.git`, `target`, and `node_modules` directories)
     /// and indexes regular files (including Unix executable bits) and symlinks.
     pub fn scan(root: &Path) -> Result<Self, std::io::Error> {
+        let _ = std::fs::metadata(root)?;
         let mut files = BTreeMap::new();
         let mut symlinks = BTreeMap::new();
         let mut path_files = BTreeMap::new();
@@ -62,7 +71,10 @@ impl WorkspaceFileIndex {
             .into_iter()
             .filter_entry(|e| should_descend_workspace_entry(e, None))
         {
-            let entry = entry_res.map_err(std::io::Error::from)?;
+            let Some(entry) = ignore_vanished_io_err(entry_res.map_err(std::io::Error::from))?
+            else {
+                continue;
+            };
             let Ok(rel) = entry.path().strip_prefix(root) else {
                 continue;
             };
@@ -70,15 +82,22 @@ impl WorkspaceFileIndex {
                 continue;
             }
             if entry.file_type().is_symlink() {
-                let target = std::fs::read_link(entry.path())?;
+                let Some(target) = ignore_vanished_io_err(std::fs::read_link(entry.path()))? else {
+                    continue;
+                };
                 symlinks.insert(
                     rel.to_string_lossy().to_string(),
                     target.to_string_lossy().to_string(),
                 );
                 path_symlinks.insert(rel.to_path_buf(), target.into_os_string());
             } else if entry.file_type().is_file() {
-                let meta = std::fs::symlink_metadata(entry.path())?;
-                let bytes = std::fs::read(entry.path())?;
+                let Some(meta) = ignore_vanished_io_err(std::fs::symlink_metadata(entry.path()))?
+                else {
+                    continue;
+                };
+                let Some(bytes) = ignore_vanished_io_err(std::fs::read(entry.path()))? else {
+                    continue;
+                };
                 let digest = sha256_hex(&bytes);
                 let exec_mode = read_exec_bits(&meta);
                 files.insert(rel.to_string_lossy().to_string(), digest.clone());
@@ -661,5 +680,63 @@ pub(super) fn resolve_allowed_languages(
             .iter()
             .flat_map(|n| crate::ast::AstLanguage::enabled_for(n).iter().copied())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn issue_361_scan_tolerates_vanished_entries_and_errors_on_missing_root() {
+        assert_eq!(ignore_vanished_io_err(Ok(7usize)).unwrap(), Some(7));
+        assert_eq!(
+            ignore_vanished_io_err::<usize>(Err(std::io::Error::from(
+                std::io::ErrorKind::NotFound
+            )))
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            ignore_vanished_io_err::<usize>(Err(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied
+            )))
+            .unwrap_err()
+            .kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing_root = dir.path().join("missing-root");
+        assert_eq!(
+            WorkspaceFileIndex::scan(&missing_root).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let root = dir.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("keep.txt"), "stable\n").unwrap();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let root_bg = root.clone();
+        let churn = std::thread::spawn(move || {
+            let mut seq = 0u64;
+            while !stop_bg.load(Ordering::Relaxed) {
+                let p = root_bg.join(format!("ephemeral-{}.tmp", seq % 8));
+                let _ = std::fs::write(&p, b"transient");
+                let _ = std::fs::remove_file(&p);
+                seq = seq.wrapping_add(1);
+            }
+        });
+
+        for _ in 0..200 {
+            let idx = WorkspaceFileIndex::scan(&root).unwrap();
+            assert!(idx.files().contains_key("keep.txt"));
+        }
+        stop.store(true, Ordering::Relaxed);
+        churn.join().unwrap();
     }
 }
