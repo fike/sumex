@@ -4169,12 +4169,15 @@ async fn issue_245_run_scoped_pool_b_lease_reuse_strict_isolation_deadlock_and_r
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    // Finished handles are pruned on both try_lock and locked fallback paths.
+    // Finished handles are pruned synchronously on registration.
     let wait_all_finished = |r: Arc<K8sSandboxPoolRunner>| async move {
         let dl = tokio::time::Instant::now() + Duration::from_secs(2);
         loop {
             let all_done = {
-                let guard = r.cleanup_tasks_handle().lock().await;
+                let guard = r
+                    .cleanup_tasks_handle()
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 guard.iter().all(|h| h.is_finished())
             };
             if all_done {
@@ -4192,33 +4195,31 @@ async fn issue_245_run_scoped_pool_b_lease_reuse_strict_isolation_deadlock_and_r
     assert_eq!(
         runner2.pending_cleanup_task_count().await,
         1,
-        "try_lock path must prune finished cleanup handles"
+        "synchronous registration must prune finished cleanup handles"
     );
     wait_all_finished(runner2.clone()).await;
     let prev_id = {
-        let _hold = runner2.cleanup_tasks_handle().lock().await;
-        let id = _hold[0].id();
-        runner2.spawn_release_run_lease("noop_locked".into());
-        id
+        let guard = runner2
+            .cleanup_tasks_handle()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard[0].id()
     };
-    let locked_dl = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        let (len, replaced) = {
-            let guard = runner2.cleanup_tasks_handle().lock().await;
-            (guard.len(), guard.iter().any(|h| h.id() != prev_id))
-        };
-        if replaced {
-            assert_eq!(
-                len, 1,
-                "locked fallback path must prune finished cleanup handles"
-            );
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < locked_dl,
-            "locked fallback path did not finish registering handle (len={len})"
+    runner2.spawn_release_run_lease("noop_sync".into());
+    {
+        let guard = runner2
+            .cleanup_tasks_handle()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            guard.len(),
+            1,
+            "consecutive synchronous registration must prune finished handles"
         );
-        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(
+            guard.iter().any(|h| h.id() != prev_id),
+            "synchronous registration must immediately contain the new task handle"
+        );
     }
     assert_eq!(
         runner2.drain_claim_cleanups(Duration::from_secs(5)).await,
@@ -6088,12 +6089,17 @@ async fn issue_274_pool_b_intra_run_parallelism_fairness_eviction_and_multi_slot
     assert!(!can_scale_out_run_lease(0, 1, 2, 1));
     assert!(!can_scale_out_run_lease(usize::MAX, 1, usize::MAX, 0));
 
-    assert!(should_yield_surplus_claim(2, 1, 1));
-    assert!(should_yield_surplus_claim(3, 1, 2));
-    assert!(!should_yield_surplus_claim(1, 1, 1));
-    assert!(!should_yield_surplus_claim(2, 2, 1));
-    assert!(!should_yield_surplus_claim(2, 0, 1));
-    assert!(!should_yield_surplus_claim(2, 1, 0));
+    assert!(should_yield_surplus_claim(2, 1, 1, true));
+    assert!(should_yield_surplus_claim(2, 1, 1, false));
+    assert!(should_yield_surplus_claim(3, 1, 2, false));
+    assert!(should_yield_surplus_claim(1, 1, 1, true));
+    assert!(!should_yield_surplus_claim(1, 1, 1, false));
+    assert!(!should_yield_surplus_claim(0, 1, 1, true));
+    assert!(!should_yield_surplus_claim(2, 2, 1, true));
+    assert!(!should_yield_surplus_claim(2, 0, 1, true));
+    assert!(!should_yield_surplus_claim(2, 1, 0, true));
+    assert!(!should_yield_surplus_claim(1, 1, 0, true));
+    assert!(!should_yield_surplus_claim(1, 2, 1, true));
 
     assert!(should_listen_global_permit(0, 1));
     assert!(should_listen_global_permit(1, 2));
@@ -6186,13 +6192,14 @@ async fn issue_274_pool_b_intra_run_parallelism_fairness_eviction_and_multi_slot
         guard.disarm();
         let counter = Arc::new(AtomicU64::new(0));
         Arc::new(ActiveRunClaim {
+            claim_name: name.into(),
             sandbox_name: name.into(),
             client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch),
             dispatch_slots: Some(dispatch_slots_for_worker(max_slots)),
             in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
             draining_for_yield: AtomicBool::new(false),
-            _in_flight_guard: ClaimsInFlightGuard::enter(counter),
-            guard,
+            in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(counter))),
+            guard: std::sync::Mutex::new(Some(guard)),
         })
     };
     let ca = mk_dummy_claim("sb-a", 3, 2);
@@ -7443,13 +7450,16 @@ async fn pr_r1_l1_pin_boot_nonce_heartbeat_fifo_drain_and_pool_b_guards() {
         state: std::sync::Mutex::new(RunLeaseInner {
             released: false,
             active: vec![Arc::new(ActiveRunClaim {
+                claim_name: "sumex-claim-active".into(),
                 sandbox_name: "sb-active".into(),
                 client: pb::worker_node_service_client::WorkerNodeServiceClient::new(dummy_ch),
                 dispatch_slots: Some(dispatch_slots_for_worker(1)),
                 in_flight_steps: Arc::new(AtomicUsize::new(0)),
                 draining_for_yield: AtomicBool::new(false),
-                _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
-                guard: active_guard,
+                in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::new(
+                    AtomicU64::new(0),
+                )))),
+                guard: std::sync::Mutex::new(Some(active_guard)),
             })],
             pending_claims: 0,
             ..Default::default()
@@ -7904,13 +7914,16 @@ async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
         );
         guard.disarm();
         Arc::new(ActiveRunClaim {
+            claim_name: name.into(),
             sandbox_name: name.into(),
             client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch.clone()),
             dispatch_slots: Some(dispatch_slots_for_worker(2)),
             in_flight_steps: Arc::new(AtomicUsize::new(0)),
             draining_for_yield: AtomicBool::new(draining),
-            _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
-            guard,
+            in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::new(
+                AtomicU64::new(0),
+            )))),
+            guard: std::sync::Mutex::new(Some(guard)),
         })
     };
     let draining = mk_claim("sb-drain", true);
@@ -8335,13 +8348,16 @@ async fn issue_304_unready_ping_trips_circuit_breaker_and_existing_ping_retries_
     );
     g.disarm();
     let busy_claim = ActiveRunClaim {
+        claim_name: "sumex-claim-busy".into(),
         sandbox_name: "sb-busy".into(),
         client: pb::worker_node_service_client::WorkerNodeServiceClient::new(w_ch),
         dispatch_slots: Some(dispatch_slots_for_worker(2)),
         in_flight_steps: Arc::new(AtomicUsize::new(2)),
         draining_for_yield: AtomicBool::new(false),
-        _in_flight_guard: ClaimsInFlightGuard::enter(Arc::new(AtomicU64::new(0))),
-        guard: g,
+        in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::new(
+            AtomicU64::new(0),
+        )))),
+        guard: std::sync::Mutex::new(Some(g)),
     };
     assert!(runner.probe_existing_claim_ping(&busy_claim).await);
 
@@ -8522,4 +8538,632 @@ async fn issue_299_encode_mutant_cache_seed_and_worker_service_guards() {
     assert_eq!(rw_resp.exit_code, 0);
     assert!(String::from_utf8_lossy(&rw_resp.stdout).contains("aaaaaaaaaaaaaaaa"));
     assert_eq!(rw_resp.mutant_cache_updates, write_line.as_bytes());
+}
+
+#[tokio::test]
+async fn issue_359_pool_b_deadlock_handoff_half_open_and_multislot_cleanup() {
+    use axum::extract::Path as AxumPath;
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    #[derive(Clone)]
+    struct K8s359State {
+        creates: Arc<AtomicUsize>,
+        deletes: Arc<AtomicUsize>,
+        claims: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+        create_entered: Option<Arc<Notify>>,
+        create_gate: Option<Arc<Notify>>,
+        fail_create: Arc<AtomicBool>,
+    }
+    async fn k8s_359_create(
+        axum::extract::State(st): axum::extract::State<K8s359State>,
+        Json(body): Json<Value>,
+    ) -> (StatusCode, Json<Value>) {
+        if st.fail_create.load(Ordering::Acquire) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "message": "injected failure" })),
+            );
+        }
+        let name = body
+            .pointer("/metadata/name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let idx = st.creates.fetch_add(1, Ordering::SeqCst);
+        let sb = format!("kata-359-{}", idx + 1);
+        st.claims.lock().await.insert(name.clone(), sb.clone());
+        if idx == 0 {
+            if let Some(ref entered) = st.create_entered {
+                entered.notify_one();
+            }
+            if let Some(ref gate) = st.create_gate {
+                gate.notified().await;
+            }
+        }
+        (
+            StatusCode::CREATED,
+            Json(json!({
+                "metadata": { "name": name },
+                "status": {
+                    "conditions": [{ "type": "Ready", "status": "True" }],
+                    "sandbox": { "name": sb, "podIPs": ["127.0.0.1"] }
+                }
+            })),
+        )
+    }
+    async fn k8s_359_get(
+        axum::extract::State(st): axum::extract::State<K8s359State>,
+        AxumPath(name): AxumPath<String>,
+    ) -> (StatusCode, Json<Value>) {
+        if let Some(sb) = st.claims.lock().await.get(&name).cloned() {
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "metadata": { "name": name },
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": sb, "podIPs": ["127.0.0.1"] }
+                    }
+                })),
+            )
+        } else {
+            (StatusCode::NOT_FOUND, Json(json!({})))
+        }
+    }
+    async fn k8s_359_delete(
+        axum::extract::State(st): axum::extract::State<K8s359State>,
+        AxumPath(name): AxumPath<String>,
+    ) -> StatusCode {
+        st.deletes.fetch_add(1, Ordering::SeqCst);
+        st.claims.lock().await.remove(&name);
+        StatusCode::OK
+    }
+    let spawn_k8s_359 = |create_entered: Option<Arc<Notify>>, create_gate: Option<Arc<Notify>>| async move {
+        let st = K8s359State {
+            creates: Arc::new(AtomicUsize::new(0)),
+            deletes: Arc::new(AtomicUsize::new(0)),
+            claims: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            create_entered,
+            create_gate,
+            fail_create: Arc::new(AtomicBool::new(false)),
+        };
+        let app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                post(k8s_359_create),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                get(k8s_359_get).delete(k8s_359_delete),
+            )
+            .with_state(st.clone());
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(l, app).await;
+        });
+        (st, format!("http://{addr}"), srv)
+    };
+
+    struct Worker359 {
+        max_slots: u32,
+        step_entered: HashMap<String, Arc<Notify>>,
+        step_gate: HashMap<String, Arc<Notify>>,
+        ping_entered: Option<Arc<Notify>>,
+        ping_gate: Option<Arc<Notify>>,
+        active_long_at_ping: Arc<AtomicUsize>,
+        lease_probe: Arc<tokio::sync::Mutex<Option<Arc<RunSandboxLease>>>>,
+    }
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for Worker359 {
+        async fn ping(
+            &self,
+            _req: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            if let Some(lease) = self.lease_probe.lock().await.clone() {
+                let count = lease.state.lock().unwrap().active_long_step_deadlines.len();
+                self.active_long_at_ping.store(count, Ordering::SeqCst);
+            }
+            if let Some(ref entered) = self.ping_entered {
+                entered.notify_one();
+            }
+            if let Some(ref gate) = self.ping_gate {
+                gate.notified().await;
+            }
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "w-359".into(),
+                backend: "local_isolated".into(),
+                kernel_release: "6.12-kata".into(),
+                ready: true,
+                max_slots: self.max_slots,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            let spec: StepSpec = serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+            if let Some(entered) = self.step_entered.get(&spec.id) {
+                entered.notify_one();
+            }
+            if let Some(gate) = self.step_gate.get(&spec.id) {
+                gate.notified().await;
+            }
+            Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                output_files: Vec::new(),
+                output_blobs: Vec::new(),
+                runner_backend: "local_isolated".into(),
+                worker_id: "w-359".into(),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: String::new(),
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: String::new(),
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            }))
+        }
+    }
+    let spawn_worker_359 = |svc: Worker359| async move {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(l);
+        let srv = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(svc))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+        (port, srv)
+    };
+    let mk_runner_359 = |api_url: String, port: u16, max_claims: usize| async move {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(tmp.path()).await.unwrap();
+        let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let r = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url,
+                    namespace: "ns".into(),
+                    warm_pool: "wp".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: port,
+                    control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                    claim_timeout: Duration::from_secs(2),
+                    worker_auth_token: None,
+                },
+                reg,
+            )
+            .unwrap()
+            .with_max_concurrent_claims(max_claims)
+            .with_max_claims_per_run(max_claims)
+            .with_claim_queue_timeout(Duration::from_secs(2)),
+        );
+        (tmp, r)
+    };
+    let mk_step_359 = |id: &str, iso: sumex_core::IsolationTier, timeout_ms: u64| StepSpec {
+        id: id.into(),
+        name: None,
+        depends_on: vec![],
+        stage: sumex_core::Stage::PrePr,
+        command: vec!["true".into()],
+        commands: vec![],
+        workdir: String::new(),
+        inputs: vec![],
+        interface_inputs: vec![],
+        outputs: vec![],
+        env: std::collections::BTreeMap::new(),
+        env_allowlist: vec![],
+        cache_policy: sumex_core::CachePolicy::ReadOnly,
+        ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+        resources: sumex_core::ResourceLimits {
+            timeout_ms,
+            ..Default::default()
+        },
+        isolation: iso,
+        flakiness: sumex_core::FlakinessConfig::default(),
+        distiller: sumex_core::DistillerKind::Auto,
+        concurrency_group: None,
+        services: vec![],
+        cancel_on_wave_failure: false,
+        blocking: true,
+        on_demand: false,
+        schedule: None,
+    };
+
+    let ws = tempfile::tempdir().unwrap();
+
+    // A. Circular self-deadlock (RES-C1): max_concurrent_claims == 1 mixed wave.
+    let create_ent_a = Arc::new(Notify::new());
+    let create_gate_a = Arc::new(Notify::new());
+    let (st_a, url_a, k8s_a) =
+        spawn_k8s_359(Some(create_ent_a.clone()), Some(create_gate_a.clone())).await;
+    let (port_a, w_a) = spawn_worker_359(Worker359 {
+        max_slots: 1,
+        step_entered: HashMap::new(),
+        step_gate: HashMap::new(),
+        ping_entered: None,
+        ping_gate: None,
+        active_long_at_ping: Arc::new(AtomicUsize::new(0)),
+        lease_probe: Arc::new(tokio::sync::Mutex::new(None)),
+    })
+    .await;
+    let (_tmp_a, r_a) = mk_runner_359(url_a, port_a, 1).await;
+    let ctx_a = StepDispatchContext {
+        run_id: Some("run_359_a".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let r_a1 = Arc::clone(&r_a);
+    let ws_a1 = ws.path().to_path_buf();
+    let ctx_a1 = ctx_a.clone();
+    let h_auto = tokio::spawn(async move {
+        r_a1.execute_step_with_context(
+            &ws_a1,
+            &mk_step_359("auto-1", sumex_core::IsolationTier::Auto, 5_000),
+            &ctx_a1,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), create_ent_a.notified())
+        .await
+        .expect("auto step must enter claim creation");
+    let r_a2 = Arc::clone(&r_a);
+    let ws_a2 = ws.path().to_path_buf();
+    let ctx_a2 = ctx_a.clone();
+    let h_strict = tokio::spawn(async move {
+        r_a2.execute_step_with_context(
+            &ws_a2,
+            &mk_step_359("strict-1", sumex_core::IsolationTier::EphemeralVm, 5_000),
+            &ctx_a2,
+        )
+        .await
+    });
+    let wait_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while r_a.claim_waiters.load(Ordering::Acquire) == 0 {
+        assert!(
+            tokio::time::Instant::now() < wait_dl,
+            "strict waiter did not queue"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    create_gate_a.notify_waiters();
+    let (res_auto, res_strict) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(h_auto, h_strict)
+    })
+    .await
+    .expect("mixed wave under max_concurrent_claims == 1 must not self-deadlock");
+    assert_eq!(res_auto.unwrap().unwrap().exit_code, 0);
+    assert_eq!(res_strict.unwrap().unwrap().exit_code, 0);
+    assert_eq!(st_a.creates.load(Ordering::SeqCst), 2);
+    assert_eq!(st_a.deletes.load(Ordering::SeqCst), 2);
+    assert_eq!(r_a.pool_b_snapshot().claims_in_flight, 0);
+
+    // evict_run_lease_claim spares busy claim (in_flight_steps == 1) while evicting idle sibling.
+    let mk_ev_claim = |name: &str, in_flight: usize| {
+        let ch = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let g = SandboxClaimGuard::new(
+            r_a.client.clone(),
+            r_a.claim_item_url(name),
+            r_a.tokens.clone(),
+            name.into(),
+        )
+        .with_live_claims(Arc::clone(&r_a.live_claim_names));
+        Arc::new(ActiveRunClaim {
+            claim_name: name.into(),
+            sandbox_name: name.into(),
+            client: pb::worker_node_service_client::WorkerNodeServiceClient::new(ch),
+            dispatch_slots: Some(dispatch_slots_for_worker(1)),
+            in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
+            draining_for_yield: AtomicBool::new(false),
+            in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::clone(
+                &r_a.claims_in_flight,
+            )))),
+            guard: std::sync::Mutex::new(Some(g)),
+        })
+    };
+    let ev_lease = Arc::new(RunSandboxLease {
+        state: std::sync::Mutex::new(RunLeaseInner {
+            active: vec![mk_ev_claim("claim-busy", 1), mk_ev_claim("claim-idle", 0)],
+            ..Default::default()
+        }),
+        notify: Notify::new(),
+    });
+    r_a.run_leases
+        .lock()
+        .await
+        .insert("run_evict_mix".into(), Arc::clone(&ev_lease));
+    let del_before = st_a.deletes.load(Ordering::SeqCst);
+    r_a.evict_run_lease_claim("run_evict_mix").await;
+    assert_eq!(st_a.deletes.load(Ordering::SeqCst), del_before + 1);
+    {
+        let inner = ev_lease.state.lock().unwrap();
+        assert_eq!(inner.active.len(), 1);
+        assert_eq!(inner.active[0].claim_name, "claim-busy");
+    }
+    r_a.release_run_lease("run_evict_mix").await;
+    assert_eq!(st_a.deletes.load(Ordering::SeqCst), del_before + 2);
+    k8s_a.abort();
+    w_a.abort();
+
+    // B. Bounded long-sibling handoff without snap-back + ActiveLongStepGuard before ping.
+    let s1_ent = Arc::new(Notify::new());
+    let s1_gate = Arc::new(Notify::new());
+    let s2_ent = Arc::new(Notify::new());
+    let s2_gate = Arc::new(Notify::new());
+    let active_long_at_ping = Arc::new(AtomicUsize::new(0));
+    let lease_probe = Arc::new(tokio::sync::Mutex::new(None));
+    let mut step_entered = HashMap::new();
+    let mut step_gate = HashMap::new();
+    step_entered.insert("long-1".into(), s1_ent.clone());
+    step_gate.insert("long-1".into(), s1_gate.clone());
+    step_entered.insert("long-2".into(), s2_ent.clone());
+    step_gate.insert("long-2".into(), s2_gate.clone());
+    let (st_b, url_b, k8s_b) = spawn_k8s_359(None, None).await;
+    let (port_b, w_b) = spawn_worker_359(Worker359 {
+        max_slots: 1,
+        step_entered,
+        step_gate,
+        ping_entered: None,
+        ping_gate: None,
+        active_long_at_ping: active_long_at_ping.clone(),
+        lease_probe: lease_probe.clone(),
+    })
+    .await;
+    let (_tmp_b, r_b_raw) = mk_runner_359(url_b, port_b, 1).await;
+    let r_b = Arc::new(
+        Arc::try_unwrap(r_b_raw)
+            .ok()
+            .unwrap()
+            .with_claim_queue_timeout(Duration::from_millis(120))
+            .with_active_wait_hard_cap(Duration::from_secs(5)),
+    );
+    let ctx_b = StepDispatchContext {
+        run_id: Some("run_359_b".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let h_l1 = {
+        let r = Arc::clone(&r_b);
+        let p = ws.path().to_path_buf();
+        let c = ctx_b.clone();
+        tokio::spawn(async move {
+            r.execute_step_with_context(
+                &p,
+                &mk_step_359("long-1", sumex_core::IsolationTier::Auto, 65_000),
+                &c,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), s1_ent.notified())
+        .await
+        .unwrap();
+    let l_b = r_b
+        .run_leases
+        .lock()
+        .await
+        .get("run_359_b")
+        .cloned()
+        .unwrap();
+    *lease_probe.lock().await = Some(Arc::clone(&l_b));
+    let h_l2 = {
+        let r = Arc::clone(&r_b);
+        let p = ws.path().to_path_buf();
+        let c = ctx_b.clone();
+        tokio::spawn(async move {
+            r.execute_step_with_context(
+                &p,
+                &mk_step_359("long-2", sumex_core::IsolationTier::Auto, 65_000),
+                &c,
+            )
+            .await
+        })
+    };
+    let h_l3 = {
+        let r = Arc::clone(&r_b);
+        let p = ws.path().to_path_buf();
+        let c = ctx_b.clone();
+        tokio::spawn(async move {
+            r.execute_step_with_context(
+                &p,
+                &mk_step_359("long-3", sumex_core::IsolationTier::Auto, 70_000),
+                &c,
+            )
+            .await
+        })
+    };
+    // Sleep longer than 2 * wait_timeout (240ms) so base_hard_deadline has passed.
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    s1_gate.notify_one();
+    assert_eq!(h_l1.await.unwrap().unwrap().exit_code, 0);
+    tokio::time::timeout(Duration::from_secs(2), s2_ent.notified())
+        .await
+        .expect("long-2 must acquire claim after long-1");
+    assert!(
+        active_long_at_ping.load(Ordering::SeqCst) >= 1,
+        "ActiveLongStepGuard must be entered before probe_existing_claim_ping"
+    );
+    s2_gate.notify_one();
+    assert_eq!(h_l2.await.unwrap().unwrap().exit_code, 0);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), h_l3)
+            .await
+            .expect("long-3 must not snap back to expired base_hard_deadline")
+            .unwrap()
+            .unwrap()
+            .exit_code,
+        0
+    );
+    r_b.release_run_lease("run_359_b").await;
+    assert_eq!(st_b.creates.load(Ordering::SeqCst), 1);
+    assert_eq!(st_b.deletes.load(Ordering::SeqCst), 1);
+    k8s_b.abort();
+    w_b.abort();
+
+    // C. Half-open probe stall (RES-H3): do not hold probe guard while blocked on claim_semaphore.
+    let (st_c, url_c, k8s_c) = spawn_k8s_359(None, None).await;
+    let (port_c, w_c) = spawn_worker_359(Worker359 {
+        max_slots: 1,
+        step_entered: HashMap::new(),
+        step_gate: HashMap::new(),
+        ping_entered: None,
+        ping_gate: None,
+        active_long_at_ping: Arc::new(AtomicUsize::new(0)),
+        lease_probe: Arc::new(tokio::sync::Mutex::new(None)),
+    })
+    .await;
+    let (_tmp_c, r_c_raw) = mk_runner_359(url_c, port_c, 1).await;
+    let r_c = Arc::new(Arc::try_unwrap(r_c_raw).ok().unwrap().with_circuit_breaker(
+        1,
+        Duration::from_millis(60),
+        Duration::from_millis(60),
+    ));
+    st_c.fail_create.store(true, Ordering::Release);
+    assert!(r_c.acquire_new_active_claim(false).await.is_err());
+    // 500 keeps guard armed and issues a best-effort cleanup DELETE.
+    let del_c_after_500 = st_c.deletes.load(Ordering::SeqCst);
+    assert_eq!(del_c_after_500, 1);
+    // While hard-open and permit held, caller fails fast with circuit breaker open.
+    let held_c = r_c.claim_semaphore.clone().acquire_owned().await.unwrap();
+    let err_open = match tokio::time::timeout(
+        Duration::from_millis(200),
+        r_c.acquire_new_active_claim(false),
+    )
+    .await
+    .expect("hard-open circuit must fail fast without waiting for permit")
+    {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("hard-open circuit must reject claim acquisition"),
+    };
+    assert!(err_open.contains("circuit breaker open"), "got: {err_open}");
+    // After backoff expires (half-open), Task A blocked on claim_semaphore must NOT hold _probe_guard.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    st_c.fail_create.store(false, Ordering::Release);
+    let r_c_wait = Arc::clone(&r_c);
+    let h_wait = tokio::spawn(async move { r_c_wait.acquire_new_active_claim(false).await });
+    let cw_dl = tokio::time::Instant::now() + Duration::from_secs(2);
+    while r_c.claim_waiters.load(Ordering::Acquire) == 0 {
+        assert!(tokio::time::Instant::now() < cw_dl);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        r_c.circuit_breaker.check_open(Instant::now()).is_ok(),
+        "half-open probe guard must not be held while waiting on claim_semaphore"
+    );
+    drop(held_c);
+    let (claimed_c, _) = match tokio::time::timeout(Duration::from_secs(2), h_wait)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Ok(pair) => pair,
+        Err(e) => panic!("expected claim acquisition after permit release: {e}"),
+    };
+    claimed_c.cleanup().await;
+    assert_eq!(st_c.deletes.load(Ordering::SeqCst), del_c_after_500 + 1);
+    k8s_c.abort();
+    w_c.abort();
+
+    // D. Multi-slot cancellation & idempotent cleanup even with sibling Arc clones alive.
+    let (st_d, url_d, k8s_d) = spawn_k8s_359(None, None).await;
+    let m1_ent = Arc::new(Notify::new());
+    let m1_gate = Arc::new(Notify::new());
+    let m2_ent = Arc::new(Notify::new());
+    let m2_gate = Arc::new(Notify::new());
+    let mut se_d = HashMap::new();
+    let mut sg_d = HashMap::new();
+    se_d.insert("ms-d1".into(), m1_ent.clone());
+    sg_d.insert("ms-d1".into(), m1_gate.clone());
+    se_d.insert("ms-d2".into(), m2_ent.clone());
+    sg_d.insert("ms-d2".into(), m2_gate.clone());
+    let (port_d, w_d) = spawn_worker_359(Worker359 {
+        max_slots: 2,
+        step_entered: se_d,
+        step_gate: sg_d,
+        ping_entered: None,
+        ping_gate: None,
+        active_long_at_ping: Arc::new(AtomicUsize::new(0)),
+        lease_probe: Arc::new(tokio::sync::Mutex::new(None)),
+    })
+    .await;
+    let (_tmp_d, r_d) = mk_runner_359(url_d, port_d, 1).await;
+    // D1: cleanup_active_claim_arc deletes and is idempotent even while another Arc clone exists.
+    let (raw_d, _) = r_d.acquire_new_active_claim(false).await.unwrap();
+    let arc_d = Arc::new(raw_d);
+    let sibling_d = Arc::clone(&arc_d);
+    assert_eq!(r_d.pool_b_snapshot().claims_in_flight, 1);
+    arc_d.cleanup().await;
+    assert_eq!(st_d.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(r_d.pool_b_snapshot().claims_in_flight, 0);
+    arc_d.cleanup().await;
+    drop(sibling_d);
+    assert_eq!(st_d.deletes.load(Ordering::SeqCst), 1);
+
+    // D2: aborting one step on a 2-slot active claim synchronously registers cleanup & deletes once.
+    let ctx_d = StepDispatchContext {
+        run_id: Some("run_359_d".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let h_d1 = {
+        let r = Arc::clone(&r_d);
+        let p = ws.path().to_path_buf();
+        let c = ctx_d.clone();
+        tokio::spawn(async move {
+            r.execute_step_with_context(
+                &p,
+                &mk_step_359("ms-d1", sumex_core::IsolationTier::Auto, 5_000),
+                &c,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), m1_ent.notified())
+        .await
+        .unwrap();
+    let h_d2 = {
+        let r = Arc::clone(&r_d);
+        let p = ws.path().to_path_buf();
+        let c = ctx_d.clone();
+        tokio::spawn(async move {
+            r.execute_step_with_context(
+                &p,
+                &mk_step_359("ms-d2", sumex_core::IsolationTier::Auto, 5_000),
+                &c,
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(2), m2_ent.notified())
+        .await
+        .unwrap();
+    let del_d_before = st_d.deletes.load(Ordering::SeqCst);
+    h_d1.abort();
+    let _ = h_d1.await;
+    assert!(
+        r_d.pending_cleanup_task_count().await >= 1,
+        "aborting RPC guard must synchronously register cleanup task"
+    );
+    r_d.drain_claim_cleanups(Duration::from_secs(2)).await;
+    assert_eq!(st_d.deletes.load(Ordering::SeqCst), del_d_before + 1);
+    assert_eq!(r_d.pool_b_snapshot().claims_in_flight, 0);
+    m2_gate.notify_one();
+    let _ = h_d2.await;
+    assert_eq!(st_d.deletes.load(Ordering::SeqCst), del_d_before + 1);
+    k8s_d.abort();
+    w_d.abort();
 }

@@ -60,28 +60,69 @@ pub(super) fn is_explicit_long_running_step(step_timeout_ms: u64, wait_timeout: 
     step_timeout_ms > wait_ms.max(LONG_RUNNING_STEP_THRESHOLD_MS)
 }
 
-pub(super) fn compute_effective_pool_b_wait_deadline(
-    now: Instant,
-    wait_start: Instant,
-    wait_deadline: Instant,
-    wait_timeout: Duration,
-    soonest_active_deadline: Option<Instant>,
-    active_hard_cap: Duration,
-) -> Instant {
-    let base_hard_deadline = wait_start + wait_timeout.saturating_mul(2);
-    let base_effective = wait_deadline.min(base_hard_deadline);
-    let Some(active_dl) = soonest_active_deadline.filter(|&dl| dl > now) else {
-        return base_effective;
-    };
-    let grace = (wait_timeout / 4).min(ACTIVE_SIBLING_RELEASE_GRACE_MAX);
-    let active_extended = active_dl + grace;
-    let hard_cap = wait_start + wait_timeout.saturating_mul(2).max(active_hard_cap);
-    active_extended.max(base_effective).min(hard_cap)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PoolBWaitDeadlines {
+    pub(super) wait_deadline: Instant,
+    pub(super) base_hard_deadline: Instant,
+}
+
+impl PoolBWaitDeadlines {
+    pub(super) fn new(wait_start: Instant, wait_timeout: Duration) -> Self {
+        Self {
+            wait_deadline: wait_start + wait_timeout,
+            base_hard_deadline: wait_start + wait_timeout.saturating_mul(2),
+        }
+    }
+
+    pub(super) fn on_progress(&mut self, now: Instant, wait_timeout: Duration) {
+        self.wait_deadline = (now + wait_timeout).min(self.base_hard_deadline);
+    }
+
+    pub(super) fn resolve_effective(
+        &mut self,
+        now: Instant,
+        wait_start: Instant,
+        wait_timeout: Duration,
+        soonest_active_deadline: Option<Instant>,
+        active_hard_cap: Duration,
+    ) -> Instant {
+        let base_effective = self.wait_deadline.min(self.base_hard_deadline);
+        let Some(active_dl) = soonest_active_deadline.filter(|&dl| dl > now) else {
+            return base_effective;
+        };
+        let grace = (wait_timeout / 4).min(ACTIVE_SIBLING_RELEASE_GRACE_MAX);
+        let hard_cap = wait_start + wait_timeout.saturating_mul(2).max(active_hard_cap);
+        let effective = (active_dl + grace).max(base_effective).min(hard_cap);
+        self.wait_deadline = self.wait_deadline.max(effective);
+        self.base_hard_deadline = self.base_hard_deadline.max(effective);
+        effective
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compute_effective_pool_b_wait_deadline(
+        now: Instant,
+        wait_start: Instant,
+        wait_deadline: Instant,
+        wait_timeout: Duration,
+        soonest_active_deadline: Option<Instant>,
+        active_hard_cap: Duration,
+    ) -> Instant {
+        let mut dl = PoolBWaitDeadlines {
+            wait_deadline,
+            base_hard_deadline: wait_start + wait_timeout.saturating_mul(2),
+        };
+        dl.resolve_effective(
+            now,
+            wait_start,
+            wait_timeout,
+            soonest_active_deadline,
+            active_hard_cap,
+        )
+    }
 
     #[test]
     fn select_next_waiter_prefers_short_steps_until_bypass_cap() {
@@ -318,5 +359,61 @@ mod tests {
             ),
             base_hard
         );
+    }
+
+    #[test]
+    fn issue_359_wait_deadlines_advance_monotonically_without_snap_back() {
+        let wait_start = Instant::now();
+        let wait_timeout = Duration::from_secs(40);
+        let mut dl = PoolBWaitDeadlines::new(wait_start, wait_timeout);
+        assert_eq!(dl.wait_deadline, wait_start + Duration::from_secs(40));
+        assert_eq!(dl.base_hard_deadline, wait_start + Duration::from_secs(80));
+
+        // Progress below base_hard_deadline advances wait_deadline cleanly.
+        dl.on_progress(wait_start + Duration::from_secs(20), wait_timeout);
+        assert_eq!(dl.wait_deadline, wait_start + Duration::from_secs(60));
+        assert_eq!(dl.base_hard_deadline, wait_start + Duration::from_secs(80));
+
+        // Progress past base_hard_deadline clamps to base_hard_deadline.
+        dl.on_progress(wait_start + Duration::from_secs(60), wait_timeout);
+        assert_eq!(dl.wait_deadline, wait_start + Duration::from_secs(80));
+
+        // Long sibling raises both wait_deadline and base_hard_deadline to +110s.
+        let eff = dl.resolve_effective(
+            wait_start + Duration::from_secs(10),
+            wait_start,
+            wait_timeout,
+            Some(wait_start + Duration::from_secs(100)),
+            Duration::from_secs(200),
+        );
+        assert_eq!(eff, wait_start + Duration::from_secs(110));
+        assert_eq!(dl.wait_deadline, wait_start + Duration::from_secs(110));
+        assert_eq!(dl.base_hard_deadline, wait_start + Duration::from_secs(110));
+
+        // Subsequent handoff gap (None) keeps +110s instead of snapping back to +40s/+80s.
+        let eff_gap = dl.resolve_effective(
+            wait_start + Duration::from_secs(95),
+            wait_start,
+            wait_timeout,
+            None,
+            Duration::from_secs(200),
+        );
+        assert_eq!(eff_gap, wait_start + Duration::from_secs(110));
+
+        // Progress after extension stays clamped at the raised base_hard_deadline (+110s).
+        dl.on_progress(wait_start + Duration::from_secs(100), wait_timeout);
+        assert_eq!(dl.wait_deadline, wait_start + Duration::from_secs(110));
+
+        // Active sibling beyond hard_cap (+250s + 10s > +200s) still clamps at +200s.
+        let eff_cap = dl.resolve_effective(
+            wait_start + Duration::from_secs(100),
+            wait_start,
+            wait_timeout,
+            Some(wait_start + Duration::from_secs(250)),
+            Duration::from_secs(200),
+        );
+        assert_eq!(eff_cap, wait_start + Duration::from_secs(200));
+        assert_eq!(dl.wait_deadline, wait_start + Duration::from_secs(200));
+        assert_eq!(dl.base_hard_deadline, wait_start + Duration::from_secs(200));
     }
 }

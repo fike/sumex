@@ -8,8 +8,8 @@ use super::endpoint::{
     validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
 };
 use super::k8s_lease_fairness::{
-    LeaseWaiter, claim_waiter_ticket, compute_effective_pool_b_wait_deadline,
-    is_explicit_long_running_step, remove_waiter_ticket, select_next_waiter_ticket,
+    LeaseWaiter, PoolBWaitDeadlines, claim_waiter_ticket, is_explicit_long_running_step,
+    remove_waiter_ticket, select_next_waiter_ticket,
 };
 use super::manifest::{
     build_workspace_manifest, encode_mutant_cache_seed_for_rpc, encode_step_diff_for_rpc,
@@ -382,7 +382,15 @@ pub(super) const K8S_POOL_LABEL_KEY: &str = "sumex.dev/warm-pool";
 pub(super) const K8S_CREATED_AT_ANNOTATION_KEY: &str = "sumex.dev/created-at-unix-secs";
 pub(super) const K8S_TTL_SECS_ANNOTATION_KEY: &str = "sumex.dev/ttl-secs";
 
-pub(super) type ClaimCleanupTaskList = Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+pub(super) type ClaimCleanupTaskList = Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>;
+
+pub(super) fn register_cleanup_task(
+    tasks: &ClaimCleanupTaskList,
+    task: tokio::task::JoinHandle<()>,
+) {
+    let mut list = tasks.lock().unwrap_or_else(|p| p.into_inner());
+    push_cleanup_task_pruned(&mut list, task);
+}
 
 pub(super) struct SandboxClaimGuard {
     pub(super) client: reqwest::Client,
@@ -519,16 +527,7 @@ impl Drop for SandboxClaimGuard {
                     }
                 });
                 if let Some(tasks) = self.cleanup_tasks.clone() {
-                    if let Ok(mut list) = tasks.try_lock() {
-                        list.retain(|h| !h.is_finished());
-                        list.push(join);
-                    } else {
-                        handle.spawn(async move {
-                            let mut list = tasks.lock().await;
-                            list.retain(|h| !h.is_finished());
-                            list.push(join);
-                        });
-                    }
+                    register_cleanup_task(&tasks, join);
                 }
             }
             Err(_) => {
@@ -714,8 +713,11 @@ pub(super) fn should_yield_surplus_claim(
     active_len: usize,
     claim_in_flight_steps: usize,
     claim_waiters: usize,
+    lease_waiters_empty: bool,
 ) -> bool {
-    active_len > 1 && claim_in_flight_steps == 1 && claim_waiters > 0
+    claim_in_flight_steps == 1
+        && claim_waiters > 0
+        && (active_len > 1 || (active_len == 1 && lease_waiters_empty))
 }
 
 pub(super) struct LeaseWaiterTicketGuard {
@@ -771,7 +773,8 @@ pub(super) struct ActiveLongStepGuard {
 }
 
 impl ActiveLongStepGuard {
-    pub(super) fn enter(
+    pub(super) fn enter_locked(
+        inner: &mut RunLeaseInner,
         lease: Arc<RunSandboxLease>,
         step_timeout_ms: u64,
         wait_timeout: Duration,
@@ -783,17 +786,30 @@ impl ActiveLongStepGuard {
                 entry_id: None,
             };
         }
-        let entry_id = {
-            let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
-            let id = inner.next_active_long_step_id;
-            inner.next_active_long_step_id = inner.next_active_long_step_id.saturating_add(1);
-            inner.active_long_step_deadlines.push((id, deadline));
-            id
-        };
+        let entry_id = inner.next_active_long_step_id;
+        inner.next_active_long_step_id = inner.next_active_long_step_id.saturating_add(1);
+        inner.active_long_step_deadlines.push((entry_id, deadline));
         Self {
             lease,
             entry_id: Some(entry_id),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn enter(
+        lease: Arc<RunSandboxLease>,
+        step_timeout_ms: u64,
+        wait_timeout: Duration,
+        deadline: Instant,
+    ) -> Self {
+        let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
+        Self::enter_locked(
+            &mut inner,
+            Arc::clone(&lease),
+            step_timeout_ms,
+            wait_timeout,
+            deadline,
+        )
     }
 }
 
@@ -864,13 +880,32 @@ pub(super) fn select_claim_with_free_slot(
 }
 
 pub(super) struct ActiveRunClaim {
+    pub(super) claim_name: String,
     pub(super) sandbox_name: String,
     pub(super) client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
     pub(super) dispatch_slots: Option<Arc<Semaphore>>,
     pub(super) in_flight_steps: Arc<AtomicUsize>,
     pub(super) draining_for_yield: AtomicBool,
-    pub(super) _in_flight_guard: ClaimsInFlightGuard,
-    pub(super) guard: SandboxClaimGuard,
+    pub(super) in_flight_guard: std::sync::Mutex<Option<ClaimsInFlightGuard>>,
+    pub(super) guard: std::sync::Mutex<Option<SandboxClaimGuard>>,
+}
+
+impl ActiveRunClaim {
+    pub(super) async fn cleanup(&self) {
+        if let Some(ref sem) = self.dispatch_slots {
+            sem.close();
+        }
+        let guard = self.guard.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(guard) = guard {
+            guard.cleanup().await;
+        }
+        let in_flight = self
+            .in_flight_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        drop(in_flight);
+    }
 }
 
 pub(super) fn dispatch_slots_for_worker(max_slots: u32) -> Arc<Semaphore> {
@@ -879,13 +914,7 @@ pub(super) fn dispatch_slots_for_worker(max_slots: u32) -> Arc<Semaphore> {
 }
 
 async fn cleanup_active_claim_arc(active: Arc<ActiveRunClaim>) {
-    if let Some(ref sem) = active.dispatch_slots {
-        sem.close();
-    }
-    if let Ok(owned) = Arc::try_unwrap(active) {
-        owned.guard.cleanup().await;
-        drop(owned._in_flight_guard);
-    }
+    active.cleanup().await;
 }
 
 #[derive(Default)]
@@ -999,7 +1028,7 @@ impl K8sSandboxPoolRunner {
             grpc_client_tls: None,
             owner_id,
             claim_ttl_secs: DEFAULT_K8S_CLAIM_TTL_SECS,
-            cleanup_tasks: Arc::new(tokio::sync::Mutex::new(Vec::new())),
+            cleanup_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
             live_claim_names: Arc::new(std::sync::Mutex::new(HashSet::new())),
             probe_retry_delay: Duration::from_millis(250),
             max_concurrent_claims: DEFAULT_K8S_MAX_CONCURRENT_CLAIMS,
@@ -1055,7 +1084,16 @@ impl K8sSandboxPoolRunner {
         if let Some(lease) = lease {
             let drained: Vec<Arc<ActiveRunClaim>> = {
                 let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
-                std::mem::take(&mut inner.active)
+                let mut idle = Vec::new();
+                inner.active.retain(|claim| {
+                    if claim.in_flight_steps.load(Ordering::Acquire) == 0 {
+                        idle.push(Arc::clone(claim));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                idle
             };
             if !drained.is_empty() {
                 lease.notify.notify_waiters();
@@ -1094,16 +1132,7 @@ impl K8sSandboxPoolRunner {
                 let join = handle.spawn(async move {
                     pool_b.release_run_lease(&run_id).await;
                 });
-                if let Ok(mut list) = tasks.try_lock() {
-                    list.retain(|h| !h.is_finished());
-                    list.push(join);
-                } else {
-                    handle.spawn(async move {
-                        let mut list = tasks.lock().await;
-                        list.retain(|h| !h.is_finished());
-                        list.push(join);
-                    });
-                }
+                register_cleanup_task(&tasks, join);
             }
             Err(_) => {
                 warn!(
@@ -1116,13 +1145,14 @@ impl K8sSandboxPoolRunner {
 
     #[cfg(test)]
     pub(crate) async fn pending_cleanup_task_count(&self) -> usize {
-        self.cleanup_tasks.lock().await.len()
+        self.cleanup_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     #[cfg(test)]
-    pub(crate) fn cleanup_tasks_handle(
-        &self,
-    ) -> &Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>> {
+    pub(crate) fn cleanup_tasks_handle(&self) -> &ClaimCleanupTaskList {
         &self.cleanup_tasks
     }
 
@@ -1307,7 +1337,7 @@ impl K8sSandboxPoolRunner {
             cleanups.extend(drained);
         }
         let handles: Vec<tokio::task::JoinHandle<()>> = {
-            let mut list = self.cleanup_tasks.lock().await;
+            let mut list = self.cleanup_tasks.lock().unwrap_or_else(|p| p.into_inner());
             std::mem::take(&mut *list)
         };
         let count = cleanups.len() + handles.len();
@@ -1363,7 +1393,7 @@ impl K8sSandboxPoolRunner {
             for lease in leases {
                 let inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 for claim in &inner.active {
-                    names.insert(claim.guard.claim_name.clone());
+                    names.insert(claim.claim_name.clone());
                 }
             }
             names
@@ -1961,29 +1991,39 @@ impl K8sSandboxPoolRunner {
             .await
     }
 
+    fn circuit_open_err(&self, failures: u32, remaining: Duration) -> RunnerError {
+        self.record_claim_error("circuit_open");
+        RunnerError::Remote(format!(
+            "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
+            remaining.as_millis()
+        ))
+    }
+
     pub(super) async fn acquire_new_active_claim_with_permit(
         &self,
         probe_slots: bool,
         pre_acquired_permit: Option<OwnedSemaphorePermit>,
     ) -> Result<(ActiveRunClaim, u64), RunnerError> {
+        let claim_permit = match pre_acquired_permit {
+            Some(permit) => permit,
+            None => {
+                if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now())
+                {
+                    return Err(self.circuit_open_err(failures, remaining));
+                }
+                self.acquire_claim_permit().await?
+            }
+        };
         let _probe_guard = match self
             .circuit_breaker
             .try_acquire_circuit_slot(Instant::now())
         {
             Ok(g) => g,
             Err((failures, remaining)) => {
-                drop(pre_acquired_permit);
+                drop(claim_permit);
                 self.global_permit_notify.notify_waiters();
-                self.record_claim_error("circuit_open");
-                return Err(RunnerError::Remote(format!(
-                    "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
-                    remaining.as_millis()
-                )));
+                return Err(self.circuit_open_err(failures, remaining));
             }
-        };
-        let claim_permit = match pre_acquired_permit {
-            Some(permit) => permit,
-            None => self.acquire_claim_permit().await?,
         };
         let claim_name = format!(
             "sumex-claim-{}",
@@ -2066,13 +2106,14 @@ impl K8sSandboxPoolRunner {
         self.record_claim_ready_ms(vm_boot_ms);
         Ok((
             ActiveRunClaim {
+                claim_name,
                 sandbox_name,
                 client,
                 dispatch_slots,
                 in_flight_steps: Arc::new(AtomicUsize::new(0)),
                 draining_for_yield: AtomicBool::new(false),
-                _in_flight_guard: in_flight_guard,
-                guard: claim_guard,
+                in_flight_guard: std::sync::Mutex::new(Some(in_flight_guard)),
+                guard: std::sync::Mutex::new(Some(claim_guard)),
             },
             vm_boot_ms,
         ))
@@ -2196,6 +2237,7 @@ impl K8sSandboxPoolRunner {
             ProbeExisting {
                 candidate: Arc<ActiveRunClaim>,
                 slot_guard: LeaseSlotGuard,
+                active_long_guard: ActiveLongStepGuard,
             },
             BootNew {
                 pre_acquired_permit: Option<OwnedSemaphorePermit>,
@@ -2221,8 +2263,7 @@ impl K8sSandboxPoolRunner {
             self.claim_queue_timeout
         };
         let wait_start = Instant::now();
-        let mut wait_deadline = wait_start + wait_timeout;
-        let hard_deadline = wait_start + wait_timeout.saturating_mul(2);
+        let mut deadlines = PoolBWaitDeadlines::new(wait_start, wait_timeout);
         let mut observed_progress_epoch = lease
             .state
             .lock()
@@ -2230,7 +2271,7 @@ impl K8sSandboxPoolRunner {
             .progress_epoch;
         let mut waiter_ticket = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
 
-        let (active, vm_boot_ms, mut slot_guard) = loop {
+        let (active, vm_boot_ms, mut slot_guard, _active_long_guard) = loop {
             let lease_notified = lease.notify.notified();
             tokio::pin!(lease_notified);
             lease_notified.as_mut().enable();
@@ -2256,10 +2297,18 @@ impl K8sSandboxPoolRunner {
                     let has_more = waiter_ticket.clear(&mut inner);
                     let step_guard =
                         InFlightStepGuard::enter(Arc::clone(&candidate.in_flight_steps));
+                    let active_long_guard = ActiveLongStepGuard::enter_locked(
+                        &mut inner,
+                        Arc::clone(&lease),
+                        step.resources.timeout_ms,
+                        wait_timeout,
+                        Instant::now() + execute_timeout,
+                    );
                     (
                         AcquireAction::ProbeExisting {
                             candidate,
                             slot_guard: LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease)),
+                            active_long_guard,
                         },
                         has_more,
                     )
@@ -2331,11 +2380,13 @@ impl K8sSandboxPoolRunner {
                 AcquireAction::ProbeExisting {
                     candidate,
                     mut slot_guard,
+                    active_long_guard,
                 } => {
                     if self.probe_existing_claim_ping(&candidate).await {
                         self.record_lease_reuse();
-                        break (candidate, 0u64, slot_guard);
+                        break (candidate, 0u64, slot_guard, active_long_guard);
                     }
+                    drop(active_long_guard);
                     let evicted = {
                         let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                         inner
@@ -2379,16 +2430,23 @@ impl K8sSandboxPoolRunner {
                     let step_guard = InFlightStepGuard::enter(Arc::clone(&arc.in_flight_steps));
                     let mut slot_guard =
                         LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease));
-                    let released = {
+                    let (released, active_long_guard) = {
                         let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                         inner.pending_claims = inner.pending_claims.saturating_sub(1);
                         pending_guard.disarm();
                         if inner.released {
-                            true
+                            (true, None)
                         } else {
                             inner.active.push(Arc::clone(&arc));
                             inner.progress_epoch = inner.progress_epoch.saturating_add(1);
-                            false
+                            let lg = ActiveLongStepGuard::enter_locked(
+                                &mut inner,
+                                Arc::clone(&lease),
+                                step.resources.timeout_ms,
+                                wait_timeout,
+                                Instant::now() + execute_timeout,
+                            );
+                            (false, Some(lg))
                         }
                     };
                     if released {
@@ -2401,7 +2459,12 @@ impl K8sSandboxPoolRunner {
                         )));
                     }
                     lease.notify.notify_waiters();
-                    break (arc, boot_ms, slot_guard);
+                    let Some(active_long_guard) = active_long_guard else {
+                        return Err(RunnerError::Remote(format!(
+                            "Pool B run-scoped lease for run '{run_id}' was already released"
+                        )));
+                    };
+                    break (arc, boot_ms, slot_guard, active_long_guard);
                 }
                 AcquireAction::Wait {
                     listen_global,
@@ -2414,10 +2477,9 @@ impl K8sSandboxPoolRunner {
                         )));
                     }
                     let now = Instant::now();
-                    let effective_deadline = compute_effective_pool_b_wait_deadline(
+                    let effective_deadline = deadlines.resolve_effective(
                         now,
                         wait_start,
-                        wait_deadline,
                         wait_timeout,
                         soonest_active,
                         self.active_wait_hard_cap,
@@ -2447,7 +2509,7 @@ impl K8sSandboxPoolRunner {
                                 .progress_epoch;
                             if cur_epoch > observed_progress_epoch {
                                 observed_progress_epoch = cur_epoch;
-                                wait_deadline = (Instant::now() + wait_timeout).min(hard_deadline);
+                                deadlines.on_progress(Instant::now(), wait_timeout);
                             }
                         }
                         () = &mut global_notified, if listen_global => {}
@@ -2462,7 +2524,7 @@ impl K8sSandboxPoolRunner {
         struct ActiveClaimRpcGuard {
             lease: Arc<RunSandboxLease>,
             active: Arc<ActiveRunClaim>,
-            cleanup_tasks: Arc<tokio::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+            cleanup_tasks: ClaimCleanupTaskList,
             armed: bool,
         }
         impl Drop for ActiveClaimRpcGuard {
@@ -2485,12 +2547,8 @@ impl K8sSandboxPoolRunner {
                 if let Some(evicted) = evicted
                     && let Ok(handle) = tokio::runtime::Handle::try_current()
                 {
-                    let tasks = Arc::clone(&self.cleanup_tasks);
-                    handle.spawn(async move {
-                        let task = tokio::spawn(cleanup_active_claim_arc(evicted));
-                        let mut list = tasks.lock().await;
-                        push_cleanup_task_pruned(&mut list, task);
-                    });
+                    let task = handle.spawn(cleanup_active_claim_arc(evicted));
+                    register_cleanup_task(&self.cleanup_tasks, task);
                 }
             }
         }
@@ -2500,12 +2558,6 @@ impl K8sSandboxPoolRunner {
             cleanup_tasks: Arc::clone(&self.cleanup_tasks),
             armed: true,
         };
-        let _active_long_guard = ActiveLongStepGuard::enter(
-            Arc::clone(&lease),
-            step.resources.timeout_ms,
-            wait_timeout,
-            Instant::now() + execute_timeout,
-        );
 
         // Release `lease.state` before dispatching the RPC so parallel steps in the same wave
         // execute concurrently up to the worker's advertised `max_slots` (and up to
@@ -2552,7 +2604,12 @@ impl K8sSandboxPoolRunner {
                 let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 let waiters = self.claim_waiters.load(Ordering::Acquire);
                 let in_flight = active.in_flight_steps.load(Ordering::Acquire);
-                if should_yield_surplus_claim(inner.active.len(), in_flight, waiters) {
+                if should_yield_surplus_claim(
+                    inner.active.len(),
+                    in_flight,
+                    waiters,
+                    inner.waiter_queue.is_empty(),
+                ) {
                     inner
                         .active
                         .iter()
@@ -2622,11 +2679,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
 
         // Fail fast when circuit breaker is open before doing manifest work on the strict path.
         if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
-            self.record_claim_error("circuit_open");
-            return Err(RunnerError::Remote(format!(
-                "Pool B availability circuit breaker open after {failures} consecutive failures (retry in {}ms) — agent-sandbox-controller or SandboxWarmPool unavailable",
-                remaining.as_millis()
-            )));
+            return Err(self.circuit_open_err(failures, remaining));
         }
 
         // Prevent self-deadlock when max_concurrent_claims == 1 and a strict per-step
@@ -2667,8 +2720,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 },
             )
             .await;
-        active.guard.cleanup().await;
-        drop(active._in_flight_guard);
+        active.cleanup().await;
         exec_res
     }
 }
