@@ -900,6 +900,36 @@ async fn issue_165_red_empty_and_whitespace_auth_tokens_fail_closed_across_http_
             "{bin_path} SUMEX_AUTH_TOKEN='   ' must fail at startup"
         );
     }
+
+    for (flag, env_key) in [
+        ("--compiler-cache-rw-token", "SUMEX_COMPILER_CACHE_RW_TOKEN"),
+        ("--compiler-cache-ro-token", "SUMEX_COMPILER_CACHE_RO_TOKEN"),
+    ] {
+        let bad_cli = std::process::Command::new(env!("CARGO_BIN_EXE_sumex-server"))
+            .args([flag, "   "])
+            .output()
+            .expect("run whitespace compiler-cache flag");
+        assert!(
+            !bad_cli.status.success(),
+            "sumex-server {flag} '   ' must fail at startup"
+        );
+        let bad_env = std::process::Command::new(env!("CARGO_BIN_EXE_sumex-server"))
+            .env(env_key, "   ")
+            .output()
+            .expect("run whitespace compiler-cache env");
+        assert!(
+            !bad_env.status.success(),
+            "sumex-server {env_key}='   ' must fail at startup"
+        );
+    }
+    let bad_worker_sc = std::process::Command::new(env!("CARGO_BIN_EXE_sumex-worker"))
+        .args(["--sccache-remote-token", "   "])
+        .output()
+        .expect("run whitespace --sccache-remote-token");
+    assert!(
+        !bad_worker_sc.status.success(),
+        "sumex-worker --sccache-remote-token '   ' must fail at startup"
+    );
 }
 
 #[tokio::test]
@@ -1293,4 +1323,292 @@ async fn compiler_cache_webdav_auth_and_rw_ro_isolation_matrix() {
         .await
         .unwrap();
     assert_eq!(eq_put.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn issue_355_dedicated_compiler_cache_tokens_isolate_webdav_from_worker_and_admin_planes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+    let admin_tok = format!("adm_{}", "a".repeat(20));
+    let worker_tok = format!("wk_{}", "w".repeat(20));
+    let kata_tok = format!("kt_{}", "k".repeat(20));
+    let cc_rw_tok = format!("crw_{}", "r".repeat(20));
+    let cc_ro_tok = format!("cro_{}", "o".repeat(20));
+
+    let registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+    let mut engine_val = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(admin_tok.clone()),
+        audit,
+        None,
+        SecretVault::new(),
+    )
+    .with_worker_auth_tokens(Some(worker_tok.clone()), Some(kata_tok.clone()))
+    .with_compiler_cache_auth_tokens(Some(cc_rw_tok.clone()), Some(cc_ro_tok.clone()));
+    engine_val.worker_registry = Some(registry.clone());
+    let engine = Arc::new(engine_val);
+
+    let app = build_http_router(engine.clone(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let base_url = format!("http://{addr}");
+
+    let l1_cas = Arc::new(L1CasStore::open(dir.path().join("l1")).unwrap());
+    let cp_svc = ControlPlaneService::new(engine);
+    let reg_svc =
+        WorkerRegistryGrpcService::new(registry).with_auth_token(Some(worker_tok.clone()));
+    let worker_svc =
+        WorkerNodeServiceImpl::new("w-355".into(), Arc::new(LocalIsolatedRunner), l1_cas, 1)
+            .with_auth_token(Some(worker_tok.clone()));
+    let g_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let g_addr = g_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let incoming = TcpListenerStream::new(g_listener);
+        let _ = Server::builder()
+            .add_service(pb::control_plane_server::ControlPlaneServer::new(cp_svc))
+            .add_service(
+                pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg_svc),
+            )
+            .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(worker_svc))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let client = reqwest::Client::new();
+    let propfind = reqwest::Method::from_bytes(b"PROPFIND").unwrap();
+    let mkcol = reqwest::Method::from_bytes(b"MKCOL").unwrap();
+
+    // 1. Dedicated RW token succeeds for MKCOL/PUT/GET/HEAD/PROPFIND.
+    assert_eq!(
+        client
+            .request(mkcol.clone(), format!("{base_url}/cache/sccache/p1/"))
+            .header("authorization", format!("Bearer {cc_rw_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .put(format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_rw_tok}"))
+            .body("hello")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .get(format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_rw_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .head(format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_rw_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .request(propfind.clone(), format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_rw_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::MULTI_STATUS
+    );
+
+    // 2. Dedicated RO token allows GET/HEAD/PROPFIND and blocks PUT/MKCOL/DELETE with 403.
+    assert_eq!(
+        client
+            .get(format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_ro_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .head(format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_ro_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .request(propfind, format!("{base_url}/cache/sccache/p1/obj"))
+            .header("authorization", format!("Bearer {cc_ro_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        reqwest::StatusCode::MULTI_STATUS
+    );
+    for (m, p) in [
+        (reqwest::Method::PUT, "/cache/sccache/p1/bad"),
+        (mkcol, "/cache/sccache/bad/"),
+        (reqwest::Method::DELETE, "/cache/sccache/p1/obj"),
+    ] {
+        assert_eq!(
+            client
+                .request(m, format!("{base_url}{p}"))
+                .header("authorization", format!("Bearer {cc_ro_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::FORBIDDEN
+        );
+    }
+
+    // 3. Admin, worker, and kata tokens are ALL rejected (401) once dedicated tokens are configured.
+    for broad_tok in [&admin_tok, &worker_tok, &kata_tok] {
+        assert_eq!(
+            client
+                .get(format!("{base_url}/cache/sccache/p1/obj"))
+                .header("authorization", format!("Bearer {broad_tok}"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+    }
+
+    // 4. Dedicated cache tokens are rejected (401 / Unauthenticated) on admin HTTP & all gRPC services.
+    for cc_tok in [&cc_rw_tok, &cc_ro_tok] {
+        for path in ["/runs", "/queue"] {
+            assert_eq!(
+                client
+                    .get(format!("{base_url}{path}"))
+                    .header("authorization", format!("Bearer {cc_tok}"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                reqwest::StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            client
+                .post(format!("{base_url}/mcp"))
+                .header("authorization", format!("Bearer {cc_tok}"))
+                .json(&serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            reqwest::StatusCode::UNAUTHORIZED
+        );
+        let ep = format!("http://{g_addr}");
+        let mut cp_c = pb::control_plane_client::ControlPlaneClient::connect(ep.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            cp_c.get_run_status(
+                with_bearer_auth(
+                    pb::GetRunStatusRequest {
+                        run_id: "r1".into()
+                    },
+                    Some(cc_tok)
+                )
+                .unwrap()
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            tonic::Code::Unauthenticated
+        );
+        let mut reg_c =
+            pb::worker_registry_service_client::WorkerRegistryServiceClient::connect(ep.clone())
+                .await
+                .unwrap();
+        assert_eq!(
+            reg_c
+                .register_worker(
+                    with_bearer_auth(pb::RegisterWorkerRequest::default(), Some(cc_tok)).unwrap()
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            reg_c
+                .fetch_blobs(
+                    with_bearer_auth(
+                        pb::FetchBlobsRequest {
+                            workspace_token: "ws".into(),
+                            sha256_digests: vec![],
+                        },
+                        Some(cc_tok),
+                    )
+                    .unwrap()
+                )
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        let mut w_c = pb::worker_node_service_client::WorkerNodeServiceClient::connect(ep)
+            .await
+            .unwrap();
+        assert_eq!(
+            w_c.ping(with_bearer_auth(pb::WorkerPingRequest {}, Some(cc_tok)).unwrap())
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+    }
+
+    // 5. Equal dedicated RW/RO tokens fail closed to RO; whitespace fails closed; unauth base + dedicated token enforces 401.
+    let eq_tok = format!("eq_{}", "e".repeat(20));
+    let eq_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("data/audit-eq.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some(eq_tok.clone()), Some(eq_tok.clone()));
+    assert_eq!(
+        eq_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {eq_tok}")))
+            .unwrap()
+            .access,
+        sumex_server::engine::CompilerCacheAccess::ReadOnly
+    );
+    assert!(eq_eng.verify_compiler_cache_bearer(None).is_none());
+    assert!(
+        eq_eng
+            .verify_compiler_cache_bearer(Some("Bearer    "))
+            .is_none()
+    );
 }

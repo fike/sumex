@@ -88,6 +88,8 @@ pub struct SumexEngine {
     pub auth_token: Option<String>,
     pub worker_auth_token: Option<String>,
     pub kata_worker_auth_token: Option<String>,
+    pub compiler_cache_rw_token: Option<String>,
+    pub compiler_cache_ro_token: Option<String>,
     pub eval_client: Option<EvalClient>,
     pub audit_log: Arc<Mutex<AuditLog>>,
     pub merge_queue: std::sync::Mutex<SpeculativeMergeQueue>,
@@ -162,6 +164,8 @@ impl SumexEngine {
             auth_token,
             worker_auth_token: None,
             kata_worker_auth_token: None,
+            compiler_cache_rw_token: None,
+            compiler_cache_ro_token: None,
             eval_client,
             audit_log: Arc::new(Mutex::new(audit_log)),
             merge_queue: std::sync::Mutex::new(SpeculativeMergeQueue::new()),
@@ -408,17 +412,32 @@ impl SumexEngine {
         self
     }
 
+    pub fn with_compiler_cache_auth_tokens(
+        mut self,
+        rw_token: Option<String>,
+        ro_token: Option<String>,
+    ) -> Self {
+        self.compiler_cache_rw_token = rw_token;
+        self.compiler_cache_ro_token = ro_token;
+        self
+    }
+
     pub fn verify_bearer(&self, header_val: Option<&str>) -> bool {
         verify_bearer_token(self.auth_token.as_deref(), header_val)
     }
 
-    /// Authenticates requests to `/cache/sccache` using strictly worker-plane tokens.
-    /// Pool B (`kata_worker_auth_token`) is checked first so equal tokens fail closed to read-only.
+    /// Authenticates requests to `/cache/sccache` using strictly scoped tokens.
+    /// When dedicated compiler-cache tokens are configured, only those tokens are accepted
+    /// (decoupling `SCCACHE_WEBDAV_TOKEN` from worker/admin credentials). Read-only is checked
+    /// first so equal tokens fail closed to read-only.
     pub fn verify_compiler_cache_bearer(
         &self,
         header_val: Option<&str>,
     ) -> Option<CompilerCacheAuthContext> {
-        if self.auth_token.is_none()
+        let dedicated_mode =
+            self.compiler_cache_rw_token.is_some() || self.compiler_cache_ro_token.is_some();
+        if !dedicated_mode
+            && self.auth_token.is_none()
             && self.worker_auth_token.is_none()
             && self.kata_worker_auth_token.is_none()
         {
@@ -431,18 +450,29 @@ impl SumexEngine {
         if token.trim().is_empty() {
             return None;
         }
-        if let Some(ref kata_tok) = self.kata_worker_auth_token
-            && !kata_tok.trim().is_empty()
-            && constant_time_eq(token.as_bytes(), kata_tok.as_bytes())
+        let (ro_candidate, rw_candidate) = if dedicated_mode {
+            (
+                self.compiler_cache_ro_token.as_deref(),
+                self.compiler_cache_rw_token.as_deref(),
+            )
+        } else {
+            (
+                self.kata_worker_auth_token.as_deref(),
+                self.worker_auth_token.as_deref(),
+            )
+        };
+        if let Some(ro_tok) = ro_candidate
+            && !ro_tok.trim().is_empty()
+            && constant_time_eq(token.as_bytes(), ro_tok.as_bytes())
         {
             return Some(CompilerCacheAuthContext {
                 access: CompilerCacheAccess::ReadOnly,
                 pool: "pool_b",
             });
         }
-        if let Some(ref pool_a_tok) = self.worker_auth_token
-            && !pool_a_tok.trim().is_empty()
-            && constant_time_eq(token.as_bytes(), pool_a_tok.as_bytes())
+        if let Some(rw_tok) = rw_candidate
+            && !rw_tok.trim().is_empty()
+            && constant_time_eq(token.as_bytes(), rw_tok.as_bytes())
         {
             return Some(CompilerCacheAuthContext {
                 access: CompilerCacheAccess::ReadWrite,

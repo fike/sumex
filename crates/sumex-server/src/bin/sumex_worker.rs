@@ -181,6 +181,10 @@ struct Args {
     #[arg(long, env = "SUMEX_WORKER_SCCACHE_REMOTE_KEY_PREFIX")]
     sccache_remote_key_prefix: Option<String>,
 
+    /// Dedicated scoped Bearer token for remote WebDAV sccache (decoupled from worker/auth tokens)
+    #[arg(long, env = "SUMEX_WORKER_SCCACHE_REMOTE_TOKEN")]
+    sccache_remote_token: Option<String>,
+
     /// Keep trust-scoped persistent sccache daemons (isolated RO/RW sockets) warm across steps
     #[arg(
         long,
@@ -1312,8 +1316,22 @@ fn validate_worker_control_plane_allowlist(
     Ok(())
 }
 
+fn should_warn_shared_sccache_token(
+    has_remote_url: bool,
+    sccache_remote_token: Option<&str>,
+    worker_token: Option<&str>,
+) -> bool {
+    has_remote_url
+        && sccache_remote_token.is_none()
+        && worker_token.is_some_and(|t| !t.trim().is_empty())
+}
+
 fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
-    const SECRET_FLAGS: &[&str] = &["--auth-token", "--worker-auth-token"];
+    const SECRET_FLAGS: &[&str] = &[
+        "--auth-token",
+        "--worker-auth-token",
+        "--sccache-remote-token",
+    ];
     let mut found = Vec::new();
     for arg in argv {
         for flag in SECRET_FLAGS {
@@ -1387,9 +1405,19 @@ fn resolve_sccache_config_with(
                 })?),
                 None => None,
             };
-            let remote_token = match bearer_token {
+            if should_warn_shared_sccache_token(
+                true,
+                args.sccache_remote_token.as_deref(),
+                bearer_token,
+            ) {
+                warn!(
+                    "--sccache-remote-token is unset; falling back to worker bearer token for SCCACHE_WEBDAV_TOKEN (prefer a dedicated scoped token via SUMEX_WORKER_SCCACHE_REMOTE_TOKEN)"
+                );
+            }
+            let effective_remote_token = args.sccache_remote_token.as_deref().or(bearer_token);
+            let remote_token = match effective_remote_token {
                 Some(tok) if !is_valid_sccache_bearer_token(tok) => {
-                    anyhow::bail!("worker bearer token contains invalid characters for sccache");
+                    anyhow::bail!("sccache remote bearer token contains invalid characters");
                 }
                 Some(tok) => Some(tok.to_string()),
                 None => None,
@@ -1403,6 +1431,9 @@ fn resolve_sccache_config_with(
         None => {
             if args.sccache_remote_key_prefix.is_some() {
                 anyhow::bail!("--sccache-remote-key-prefix requires --sccache-remote-url");
+            }
+            if args.sccache_remote_token.is_some() {
+                anyhow::bail!("--sccache-remote-token requires --sccache-remote-url");
             }
             None
         }
@@ -1543,6 +1574,7 @@ async fn run_worker_with_shutdown(
 ) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
     validate_auth_token_arg(args.worker_auth_token.as_deref())?;
+    validate_auth_token_arg(args.sccache_remote_token.as_deref())?;
     let effective_auth_token = args
         .worker_auth_token
         .clone()
@@ -3208,6 +3240,117 @@ mod tests {
         ));
         assert!(!should_require_allowed_control_plane(loopback.ip(), false));
         assert!(!should_require_allowed_control_plane(loopback.ip(), true));
+    }
+
+    #[test]
+    fn issue_355_worker_decouples_sccache_remote_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("fake-sccache");
+        std::fs::write(&fake_bin, b"#!/bin/sh\n").unwrap();
+        let worker_tok = format!("wk_{}", "w".repeat(20));
+        let sc_tok = format!("sc_{}", "s".repeat(20));
+
+        let argv = vec!["sumex-worker".into(), "--sccache-remote-token=val".into()];
+        assert_eq!(
+            detect_worker_cli_secret_flags(&argv),
+            vec!["--sccache-remote-token"]
+        );
+
+        assert!(should_warn_shared_sccache_token(
+            true,
+            None,
+            Some(&worker_tok)
+        ));
+        assert!(!should_warn_shared_sccache_token(
+            false,
+            None,
+            Some(&worker_tok)
+        ));
+        assert!(!should_warn_shared_sccache_token(
+            true,
+            Some(&sc_tok),
+            Some(&worker_tok)
+        ));
+        assert!(!should_warn_shared_sccache_token(true, None, None));
+        assert!(!should_warn_shared_sccache_token(true, None, Some("   ")));
+
+        let no_url =
+            Args::try_parse_from(["sumex-worker", "--sccache-remote-token", &sc_tok]).unwrap();
+        assert!(
+            resolve_sccache_config_with(&no_url, None, None)
+                .unwrap_err()
+                .to_string()
+                .contains("--sccache-remote-token requires --sccache-remote-url")
+        );
+
+        let bad_tok = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-remote-token",
+            "bad\ntok",
+        ])
+        .unwrap();
+        assert!(resolve_sccache_config_with(&bad_tok, Some(&worker_tok), None).is_err());
+
+        let dedicated = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-remote-token",
+            &sc_tok,
+        ])
+        .unwrap();
+        let cfg = resolve_sccache_config_with(&dedicated, Some(&worker_tok), None)
+            .unwrap()
+            .expect("sccache config");
+        assert_eq!(
+            cfg.remote.as_ref().and_then(|r| r.bearer_token.as_deref()),
+            Some(sc_tok.as_str())
+        );
+
+        let fallback = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+        ])
+        .unwrap();
+        let fb_cfg = resolve_sccache_config_with(&fallback, Some(&worker_tok), None)
+            .unwrap()
+            .expect("fallback sccache config");
+        assert_eq!(
+            fb_cfg
+                .remote
+                .as_ref()
+                .and_then(|r| r.bearer_token.as_deref()),
+            Some(worker_tok.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_355_worker_rejects_whitespace_sccache_remote_token_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut args = Args::parse_from([
+            "sumex-worker",
+            "--worker-id",
+            "ws-sc-tok",
+            "--listen-addr",
+            "127.0.0.1:0",
+            "--control-plane-url",
+            "http://127.0.0.1:8080",
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-remote-token",
+            "   ",
+        ]);
+        args.data_dir = dir.path().join("w-data");
+        assert!(run_worker_with_shutdown(args, None).await.is_err());
     }
 
     #[test]

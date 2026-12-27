@@ -1902,7 +1902,7 @@ mod tests {
                 vec![
                     "sh",
                     "-c",
-                    "cg=$(awk -F: '$1==\"0\"{print $3}' /proc/self/cgroup); printf '%s\\n' \"$cg\"; cat \"/sys/fs/cgroup${cg}/cpu.max\"; cat \"/sys/fs/cgroup${cg}/memory.max\"",
+                    "cg=\"\"; while IFS=: read -r id _ path; do [ \"$id\" = \"0\" ] && cg=\"$path\"; done < /proc/self/cgroup; printf '%s\\n' \"$cg\"; cat \"/sys/fs/cgroup${cg}/cpu.max\"; cat \"/sys/fs/cgroup${cg}/memory.max\"",
                 ],
                 5000,
             );

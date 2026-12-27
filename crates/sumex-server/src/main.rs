@@ -131,6 +131,14 @@ struct Args {
     #[arg(long, env = "SUMEX_KATA_WORKER_AUTH_TOKEN")]
     kata_worker_auth_token: Option<String>,
 
+    /// Dedicated read-write Bearer token scoped exclusively to `/cache/sccache` (Pool A)
+    #[arg(long, env = "SUMEX_COMPILER_CACHE_RW_TOKEN")]
+    compiler_cache_rw_token: Option<String>,
+
+    /// Dedicated read-only Bearer token scoped exclusively to `/cache/sccache` (Pool B)
+    #[arg(long, env = "SUMEX_COMPILER_CACHE_RO_TOKEN")]
+    compiler_cache_ro_token: Option<String>,
+
     /// Optional comma-separated host/suffix/CIDR allowlist for RegisterWorker endpoints
     #[arg(
         long = "allowed-worker-hosts",
@@ -932,6 +940,14 @@ fn build_secret_vault_with(
             "SUMEX_KATA_WORKER_AUTH_TOKEN",
             args.kata_worker_auth_token.as_deref(),
         ),
+        (
+            "SUMEX_COMPILER_CACHE_RW_TOKEN",
+            args.compiler_cache_rw_token.as_deref(),
+        ),
+        (
+            "SUMEX_COMPILER_CACHE_RO_TOKEN",
+            args.compiler_cache_ro_token.as_deref(),
+        ),
         ("SUMEX_EVAL_API_KEY", args.eval_api_key.as_deref()),
         ("SUMEX_K8S_TOKEN", args.k8s_token.as_deref()),
     ] {
@@ -1004,6 +1020,8 @@ fn detect_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
         "--auth-token",
         "--worker-auth-token",
         "--kata-worker-auth-token",
+        "--compiler-cache-rw-token",
+        "--compiler-cache-ro-token",
         "--github-token",
         "--eval-api-key",
         "--k8s-token",
@@ -1171,6 +1189,8 @@ async fn run_server_with_shutdown(
     validate_auth_token_arg(args.auth_token.as_deref())?;
     validate_auth_token_arg(args.worker_auth_token.as_deref())?;
     validate_auth_token_arg(args.kata_worker_auth_token.as_deref())?;
+    validate_auth_token_arg(args.compiler_cache_rw_token.as_deref())?;
+    validate_auth_token_arg(args.compiler_cache_ro_token.as_deref())?;
     let effective_worker_token = args
         .worker_auth_token
         .clone()
@@ -1499,6 +1519,10 @@ async fn run_server_with_shutdown(
     .with_worker_auth_tokens(
         effective_worker_token.clone(),
         args.kata_worker_auth_token.clone(),
+    )
+    .with_compiler_cache_auth_tokens(
+        args.compiler_cache_rw_token.clone(),
+        args.compiler_cache_ro_token.clone(),
     )
     .with_shutdown(shutdown_rx.clone())
     .with_policy(policy)
@@ -3048,6 +3072,158 @@ mod tests {
             sumex_server::provenance::ProvenanceSigningMode::CosignKey
         );
         assert_eq!(key_cfg.key_path, Some(PathBuf::from("/keys/cosign.key")));
+    }
+
+    #[test]
+    fn issue_355_parses_and_redacts_compiler_cache_tokens() {
+        let cc_rw = format!("ccrw_{}", "r".repeat(20));
+        let cc_ro = format!("ccro_{}", "o".repeat(20));
+        let args = Args::try_parse_from([
+            "sumex-server",
+            "--compiler-cache-rw-token",
+            &cc_rw,
+            "--compiler-cache-ro-token",
+            &cc_ro,
+        ])
+        .unwrap();
+        assert_eq!(
+            args.compiler_cache_rw_token.as_deref(),
+            Some(cc_rw.as_str())
+        );
+        assert_eq!(
+            args.compiler_cache_ro_token.as_deref(),
+            Some(cc_ro.as_str())
+        );
+        let argv = vec![
+            "sumex-server".into(),
+            "--compiler-cache-rw-token=secret".into(),
+            "--compiler-cache-ro-token".into(),
+            "secret".into(),
+        ];
+        assert_eq!(
+            detect_cli_secret_flags(&argv),
+            vec!["--compiler-cache-rw-token", "--compiler-cache-ro-token"]
+        );
+        let vault = build_secret_vault(&args).unwrap();
+        let scrubbed = vault.redact_str(&format!("rw={cc_rw} ro={cc_ro}"));
+        assert!(!scrubbed.contains(&cc_rw));
+        assert!(!scrubbed.contains(&cc_ro));
+        assert!(scrubbed.contains("[REDACTED_BY_SUMEX]"));
+        assert!(validate_auth_token_arg(args.compiler_cache_rw_token.as_deref()).is_ok());
+        assert!(validate_auth_token_arg(Some("  ")).is_err());
+    }
+
+    #[tokio::test]
+    async fn issue_355_run_server_validates_and_wires_compiler_cache_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        for bad_flag in ["--compiler-cache-rw-token", "--compiler-cache-ro-token"] {
+            let mut bad = Args::parse_from([
+                "sumex-server",
+                "--grpc-addr",
+                "127.0.0.1:0",
+                "--http-addr",
+                "127.0.0.1:0",
+                "--runner",
+                "local",
+                "--gc-interval-secs",
+                "0",
+                "--scheduler-tick-secs",
+                "0",
+                bad_flag,
+                "   ",
+            ]);
+            bad.data_dir = dir.path().join("bad-cc");
+            bad.repo_root = Some(dir.path().to_path_buf());
+            assert!(
+                run_server_with_shutdown(bad, None).await.is_err(),
+                "{bad_flag} whitespace token must fail startup"
+            );
+        }
+
+        let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = probe_listener.local_addr().unwrap();
+        drop(probe_listener);
+
+        let admin_tok = format!("adm_{}", "a".repeat(20));
+        let worker_tok = format!("wk_{}", "w".repeat(20));
+        let cc_rw = format!("ccrw_{}", "r".repeat(20));
+        let cc_ro = format!("ccro_{}", "o".repeat(20));
+        let mut args = Args::parse_from([
+            "sumex-server",
+            "--grpc-addr",
+            "127.0.0.1:0",
+            "--http-addr",
+            &http_addr.to_string(),
+            "--auth-token",
+            &admin_tok,
+            "--worker-auth-token",
+            &worker_tok,
+            "--compiler-cache-rw-token",
+            &cc_rw,
+            "--compiler-cache-ro-token",
+            &cc_ro,
+            "--runner",
+            "local",
+            "--gc-interval-secs",
+            "0",
+            "--scheduler-tick-secs",
+            "0",
+        ]);
+        args.data_dir = dir.path().join("live-cc");
+        args.repo_root = Some(dir.path().to_path_buf());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_server_with_shutdown(args, Some(rx)));
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{http_addr}/cache/sccache/probe");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let worker_status = loop {
+            match client
+                .get(&url)
+                .header("authorization", format!("Bearer {worker_tok}"))
+                .send()
+                .await
+            {
+                Ok(resp) => break resp.status(),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("server did not listen in time: {e}"),
+            }
+        };
+        assert_eq!(worker_status, reqwest::StatusCode::UNAUTHORIZED);
+
+        let rw_status = client
+            .get(&url)
+            .header("authorization", format!("Bearer {cc_rw}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert!(
+            matches!(
+                rw_status,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::OK
+            ),
+            "unexpected rw status: {rw_status}"
+        );
+
+        let ro_put_status = client
+            .put(&url)
+            .header("authorization", format!("Bearer {cc_ro}"))
+            .body("x")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(ro_put_status, reqwest::StatusCode::FORBIDDEN);
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 
     #[test]

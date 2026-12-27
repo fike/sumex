@@ -3104,3 +3104,173 @@ export default definePipeline({
         Err(CancelRunError::NotFound(_))
     ));
 }
+
+#[tokio::test]
+async fn issue_355_verify_compiler_cache_bearer_dedicated_and_legacy_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let admin = format!("adm_{}", "a".repeat(20));
+    let worker = format!("wk_{}", "w".repeat(20));
+    let kata = format!("kt_{}", "k".repeat(20));
+    let cc_rw = format!("crw_{}", "r".repeat(20));
+    let cc_ro = format!("cro_{}", "o".repeat(20));
+
+    // 1. All None -> open ReadWrite (pool_a).
+    let open_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    );
+    let open_ctx = open_eng.verify_compiler_cache_bearer(None).unwrap();
+    assert_eq!(open_ctx.access, CompilerCacheAccess::ReadWrite);
+    assert_eq!(open_ctx.pool, "pool_a");
+
+    // 2. Dedicated RW+RO mode rejects admin/worker/kata/whitespace/missing and separates RO/RW.
+    let ded_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(admin.clone()),
+        AuditLog::open(dir.path().join("audit2.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_worker_auth_tokens(Some(worker.clone()), Some(kata.clone()))
+    .with_compiler_cache_auth_tokens(Some(cc_rw.clone()), Some(cc_ro.clone()));
+    assert!(ded_eng.verify_compiler_cache_bearer(None).is_none());
+    assert!(
+        ded_eng
+            .verify_compiler_cache_bearer(Some("Bearer   "))
+            .is_none()
+    );
+    for rejected in [&admin, &worker, &kata] {
+        assert!(
+            ded_eng
+                .verify_compiler_cache_bearer(Some(&format!("Bearer {rejected}")))
+                .is_none()
+        );
+    }
+    let ro_ctx = ded_eng
+        .verify_compiler_cache_bearer(Some(&format!("Bearer {cc_ro}")))
+        .unwrap();
+    assert_eq!(ro_ctx.access, CompilerCacheAccess::ReadOnly);
+    assert_eq!(ro_ctx.pool, "pool_b");
+    let rw_ctx = ded_eng
+        .verify_compiler_cache_bearer(Some(&format!("Bearer {cc_rw}")))
+        .unwrap();
+    assert_eq!(rw_ctx.access, CompilerCacheAccess::ReadWrite);
+    assert_eq!(rw_ctx.pool, "pool_a");
+
+    // 3. Dedicated RO-only (even with auth_token/worker/kata all None) enforces auth and rejects RW.
+    let ro_only_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("audit3.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(None, Some(cc_ro.clone()));
+    assert!(ro_only_eng.verify_compiler_cache_bearer(None).is_none());
+    assert_eq!(
+        ro_only_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {cc_ro}")))
+            .unwrap()
+            .access,
+        CompilerCacheAccess::ReadOnly
+    );
+
+    // 4. Dedicated RW-only (even with auth_token/worker/kata all None) enforces auth.
+    let rw_only_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("audit4.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some(cc_rw.clone()), None);
+    assert!(rw_only_eng.verify_compiler_cache_bearer(None).is_none());
+    assert_eq!(
+        rw_only_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {cc_rw}")))
+            .unwrap()
+            .access,
+        CompilerCacheAccess::ReadWrite
+    );
+
+    // 5. Equal dedicated RW and RO tokens fail closed to ReadOnly.
+    let eq_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("audit5.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some(cc_rw.clone()), Some(cc_rw.clone()));
+    assert_eq!(
+        eq_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {cc_rw}")))
+            .unwrap()
+            .access,
+        CompilerCacheAccess::ReadOnly
+    );
+
+    // 6. Legacy fallback (no dedicated tokens) uses worker_auth_token/kata_worker_auth_token.
+    let leg_eng = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some(admin.clone()),
+        AuditLog::open(dir.path().join("audit6.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_worker_auth_tokens(Some(worker.clone()), Some(kata.clone()));
+    assert!(
+        leg_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {admin}")))
+            .is_none()
+    );
+    assert_eq!(
+        leg_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {kata}")))
+            .unwrap()
+            .access,
+        CompilerCacheAccess::ReadOnly
+    );
+    assert_eq!(
+        leg_eng
+            .verify_compiler_cache_bearer(Some(&format!("Bearer {worker}")))
+            .unwrap()
+            .access,
+        CompilerCacheAccess::ReadWrite
+    );
+
+    // 7. Whitespace configured tokens never authenticate.
+    let ws_eng = SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("audit7.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some("   ".into()), Some("   ".into()));
+    assert!(
+        ws_eng
+            .verify_compiler_cache_bearer(Some("Bearer    "))
+            .is_none()
+    );
+    assert!(ws_eng.verify_compiler_cache_bearer(None).is_none());
+}

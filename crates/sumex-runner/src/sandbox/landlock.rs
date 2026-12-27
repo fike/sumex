@@ -63,7 +63,20 @@ const SYSTEM_RO_PATHS: &[&str] = &[
     "/lib64",
     "/lib32",
     "/opt",
-    "/proc",
+    // Explicitly curated non-PID /proc entries: never grant broad `/proc` access so
+    // sandboxed steps cannot read `/proc/<pid>/environ` of same-UID child helpers
+    // (`sccache`, `cosign`, sidecars, or sibling steps). `/proc/self` is added per-child
+    // in `restrict_self_pre_exec` after `fork()` so it binds strictly to the step's own PID.
+    "/proc/cpuinfo",
+    "/proc/meminfo",
+    "/proc/stat",
+    "/proc/uptime",
+    "/proc/loadavg",
+    "/proc/filesystems",
+    "/proc/version",
+    "/proc/cgroups",
+    "/proc/sys/kernel",
+    "/proc/sys/vm",
     "/sys/devices/system/cpu",
     "/sys/fs/cgroup",
     // Explicitly curated /etc entries: never expose /etc/shadow, /etc/ssh, /etc/sudoers, or /etc/kubernetes.
@@ -382,20 +395,18 @@ pub fn probe_landlock_abi() -> Option<u32> {
     parse_landlock_abi_rc(unsafe { syscall_landlock_abi() })
 }
 
-/// Adds a single `LANDLOCK_RULE_PATH_BENEATH` rule via raw Linux syscalls.
+/// Adds a single `LANDLOCK_RULE_PATH_BENEATH` rule using async-signal-safe raw syscalls.
+/// Returns `Ok(true)` if the rule was added, or `Ok(false)` if the path was skipped.
 ///
 /// # Safety
 /// `ruleset_fd` must be a valid open Landlock ruleset descriptor owned by the caller.
 #[cfg(target_os = "linux")]
-unsafe fn syscall_add_path_rule(
+unsafe fn syscall_add_cpath_rule_raw(
     ruleset_fd: libc::c_int,
-    path: &Path,
+    cpath: &std::ffi::CStr,
     dir_access: u64,
     file_access: u64,
-) -> Result<(), String> {
-    let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
-        return Err(format!("path contains NUL byte: '{}'", path.display()));
-    };
+) -> std::io::Result<bool> {
     // SAFETY: `cpath` is a valid NUL-terminated path; `O_PATH | O_CLOEXEC` opens without
     // reading file data and follows symlinks so `/bin` and `/etc/resolv.conf` resolve cleanly.
     let path_fd = unsafe { libc::open(cpath.as_ptr(), OPEN_PATH_CLOEXEC) };
@@ -405,12 +416,9 @@ unsafe fn syscall_add_path_rule(
             err.raw_os_error(),
             Some(libc::ENOENT) | Some(libc::ENOTDIR) | Some(libc::EACCES)
         ) {
-            return Ok(());
+            return Ok(false);
         }
-        return Err(format!(
-            "open '{}' for Landlock rule: {err}",
-            path.display()
-        ));
+        return Err(err);
     }
 
     // SAFETY: `st` is plain C ABI memory populated completely by `fstat` before reading `st_mode`.
@@ -423,10 +431,7 @@ unsafe fn syscall_add_path_rule(
         unsafe {
             libc::close(path_fd);
         }
-        return Err(format!(
-            "fstat '{}' for Landlock rule: {err}",
-            path.display()
-        ));
+        return Err(err);
     }
 
     let allowed_access = if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
@@ -455,12 +460,35 @@ unsafe fn syscall_add_path_rule(
         libc::close(path_fd);
     }
     if let Some(err) = saved_err {
-        return Err(format!(
-            "landlock_add_rule failed for '{}': {err}",
-            path.display()
-        ));
+        return Err(err);
     }
-    Ok(())
+    Ok(true)
+}
+
+/// Validates and adds a single `LANDLOCK_RULE_PATH_BENEATH` rule to the probe ruleset.
+/// Returns `Ok(Some(cpath))` when the path exists and was accepted, or `Ok(None)` when skipped.
+///
+/// # Safety
+/// `ruleset_fd` must be a valid open Landlock ruleset descriptor owned by the caller.
+#[cfg(target_os = "linux")]
+unsafe fn syscall_add_path_rule(
+    ruleset_fd: libc::c_int,
+    path: &Path,
+    dir_access: u64,
+    file_access: u64,
+) -> Result<Option<std::ffi::CString>, String> {
+    let Ok(cpath) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
+        return Err(format!("path contains NUL byte: '{}'", path.display()));
+    };
+    // SAFETY: `ruleset_fd` and `cpath` are valid for the duration of this call.
+    match unsafe { syscall_add_cpath_rule_raw(ruleset_fd, &cpath, dir_access, file_access) } {
+        Ok(true) => Ok(Some(cpath)),
+        Ok(false) => Ok(None),
+        Err(err) => Err(format!(
+            "landlock rule failed for '{}': {err}",
+            path.display()
+        )),
+    }
 }
 
 /// Creates a new `FD_CLOEXEC` Landlock ruleset descriptor handling `handled_access_fs`.
@@ -502,8 +530,16 @@ unsafe fn syscall_create_ruleset(handled_access_fs: u64) -> Result<std::os::fd::
 }
 
 #[cfg(target_os = "linux")]
+struct PreparedLandlockRule {
+    cpath: std::ffi::CString,
+    dir_access: u64,
+    file_access: u64,
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) struct PreparedLandlock {
-    ruleset_fd: std::os::fd::OwnedFd,
+    handled_access_fs: u64,
+    rules: Vec<PreparedLandlockRule>,
     abi: u32,
 }
 
@@ -514,49 +550,138 @@ impl PreparedLandlock {
 
         let abi = probe_landlock_abi()
             .ok_or_else(|| "Landlock LSM is unavailable on this kernel".to_string())?;
-        // SAFETY: returns a uniquely owned Landlock ruleset descriptor.
-        let ruleset_fd = unsafe { syscall_create_ruleset(handled_access_fs_for_abi(abi)) }?;
-        let fd = ruleset_fd.as_raw_fd();
+        let handled_access_fs = handled_access_fs_for_abi(abi);
+        // SAFETY: temporary probe ruleset validates rules before `fork()` and is dropped on return
+        // so each forked child builds a private ruleset without sharing `/proc/<pid>` entries.
+        let probe_ruleset_fd = unsafe { syscall_create_ruleset(handled_access_fs) }?;
+        let fd = probe_ruleset_fd.as_raw_fd();
+        let mut rules = Vec::new();
 
         let rw_dir = rw_dir_access(abi);
         let rw_file = rw_file_access(abi);
         for p in &paths.rw_paths {
-            // SAFETY: `fd` is valid and owned by `ruleset_fd` for the duration of this loop.
-            unsafe { syscall_add_path_rule(fd, p, rw_dir, rw_file) }?;
+            // SAFETY: `fd` is valid and owned by `probe_ruleset_fd` for the duration of this loop.
+            if let Some(cpath) = unsafe { syscall_add_path_rule(fd, p, rw_dir, rw_file) }? {
+                rules.push(PreparedLandlockRule {
+                    cpath,
+                    dir_access: rw_dir,
+                    file_access: rw_file,
+                });
+            }
         }
 
         let ro_dir = ro_dir_access();
         let ro_file = ro_file_access();
         for p in &paths.ro_paths {
-            // SAFETY: `fd` is valid and owned by `ruleset_fd` for the duration of this loop.
-            unsafe { syscall_add_path_rule(fd, p, ro_dir, ro_file) }?;
+            // SAFETY: `fd` is valid and owned by `probe_ruleset_fd` for the duration of this loop.
+            if let Some(cpath) = unsafe { syscall_add_path_rule(fd, p, ro_dir, ro_file) }? {
+                rules.push(PreparedLandlockRule {
+                    cpath,
+                    dir_access: ro_dir,
+                    file_access: ro_file,
+                });
+            }
         }
 
-        Ok(Self { ruleset_fd, abi })
+        Ok(Self {
+            handled_access_fs,
+            rules,
+            abi,
+        })
     }
 
     pub(crate) fn abi(&self) -> u32 {
         self.abi
     }
 
-    /// Applies the prepared Landlock ruleset to the calling forked child process.
+    /// Builds and applies a child-private Landlock ruleset in the calling forked child process.
     ///
     /// # Safety
     /// Must only be called in a freshly forked child process after `PR_SET_NO_NEW_PRIVS` and
-    /// before `execve`.
+    /// before `execve`. Performs only async-signal-safe syscalls with zero heap allocations.
     pub(crate) unsafe fn restrict_self_pre_exec(&self) -> std::io::Result<()> {
-        use std::os::fd::AsRawFd;
-
-        let fd = self.ruleset_fd.as_raw_fd();
-        // SAFETY: `fd` is a valid Landlock ruleset descriptor and `PR_SET_NO_NEW_PRIVS` was
-        // already applied by the caller in `PreparedStepSandbox::apply_in_pre_exec`.
-        let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd, 0u32) };
-        if rc != 0 {
+        let attr = LandlockRulesetAttr {
+            handled_access_fs: self.handled_access_fs,
+        };
+        // SAFETY: `attr` is initialized and valid; creates a child-private ruleset so concurrent
+        // or sequential spawns sharing `Arc<PreparedStepSandbox>` never inherit another child's
+        // `/proc/<pid>` rule.
+        let raw_fd = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &raw const attr,
+                std::mem::size_of::<LandlockRulesetAttr>(),
+                0u32,
+            )
+        };
+        if raw_fd < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: closes only the child's copy of `fd`; parent's `OwnedFd` remains valid.
-        let _ = unsafe { libc::close(fd) };
+        let Ok(child_fd) = libc::c_int::try_from(raw_fd) else {
+            return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+        };
+        for rule in &self.rules {
+            // SAFETY: `child_fd` is valid and `rule.cpath` is a pre-allocated NUL-terminated path.
+            if let Err(err) = unsafe {
+                syscall_add_cpath_rule_raw(child_fd, &rule.cpath, rule.dir_access, rule.file_access)
+            } {
+                // SAFETY: `child_fd` is owned solely by this child process.
+                unsafe {
+                    libc::close(child_fd);
+                }
+                return Err(err);
+            }
+        }
+        // SAFETY: `child_fd` is private to this forked child; `/proc/self` resolves strictly to
+        // this child process's own `/proc/<pid>` directory.
+        unsafe {
+            add_proc_self_rule_pre_exec(child_fd);
+        }
+        // SAFETY: `child_fd` is a valid Landlock ruleset descriptor and `PR_SET_NO_NEW_PRIVS` was
+        // already applied by the caller in `PreparedStepSandbox::apply_in_pre_exec`.
+        let rc = unsafe { libc::syscall(libc::SYS_landlock_restrict_self, child_fd, 0u32) };
+        let saved_err = (rc != 0).then(std::io::Error::last_os_error);
+        // SAFETY: closes this child's private ruleset descriptor before returning.
+        unsafe {
+            libc::close(child_fd);
+        }
+        if let Some(err) = saved_err {
+            return Err(err);
+        }
         Ok(())
+    }
+}
+
+/// Grants read-only access to the child process's own `/proc/self` directory after `fork()`.
+///
+/// # Safety
+/// Must only be called inside a freshly forked child process with a valid `ruleset_fd`.
+#[cfg(target_os = "linux")]
+unsafe fn add_proc_self_rule_pre_exec(ruleset_fd: libc::c_int) {
+    // SAFETY: static NUL-terminated path opened with O_PATH | O_CLOEXEC after `fork()`,
+    // resolving strictly to this child process's own `/proc/<pid>` directory.
+    let self_fd = unsafe { libc::open(c"/proc/self".as_ptr(), OPEN_PATH_CLOEXEC) };
+    if self_fd < 0 {
+        return;
+    }
+    let attr = LandlockPathBeneathAttr {
+        allowed_access: RO_DIR_MASK,
+        parent_fd: self_fd,
+    };
+    // SAFETY: `ruleset_fd` and `attr` are valid; `landlock_add_rule` reads `attr` synchronously
+    // and is async-signal-safe.
+    let _ = unsafe {
+        libc::syscall(
+            libc::SYS_landlock_add_rule,
+            ruleset_fd,
+            LANDLOCK_RULE_PATH_BENEATH,
+            &raw const attr,
+            0u32,
+        )
+    };
+    // SAFETY: `self_fd` is owned solely by this helper.
+    unsafe {
+        libc::close(self_fd);
     }
 }
 
@@ -706,6 +831,20 @@ mod tests {
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/shadow")));
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/ssh")));
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/kubernetes")));
+        assert!(!policy.ro_paths.contains(&PathBuf::from("/proc")));
+        assert!(!policy.ro_paths.contains(&PathBuf::from("/proc/self")));
+        for static_proc in [
+            "/proc/cpuinfo",
+            "/proc/meminfo",
+            "/proc/stat",
+            "/proc/sys/kernel",
+            "/proc/sys/vm",
+        ] {
+            assert!(
+                policy.ro_paths.contains(&PathBuf::from(static_proc)),
+                "expected curated static procfs entry {static_proc}"
+            );
+        }
 
         // Explicit CARGO_HOME / RUSTUP_HOME override $HOME fallback; whitespace diff ignored.
         env.insert(
@@ -967,5 +1106,229 @@ mod tests {
             let built = PreparedLandlock::build(&policy).unwrap();
             assert_eq!(built.abi(), abi);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn issue_355_landlock_blocks_sibling_proc_environ_and_allows_proc_self_and_static_proc() {
+        use crate::SandboxRunner;
+
+        struct ChildKillGuard(Option<std::process::Child>);
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let sentinel = format!("sentinel_355_{}", "k".repeat(24));
+        let helper = std::process::Command::new("sleep")
+            .arg("30")
+            .env("SUMEX_I355_SENTINEL", &sentinel)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn same-UID helper");
+        let helper_pid = helper.id();
+        let _guard = ChildKillGuard(Some(helper));
+
+        let helper_env_path = format!("/proc/{helper_pid}/environ");
+        let mut parent_saw_sentinel = false;
+        for _ in 0..20 {
+            if let Ok(bytes) = std::fs::read(&helper_env_path)
+                && String::from_utf8_lossy(&bytes).contains(&sentinel)
+            {
+                parent_saw_sentinel = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            parent_saw_sentinel,
+            "unconfined test process should be able to read same-UID child {helper_env_path}"
+        );
+
+        let ws = tempfile::tempdir().unwrap();
+        let runner =
+            crate::EnvLocalRunner::default().with_sandbox(crate::sandbox::KernelSandboxConfig {
+                mode: crate::sandbox::KernelIsolationMode::Strict,
+                enable_landlock: true,
+                enable_cgroups: false,
+                enable_seccomp: false,
+                enable_namespaces: false,
+                ..crate::sandbox::KernelSandboxConfig::off()
+            });
+        let mk_step = |id: &str, commands: Vec<Vec<&str>>| sumex_core::StepSpec {
+            id: id.into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec![],
+            commands: commands
+                .into_iter()
+                .map(|c| c.into_iter().map(ToOwned::to_owned).collect())
+                .collect(),
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: BTreeMap::new(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            cancel_on_wave_failure: false,
+            blocking: true,
+            on_demand: false,
+            services: vec![],
+            schedule: None,
+        };
+
+        // 1. Multi-command step proves `/proc/self` (per-child after fork) and static `/proc/cpuinfo` work.
+        let self_step = mk_step(
+            "proc-self-and-static",
+            vec![
+                vec!["cat", "/proc/self/status"],
+                vec!["cat", "/proc/cpuinfo"],
+            ],
+        );
+        let self_out = runner.execute_step(ws.path(), &self_step).await.unwrap();
+        let self_stdout = String::from_utf8_lossy(&self_out.stdout);
+        let self_stderr = String::from_utf8_lossy(&self_out.stderr);
+        assert_eq!(self_out.exit_code, 0, "stderr={self_stderr}");
+        assert!(self_stdout.contains("Pid:"), "stdout={self_stdout}");
+        assert!(
+            self_stdout.contains("processor") || self_stdout.len() > 32,
+            "expected cpuinfo content"
+        );
+        assert!(
+            runner
+                .last_isolation_report()
+                .expect("report")
+                .landlock
+                .is_enforced()
+        );
+
+        // 2. Direct child process cannot read sibling `/proc/<helper_pid>/environ`.
+        let direct_step = mk_step("proc-direct", vec![vec!["cat", &helper_env_path]]);
+        let direct_out = runner.execute_step(ws.path(), &direct_step).await.unwrap();
+        let direct_stdout = String::from_utf8_lossy(&direct_out.stdout);
+        let direct_stderr = String::from_utf8_lossy(&direct_out.stderr);
+        assert_ne!(direct_out.exit_code, 0);
+        assert!(!direct_stdout.contains(&sentinel));
+        assert!(!direct_stderr.contains(&sentinel));
+        assert!(
+            direct_stderr.contains("Permission denied"),
+            "stderr={direct_stderr}"
+        );
+
+        // 3. Grandchild process (via `timeout`, zero shell interpolation) also cannot read sibling environ.
+        let grand_step = mk_step(
+            "proc-grandchild",
+            vec![vec!["timeout", "5", "cat", &helper_env_path]],
+        );
+        let grand_out = runner.execute_step(ws.path(), &grand_step).await.unwrap();
+        let grand_stdout = String::from_utf8_lossy(&grand_out.stdout);
+        let grand_stderr = String::from_utf8_lossy(&grand_out.stderr);
+        assert_ne!(grand_out.exit_code, 0);
+        assert!(!grand_stdout.contains(&sentinel));
+        assert!(!grand_stderr.contains(&sentinel));
+        assert!(
+            grand_stderr.contains("Permission denied"),
+            "stderr={grand_stderr}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue_355_shared_prepared_sandbox_does_not_leak_proc_self_across_children() {
+        use std::os::unix::process::CommandExt;
+        use std::sync::Arc;
+
+        struct ChildKillGuard(Option<std::process::Child>);
+        impl Drop for ChildKillGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let cfg = crate::sandbox::KernelSandboxConfig {
+            mode: crate::sandbox::KernelIsolationMode::Strict,
+            enable_landlock: true,
+            enable_cgroups: false,
+            enable_seccomp: false,
+            enable_namespaces: false,
+            ..crate::sandbox::KernelSandboxConfig::off()
+        };
+        let mut env = BTreeMap::new();
+        env.insert("PATH".into(), "/usr/bin:/bin".into());
+        let sandbox = Arc::new(
+            crate::sandbox::PreparedStepSandbox::prepare(
+                &cfg,
+                ws.path(),
+                None,
+                &env,
+                &sumex_core::ResourceLimits::default(),
+                "shared-ll-355",
+            )
+            .unwrap(),
+        );
+
+        let sentinel = format!("shared_sentinel_355_{}", "s".repeat(24));
+        let mut helper_cmd = std::process::Command::new("sleep");
+        helper_cmd
+            .arg("30")
+            .env("SUMEX_I355_SHARED_SENTINEL", &sentinel)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let sb_helper = Arc::clone(&sandbox);
+        // SAFETY: `apply_in_pre_exec` performs only async-signal-safe syscalls.
+        unsafe {
+            helper_cmd.pre_exec(move || sb_helper.apply_in_pre_exec());
+        }
+        let helper = helper_cmd.spawn().expect("spawn sandboxed helper");
+        let helper_pid = helper.id();
+        let _guard = ChildKillGuard(Some(helper));
+
+        let helper_env_path = format!("/proc/{helper_pid}/environ");
+        let mut parent_saw_sentinel = false;
+        for _ in 0..20 {
+            if let Ok(bytes) = std::fs::read(&helper_env_path)
+                && String::from_utf8_lossy(&bytes).contains(&sentinel)
+            {
+                parent_saw_sentinel = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            parent_saw_sentinel,
+            "parent should observe helper env at {helper_env_path}"
+        );
+
+        let mut reader_cmd = std::process::Command::new("cat");
+        reader_cmd.arg(&helper_env_path);
+        let sb_reader = Arc::clone(&sandbox);
+        // SAFETY: `apply_in_pre_exec` performs only async-signal-safe syscalls.
+        unsafe {
+            reader_cmd.pre_exec(move || sb_reader.apply_in_pre_exec());
+        }
+        let out = reader_cmd.output().expect("spawn second sandboxed child");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "child 2 must not read child 1 env");
+        assert!(!stdout.contains(&sentinel));
+        assert!(!stderr.contains(&sentinel));
+        assert!(stderr.contains("Permission denied"), "stderr={stderr}");
     }
 }
