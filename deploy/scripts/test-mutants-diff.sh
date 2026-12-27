@@ -969,19 +969,7 @@ version = "0.1.0"
 edition = "2021"
 EOF
 cat > "${RAT_REPO}/src/lib.rs" <<'EOF'
-pub fn stable(x: i32) -> i32 {
-    x
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn checks_stable() {
-        assert_eq!(stable(1), 1);
-    }
-}
+// initial
 EOF
 (
   cd "$RAT_REPO"
@@ -1147,7 +1135,7 @@ mod tests {
 
     #[test]
     fn checks_all() {
-        assert_eq!(stable(1), 1);
+        assert_eq!(stable(7), 7);
         assert_eq!(covered_add(3, 5), 8);
         assert_eq!(covered_add(0, 5), 5);
         assert_eq!(legacy_weak(3, 5), 8);
@@ -1189,4 +1177,227 @@ fi
 
 bash -n "$WRAPPER"
 bash -n "$RUNNER"
+
+echo "[12/12] Verifying #363 fail-closed coverage, shard+baseline ban, partial --update-baseline ban, and cache key/guard..."
+# 12a. Unmatched and ambiguous resolve_cov_file paths must fail closed (exit != 0).
+UNMATCHED_COV="${TMP_DIR}/unmatched.lcov"
+cat > "$UNMATCHED_COV" <<'EOF'
+SF:/other/repo/src/unrelated.rs
+DA:1,1
+end_of_record
+EOF
+if (cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$UNMATCHED_COV" --list-only --package cov-diff-fixture >/dev/null 2>&1); then
+  echo "error: expected unmatched coverage file path to fail closed" >&2
+  exit 1
+fi
+AMBIG_COV="${TMP_DIR}/ambiguous.lcov"
+cat > "$AMBIG_COV" <<'EOF'
+SF:/a/src/lib.rs
+DA:6,1
+end_of_record
+SF:/b/src/lib.rs
+DA:6,1
+end_of_record
+EOF
+if (cd "$COV_REPO" && SUMEX_DIFF_FILE="$COV_DIFF" "$RUNNER" --allow-no-git --coverage "$AMBIG_COV" --list-only --package cov-diff-fixture >/dev/null 2>&1); then
+  echo "error: expected ambiguous suffix coverage path to fail closed" >&2
+  exit 1
+fi
+
+# 12b. --baseline-file + --shard rejected even without --update-baseline.
+if (cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --baseline-file "$BASE_FILE" --shard 0/2 --package ratchet-fixture >/dev/null 2>&1); then
+  echo "error: expected --baseline-file combined with --shard to fail closed" >&2
+  exit 1
+fi
+
+# 12c. Partial diff --update-baseline refused without mutating baseline file.
+PARTIAL_REPO="${TMP_DIR}/partial-ratchet"
+mkdir -p "${PARTIAL_REPO}/src"
+cat > "${PARTIAL_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "partial-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "${PARTIAL_REPO}/src/lib.rs" <<'EOF'
+pub fn stable_fn(x: i32) -> i32 {
+    x
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_stable() {
+        assert_eq!(stable_fn(5), 5);
+    }
+}
+EOF
+(
+  cd "$PARTIAL_REPO"
+  GIT_CONFIG_GLOBAL=/dev/null git init -q -b main
+  GIT_CONFIG_GLOBAL=/dev/null git config user.email "ci@sumex.local"
+  GIT_CONFIG_GLOBAL=/dev/null git config user.name "Sumex CI"
+  GIT_CONFIG_GLOBAL=/dev/null git add .
+  GIT_CONFIG_GLOBAL=/dev/null git commit -q -m "base"
+)
+cat > "${PARTIAL_REPO}/src/lib.rs" <<'EOF'
+pub fn stable_fn(x: i32) -> i32 {
+    x
+}
+
+pub fn added_fn(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_stable_and_added() {
+        assert_eq!(stable_fn(5), 5);
+        assert_eq!(added_fn(2, 3), 5);
+        assert_eq!(added_fn(0, 3), 3);
+    }
+}
+EOF
+PARTIAL_DIFF="${TMP_DIR}/partial.diff"
+(cd "$PARTIAL_REPO" && GIT_CONFIG_GLOBAL=/dev/null git diff --no-ext-diff --unified=3 main > "$PARTIAL_DIFF")
+PARTIAL_BASE="${TMP_DIR}/partial-baseline.json"
+cat > "$PARTIAL_BASE" <<'EOF'
+{
+  "version": 1,
+  "packages": {
+    "partial-fixture": { "max_missed": 5, "min_score": 50.0 }
+  },
+  "files": {
+    "src/lib.rs": { "max_missed": 5, "min_score": 50.0 }
+  }
+}
+EOF
+partial_before="$(cat "$PARTIAL_BASE")"
+partial_err=""
+if partial_err="$(cd "$PARTIAL_REPO" && SUMEX_DIFF_FILE="$PARTIAL_DIFF" "$RUNNER" --allow-no-git --baseline-file "$PARTIAL_BASE" --update-baseline --test-tool cargo -j 1 --timeout 30 --package partial-fixture 2>&1)"; then
+  echo "error: expected partial diff --update-baseline to fail closed" >&2
+  exit 1
+fi
+grep -q "partial diffs cannot overwrite" <<< "$partial_err"
+[[ "$(cat "$PARTIAL_BASE")" == "$partial_before" ]] || {
+  echo "error: partial diff --update-baseline must not modify baseline file" >&2
+  exit 1
+}
+
+# --update-baseline + --coverage skipping uncovered lines fails closed.
+PARTIAL_COV="${TMP_DIR}/partial.lcov"
+cat > "$PARTIAL_COV" <<EOF
+SF:${RAT_REPO}/src/lib.rs
+DA:2,1
+DA:6,1
+DA:10,0
+end_of_record
+EOF
+upd_cov_err=""
+if upd_cov_err="$(cd "$RAT_REPO" && SUMEX_DIFF_FILE="$RAT_DIFF" "$RUNNER" --allow-no-git --coverage "$PARTIAL_COV" --baseline-file "$BASE_FILE" --update-baseline --test-tool cargo -j 1 --timeout 30 --package ratchet-fixture 2>&1)"; then
+  echo "error: expected --update-baseline with skipped uncovered mutants to fail closed" >&2
+  exit 1
+fi
+grep -q "cannot be combined with --coverage when uncovered mutants are skipped" <<< "$upd_cov_err"
+
+# 12d. run-mutants.sh cache key invalidates on embedded asset (.scm/.html) and --features/--no-default-features changes.
+ASSET_REPO="${TMP_DIR}/asset-cache-crate"
+mkdir -p "${ASSET_REPO}/src"
+cat > "${ASSET_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "asset-cache-fixture"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+alt = []
+EOF
+printf '(identifier) @id\n' > "${ASSET_REPO}/src/query.scm"
+cat > "${ASSET_REPO}/src/lib.rs" <<'EOF'
+pub const Q: &str = include_str!("query.scm");
+
+pub fn q_len() -> usize {
+    Q.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_q() {
+        assert_eq!(q_len(), Q.len());
+    }
+}
+EOF
+ASSET_CACHE_DIR="${TMP_DIR}/asset-cas"
+mkdir -p "$ASSET_CACHE_DIR"
+(cd "$ASSET_REPO" && "$WRAPPER" --mutant-cache-dir "$ASSET_CACHE_DIR" --test-tool cargo -j 1 --timeout 30 --package asset-cache-fixture >/dev/null)
+u1="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
+if [[ "$u1" -ne 0 ]]; then
+  echo "error: expected 0 uncached mutants right after warm run, got ${u1}" >&2
+  exit 1
+fi
+# Changing embedded .scm asset must invalidate the cache key.
+printf '(identifier) @id\n(string_literal) @str\n' > "${ASSET_REPO}/src/query.scm"
+u2="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
+if [[ "$u2" -eq 0 ]]; then
+  echo "error: expected .scm asset edit to invalidate mutant cache key" >&2
+  exit 1
+fi
+# Warm cache again, then verify --features alt and --no-default-features do not hit default cache entry.
+(cd "$ASSET_REPO" && "$WRAPPER" --mutant-cache-dir "$ASSET_CACHE_DIR" --test-tool cargo -j 1 --timeout 30 --package asset-cache-fixture >/dev/null)
+u3="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --features alt --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
+u4="$(cd "$ASSET_REPO" && "$WRAPPER" --list-uncached --mutant-cache-dir "$ASSET_CACHE_DIR" --no-default-features --package asset-cache-fixture | awk 'NF{c++} END{print c+0}')"
+if [[ "$u3" -eq 0 || "$u4" -eq 0 ]]; then
+  echo "error: expected --features alt (u3=${u3}) and --no-default-features (u4=${u4}) to miss default cache entry" >&2
+  exit 1
+fi
+
+# 12e. run-mutants.sh with --baseline skip and non-zero exit must NOT write MUTANT_CACHE_OUT.
+FAIL_SKIP_REPO="${TMP_DIR}/fail-skip-crate"
+mkdir -p "${FAIL_SKIP_REPO}/src"
+cat > "${FAIL_SKIP_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "fail-skip-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "${FAIL_SKIP_REPO}/src/lib.rs" <<'EOF'
+pub fn strong_fn(x: i32) -> i32 {
+    x + 1
+}
+
+pub fn weak_fn(a: i32, b: i32) -> i32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn t_mixed() {
+        assert_eq!(strong_fn(1), 2);
+        assert_eq!(strong_fn(0), 1);
+        let _ = weak_fn(1, 2);
+    }
+}
+EOF
+FAIL_SKIP_OUT="${TMP_DIR}/fail-skip-cache.tsv"
+if (cd "$FAIL_SKIP_REPO" && SUMEX_MUTANT_CACHE_OUT="$FAIL_SKIP_OUT" "$WRAPPER" --baseline skip --test-tool cargo -j 1 --timeout 30 --package fail-skip-fixture >/dev/null 2>&1); then
+  echo "error: expected surviving mutant in fail-skip-fixture to fail" >&2
+  exit 1
+fi
+if [[ -s "$FAIL_SKIP_OUT" ]]; then
+  echo "error: --baseline skip with non-zero exit must not write MUTANT_CACHE_OUT" >&2
+  cat "$FAIL_SKIP_OUT" >&2
+  exit 1
+fi
 echo "All run-mutants-diff.sh checks passed."

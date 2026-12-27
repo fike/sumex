@@ -70,6 +70,13 @@ pub enum DagError {
     BlockingDependsOnAdvisory { step: String, dep: String },
     #[error("non-on-demand step '{step}' cannot depend on on-demand step '{dep}'")]
     RequiredDependsOnOnDemand { step: String, dep: String },
+    #[error("step '{step}' (stage '{step_stage}') cannot depend on '{dep}' (stage '{dep_stage}')")]
+    CrossStageDependencyInversion {
+        step: String,
+        step_stage: String,
+        dep: String,
+        dep_stage: String,
+    },
     #[error("step '{step}' declares interface_inputs without any depends_on upstream step")]
     InterfaceInputsWithoutDependency { step: String },
     #[error("cycle detected in pipeline DAG involving: {0:?}")]
@@ -543,6 +550,19 @@ pub struct DagSpec {
     pub concurrency_limits: BTreeMap<String, u32>,
 }
 
+fn stage_can_depend_on(step_stage: Stage, dep_stage: Stage) -> bool {
+    match step_stage {
+        Stage::PrePr => matches!(dep_stage, Stage::PrePr),
+        Stage::PostMerge => matches!(dep_stage, Stage::PrePr | Stage::PostMerge),
+        Stage::Release => matches!(dep_stage, Stage::PrePr | Stage::PostMerge | Stage::Release),
+        Stage::Scheduled => matches!(
+            dep_stage,
+            Stage::PrePr | Stage::PostMerge | Stage::Scheduled
+        ),
+        Stage::Eval => matches!(dep_stage, Stage::PrePr | Stage::PostMerge | Stage::Eval),
+    }
+}
+
 fn default_schema_version() -> String {
     "1.0".to_string()
 }
@@ -583,7 +603,7 @@ impl DagSpec {
         }
 
         let mut step_ids = HashSet::new();
-        let mut step_flags_by_id: HashMap<&str, (bool, bool)> = HashMap::new();
+        let mut step_flags_by_id: HashMap<&str, (bool, bool, Stage)> = HashMap::new();
         for step in &self.steps {
             if step.id.trim().is_empty() {
                 return Err(DagError::EmptyStepId);
@@ -597,7 +617,10 @@ impl DagSpec {
             if !step_ids.insert(step.id.clone()) {
                 return Err(DagError::DuplicateStepId(step.id.clone()));
             }
-            step_flags_by_id.insert(step.id.as_str(), (step.blocking, step.on_demand));
+            step_flags_by_id.insert(
+                step.id.as_str(),
+                (step.blocking, step.on_demand, step.stage),
+            );
             if let Some(ref sched) = step.schedule {
                 if step.stage != Stage::Scheduled {
                     return Err(DagError::ScheduleOnNonScheduledStep {
@@ -697,7 +720,8 @@ impl DagSpec {
                 });
             }
             for dep in &eval.depends_on {
-                let Some(&(dep_blocking, _dep_on_demand)) = step_flags_by_id.get(dep.as_str())
+                let Some(&(dep_blocking, _dep_on_demand, _dep_stage)) =
+                    step_flags_by_id.get(dep.as_str())
                 else {
                     return Err(DagError::UnknownDependency {
                         step: eval.id.clone(),
@@ -723,13 +747,22 @@ impl DagSpec {
                 });
             }
             for dep in &step.depends_on {
-                let Some(&(dep_blocking, dep_on_demand)) = step_flags_by_id.get(dep.as_str())
+                let Some(&(dep_blocking, dep_on_demand, dep_stage)) =
+                    step_flags_by_id.get(dep.as_str())
                 else {
                     return Err(DagError::UnknownDependency {
                         step: step.id.clone(),
                         dep: dep.clone(),
                     });
                 };
+                if !stage_can_depend_on(step.stage, dep_stage) {
+                    return Err(DagError::CrossStageDependencyInversion {
+                        step: step.id.clone(),
+                        step_stage: step.stage.as_str().to_string(),
+                        dep: dep.clone(),
+                        dep_stage: dep_stage.as_str().to_string(),
+                    });
+                }
                 if step.blocking && !dep_blocking {
                     return Err(DagError::BlockingDependsOnAdvisory {
                         step: step.id.clone(),
@@ -3442,5 +3475,75 @@ mod tests {
             DagError::UnknownDependency { step, dep }
                 if step == "eval-unk" && dep == "missing"
         ));
+    }
+
+    #[test]
+    fn issue_363_rejects_cross_stage_dependency_inversions() {
+        let all_stages = [
+            Stage::PrePr,
+            Stage::PostMerge,
+            Stage::Release,
+            Stage::Scheduled,
+            Stage::Eval,
+        ];
+        for step_stage in all_stages {
+            for dep_stage in all_stages {
+                let expected = matches!(
+                    (step_stage, dep_stage),
+                    (Stage::PrePr, Stage::PrePr)
+                        | (Stage::PostMerge, Stage::PrePr | Stage::PostMerge)
+                        | (
+                            Stage::Release,
+                            Stage::PrePr | Stage::PostMerge | Stage::Release
+                        )
+                        | (
+                            Stage::Scheduled,
+                            Stage::PrePr | Stage::PostMerge | Stage::Scheduled
+                        )
+                        | (Stage::Eval, Stage::PrePr | Stage::PostMerge | Stage::Eval)
+                );
+                assert_eq!(
+                    stage_can_depend_on(step_stage, dep_stage),
+                    expected,
+                    "unexpected matrix result for {step_stage:?} -> {dep_stage:?}"
+                );
+
+                let mut dep_step = mk_step("dep", &[]);
+                dep_step.stage = dep_stage;
+                let mut child_step = mk_step("child", &["dep"]);
+                child_step.stage = step_stage;
+                let dag = DagSpec {
+                    schema_version: "1.0".into(),
+                    name: "stage-matrix".into(),
+                    steps: vec![dep_step, child_step],
+                    evals: vec![],
+                    schedule: None,
+                    concurrency_limits: BTreeMap::new(),
+                };
+                let res = dag.validate_and_plan();
+                if expected {
+                    assert!(
+                        res.is_ok(),
+                        "expected {step_stage:?} -> {dep_stage:?} to pass, got {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(
+                            res,
+                            Err(DagError::CrossStageDependencyInversion {
+                                ref step,
+                                ref step_stage,
+                                ref dep,
+                                ref dep_stage,
+                            }) if step == "child"
+                                && dep == "dep"
+                                && !step_stage.is_empty()
+                                && !dep_stage.is_empty()
+                        ),
+                        "expected CrossStageDependencyInversion for {step_stage:?} -> {dep_stage:?}, got {res:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -303,6 +303,11 @@ if [[ "$UPDATE_BASELINE" -eq 1 && -z "$BASELINE_FILE" ]]; then
   exit 1
 fi
 
+if [[ -n "$BASELINE_FILE" && -n "$SHARD" ]]; then
+  echo "error: --baseline-file cannot be combined with --shard (baseline checks require unsharded or aggregated outcomes)" >&2
+  exit 1
+fi
+
 if [[ "$UPDATE_BASELINE" -eq 1 && -n "$SHARD" ]]; then
   echo "error: --update-baseline cannot be combined with --shard" >&2
   exit 1
@@ -1312,9 +1317,11 @@ filter_mutants_by_coverage() {
         }
       }
       if (matches == 1) return found
-      return ""
+      if (matches == 0) return "__UNMATCHED__"
+      return "__AMBIGUOUS__:" matches
     }
     BEGIN {
+      err_count = 0
       n_cf = 0
       while ((getline cf_line < cov_files) > 0) {
         if (cf_line != "" && !(cf_line in cov_file_set)) {
@@ -1343,13 +1350,28 @@ filter_mutants_by_coverage() {
       eline = $5 + 0
       if (eline < sline) eline = sline
       matched = resolve_cov_file(mfile)
+      if (matched == "__UNMATCHED__") {
+        if (!(mfile in seen_err)) {
+          seen_err[mfile] = 1
+          err_count++
+          print "error: coverage file has no matching entry for mutated file '\''" mfile "'\''" > "/dev/stderr"
+        }
+        next
+      }
+      if (substr(matched, 1, 14) == "__AMBIGUOUS__:") {
+        if (!(mfile in seen_err)) {
+          seen_err[mfile] = 1
+          err_count++
+          n_matches = substr(matched, 15)
+          print "error: coverage file has ambiguous suffix matches (" n_matches ") for mutated file '\''" mfile "'\''" > "/dev/stderr"
+        }
+        next
+      }
       is_cov = 0
-      if (matched != "") {
-        for (ln = sline; ln <= eline; ln++) {
-          if ((matched SUBSEP ln) in covered) {
-            is_cov = 1
-            break
-          }
+      for (ln = sline; ln <= eline; ln++) {
+        if ((matched SUBSEP ln) in covered) {
+          is_cov = 1
+          break
         }
       }
       if (is_cov) {
@@ -1369,6 +1391,7 @@ filter_mutants_by_coverage() {
       close(out_covered)
       close(out_skipped)
       close(out_skipped_spans)
+      if (err_count > 0) exit 1
     }
   ' "$mutants_tsv"
 }
@@ -1806,12 +1829,79 @@ if [[ -n "$EFFECTIVE_COVERAGE" || -n "$BASELINE_FILE" ]]; then
       cat "$COVERED_MUTANTS_TXT"
       exit 0
     fi
+    if [[ "$UPDATE_BASELINE" -eq 1 && "$LIST_ONLY" -eq 0 && -s "$SKIPPED_MUTANTS_TXT" ]]; then
+      echo "error: --update-baseline cannot be combined with --coverage when uncovered mutants are skipped" >&2
+      exit 1
+    fi
     if (( COVERED_COUNT == 0 )); then
       echo "[mutants-diff] All ${TOTAL_MUTANTS} diff mutant(s) are on uncovered lines (skipped_lines=${SKIPPED_LINES}); skipping cargo mutants."
       exit 0
     fi
     SKIP_MUTANTS_FILE="$SKIPPED_MUTANTS_TXT"
     EFFECTIVE_MUTANTS="$COVERED_COUNT"
+  fi
+
+  if [[ "$UPDATE_BASELINE" -eq 1 && "$LIST_ONLY" -eq 0 ]]; then
+    if [[ -n "$SKIP_MUTANTS_FILE" && -s "$SKIP_MUTANTS_FILE" ]]; then
+      echo "error: --update-baseline cannot be combined with --coverage when uncovered mutants are skipped" >&2
+      exit 1
+    fi
+    EVAL_PKGS=()
+    while IFS= read -r _epkg; do
+      [[ -n "$_epkg" ]] && EVAL_PKGS+=("$_epkg")
+    done < <(awk -F'\t' 'NF >= 2 && !seen[$2]++ { print $2 }' "$DIFF_MUTANTS_TSV")
+    FULL_LIST_CMD=(mutants --no-shuffle --list --json)
+    if [[ -n "$MANIFEST_PATH" ]]; then
+      FULL_LIST_CMD+=(--manifest-path "$MANIFEST_PATH")
+    fi
+    if [[ "${#EVAL_PKGS[@]}" -gt 0 ]]; then
+      for _epkg in "${EVAL_PKGS[@]}"; do
+        FULL_LIST_CMD+=(-p "$_epkg")
+      done
+    elif [[ "$NO_WORKSPACE" -eq 0 ]]; then
+      FULL_LIST_CMD+=(--workspace)
+    else
+      for pkg in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+        FULL_LIST_CMD+=(-p "$pkg")
+      done
+    fi
+    FULL_MUTANTS_JSON="${TMP_DIR}/full_mutants.json"
+    FULL_MUTANTS_TSV="${TMP_DIR}/full_mutants.tsv"
+    cargo "${FULL_LIST_CMD[@]}" > "$FULL_MUTANTS_JSON"
+    parse_mutants_list_json "$FULL_MUTANTS_JSON" "$FULL_MUTANTS_TSV"
+    awk -F'\t' '
+      FILENAME == ARGV[1] {
+        if (NF >= 3) {
+          df[$3]++
+          dp[$2]++
+          if (!seen_f[$3]++) { nf++; f_list[nf] = $3 }
+          if (!seen_p[$2]++) { np++; p_list[np] = $2 }
+        }
+        next
+      }
+      NF >= 3 {
+        ff[$3]++
+        fp[$2]++
+      }
+      END {
+        bad = 0
+        for (i = 1; i <= nf; i++) {
+          f = f_list[i]
+          if (df[f] + 0 < ff[f] + 0) {
+            print "error: --update-baseline refused: diff only evaluated " (df[f] + 0) "/" (ff[f] + 0) " mutants in file '\''" f "'\''; partial diffs cannot overwrite whole-file baseline rules" > "/dev/stderr"
+            bad = 1
+          }
+        }
+        for (i = 1; i <= np; i++) {
+          p = p_list[i]
+          if (dp[p] + 0 < fp[p] + 0) {
+            print "error: --update-baseline refused: diff only evaluated " (dp[p] + 0) "/" (fp[p] + 0) " mutants in package '\''" p "'\''; partial diffs cannot overwrite whole-package baseline rules" > "/dev/stderr"
+            bad = 1
+          }
+        }
+        if (bad) exit 1
+      }
+    ' "$DIFF_MUTANTS_TSV" "$FULL_MUTANTS_TSV"
   fi
 fi
 

@@ -25,6 +25,7 @@ export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 FORWARD_ARGS=()
 TARGET_ARGS=()
 COMMON_TARGET_ARGS=()
+FEATURE_ARGS_LIST=()
 IN_DIFF_ARGS=()
 EXEC_ARGS=()
 CARGO_TEST_ARGS_LIST=()
@@ -237,6 +238,9 @@ while [[ $# -gt 0 ]]; do
       if [[ "$1" != "--workspace" ]]; then
         COMMON_TARGET_ARGS+=("$1")
       fi
+      if [[ "$1" == "--all-features" || "$1" == "--no-default-features" ]]; then
+        FEATURE_ARGS_LIST+=("$1")
+      fi
       shift
       ;;
     -p|--package|-f|--file|--in-diff|-E|--examine-re|--exclude|--exclude-re|--features|-F)
@@ -245,6 +249,7 @@ while [[ $# -gt 0 ]]; do
       TARGET_ARGS+=("$1" "$2")
       if [[ "$1" == "--features" || "$1" == "-F" ]]; then
         COMMON_TARGET_ARGS+=("$1" "$2")
+        FEATURE_ARGS_LIST+=("$1" "$2")
       elif [[ "$1" == "--in-diff" ]]; then
         IN_DIFF_ARGS+=("$1" "$2")
       fi
@@ -255,6 +260,7 @@ while [[ $# -gt 0 ]]; do
       TARGET_ARGS+=("$1")
       if [[ "$1" == --features=* ]]; then
         COMMON_TARGET_ARGS+=("$1")
+        FEATURE_ARGS_LIST+=("$1")
       elif [[ "$1" == --in-diff=* ]]; then
         IN_DIFF_ARGS+=("$1")
       fi
@@ -786,16 +792,39 @@ get_pkg_hashes() {
 
   local inputs_sha
   inputs_sha="$({
-    local r f
+    local r f needs_proto=0 needs_integrations=0
     for r in "${roots[@]}"; do
       [[ -d "$r" ]] || continue
+      if [[ -f "${r}/build.rs" ]]; then
+        needs_proto=1
+      fi
+      if [[ "$needs_proto" -eq 0 ]] && grep -rqE --include='*.rs' 'proto/' "$r" 2>/dev/null; then
+        needs_proto=1
+      fi
+      if [[ "$needs_integrations" -eq 0 ]] && grep -rqE --include='*.rs' 'integrations/' "$r" 2>/dev/null; then
+        needs_integrations=1
+      fi
       find "$r" \
         \( -name target -o -name .git -o -name 'mutants.out*' -o -name node_modules \) -prune \
-        -o -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -print
-    done | LC_ALL=C sort -u | while IFS= read -r f; do
-      printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
+        -o -type f \( \
+          -name '*.rs' -o -name 'Cargo.toml' -o -name '*.scm' -o -name '*.proto' \
+          -o -name '*.html' -o -name '*.css' -o -name '*.js' -o -name '*.json' \
+          -o -name '*.ts' -o -name '*.sql' -o -name '*.md' \
+        \) -print
     done
-  } | sha256_stdin)"
+    if [[ "$needs_proto" -eq 1 && -d "${WS_ROOT_ABS}/proto" ]]; then
+      find "${WS_ROOT_ABS}/proto" \
+        \( -name .git -o -name node_modules \) -prune \
+        -o -type f -name '*.proto' -print
+    fi
+    if [[ "$needs_integrations" -eq 1 && -d "${WS_ROOT_ABS}/integrations" ]]; then
+      find "${WS_ROOT_ABS}/integrations" \
+        \( -name .git -o -name node_modules \) -prune \
+        -o -type f -print
+    fi
+  } | LC_ALL=C sort -u | while IFS= read -r f; do
+      printf '%s\t%s\n' "$f" "$(sha256_file "$f")"
+    done | sha256_stdin)"
 
   printf '%s\t%s\n' "$manifest_sha" "$inputs_sha" > "$cache_file"
   cat "$cache_file"
@@ -872,6 +901,10 @@ if [[ -n "$MUTANT_CACHE_SEED" && -f "$MUTANT_CACHE_SEED" ]]; then
 fi
 
 TEST_ARGS_SIG="$({
+  printf 'features:\n'
+  for a in "${FEATURE_ARGS_LIST[@]+"${FEATURE_ARGS_LIST[@]}"}"; do
+    printf '%s\n' "$a"
+  done
   printf 'test_args:\n'
   for a in "${CARGO_TEST_ARGS_LIST[@]+"${CARGO_TEST_ARGS_LIST[@]}"}"; do
     printf '%s\n' "$a"
@@ -1269,12 +1302,12 @@ if [[ "$HAS_CACHE" -eq 1 ]]; then
     emit_outcomes "unviable" "${WORK_DIR}/new_unviable.txt"
   } > "${WORK_DIR}/emit.tsv"
 
-  if [[ -n "$MUTANT_CACHE_OUT" && -s "${WORK_DIR}/emit.tsv" ]]; then
-    cat "${WORK_DIR}/emit.tsv" >> "$MUTANT_CACHE_OUT"
-  fi
+  if [[ "$BASELINE_MODE" != "skip" || "$FINAL_RC" -eq 0 ]]; then
+    if [[ -n "$MUTANT_CACHE_OUT" && -s "${WORK_DIR}/emit.tsv" ]]; then
+      cat "${WORK_DIR}/emit.tsv" >> "$MUTANT_CACHE_OUT"
+    fi
 
-  if [[ -n "$MUTANT_CACHE_DIR" && -s "${WORK_DIR}/emit.tsv" ]]; then
-    if [[ "$BASELINE_MODE" != "skip" || "$FINAL_RC" -eq 0 ]]; then
+    if [[ -n "$MUTANT_CACHE_DIR" && -s "${WORK_DIR}/emit.tsv" ]]; then
       while IFS=$'\t' read -r e_key e_out _rest; do
         [[ "$e_key" =~ ^[0-9a-f]{64}$ && ( "$e_out" == "caught" || "$e_out" == "unviable" ) ]] || continue
         subdir="${MUTANT_CACHE_DIR}/${e_key:0:2}"
