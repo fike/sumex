@@ -19,6 +19,10 @@ updates:
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
+    # fuzz/Cargo.toml path-depends on ../crates/*; restrict this updater to fuzz-only
+    # external crates so Dependabot never mutates root Cargo.toml without root Cargo.lock.
+    allow:
+      - dependency-name: "libfuzzer-sys"
     groups:
       fuzz-cargo-dependencies:
         patterns:
