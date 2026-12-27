@@ -563,8 +563,11 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 };
             }
         };
+        let mut refreshed_token = false;
+        let mut transient_retries: usize = 0;
+        let max_http_attempts = MAX_TRANSIENT_MERGE_RETRIES.saturating_add(2);
         let mut resp_opt = None;
-        for attempt in 0..=1 {
+        for _ in 0..max_http_attempts {
             match self
                 .client
                 .put(&url)
@@ -576,10 +579,11 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 .await
             {
                 Ok(r)
-                    if attempt == 0
+                    if !refreshed_token
                         && r.status() == reqwest::StatusCode::UNAUTHORIZED
                         && is_app =>
                 {
+                    refreshed_token = true;
                     self.invalidate_cached_token(&req.repo_id).await;
                     active_token = match self.resolve_bearer_token(&req.repo_id, true).await {
                         Ok(tok) => tok,
@@ -593,8 +597,33 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                     };
                 }
                 Ok(r) => {
-                    resp_opt = Some(r);
-                    break;
+                    let status = r.status();
+                    if status.is_success() {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    let err_text = crate::http_util::read_capped_text(
+                        r,
+                        crate::http_util::MAX_ERROR_BODY_BYTES,
+                    )
+                    .await
+                    .unwrap_or_default();
+                    if is_transient_github_merge_failure(status, &err_text)
+                        && let Some(&delay_ms) = TRANSIENT_MERGE_BACKOFF_MS.get(transient_retries)
+                    {
+                        transient_retries = transient_retries.saturating_add(1);
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return MergeExecutionReceipt {
+                        status: MergeExecutionStatus::Failed,
+                        commit_oid: None,
+                        message: format!(
+                            "GitHub merge returned HTTP {}: {}",
+                            status.as_u16(),
+                            Self::scrub_token(err_text.trim(), &active_token)
+                        ),
+                    };
                 }
                 Err(e) => {
                     return MergeExecutionReceipt {
@@ -616,53 +645,52 @@ impl MergeExecutor for GitHubApiMergeExecutor {
             };
         };
 
-        let status = resp.status();
-        if status.is_success() {
-            return match crate::http_util::read_capped_json::<GitHubMergeResponse>(
-                resp,
-                crate::http_util::MAX_API_RESPONSE_BYTES,
-            )
-            .await
-            {
-                Ok(parsed) if parsed.merged => MergeExecutionReceipt {
-                    status: MergeExecutionStatus::Merged,
-                    commit_oid: parsed.sha,
-                    message: if parsed.message.is_empty() {
-                        format!("merged PR #{pr_number}")
-                    } else {
-                        parsed.message
-                    },
+        match crate::http_util::read_capped_json::<GitHubMergeResponse>(
+            resp,
+            crate::http_util::MAX_API_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(parsed) if parsed.merged => MergeExecutionReceipt {
+                status: MergeExecutionStatus::Merged,
+                commit_oid: parsed.sha,
+                message: if parsed.message.is_empty() {
+                    format!("merged PR #{pr_number}")
+                } else {
+                    parsed.message
                 },
-                Ok(parsed) => MergeExecutionReceipt {
-                    status: MergeExecutionStatus::Failed,
-                    commit_oid: parsed.sha,
-                    message: format!("GitHub did not confirm merge for PR #{pr_number}"),
-                },
-                Err(e) => MergeExecutionReceipt {
-                    status: MergeExecutionStatus::Failed,
-                    commit_oid: None,
-                    message: format!(
-                        "failed to parse GitHub merge response: {}",
-                        Self::scrub_token(&e.to_string(), &active_token)
-                    ),
-                },
-            };
-        }
-
-        let err_text =
-            crate::http_util::read_capped_text(resp, crate::http_util::MAX_ERROR_BODY_BYTES)
-                .await
-                .unwrap_or_default();
-        MergeExecutionReceipt {
-            status: MergeExecutionStatus::Failed,
-            commit_oid: None,
-            message: format!(
-                "GitHub merge returned HTTP {}: {}",
-                status.as_u16(),
-                Self::scrub_token(err_text.trim(), &active_token)
-            ),
+            },
+            Ok(parsed) => MergeExecutionReceipt {
+                status: MergeExecutionStatus::Failed,
+                commit_oid: parsed.sha,
+                message: format!("GitHub did not confirm merge for PR #{pr_number}"),
+            },
+            Err(e) => MergeExecutionReceipt {
+                status: MergeExecutionStatus::Failed,
+                commit_oid: None,
+                message: format!(
+                    "failed to parse GitHub merge response: {}",
+                    Self::scrub_token(&e.to_string(), &active_token)
+                ),
+            },
         }
     }
+}
+
+const MAX_TRANSIENT_MERGE_RETRIES: usize = 2;
+const TRANSIENT_MERGE_BACKOFF_MS: [u64; MAX_TRANSIENT_MERGE_RETRIES] = [50, 150];
+
+fn is_transient_github_merge_failure(status: reqwest::StatusCode, body: &str) -> bool {
+    if status.is_server_error() {
+        return true;
+    }
+    if status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
+        let lower = body.to_ascii_lowercase();
+        return lower.contains("base branch was modified")
+            || lower.contains("not mergeable")
+            || lower.contains("try again");
+    }
+    false
 }
 
 /// Layer metadata passed into [`evaluate_combined_stack_policy`].
@@ -780,6 +808,8 @@ pub(in crate::engine) struct PromotedLayer {
     pub extra_files: Vec<FileDelta>,
     pub apply_unified_diff: bool,
     pub is_agent: bool,
+    pub force_high_risk_isolation: bool,
+    pub trusted_pipeline_ts: Option<String>,
     pub touched_paths: Vec<String>,
     pub policy_files: Vec<PolicyFileDelta>,
 }
@@ -789,6 +819,8 @@ pub(in crate::engine) struct MergeEntryMeta {
     pub lane_key: (String, String),
     pub apply_unified_diff: bool,
     pub is_agent: bool,
+    pub force_high_risk_isolation: bool,
+    pub trusted_pipeline_ts: Option<String>,
     pub base_repo: Option<PathBuf>,
     pub touched_paths: Vec<String>,
     pub policy_files: Vec<PolicyFileDelta>,
@@ -804,6 +836,7 @@ struct CoordinatorState {
     lane_promoted: HashMap<(String, String), VecDeque<PromotedLayer>>,
     lane_head_oid: HashMap<(String, String), String>,
     lane_merge_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
+    promoted_outcomes: HashMap<String, MergeExecutionStatus>,
 }
 
 /// Coordinates wakeups, per-epoch invalidation cancels, metadata, and promoted layers
@@ -926,8 +959,28 @@ impl SpeculativeQueueCoordinator {
             let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
             st.lane_promoted.remove(lane_key);
             st.lane_head_oid.remove(lane_key);
-            st.lane_merge_locks.remove(lane_key);
+            if let Some(lock) = st.lane_merge_locks.get(lane_key)
+                && Arc::strong_count(lock) == 1
+            {
+                st.lane_merge_locks.remove(lane_key);
+            }
         }
+    }
+
+    pub fn record_promoted_outcome(&self, patch_id: String, status: MergeExecutionStatus) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.promoted_outcomes.insert(patch_id, status);
+    }
+
+    pub fn take_promoted_outcome(&self, patch_id: &str) -> Option<MergeExecutionStatus> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.promoted_outcomes.remove(patch_id)
+    }
+
+    #[cfg(test)]
+    pub fn has_lane_merge_lock(&self, lane_key: &(String, String)) -> bool {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.lane_merge_locks.contains_key(lane_key)
     }
 
     pub async fn lock_lane_merge(
@@ -959,6 +1012,8 @@ pub(in crate::engine) fn promoted_layer_from_meta(
         extra_files: patch.extra_files.clone(),
         apply_unified_diff: meta.apply_unified_diff,
         is_agent: meta.is_agent,
+        force_high_risk_isolation: meta.force_high_risk_isolation,
+        trusted_pipeline_ts: meta.trusted_pipeline_ts.clone(),
         touched_paths: meta.touched_paths.clone(),
         policy_files: meta.policy_files.clone(),
     }
@@ -1507,6 +1562,8 @@ mod tests {
             lane_key: lane.clone(),
             apply_unified_diff: true,
             is_agent: true,
+            force_high_risk_isolation: false,
+            trusted_pipeline_ts: None,
             base_repo: None,
             touched_paths: vec!["src/a.rs".into()],
             policy_files: vec![],
@@ -1542,6 +1599,8 @@ mod tests {
             extra_files: vec![],
             apply_unified_diff: false,
             is_agent: false,
+            force_high_risk_isolation: false,
+            trusted_pipeline_ts: None,
             touched_paths: vec![],
             policy_files: vec![],
         };
@@ -1569,6 +1628,38 @@ mod tests {
         coord.clear_lane_if_empty(&lane, false);
         assert!(coord.promoted_layers(&lane).is_empty());
         assert!(coord.lane_head_oid(&lane).is_none());
+
+        let meta_untrusted = MergeEntryMeta {
+            force_high_risk_isolation: true,
+            trusted_pipeline_ts: Some("pinned-ts".into()),
+            ..mk_meta()
+        };
+        let patch = QueuedPatch {
+            patch_id: "P_UNTRUSTED".into(),
+            repo_id: lane.0.clone(),
+            base_commit: lane.1.clone(),
+            touched_paths: vec!["src/a.rs".into()],
+            unified_diff: String::new(),
+            extra_files: vec![],
+            status: sumex_core::QueueItemStatus::Merged,
+        };
+        let copied = promoted_layer_from_meta(&patch, &meta_untrusted);
+        assert!(copied.force_high_risk_isolation);
+        assert_eq!(copied.trusted_pipeline_ts.as_deref(), Some("pinned-ts"));
+
+        let lock_guard = coord.lock_lane_merge(&lane).await;
+        assert!(coord.has_lane_merge_lock(&lane));
+        coord.clear_lane_if_empty(&lane, false);
+        assert!(
+            coord.has_lane_merge_lock(&lane),
+            "clear_lane_if_empty must not prune lane_merge_locks while a guard is held"
+        );
+        drop(lock_guard);
+        coord.clear_lane_if_empty(&lane, false);
+        assert!(
+            !coord.has_lane_merge_lock(&lane),
+            "clear_lane_if_empty must prune lane_merge_locks once strong_count returns to 1"
+        );
 
         coord.record_promoted_layers(&lane, vec![mk_layer("X")], true);
         coord.record_promoted_layers(&lane, vec![mk_layer("Y")], false);
@@ -3236,6 +3327,466 @@ mod tests {
             got_ua.as_deref(),
             Some(concat!("sumex-ci/", env!("CARGO_PKG_VERSION")))
         );
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue_352_untrusted_fork_pr_never_auto_merges_and_never_stacks_with_trusted_pr() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo-fork");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+        let base_pipeline = std::fs::read_to_string(repo.join(".sumex/pipeline.ts")).unwrap();
+
+        let fork_started = Arc::new(Notify::new());
+        let fork_release = Arc::new(Notify::new());
+        let trusted_saw_fork_file = Arc::new(AtomicBool::new(false));
+        let fs_h = fork_started.clone();
+        let fr_h = fork_release.clone();
+        let saw_h = trusted_saw_fork_file.clone();
+
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let has_fork = ws.join("fork.txt").exists();
+                let has_trusted = ws.join("trusted.txt").exists();
+                let fs_h = fs_h.clone();
+                let fr_h = fr_h.clone();
+                let saw_h = saw_h.clone();
+                Box::pin(async move {
+                    if has_trusted && has_fork {
+                        saw_h.store(true, Ordering::Release);
+                    }
+                    if has_fork && !has_trusted {
+                        fs_h.notify_one();
+                        fr_h.notified().await;
+                    }
+                    0
+                })
+            }),
+        });
+        let cfg = MergeQueueConfig {
+            auto_merge_mode: AutoMergeMode::GitFastForward,
+            ..Default::default()
+        };
+        let (eng, audit_path) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-fork"),
+            runner,
+            cfg,
+            Arc::new(GitFastForwardMergeExecutor),
+        );
+
+        let fork_task = {
+            let (eng, repo, base, pipe) = (
+                eng.clone(),
+                repo.clone(),
+                base_oid.clone(),
+                base_pipeline.clone(),
+            );
+            tokio::spawn(async move {
+                eng.execute_patch_with_options_and_id(
+                    mk_submission(&repo, &base, "ext", "", vec![mk_upsert("fork.txt", "1\n")]),
+                    crate::engine::TrustedExecutionOptions {
+                        trusted_pipeline_ts: Some(pipe),
+                        force_high_risk_isolation: true,
+                        ..Default::default()
+                    },
+                    None,
+                    Some("FORK1".into()),
+                )
+                .await
+            })
+        };
+        wait_notify(&fork_started, "fork_started").await;
+        assert!(
+            eng.merge_coordinator.entry_meta("FORK1").is_none(),
+            "untrusted fork PR must bypass shared speculative merge queue"
+        );
+
+        let trusted_task = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(
+                        &repo,
+                        &base,
+                        "dev",
+                        "",
+                        vec![mk_upsert("trusted.txt", "2\n")],
+                    ),
+                    None,
+                    Some("TRUSTED1".into()),
+                )
+                .await
+            })
+        };
+        let trusted_res = with_timeout("trusted_done", trusted_task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(trusted_res.state, "PASSED");
+        assert!(
+            !trusted_saw_fork_file.load(Ordering::Acquire),
+            "trusted PR must never materialize untrusted fork PR layer"
+        );
+
+        fork_release.notify_one();
+        let fork_res = with_timeout("fork_done", fork_task).await.unwrap().unwrap();
+        assert_eq!(fork_res.state, "PASSED");
+        assert_eq!(fork_res.policy.risk_level, sumex_policy::RiskLevel::High);
+        assert_eq!(
+            fork_res.policy.decision,
+            PolicyDecision::HumanReviewRequired
+        );
+        assert!(
+            fork_res
+                .policy
+                .violations
+                .iter()
+                .any(|v| v == "UNTRUSTED_PR_REQUIRES_REVIEW"),
+            "violations={:?}",
+            fork_res.policy.violations
+        );
+        assert!(
+            !repo.join("fork.txt").exists(),
+            "untrusted fork PR must never be auto-merged"
+        );
+        let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+        let fork_auto_merged = audit_text
+            .lines()
+            .any(|l| l.contains("FORK1") && l.contains("AUTO_MERGED"));
+        assert!(!fork_auto_merged, "FORK1 must never log AUTO_MERGED");
+        assert!(
+            audit_text
+                .lines()
+                .any(|l| l.contains("TRUSTED1") && l.contains("AUTO_MERGED")),
+            "TRUSTED1 should still auto-merge normally"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue_352_promotion_barrier_prevents_omitted_head_and_demoted_waiter_fails_honestly_and_prunes_lock()
+     {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct GatedFailP1Executor {
+            p1_entered: Arc<Notify>,
+            p1_release: Arc<Notify>,
+        }
+        #[async_trait]
+        impl MergeExecutor for GatedFailP1Executor {
+            async fn execute_merge(&self, req: &MergeCommitRequest) -> MergeExecutionReceipt {
+                if req.patch_id == "P1" {
+                    self.p1_entered.notify_one();
+                    self.p1_release.notified().await;
+                    MergeExecutionReceipt {
+                        status: MergeExecutionStatus::Failed,
+                        commit_oid: None,
+                        message: "simulated P1 promotion failure".to_string(),
+                    }
+                } else {
+                    MergeExecutionReceipt {
+                        status: MergeExecutionStatus::Merged,
+                        commit_oid: Some("e".repeat(40)),
+                        message: "merged".to_string(),
+                    }
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo-barrier");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+        let lane = (repo.to_string_lossy().to_string(), base_oid.clone());
+
+        let p1_started = Arc::new(Notify::new());
+        let p1_release_step = Arc::new(Notify::new());
+        let p1_merge_entered = Arc::new(Notify::new());
+        let p1_merge_release = Arc::new(Notify::new());
+        let p3_started_step = Arc::new(AtomicBool::new(false));
+        let p3_saw_p1 = Arc::new(AtomicBool::new(false));
+
+        let ps_h = p1_started.clone();
+        let pr_h = p1_release_step.clone();
+        let p3s_h = p3_started_step.clone();
+        let p3p1_h = p3_saw_p1.clone();
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let has_p1 = ws.join("p1.txt").exists();
+                let has_p2 = ws.join("p2.txt").exists();
+                let has_p3 = ws.join("p3.txt").exists();
+                let ps_h = ps_h.clone();
+                let pr_h = pr_h.clone();
+                let p3s_h = p3s_h.clone();
+                let p3p1_h = p3p1_h.clone();
+                Box::pin(async move {
+                    if has_p3 {
+                        p3s_h.store(true, Ordering::Release);
+                        if has_p1 {
+                            p3p1_h.store(true, Ordering::Release);
+                        }
+                    } else if has_p1 && !has_p2 {
+                        ps_h.notify_one();
+                        pr_h.notified().await;
+                    }
+                    0
+                })
+            }),
+        });
+        let cfg = MergeQueueConfig {
+            auto_merge_mode: AutoMergeMode::GitFastForward,
+            ..Default::default()
+        };
+        let (eng, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-barrier"),
+            runner,
+            cfg,
+            Arc::new(GatedFailP1Executor {
+                p1_entered: p1_merge_entered.clone(),
+                p1_release: p1_merge_release.clone(),
+            }),
+        );
+
+        let h1 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                    None,
+                    Some("P1".into()),
+                )
+                .await
+            })
+        };
+        wait_notify(&p1_started, "p1_started").await;
+        let h2 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                    None,
+                    Some("P2".into()),
+                )
+                .await
+            })
+        };
+        with_timeout("p2_waiting_head", async {
+            while eng.merge_queue.lock().unwrap().item_status("P2")
+                != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        p1_release_step.notify_one();
+        wait_notify(&p1_merge_entered, "p1_merge_entered").await;
+        assert!(
+            eng.merge_queue
+                .lock()
+                .unwrap()
+                .is_lane_promoting(&lane.0, &lane.1),
+            "lane promotion barrier must stay held during external merge"
+        );
+        assert!(eng.merge_coordinator.has_lane_merge_lock(&lane));
+
+        let h3 = {
+            let (eng, repo, base) = (eng.clone(), repo.clone(), base_oid.clone());
+            tokio::spawn(async move {
+                eng.execute_patch_with_events_and_id(
+                    mk_submission(&repo, &base, "a3", "", vec![mk_upsert("p3.txt", "3\n")]),
+                    None,
+                    Some("P3".into()),
+                )
+                .await
+            })
+        };
+        wait_for_queued_entry(&eng, "P3").await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        assert!(
+            !p3_started_step.load(Ordering::Acquire),
+            "P3 must wait behind the promotion barrier instead of omitting popped P1"
+        );
+        assert!(
+            !h2.is_finished(),
+            "P2 must wait until P1 promotion barrier finishes before finalizing"
+        );
+
+        p1_merge_release.notify_one();
+        assert_eq!(
+            with_timeout("h1_done", h1).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        let h2_err = with_timeout("h2_done", h2)
+            .await
+            .unwrap()
+            .expect_err("demoted P2 waiter must fail honestly");
+        assert!(
+            h2_err
+                .to_string()
+                .contains("auto-merge failed during lane head promotion"),
+            "unexpected h2_err: {h2_err}"
+        );
+        assert_eq!(
+            with_timeout("h3_done", h3).await.unwrap().unwrap().state,
+            "PASSED"
+        );
+        assert!(p3_started_step.load(Ordering::Acquire));
+        assert!(!p3_saw_p1.load(Ordering::Acquire));
+        assert!(
+            !eng.merge_queue
+                .lock()
+                .unwrap()
+                .is_lane_promoting(&lane.0, &lane.1)
+        );
+        assert!(
+            !eng.merge_coordinator.has_lane_merge_lock(&lane),
+            "empty lane must prune lane_merge_locks after releasing guard"
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_352_github_api_merge_executor_retries_transient_5xx_and_405_base_modified() {
+        use std::collections::VecDeque;
+
+        #[derive(Clone, Default)]
+        struct SeqState {
+            responses: Arc<Mutex<VecDeque<(StatusCode, &'static str)>>>,
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        let st = SeqState::default();
+        let app = Router::new()
+            .route(
+                "/repos/fike/sumex/pulls/77/merge",
+                put(|State(s): State<SeqState>| async move {
+                    s.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (code, msg) = s
+                        .responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or((StatusCode::OK, "Pull Request successfully merged"));
+                    if code == StatusCode::OK {
+                        (
+                            code,
+                            Json(serde_json::json!({
+                                "sha": "b".repeat(40),
+                                "merged": true,
+                                "message": msg
+                            })),
+                        )
+                    } else {
+                        (code, Json(serde_json::json!({ "message": msg })))
+                    }
+                }),
+            )
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let exec = GitHubApiMergeExecutor::new(
+            format!("http://{addr}"),
+            format!("ghp_{}", "e".repeat(36)),
+            GitHubMergeMethod::Squash,
+        )
+        .unwrap();
+        let req = MergeCommitRequest {
+            patch_id: "P77".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "2".repeat(40),
+            base_repo: None,
+            unified_diff: String::new(),
+            extra_files: vec![],
+            apply_unified_diff: false,
+            target_branch: "main".into(),
+            pr_number: Some(77),
+            head_sha: Some("1".repeat(40)),
+            virtual_tree_hash: "sha256:77".into(),
+        };
+
+        // 1. Two transient 503 responses then 200 OK succeeds within MAX_TRANSIENT_MERGE_RETRIES.
+        st.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        *st.responses.lock().unwrap() = VecDeque::from([
+            (StatusCode::SERVICE_UNAVAILABLE, "try again"),
+            (StatusCode::BAD_GATEWAY, "gateway timeout"),
+            (StatusCode::OK, "merged"),
+        ]);
+        assert_eq!(
+            exec.execute_merge(&req).await.status,
+            MergeExecutionStatus::Merged
+        );
+        assert_eq!(st.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 2. Transient 405 "Base branch was modified" retries and succeeds.
+        st.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        *st.responses.lock().unwrap() = VecDeque::from([
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Base branch was modified. Review and try the merge again.",
+            ),
+            (StatusCode::OK, "merged"),
+        ]);
+        assert_eq!(
+            exec.execute_merge(&req).await.status,
+            MergeExecutionStatus::Merged
+        );
+        assert_eq!(st.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 3. Exhausted transient retries (405 not mergeable -> 500 -> 502) fail after 3 attempts.
+        st.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        *st.responses.lock().unwrap() = VecDeque::from([
+            (
+                StatusCode::METHOD_NOT_ALLOWED,
+                "Pull Request is not mergeable",
+            ),
+            (StatusCode::INTERNAL_SERVER_ERROR, "oops"),
+            (StatusCode::BAD_GATEWAY, "still down"),
+        ]);
+        let exh = exec.execute_merge(&req).await;
+        assert_eq!(exh.status, MergeExecutionStatus::Failed);
+        assert!(exh.message.contains("502"));
+        assert_eq!(st.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        // 4. Non-transient 405 fails immediately without retry.
+        st.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        *st.responses.lock().unwrap() = VecDeque::from([(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Merge method not allowed for repository",
+        )]);
+        assert_eq!(
+            exec.execute_merge(&req).await.status,
+            MergeExecutionStatus::Failed
+        );
+        assert_eq!(st.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 5. 409 Conflict "Head branch was modified" fails immediately without retry.
+        st.calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        *st.responses.lock().unwrap() =
+            VecDeque::from([(StatusCode::CONFLICT, "Head branch was modified")]);
+        assert_eq!(
+            exec.execute_merge(&req).await.status,
+            MergeExecutionStatus::Failed
+        );
+        assert_eq!(st.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        assert!(is_transient_github_merge_failure(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "please try again later"
+        ));
+        assert!(!is_transient_github_merge_failure(
+            StatusCode::BAD_REQUEST,
+            "try again"
+        ));
 
         server.abort();
     }

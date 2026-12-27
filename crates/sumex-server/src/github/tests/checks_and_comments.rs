@@ -1496,9 +1496,10 @@ export default definePipeline({
                         Json(serde_json::json!([{
                             "number": 15,
                             "title": "Sticky History PR",
-                            "head": { "sha": sha, "ref": "pr-sticky" },
-                            "base": { "sha": base, "ref": "main" },
-                            "user": { "login": "fike" }
+                            "head": { "sha": sha, "ref": "pr-sticky", "repo": { "full_name": "acme/sticky" } },
+                            "base": { "sha": base, "ref": "main", "repo": { "full_name": "acme/sticky" } },
+                            "user": { "login": "fike" },
+                            "author_association": "OWNER"
                         }]))
                     }
                 }),

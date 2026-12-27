@@ -750,6 +750,45 @@ where
     any_exhausted
 }
 
+pub(super) fn pending_merge_pr_key(repo: &str, pr_number: u64, head_sha: &str) -> String {
+    format!("{repo}#{pr_number}#{head_sha}")
+}
+
+pub(super) fn reconcile_pending_merge_prs(
+    pending: &mut Vec<String>,
+    repo: &str,
+    pr_number: u64,
+    head_sha: &str,
+    already_seen: bool,
+    already_queued: bool,
+) -> (bool, bool) {
+    let key = pending_merge_pr_key(repo, pr_number, head_sha);
+    let prefix = format!("{repo}#{pr_number}#");
+    let mut changed = false;
+    if !already_seen {
+        let before = pending.len();
+        pending.retain(|k| !k.starts_with(&prefix) || k == &key);
+        changed = pending.len() != before;
+    }
+    let has_pending = if already_queued {
+        let before = pending.len();
+        pending.retain(|k| k != &key);
+        changed |= pending.len() != before;
+        false
+    } else {
+        pending.iter().any(|k| k == &key)
+    };
+    (has_pending, changed)
+}
+
+pub(super) fn record_pending_merge_pr(pending: &mut Vec<String>, key: String, cap: usize) {
+    if !pending.iter().any(|k| k == &key) {
+        pending.push(key);
+        let excess = pending.len().saturating_sub(cap);
+        pending.drain(..excess);
+    }
+}
+
 impl GitHubPoller {
     pub(super) async fn persist_cursors(&self) {
         let Some(path) = self.config.state_path.clone() else {
@@ -1883,7 +1922,22 @@ impl GitHubPoller {
             .await
             .queued_pr_keys
             .contains(&detailed_key);
-        let mut use_speculative_queue = label_or_global_queue;
+        let pending_merge_key = pending_merge_pr_key(repo, pr.number, &pr.head.sha);
+        let (has_pending_merge, stale_pending_removed) = {
+            let mut cur = self.cursors.write().await;
+            reconcile_pending_merge_prs(
+                &mut cur.pending_merge_prs,
+                repo,
+                pr.number,
+                &pr.head.sha,
+                already_seen,
+                already_queued,
+            )
+        };
+        if stale_pending_removed {
+            self.persist_cursors().await;
+        }
+        let mut use_speculative_queue = label_or_global_queue || has_pending_merge;
         let mut on_demand_request: Option<OnDemandPrRequest> = None;
         let circuit_breaker_open = self
             .pr_failures
@@ -1892,7 +1946,14 @@ impl GitHubPoller {
             .get(&fail_key)
             .is_some_and(|backoff| backoff.attempts >= self.max_pr_failure_attempts);
         if manual_rerun_reason.is_none() && (already_seen || circuit_breaker_open) {
-            if already_seen && !circuit_breaker_open && label_or_global_queue && !already_queued {
+            if has_pending_merge {
+                manual_rerun_reason = Some("comment_merge_recovery");
+                use_speculative_queue = true;
+            } else if already_seen
+                && !circuit_breaker_open
+                && label_or_global_queue
+                && !already_queued
+            {
                 manual_rerun_reason = Some("label_queue");
                 use_speculative_queue = true;
             } else if self
@@ -1928,6 +1989,13 @@ impl GitHubPoller {
                 let cleared_seen = {
                     let mut seen_shas = self.seen_shas.write().await;
                     let mut cur = self.cursors.write().await;
+                    if reason == "comment_merge" {
+                        record_pending_merge_pr(
+                            &mut cur.pending_merge_prs,
+                            pending_merge_key.clone(),
+                            MAX_PR_FAILURE_ENTRIES,
+                        );
+                    }
                     clear_pr_seen_state(
                         &mut seen_shas,
                         &mut cur.seen_pr_keys,
@@ -2003,6 +2071,7 @@ impl GitHubPoller {
                     insert_cursor_sha(&mut *self.seen_shas.write().await, key);
                     {
                         let mut cur = self.cursors.write().await;
+                        cur.pending_merge_prs.retain(|k| k != &pending_merge_key);
                         if use_speculative_queue {
                             insert_cursor_pr_key(&mut cur.queued_pr_keys, detailed_key.clone());
                         }
@@ -2062,6 +2131,11 @@ impl GitHubPoller {
                     "failed processing PR"
                 );
                 if attempts >= self.max_pr_failure_attempts {
+                    self.cursors
+                        .write()
+                        .await
+                        .pending_merge_prs
+                        .retain(|k| k != &pending_merge_key);
                     self.persist_cursors().await;
                     PrEvalOutcome::Exhausted
                 } else {

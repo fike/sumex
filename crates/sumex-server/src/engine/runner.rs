@@ -488,6 +488,18 @@ impl SumexEngine {
         .await
     }
 
+    #[cfg(test)]
+    pub(crate) async fn execute_patch_with_options_and_id(
+        &self,
+        sub: PatchSubmission,
+        options: TrustedExecutionOptions,
+        observer: Option<mpsc::Sender<pb::RunEvent>>,
+        explicit_run_id: Option<String>,
+    ) -> Result<RunResult> {
+        self.execute_patch_inner(sub, options, observer, explicit_run_id)
+            .await
+    }
+
     pub(crate) async fn execute_patch_with_options(
         &self,
         sub: PatchSubmission,
@@ -687,7 +699,11 @@ impl SumexEngine {
                 .await;
         }
 
-        if !sub.speculative_queue {
+        if should_bypass_speculative_queue(
+            sub.speculative_queue,
+            options.force_high_risk_isolation,
+            &initial_ws.touched_paths,
+        ) {
             return self
                 .execute_single_non_queued(
                     tx,
@@ -744,6 +760,8 @@ impl SumexEngine {
                 lane_key: lane_key.clone(),
                 apply_unified_diff: !sub.preapplied_diff,
                 is_agent,
+                force_high_risk_isolation: options.force_high_risk_isolation,
+                trusted_pipeline_ts: options.trusted_pipeline_ts.clone(),
                 base_repo: base_repo.clone(),
                 touched_paths: initial_ws.touched_paths.clone(),
                 policy_files: policy_files.clone(),
@@ -793,14 +811,41 @@ impl SumexEngine {
             }
 
             let max_depth = self.merge_queue_config.effective_depth().max(1);
-            let stack_opt = {
+            let (lane_promoting, stack_opt) = {
                 let mut mq = self
                     .merge_queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let _ = mq.plan_speculative_batches(max_depth);
-                mq.patch_stack_for(&run_id, max_depth)
+                if mq.is_lane_promoting(&lane_key.0, &lane_key.1) {
+                    (true, None)
+                } else {
+                    let _ = mq.plan_speculative_batches(max_depth);
+                    (false, mq.patch_stack_for(&run_id, max_depth))
+                }
             };
+            if lane_promoting {
+                drop(run_permit.take());
+                match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
+                    QueueWaitOutcome::Notified => continue,
+                    outcome => {
+                        return Err(self
+                            .abort_queued_wait(AbortQueuedWaitInput {
+                                outcome,
+                                cancel_reason: "run cancelled while waiting for lane promotion barrier",
+                                wait_timeout,
+                                run_id: &run_id,
+                                lane_key: &lane_key,
+                                queued_in_mq,
+                                sub: &sub,
+                                tx,
+                                observer: observer.as_ref(),
+                                t0,
+                                policy_eval: individual_policy,
+                            })
+                            .await);
+                    }
+                }
+            }
 
             let Some(stack) = stack_opt else {
                 let in_queue = {
@@ -897,20 +942,47 @@ impl SumexEngine {
             let total_layers = promoted.len().saturating_add(stack.patches.len());
 
             // Collect per-patch metadata for all active stack layers so we preserve apply flags and policies.
-            let mut layer_metas: Vec<(bool, bool, Vec<String>, Vec<PolicyFileDelta>)> =
-                Vec::with_capacity(stack.patches.len());
+            struct StackLayerMeta {
+                apply_unified_diff: bool,
+                is_agent: bool,
+                force_high_risk_isolation: bool,
+                trusted_pipeline_ts: Option<String>,
+                touched_paths: Vec<String>,
+                policy_files: Vec<PolicyFileDelta>,
+            }
+            let mut layer_metas: Vec<StackLayerMeta> = Vec::with_capacity(stack.patches.len());
             for p in &stack.patches {
                 if let Some(m) = self.merge_coordinator.entry_meta(&p.patch_id) {
-                    layer_metas.push((
-                        m.apply_unified_diff,
-                        m.is_agent,
-                        m.touched_paths,
-                        m.policy_files,
-                    ));
+                    layer_metas.push(StackLayerMeta {
+                        apply_unified_diff: m.apply_unified_diff,
+                        is_agent: m.is_agent,
+                        force_high_risk_isolation: m.force_high_risk_isolation,
+                        trusted_pipeline_ts: m.trusted_pipeline_ts,
+                        touched_paths: m.touched_paths,
+                        policy_files: m.policy_files,
+                    });
                 } else {
-                    layer_metas.push((true, false, p.touched_paths.clone(), Vec::new()));
+                    layer_metas.push(StackLayerMeta {
+                        apply_unified_diff: true,
+                        is_agent: false,
+                        force_high_risk_isolation: false,
+                        trusted_pipeline_ts: None,
+                        touched_paths: p.touched_paths.clone(),
+                        policy_files: Vec::new(),
+                    });
                 }
             }
+            let active_trust: Vec<(bool, Option<&str>)> = layer_metas
+                .iter()
+                .map(|m| {
+                    (
+                        m.force_high_risk_isolation,
+                        m.trusted_pipeline_ts.as_deref(),
+                    )
+                })
+                .collect();
+            let effective_options = resolve_stack_trust_options(&options, &promoted, &active_trust);
+            let stack_force_high_risk = effective_options.force_high_risk_isolation;
 
             let active_ws = if total_layers == 1
                 && let Some(reused) = initial_ws_opt.take()
@@ -932,12 +1004,12 @@ impl SumexEngine {
                         apply_unified_diff: pr.apply_unified_diff,
                     });
                 }
-                for (p, (apply_diff, _, _, _)) in stack.patches.iter().zip(layer_metas.iter()) {
+                for (p, m) in stack.patches.iter().zip(layer_metas.iter()) {
                     owned_layers.push(OwnedStackLayer {
                         patch_id: p.patch_id.clone(),
                         unified_diff: p.unified_diff.clone(),
                         extra_files: p.extra_files.clone(),
-                        apply_unified_diff: *apply_diff,
+                        apply_unified_diff: m.apply_unified_diff,
                     });
                 }
                 let base_repo_mat = base_repo.clone();
@@ -1041,21 +1113,19 @@ impl SumexEngine {
                         file_deltas: &pr.policy_files,
                     });
                 }
-                for (p, (_, layer_agent, layer_paths, layer_deltas)) in
-                    stack.patches.iter().zip(layer_metas.iter())
-                {
+                for (p, m) in stack.patches.iter().zip(layer_metas.iter()) {
                     policy_layers.push(PolicyStackLayer {
-                        is_agent: *layer_agent,
-                        touched_paths: layer_paths,
+                        is_agent: m.is_agent,
+                        touched_paths: &m.touched_paths,
                         unified_diff: &p.unified_diff,
-                        file_deltas: layer_deltas,
+                        file_deltas: &m.policy_files,
                     });
                 }
                 let combined = evaluate_combined_stack_policy(&self.policy, &policy_layers);
                 preserve_individual_policy_floor(
                     combined,
                     &individual_policy,
-                    options.force_high_risk_isolation,
+                    stack_force_high_risk,
                 )
             };
             if policy_eval.decision == PolicyDecision::Block {
@@ -1143,7 +1213,7 @@ impl SumexEngine {
                     run_id: &run_id,
                     tx,
                     sub: &sub,
-                    options: &options,
+                    options: &effective_options,
                     observer: observer.as_ref(),
                     ws: &active_ws,
                     policy_eval: &policy_eval,
@@ -1210,15 +1280,28 @@ impl SumexEngine {
             };
 
             let passed = !outcome.any_failed;
-            let (report, lane_has_more) = {
+            let (report, lane_has_more, entered_promotion) = {
                 let mut mq = self
                     .merge_queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let report = mq.report_outcome_for_epoch(&run_id, Some(epoch), passed);
+                let entered = passed
+                    && report.accepted
+                    && report.status_after == Some(QueueItemStatus::Merged);
+                if entered {
+                    mq.begin_lane_promotion(&lane_key.0, &lane_key.1);
+                }
                 let has_more = lane_has_pending_entries(&mq, &lane_key);
-                (report, has_more)
+                (report, has_more, entered)
             };
+            let mut promotion_guard = entered_promotion.then(|| {
+                LanePromotionGuard::new(
+                    &self.merge_queue,
+                    Arc::clone(&self.merge_coordinator.notify),
+                    lane_key.clone(),
+                )
+            });
             if !report.accepted {
                 drop(active_ws);
                 respec_retries = respec_retries.saturating_add(1);
@@ -1239,56 +1322,89 @@ impl SumexEngine {
                 self.merge_coordinator
                     .cancel_invalidated(&report.invalidated_patch_ids);
             } else if report.status_after == Some(QueueItemStatus::Merged) {
-                let _lane_merge_guard = self.merge_coordinator.lock_lane_merge(&lane_key).await;
+                let lane_merge_guard = self.merge_coordinator.lock_lane_merge(&lane_key).await;
                 let mut promoted_pairs = Vec::with_capacity(report.promoted_patches.len());
                 for p in &report.promoted_patches {
                     if let Some(meta) = self.merge_coordinator.take_entry(&p.patch_id) {
                         promoted_pairs.push((p.clone(), meta));
                     }
                 }
+                let mut invalidated_downstream = Vec::new();
                 if self.merge_queue_config.auto_merge_mode != AutoMergeMode::Disabled
                     && !promoted_pairs.is_empty()
                 {
-                    let (merged_layers, unmerged_ids) = self
+                    let (merged_layers, unmerged_ids, advanced_oid, promoted_outcomes) = self
                         .execute_promoted_merges(
                             &lane_key,
                             &promoted_pairs,
                             &active_ws.virtual_tree_hash,
                             &sub.actor,
-                            lane_has_more,
                         )
                         .await;
-                    self.merge_coordinator.record_promoted_layers(
-                        &lane_key,
-                        merged_layers,
-                        lane_has_more,
-                    );
-                    if !unmerged_ids.is_empty() {
-                        let invalidated = {
-                            let mut mq = self
-                                .merge_queue
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            mq.demote_unmerged_and_invalidate_lane(
+                    for (pid, status) in promoted_outcomes {
+                        if pid != run_id {
+                            self.merge_coordinator.record_promoted_outcome(pid, status);
+                        }
+                    }
+                    {
+                        let mut mq = self
+                            .merge_queue
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if !unmerged_ids.is_empty() {
+                            invalidated_downstream = mq.demote_unmerged_and_invalidate_lane(
                                 &lane_key.0,
                                 &lane_key.1,
                                 &unmerged_ids,
-                            )
-                        };
-                        self.merge_coordinator.cancel_invalidated(&invalidated);
+                            );
+                        }
+                        let has_more_now = lane_has_pending_entries(&mq, &lane_key);
+                        self.merge_coordinator.set_lane_head_oid(
+                            &lane_key,
+                            advanced_oid,
+                            has_more_now,
+                        );
+                        self.merge_coordinator.record_promoted_layers(
+                            &lane_key,
+                            merged_layers,
+                            has_more_now,
+                        );
+                        if let Some(ref mut guard) = promotion_guard {
+                            guard.finish_locked(&mut mq);
+                        }
                     }
                 } else {
                     let promoted_layers = promoted_pairs
                         .iter()
                         .map(|(p, meta)| promoted_layer_from_meta(p, meta))
                         .collect();
+                    let mut mq = self
+                        .merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let has_more_now = lane_has_pending_entries(&mq, &lane_key);
                     self.merge_coordinator.record_promoted_layers(
                         &lane_key,
                         promoted_layers,
-                        lane_has_more,
+                        has_more_now,
                     );
+                    if let Some(ref mut guard) = promotion_guard {
+                        guard.finish_locked(&mut mq);
+                    }
                 }
-                self.merge_coordinator.notify_waiters();
+                drop(promotion_guard);
+                drop(lane_merge_guard);
+                let lane_has_more_after = {
+                    let mq = self
+                        .merge_queue
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    lane_has_pending_entries(&mq, &lane_key)
+                };
+                self.merge_coordinator
+                    .clear_lane_if_empty(&lane_key, lane_has_more_after);
+                self.merge_coordinator
+                    .cancel_invalidated(&invalidated_downstream);
             } else {
                 // PassedWaitingHead: keep MergeEntryMeta registered and wait until lane head
                 // either promotes this patch to Merged or fails and invalidates it back to Pending.
@@ -1303,24 +1419,33 @@ impl SumexEngine {
                     tokio::pin!(wait_notified);
                     wait_notified.as_mut().enable();
 
-                    let status_now = {
+                    let (status_now, lane_promoting) = {
                         let mq = self
                             .merge_queue
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        mq.item_status(&run_id)
+                        (
+                            mq.item_status(&run_id),
+                            mq.is_lane_promoting(&lane_key.0, &lane_key.1),
+                        )
                     };
                     match status_now {
-                        None | Some(QueueItemStatus::Merged | QueueItemStatus::Rejected) => {
+                        None | Some(QueueItemStatus::Merged | QueueItemStatus::Rejected)
+                            if !lane_promoting =>
+                        {
                             *queued_in_mq = false;
-                            return self
+                            let promoted_outcome =
+                                self.merge_coordinator.take_promoted_outcome(&run_id);
+                            let (waiter_state, waiter_err) =
+                                promoted_waiter_outcome(&run_id, promoted_outcome);
+                            let finalized = self
                                 .finalize_terminal_run(TerminalRunInput {
                                     run_id: &run_id,
                                     sub: &sub,
                                     tx,
                                     observer: observer.as_ref(),
                                     virtual_tree_hash: &virtual_tree_hash_saved,
-                                    final_state: "PASSED",
+                                    final_state: waiter_state,
                                     patch_to_feedback_ms: t0.elapsed().as_millis() as u64,
                                     policy_eval,
                                     steps: outcome.step_results,
@@ -1332,6 +1457,38 @@ impl SumexEngine {
                                     best_effort: false,
                                 })
                                 .await;
+                            if let Some(err) = waiter_err {
+                                return Err(err);
+                            }
+                            return finalized;
+                        }
+                        None | Some(QueueItemStatus::Merged | QueueItemStatus::Rejected) => {
+                            match await_merge_queue_signal(
+                                &mut ext_cancel_rx,
+                                wait_notified,
+                                wait_deadline,
+                            )
+                            .await
+                            {
+                                QueueWaitOutcome::Notified => continue,
+                                outcome => {
+                                    return Err(self
+                                        .abort_queued_wait(AbortQueuedWaitInput {
+                                            outcome,
+                                            cancel_reason: "run cancelled while waiting for lane head promotion to finish",
+                                            wait_timeout,
+                                            run_id: &run_id,
+                                            lane_key: &lane_key,
+                                            queued_in_mq,
+                                            sub: &sub,
+                                            tx,
+                                            observer: observer.as_ref(),
+                                            t0,
+                                            policy_eval: individual_policy,
+                                        })
+                                        .await);
+                                }
+                            }
                         }
                         Some(QueueItemStatus::Pending) => {
                             respec_retries = respec_retries.saturating_add(1);
@@ -1419,13 +1576,7 @@ impl SumexEngine {
         let mut policy_eval =
             self.policy
                 .evaluate_patch(is_agent, touched_paths, unified_diff, policy_files);
-        let touched_pipeline_in_diff = touched_paths.iter().any(|p| {
-            let norm = normalize_rel_path_for_check(p);
-            norm.eq_ignore_ascii_case(".sumex")
-                || norm
-                    .get(..7)
-                    .is_some_and(|pref| pref.eq_ignore_ascii_case(".sumex/"))
-        });
+        let touched_pipeline_in_diff = touched_paths.iter().any(|p| path_touches_sumex_dir(p));
         let disk_pipeline_differs =
             options
                 .trusted_pipeline_ts
@@ -1441,19 +1592,27 @@ impl SumexEngine {
         let fork_touched_pipeline = touched_pipeline_in_diff || disk_pipeline_differs;
         if options.force_high_risk_isolation {
             policy_eval.risk_level = sumex_policy::RiskLevel::High;
-            if fork_touched_pipeline {
-                if !policy_eval
+            if policy_eval.decision == PolicyDecision::AutoMerge {
+                policy_eval.decision = PolicyDecision::HumanReviewRequired;
+            }
+            if !policy_eval
+                .violations
+                .iter()
+                .any(|v| v == "UNTRUSTED_PR_REQUIRES_REVIEW")
+            {
+                policy_eval
+                    .violations
+                    .push("UNTRUSTED_PR_REQUIRES_REVIEW".to_string());
+            }
+            if fork_touched_pipeline
+                && !policy_eval
                     .violations
                     .iter()
                     .any(|v| v == "UNTRUSTED_FORK_PR_PIPELINE_PINNED")
-                {
-                    policy_eval
-                        .violations
-                        .push("UNTRUSTED_FORK_PR_PIPELINE_PINNED".to_string());
-                }
-                if policy_eval.decision == PolicyDecision::AutoMerge {
-                    policy_eval.decision = PolicyDecision::HumanReviewRequired;
-                }
+            {
+                policy_eval
+                    .violations
+                    .push("UNTRUSTED_FORK_PR_PIPELINE_PINNED".to_string());
             }
         }
         if !options.extra_policy_violations.is_empty() {
@@ -1559,8 +1718,12 @@ impl SumexEngine {
         promoted: &[(QueuedPatch, MergeEntryMeta)],
         virtual_tree_hash: &str,
         actor: &AuditActor,
-        lane_has_more: bool,
-    ) -> (Vec<PromotedLayer>, Vec<String>) {
+    ) -> (
+        Vec<PromotedLayer>,
+        Vec<String>,
+        Option<String>,
+        Vec<(String, MergeExecutionStatus)>,
+    ) {
         let layers: Vec<PolicyStackLayer<'_>> = promoted
             .iter()
             .map(|(p, m)| PolicyStackLayer {
@@ -1571,6 +1734,7 @@ impl SumexEngine {
             })
             .collect();
         let combined_policy = evaluate_combined_stack_policy(&self.policy, &layers);
+        let any_force_high_risk = promoted.iter().any(|(_, m)| m.force_high_risk_isolation);
         let mut current_base = self
             .merge_coordinator
             .lane_head_oid(lane_key)
@@ -1579,11 +1743,14 @@ impl SumexEngine {
         let mut advanced_oid: Option<String> = None;
         let mut merged_layers = Vec::with_capacity(promoted.len());
         let mut unmerged_ids = Vec::new();
+        let mut outcomes = Vec::with_capacity(promoted.len());
 
         for (idx, (patch, meta)) in promoted.iter().enumerate() {
-            let receipt = if let Some(gated) =
-                merge_gate_receipt(&meta.individual_policy.decision, &combined_policy.decision)
-            {
+            let receipt = if let Some(gated) = merge_gate_receipt(
+                &meta.individual_policy,
+                &combined_policy,
+                any_force_high_risk,
+            ) {
                 gated
             } else {
                 let req = MergeCommitRequest {
@@ -1602,6 +1769,7 @@ impl SumexEngine {
                 self.merge_executor.execute_merge(&req).await
             };
 
+            outcomes.push((patch.patch_id.clone(), receipt.status));
             if receipt.status == MergeExecutionStatus::Merged {
                 if let Some(ref oid) = receipt.commit_oid {
                     current_base = oid.clone();
@@ -1642,13 +1810,12 @@ impl SumexEngine {
                 );
                 for (skipped, _) in promoted.get(idx.saturating_add(1)..).unwrap_or_default() {
                     unmerged_ids.push(skipped.patch_id.clone());
+                    outcomes.push((skipped.patch_id.clone(), MergeExecutionStatus::Failed));
                 }
                 break;
             }
         }
-        self.merge_coordinator
-            .set_lane_head_oid(lane_key, advanced_oid, lane_has_more);
-        (merged_layers, unmerged_ids)
+        (merged_layers, unmerged_ids, advanced_oid, outcomes)
     }
 
     async fn execute_single_non_queued(
@@ -3448,6 +3615,109 @@ fn should_wait_after_stack_conflict(stack_len: usize) -> bool {
     stack_len > 1
 }
 
+fn path_touches_sumex_dir(path: &str) -> bool {
+    let norm = normalize_rel_path_for_check(path);
+    norm.eq_ignore_ascii_case(".sumex")
+        || norm
+            .get(..7)
+            .is_some_and(|pref| pref.eq_ignore_ascii_case(".sumex/"))
+}
+
+fn should_bypass_speculative_queue(
+    speculative_queue: bool,
+    force_high_risk_isolation: bool,
+    touched_paths: &[String],
+) -> bool {
+    !speculative_queue
+        || force_high_risk_isolation
+        || touched_paths.iter().any(|p| path_touches_sumex_dir(p))
+}
+
+fn promoted_waiter_outcome(
+    run_id: &str,
+    status: Option<MergeExecutionStatus>,
+) -> (&'static str, Option<anyhow::Error>) {
+    match status {
+        Some(MergeExecutionStatus::Failed) => (
+            "FAILED",
+            Some(anyhow::anyhow!(
+                "auto-merge failed during lane head promotion for '{run_id}'"
+            )),
+        ),
+        Some(MergeExecutionStatus::Blocked) => ("BLOCKED_BY_POLICY", None),
+        _ => ("PASSED", None),
+    }
+}
+
+fn resolve_stack_trust_options(
+    base: &TrustedExecutionOptions,
+    promoted: &[PromotedLayer],
+    active_metas: &[(bool, Option<&str>)],
+) -> TrustedExecutionOptions {
+    let mut effective = base.clone();
+    effective.force_high_risk_isolation = base.force_high_risk_isolation
+        || promoted.iter().any(|pr| pr.force_high_risk_isolation)
+        || active_metas.iter().any(|(force, _)| *force);
+    effective.trusted_pipeline_ts = base
+        .trusted_pipeline_ts
+        .clone()
+        .or_else(|| {
+            promoted
+                .iter()
+                .find_map(|pr| pr.trusted_pipeline_ts.clone())
+        })
+        .or_else(|| {
+            active_metas
+                .iter()
+                .find_map(|(_, ts)| ts.map(ToOwned::to_owned))
+        });
+    effective
+}
+
+struct LanePromotionGuard<'a> {
+    merge_queue: &'a std::sync::Mutex<sumex_core::SpeculativeMergeQueue>,
+    notify: Arc<tokio::sync::Notify>,
+    lane_key: (String, String),
+    finished: bool,
+}
+
+impl<'a> LanePromotionGuard<'a> {
+    fn new(
+        merge_queue: &'a std::sync::Mutex<sumex_core::SpeculativeMergeQueue>,
+        notify: Arc<tokio::sync::Notify>,
+        lane_key: (String, String),
+    ) -> Self {
+        Self {
+            merge_queue,
+            notify,
+            lane_key,
+            finished: false,
+        }
+    }
+
+    fn finish_locked(&mut self, mq: &mut sumex_core::SpeculativeMergeQueue) {
+        if !self.finished {
+            mq.end_lane_promotion(&self.lane_key.0, &self.lane_key.1);
+            self.finished = true;
+        }
+    }
+}
+
+impl Drop for LanePromotionGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut mq = self
+                .merge_queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            mq.end_lane_promotion(&self.lane_key.0, &self.lane_key.1);
+            drop(mq);
+            self.notify.notify_waiters();
+            self.finished = true;
+        }
+    }
+}
+
 fn preserve_individual_policy_floor(
     mut combined: PolicyEvaluation,
     individual: &PolicyEvaluation,
@@ -3455,6 +3725,9 @@ fn preserve_individual_policy_floor(
 ) -> PolicyEvaluation {
     if force_high_risk_isolation {
         combined.risk_level = sumex_policy::RiskLevel::High;
+        if combined.decision == PolicyDecision::AutoMerge {
+            combined.decision = PolicyDecision::HumanReviewRequired;
+        }
     }
     if individual.decision == PolicyDecision::HumanReviewRequired
         && combined.decision == PolicyDecision::AutoMerge
@@ -3473,16 +3746,22 @@ fn should_retry_after_wave_error(
 }
 
 fn merge_gate_receipt(
-    individual: &PolicyDecision,
-    combined: &PolicyDecision,
+    individual: &PolicyEvaluation,
+    combined: &PolicyEvaluation,
+    force_high_risk_isolation: bool,
 ) -> Option<super::merge_queue_exec::MergeExecutionReceipt> {
-    if *individual == PolicyDecision::Block || *combined == PolicyDecision::Block {
+    if individual.decision == PolicyDecision::Block || combined.decision == PolicyDecision::Block {
         Some(super::merge_queue_exec::MergeExecutionReceipt {
             status: MergeExecutionStatus::Blocked,
             commit_oid: None,
             message: "auto-merge blocked by combined policy evaluation".to_string(),
         })
-    } else if *individual != PolicyDecision::AutoMerge || *combined != PolicyDecision::AutoMerge {
+    } else if force_high_risk_isolation
+        || individual.risk_level == sumex_policy::RiskLevel::High
+        || combined.risk_level == sumex_policy::RiskLevel::High
+        || individual.decision != PolicyDecision::AutoMerge
+        || combined.decision != PolicyDecision::AutoMerge
+    {
         Some(super::merge_queue_exec::MergeExecutionReceipt {
             status: MergeExecutionStatus::HeldForReview,
             commit_oid: None,

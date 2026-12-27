@@ -81,21 +81,33 @@ fn issue_67_runner_helper_predicates_and_policy_gates() {
     assert!(!should_retry_after_wave_error(true, true, true));
 
     assert_eq!(
-        merge_gate_receipt(&PolicyDecision::Block, &PolicyDecision::AutoMerge)
-            .unwrap()
-            .status,
-        MergeExecutionStatus::Blocked
-    );
-    assert_eq!(
-        merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::Block)
-            .unwrap()
-            .status,
+        merge_gate_receipt(
+            &mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            false,
+        )
+        .unwrap()
+        .status,
         MergeExecutionStatus::Blocked
     );
     assert_eq!(
         merge_gate_receipt(
-            &PolicyDecision::HumanReviewRequired,
-            &PolicyDecision::AutoMerge
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block),
+            false,
+        )
+        .unwrap()
+        .status,
+        MergeExecutionStatus::Blocked
+    );
+    assert_eq!(
+        merge_gate_receipt(
+            &mk_eval(
+                sumex_policy::RiskLevel::Medium,
+                PolicyDecision::HumanReviewRequired
+            ),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            false,
         )
         .unwrap()
         .status,
@@ -103,14 +115,305 @@ fn issue_67_runner_helper_predicates_and_policy_gates() {
     );
     assert_eq!(
         merge_gate_receipt(
-            &PolicyDecision::AutoMerge,
-            &PolicyDecision::HumanReviewRequired
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(
+                sumex_policy::RiskLevel::Medium,
+                PolicyDecision::HumanReviewRequired
+            ),
+            false,
         )
         .unwrap()
         .status,
         MergeExecutionStatus::HeldForReview
     );
-    assert!(merge_gate_receipt(&PolicyDecision::AutoMerge, &PolicyDecision::AutoMerge).is_none());
+    assert_eq!(
+        merge_gate_receipt(
+            &mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            false,
+        )
+        .unwrap()
+        .status,
+        MergeExecutionStatus::HeldForReview
+    );
+    assert_eq!(
+        merge_gate_receipt(
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::AutoMerge),
+            false,
+        )
+        .unwrap()
+        .status,
+        MergeExecutionStatus::HeldForReview
+    );
+    assert_eq!(
+        merge_gate_receipt(
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            true,
+        )
+        .unwrap()
+        .status,
+        MergeExecutionStatus::HeldForReview
+    );
+    assert!(
+        merge_gate_receipt(
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+            false,
+        )
+        .is_none()
+    );
+
+    assert!(path_touches_sumex_dir(".sumex"));
+    assert!(path_touches_sumex_dir(".SUMEX/pipeline.ts"));
+    assert!(path_touches_sumex_dir("./.sumex/config.toml"));
+    assert!(!path_touches_sumex_dir("src/sumex.rs"));
+    assert!(!path_touches_sumex_dir(".sumex2/pipeline.ts"));
+
+    assert!(should_bypass_speculative_queue(false, false, &[]));
+    assert!(should_bypass_speculative_queue(true, true, &[]));
+    assert!(should_bypass_speculative_queue(
+        true,
+        false,
+        &[".sumex/pipeline.ts".to_string()]
+    ));
+    assert!(!should_bypass_speculative_queue(
+        true,
+        false,
+        &["src/lib.rs".to_string()]
+    ));
+    let floored_untrusted = preserve_individual_policy_floor(
+        mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+        &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+        true,
+    );
+    assert_eq!(floored_untrusted.risk_level, sumex_policy::RiskLevel::High);
+    assert_eq!(
+        floored_untrusted.decision,
+        PolicyDecision::HumanReviewRequired
+    );
+    let keep_block_untrusted = preserve_individual_policy_floor(
+        mk_eval(sumex_policy::RiskLevel::High, PolicyDecision::Block),
+        &mk_eval(sumex_policy::RiskLevel::Low, PolicyDecision::AutoMerge),
+        true,
+    );
+    assert_eq!(keep_block_untrusted.decision, PolicyDecision::Block);
+
+    let mk_promoted = |force: bool, ts: Option<&str>| PromotedLayer {
+        patch_id: "L".into(),
+        unified_diff: String::new(),
+        extra_files: vec![],
+        apply_unified_diff: false,
+        is_agent: false,
+        force_high_risk_isolation: force,
+        trusted_pipeline_ts: ts.map(ToOwned::to_owned),
+        touched_paths: vec![],
+        policy_files: vec![],
+    };
+    let base_opts = TrustedExecutionOptions::default();
+    let clean_stack =
+        resolve_stack_trust_options(&base_opts, &[mk_promoted(false, None)], &[(false, None)]);
+    assert!(!clean_stack.force_high_risk_isolation);
+    assert_eq!(clean_stack.trusted_pipeline_ts, None);
+
+    let from_base = resolve_stack_trust_options(
+        &TrustedExecutionOptions {
+            force_high_risk_isolation: true,
+            trusted_pipeline_ts: Some("base-ts".into()),
+            ..Default::default()
+        },
+        &[mk_promoted(false, Some("promoted-ts"))],
+        &[(false, Some("active-ts"))],
+    );
+    assert!(from_base.force_high_risk_isolation);
+    assert_eq!(from_base.trusted_pipeline_ts.as_deref(), Some("base-ts"));
+
+    let from_promoted = resolve_stack_trust_options(
+        &base_opts,
+        &[mk_promoted(true, Some("promoted-ts"))],
+        &[(false, Some("active-ts"))],
+    );
+    assert!(from_promoted.force_high_risk_isolation);
+    assert_eq!(
+        from_promoted.trusted_pipeline_ts.as_deref(),
+        Some("promoted-ts")
+    );
+
+    let from_active = resolve_stack_trust_options(
+        &base_opts,
+        &[mk_promoted(false, None)],
+        &[(true, Some("active-ts"))],
+    );
+    assert!(from_active.force_high_risk_isolation);
+    assert_eq!(
+        from_active.trusted_pipeline_ts.as_deref(),
+        Some("active-ts")
+    );
+}
+
+#[tokio::test]
+async fn issue_352_lane_promotion_guard_and_execute_promoted_merges_force_review() {
+    let mq = std::sync::Mutex::new(SpeculativeMergeQueue::new());
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let lane = ("org/repo".to_string(), "base1".to_string());
+
+    // 1. Dropping without finish_locked releases barrier and notifies waiters.
+    {
+        mq.lock().unwrap().begin_lane_promotion(&lane.0, &lane.1);
+        let woken = notify.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let guard = LanePromotionGuard::new(&mq, Arc::clone(&notify), lane.clone());
+        assert!(mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
+        drop(guard);
+        assert!(!mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
+        tokio::time::timeout(std::time::Duration::from_secs(1), woken)
+            .await
+            .expect("LanePromotionGuard::drop must notify waiters");
+    }
+
+    // 2. finish_locked releases exactly once (both single and nested) and prevents double-decrement on drop.
+    // Always drop `lock` before asserting so a mutated no-op `finish_locked` cannot self-deadlock on unwind.
+    {
+        let mut guard = LanePromotionGuard::new(&mq, Arc::clone(&notify), lane.clone());
+        let promoting_after_finish = {
+            let mut lock = mq.lock().unwrap();
+            lock.begin_lane_promotion(&lane.0, &lane.1);
+            guard.finish_locked(&mut lock);
+            lock.is_lane_promoting(&lane.0, &lane.1)
+        };
+        assert!(!promoting_after_finish);
+        drop(guard);
+        assert!(!mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
+    }
+    {
+        let mut guard = LanePromotionGuard::new(&mq, Arc::clone(&notify), lane.clone());
+        let promoting_after_finish = {
+            let mut lock = mq.lock().unwrap();
+            lock.begin_lane_promotion(&lane.0, &lane.1);
+            lock.begin_lane_promotion(&lane.0, &lane.1);
+            guard.finish_locked(&mut lock);
+            lock.is_lane_promoting(&lane.0, &lane.1)
+        };
+        assert!(promoting_after_finish);
+        drop(guard);
+        assert!(
+            mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1),
+            "finished guard must not decrement a second time on drop"
+        );
+        mq.lock().unwrap().end_lane_promotion(&lane.0, &lane.1);
+        assert!(!mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
+    }
+
+    // 3. promoted_waiter_outcome distinguishes Failed, Blocked, and non-blocking statuses.
+    let (s_fail, e_fail) = promoted_waiter_outcome("P2", Some(MergeExecutionStatus::Failed));
+    assert_eq!(s_fail, "FAILED");
+    assert!(e_fail.unwrap().to_string().contains("P2"));
+    let (s_blk, e_blk) = promoted_waiter_outcome("P2", Some(MergeExecutionStatus::Blocked));
+    assert_eq!(s_blk, "BLOCKED_BY_POLICY");
+    assert!(e_blk.is_none());
+    for ok_status in [
+        Some(MergeExecutionStatus::HeldForReview),
+        Some(MergeExecutionStatus::Merged),
+        Some(MergeExecutionStatus::Disabled),
+        None,
+    ] {
+        let (st, err) = promoted_waiter_outcome("P2", ok_status);
+        assert_eq!(st, "PASSED");
+        assert!(err.is_none());
+    }
+
+    // 4. execute_promoted_merges holds auto-merge when any MergeEntryMeta has force_high_risk_isolation.
+    let dir = tempfile::tempdir().unwrap();
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let audit_path = dir.path().join("audit.jsonl");
+    let audit = sumex_policy::AuditLog::open(&audit_path).unwrap();
+    let eng = SumexEngine::new(
+        cas,
+        Arc::new(sumex_runner::LocalIsolatedRunner),
+        None,
+        None,
+        audit,
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let low_auto = PolicyEvaluation {
+        risk_level: sumex_policy::RiskLevel::Low,
+        decision: PolicyDecision::AutoMerge,
+        violations: vec![],
+        blast_radius_score: 0.01,
+        blast_radius_contributors: vec![],
+    };
+    let mk_meta = |force: bool| MergeEntryMeta {
+        lane_key: lane.clone(),
+        apply_unified_diff: false,
+        is_agent: false,
+        force_high_risk_isolation: force,
+        trusted_pipeline_ts: None,
+        base_repo: None,
+        touched_paths: vec!["a.txt".into()],
+        policy_files: vec![],
+        individual_policy: low_auto.clone(),
+        pr_number: None,
+        head_sha: None,
+        epoch_cancel_tx: None,
+    };
+    let promoted = vec![
+        (dummy_patch("U1", &lane.0, &lane.1), mk_meta(true)),
+        (dummy_patch("T2", &lane.0, &lane.1), mk_meta(false)),
+    ];
+    let actor = AuditActor {
+        kind: "HUMAN".into(),
+        identity: "tester".into(),
+        model_name: None,
+        model_version: None,
+        session_id: None,
+        origin_ref: None,
+    };
+    let (merged_layers, unmerged_ids, advanced_oid, outcomes) = eng
+        .execute_promoted_merges(&lane, &promoted, "sha256:test", &actor)
+        .await;
+    assert!(merged_layers.is_empty());
+    assert_eq!(unmerged_ids, vec!["U1", "T2"]);
+    assert!(advanced_oid.is_none());
+    assert_eq!(
+        outcomes,
+        vec![
+            ("U1".to_string(), MergeExecutionStatus::HeldForReview),
+            ("T2".to_string(), MergeExecutionStatus::HeldForReview),
+        ]
+    );
+    let audit_text = std::fs::read_to_string(&audit_path).unwrap();
+    assert!(audit_text.contains("MERGE_HELD_FOR_REVIEW"));
+    assert!(!audit_text.contains("AUTO_MERGED"));
+
+    // 5. Untrusted fork PR with a hard-blocking violation must stay Block (never downgrade to HumanReviewRequired).
+    let fake_tok = format!("ghp_{}", "x".repeat(36));
+    let leak_diff = format!("+let tok = \"{fake_tok}\";\n");
+    let blocked_eval = eng.evaluate_patch_with_options(
+        false,
+        &["src/lib.rs".to_string()],
+        &leak_diff,
+        &[],
+        dir.path(),
+        &TrustedExecutionOptions {
+            force_high_risk_isolation: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(blocked_eval.decision, PolicyDecision::Block);
+    assert_eq!(blocked_eval.risk_level, sumex_policy::RiskLevel::High);
+    assert!(
+        blocked_eval
+            .violations
+            .iter()
+            .any(|v| v == "UNTRUSTED_PR_REQUIRES_REVIEW"),
+        "violations={:?}",
+        blocked_eval.violations
+    );
 }
 
 #[tokio::test]
@@ -141,6 +444,8 @@ async fn issue_67_reject_cleanup_idempotency_and_finalize_best_effort() {
             lane_key: lane.clone(),
             apply_unified_diff: false,
             is_agent: false,
+            force_high_risk_isolation: false,
+            trusted_pipeline_ts: None,
             base_repo: None,
             touched_paths: vec![],
             policy_files: vec![],

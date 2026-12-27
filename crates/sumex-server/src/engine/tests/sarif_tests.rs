@@ -611,7 +611,7 @@ export default definePipeline({
     let engine = SumexEngine::new(
         cas,
         Arc::new(LocalIsolatedRunner),
-        Some(repos_root),
+        Some(repos_root.clone()),
         None,
         audit,
         None,
@@ -665,17 +665,20 @@ export default definePipeline({
   name: "slow-cancel",
   steps: [step("sleep", { cache_policy: "disabled", command: ["sleep", "5"] })]
 });"#;
+    let repo_cancel = repos_root.join("org/mem-cancel");
+    std::fs::create_dir_all(repo_cancel.join(".sumex")).unwrap();
+    std::fs::write(repo_cancel.join(".sumex/pipeline.ts"), slow_pipeline).unwrap();
     let (obs_tx, mut obs_rx) = mpsc::channel(RUN_EVENT_CHANNEL_CAPACITY);
     {
         let fut = engine.execute_patch_with_events(
             PatchSubmission {
-                repo_id: "mem-cancel".into(),
+                repo_id: "org/mem-cancel".into(),
                 base_commit: "HEAD".into(),
                 unified_diff: String::new(),
                 extra_files: vec![sumex_core::FileDelta {
-                    path: ".sumex/pipeline.ts".into(),
+                    path: "touch.txt".into(),
                     op: sumex_core::FileDeltaOp::Upsert,
-                    content: slow_pipeline.as_bytes().to_vec(),
+                    content: b"cancel\n".to_vec(),
                     mode: None,
                 }],
                 actor,

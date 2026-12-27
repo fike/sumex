@@ -3453,7 +3453,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
 
 #[tokio::test]
 async fn issue_303_poller_stacks_queued_prs_merges_with_app_and_honors_merge_comment() {
-    use axum::routing::{get, patch, post, put};
+    use axum::routing::{get, patch, post};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let key_out = Command::new("openssl")
@@ -3650,7 +3650,7 @@ export default definePipeline({
         )
         .route(
             "/repos/acme/app/pulls/{num}/merge",
-            put(
+            axum::routing::put(
                 |State(s): State<GhMockState>,
                  axum::extract::Path(num): axum::extract::Path<u64>,
                  Json(b): Json<serde_json::Value>| async move {
@@ -3861,6 +3861,397 @@ export default definePipeline({
     poller.etags.write().await.clear();
     poller.poll_repo("acme/app").await.unwrap();
     assert_eq!(st.merged_prs.lock().unwrap().len(), 3);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_352_pending_merge_comment_recovers_after_restart_and_prunes_on_new_sha() {
+    let work_dir = tempfile::tempdir().unwrap();
+    let bare_root = work_dir.path().join("acme");
+    let src_repo = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(&bare_root).unwrap();
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(src_repo.path(), &["init", "-b", "main"]);
+    run_git(src_repo.path(), &["config", "user.email", "t@example.com"]);
+    run_git(src_repo.path(), &["config", "user.name", "t"]);
+    std::fs::create_dir_all(src_repo.path().join(".sumex")).unwrap();
+    std::fs::write(
+        src_repo.path().join(".sumex/pipeline.ts"),
+        "import { definePipeline, step } from \"@sumex/sdk\";\n\
+         export default definePipeline({\n\
+           name: \"i352-pending-merge\",\n\
+           steps: [step(\"ok\", { cache_policy: \"disabled\", command: [\"true\"] })]\n\
+         });\n",
+    )
+    .unwrap();
+    std::fs::write(src_repo.path().join("base.txt"), "init\n").unwrap();
+    run_git(src_repo.path(), &["add", "."]);
+    run_git(src_repo.path(), &["commit", "-m", "init"]);
+    let base_sha = run_git(src_repo.path(), &["rev-parse", "HEAD"]);
+
+    run_git(src_repo.path(), &["checkout", "-b", "pr1"]);
+    std::fs::write(src_repo.path().join("pr1.txt"), "one\n").unwrap();
+    run_git(src_repo.path(), &["add", "pr1.txt"]);
+    run_git(src_repo.path(), &["commit", "-m", "pr1"]);
+    let pr1_sha = run_git(src_repo.path(), &["rev-parse", "HEAD"]);
+
+    std::fs::write(src_repo.path().join("pr1.txt"), "two\n").unwrap();
+    run_git(src_repo.path(), &["add", "pr1.txt"]);
+    run_git(src_repo.path(), &["commit", "-m", "pr1-v2"]);
+    let pr1_sha2 = run_git(src_repo.path(), &["rev-parse", "HEAD"]);
+
+    let bare_repo = bare_root.join("app.git");
+    run_git(
+        bare_root.as_path(),
+        &[
+            "clone",
+            "--bare",
+            src_repo.path().to_str().unwrap(),
+            bare_repo.to_str().unwrap(),
+        ],
+    );
+
+    #[derive(Clone)]
+    struct MockSt {
+        base_sha: String,
+        active_sha: Arc<tokio::sync::Mutex<String>>,
+        comments: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+        merged: Arc<std::sync::Mutex<Vec<(u64, String)>>>,
+    }
+    let st = MockSt {
+        base_sha: base_sha.clone(),
+        active_sha: Arc::new(tokio::sync::Mutex::new(pr1_sha.clone())),
+        comments: Arc::new(tokio::sync::Mutex::new(vec![])),
+        merged: Arc::new(std::sync::Mutex::new(vec![])),
+    };
+    let app = Router::new()
+        .route(
+            "/repos/acme/app/pulls",
+            get(|State(s): State<MockSt>| async move {
+                let sha = s.active_sha.lock().await.clone();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!([{
+                        "number": 1,
+                        "title": "PR1",
+                        "head": { "sha": sha, "ref": "pr1", "repo": { "full_name": "acme/app" } },
+                        "base": { "sha": s.base_sha, "ref": "main", "repo": { "full_name": "acme/app" } },
+                        "user": { "login": "alice", "type": "User" },
+                        "author_association": "OWNER",
+                        "labels": []
+                    }])),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/app/check-runs",
+            post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/c/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/app/check-runs/{id}",
+            patch(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/c/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/app/commits/{sha}/check-runs",
+            get(|| async { (StatusCode::OK, Json(serde_json::json!({ "check_runs": [] }))) }),
+        )
+        .route(
+            "/repos/acme/app/commits/{sha}/statuses",
+            post(|| async { (StatusCode::CREATED, Json(serde_json::json!({ "id": 1 }))) }),
+        )
+        .route(
+            "/repos/acme/app/issues/1/comments",
+            get(|State(s): State<MockSt>| async move {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::Value::Array(s.comments.lock().await.clone())),
+                )
+            })
+            .post(|| async {
+                (
+                    StatusCode::CREATED,
+                    Json(serde_json::json!({ "id": 1, "html_url": "https://example.test/m/1" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/app/pulls/{num}/merge",
+            axum::routing::put(
+                |State(s): State<MockSt>,
+                 axum::extract::Path(num): axum::extract::Path<u64>,
+                 Json(b): Json<serde_json::Value>| async move {
+                    s.merged
+                        .lock()
+                        .unwrap()
+                        .push((num, b["sha"].as_str().unwrap_or("").to_string()));
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "sha": "f".repeat(40), "merged": true, "message": "merged" })),
+                    )
+                },
+            ),
+        )
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let state_path = data_dir.path().join("poller-state.json");
+    let dyn_tok = format!("ghs_{}", "f".repeat(36));
+    let mk_poller = |cas_name: &str, audit_name: &str| {
+        let data = data_dir.path().to_path_buf();
+        let cas_path = data.join(cas_name);
+        let audit_path = data.join(audit_name);
+        let addr_s = format!("http://{addr}");
+        let tok_s = dyn_tok.clone();
+        let state_p = state_path.clone();
+        let git_base = work_dir.path().to_string_lossy().into_owned();
+        let mirrors = data.join("mirrors");
+        async move {
+            let cas = CasStore::open(cas_path).await.unwrap();
+            let audit = AuditLog::open(audit_path).unwrap();
+            let exec = Arc::new(
+                crate::engine::GitHubApiMergeExecutor::new(
+                    addr_s.clone(),
+                    tok_s.clone(),
+                    crate::engine::GitHubMergeMethod::Squash,
+                )
+                .unwrap(),
+            );
+            let eng = Arc::new(
+                SumexEngine::new(
+                    cas,
+                    Arc::new(LocalIsolatedRunner),
+                    None,
+                    None,
+                    audit,
+                    None,
+                    SecretVault::new(),
+                )
+                .with_merge_queue_config(crate::engine::MergeQueueConfig {
+                    auto_merge_mode: crate::engine::AutoMergeMode::GitHubApi,
+                    ..Default::default()
+                })
+                .with_merge_executor(exec),
+            );
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/app".into()],
+                    token: Some(tok_s),
+                    app_auth: None,
+                    poll_interval_secs: 0,
+                    api_base_url: addr_s,
+                    git_clone_base_url: git_base,
+                    mirrors_dir: mirrors,
+                    state_path: Some(state_p),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                eng,
+            )
+            .with_recheck_comments(true)
+        }
+    };
+
+    // 1. Initial non-queued run marks pr1_sha as already seen without merging.
+    let poller1 = mk_poller("cas1", "audit1.jsonl").await;
+    poller1.poll_repo("acme/app").await.unwrap();
+    assert!(st.merged.lock().unwrap().is_empty());
+
+    // 2. /merge arrives, gets persisted as pending_merge_prs, then run is cancelled before finish.
+    st.comments.lock().await.push(serde_json::json!({
+        "id": 501,
+        "body": "/merge",
+        "author_association": "OWNER",
+        "user": { "login": "alice", "type": "User" }
+    }));
+    let pr1_obj: GhPullRequest = serde_json::from_value(serde_json::json!({
+        "number": 1,
+        "title": "PR1",
+        "head": { "sha": pr1_sha, "ref": "pr1", "repo": { "full_name": "acme/app" } },
+        "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/app" } },
+        "user": { "login": "alice", "type": "User" },
+        "author_association": "OWNER",
+        "labels": []
+    }))
+    .unwrap();
+    let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(true);
+    let outcome = poller1
+        .evaluate_single_pr(
+            "acme/app",
+            Some(&dyn_tok),
+            pr1_obj.clone(),
+            Some((cancel_tx, cancel_rx)),
+        )
+        .await;
+    assert!(matches!(outcome, PrEvalOutcome::SupersededCancelled));
+    let expected_pending = crate::github::actor::pending_merge_pr_key("acme/app", 1, &pr1_sha);
+    assert_eq!(
+        poller1.cursors.read().await.pending_merge_prs,
+        vec![expected_pending.clone()]
+    );
+    assert_eq!(
+        poller1
+            .cursors
+            .read()
+            .await
+            .handled_merge_comment_id
+            .get("acme/app#1")
+            .copied(),
+        Some(501)
+    );
+    assert!(st.merged.lock().unwrap().is_empty());
+
+    // 3. Simulated restart: fresh poller reloads state_path and recovers pending /merge even with
+    //    speculative_queue=false and no sumex:queue label.
+    let poller2 = mk_poller("cas2", "audit2.jsonl").await;
+    poller2.poll_repo("acme/app").await.unwrap();
+    let merged = st.merged.lock().unwrap().clone();
+    assert_eq!(merged, vec![(1, pr1_sha.clone())]);
+    assert!(poller2.cursors.read().await.pending_merge_prs.is_empty());
+
+    // 4. Stale pending_merge_prs entry for an older SHA is pruned when a new SHA arrives.
+    let stale_key = crate::github::actor::pending_merge_pr_key("acme/app", 1, &pr1_sha);
+    poller2
+        .cursors
+        .write()
+        .await
+        .pending_merge_prs
+        .push(stale_key);
+    poller2.persist_cursors().await;
+    *st.active_sha.lock().await = pr1_sha2.clone();
+    let mut pr1_v2 = pr1_obj;
+    pr1_v2.head.sha = pr1_sha2.clone();
+    let _ = poller2
+        .evaluate_single_pr("acme/app", Some(&dyn_tok), pr1_v2, None)
+        .await;
+    assert!(
+        poller2.cursors.read().await.pending_merge_prs.is_empty(),
+        "stale pending /merge entry must be pruned when a new SHA arrives"
+    );
+    let disk_state = std::fs::read_to_string(&state_path).unwrap();
+    assert!(!disk_state.contains(&expected_pending));
+
+    // 5. Exhausted PR failure clears pending_merge_prs and persists state without it.
+    let mut pr1_fail = serde_json::from_value::<GhPullRequest>(serde_json::json!({
+        "number": 1,
+        "title": "PR1",
+        "head": { "sha": pr1_sha2, "ref": "pr1", "repo": { "full_name": "acme/app" } },
+        "base": { "sha": base_sha, "ref": "main", "repo": { "full_name": "acme/app" } },
+        "user": { "login": "alice", "type": "User" },
+        "author_association": "OWNER",
+        "labels": []
+    }))
+    .unwrap();
+    pr1_fail.head.sha = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into();
+    let dead_key = crate::github::actor::pending_merge_pr_key("acme/app", 1, &pr1_fail.head.sha);
+    poller2.cursors.write().await.pending_merge_prs.clear();
+    poller2
+        .cursors
+        .write()
+        .await
+        .pending_merge_prs
+        .push(dead_key.clone());
+    poller2.pr_failures.write().await.insert(
+        ("acme/app".into(), 1, pr1_fail.head.sha.clone()),
+        PrFailureBackoff {
+            attempts: poller2.max_pr_failure_attempts.saturating_sub(1),
+            next_retry_ms: 0,
+        },
+    );
+    let ex_out = poller2
+        .evaluate_single_pr("acme/app", Some(&dyn_tok), pr1_fail, None)
+        .await;
+    assert!(matches!(ex_out, PrEvalOutcome::Exhausted));
+    assert!(poller2.cursors.read().await.pending_merge_prs.is_empty());
+    let disk_after_exhaust = std::fs::read_to_string(&state_path).unwrap();
+    assert!(!disk_after_exhaust.contains(&dead_key));
+
+    // 6. Pure helper checks for reconcile_pending_merge_prs and record_pending_merge_pr.
+    let mut buf = vec![
+        "acme/other#1#old".to_string(),
+        "acme/app#2#old".to_string(),
+        "acme/app#1#old".to_string(),
+        "acme/app#1#cur".to_string(),
+    ];
+    assert_eq!(
+        crate::github::actor::reconcile_pending_merge_prs(
+            &mut buf, "acme/app", 1, "cur", true, false
+        ),
+        (true, false)
+    );
+    assert_eq!(buf.len(), 4);
+    assert_eq!(
+        crate::github::actor::reconcile_pending_merge_prs(
+            &mut buf, "acme/app", 1, "cur", false, false
+        ),
+        (true, true)
+    );
+    assert_eq!(
+        buf,
+        vec![
+            "acme/other#1#old".to_string(),
+            "acme/app#2#old".to_string(),
+            "acme/app#1#cur".to_string(),
+        ]
+    );
+    assert_eq!(
+        crate::github::actor::reconcile_pending_merge_prs(
+            &mut buf, "acme/app", 1, "cur", false, false
+        ),
+        (true, false)
+    );
+    assert_eq!(
+        crate::github::actor::reconcile_pending_merge_prs(
+            &mut buf, "acme/app", 1, "cur", true, true
+        ),
+        (false, true)
+    );
+    assert_eq!(
+        crate::github::actor::reconcile_pending_merge_prs(
+            &mut buf, "acme/app", 1, "cur", true, true
+        ),
+        (false, false)
+    );
+    assert_eq!(
+        buf,
+        vec!["acme/other#1#old".to_string(), "acme/app#2#old".to_string()]
+    );
+
+    let mut capped = Vec::new();
+    crate::github::actor::record_pending_merge_pr(&mut capped, "k1".into(), 2);
+    crate::github::actor::record_pending_merge_pr(&mut capped, "k1".into(), 2);
+    assert_eq!(capped, vec!["k1"]);
+    crate::github::actor::record_pending_merge_pr(&mut capped, "k2".into(), 2);
+    crate::github::actor::record_pending_merge_pr(&mut capped, "k3".into(), 2);
+    assert_eq!(capped, vec!["k2", "k3"]);
 
     srv.abort();
 }

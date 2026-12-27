@@ -101,6 +101,8 @@ pub(in crate::github) struct PollerCursorState {
     #[serde(default)]
     pub(in crate::github) handled_test_comment_id: HashMap<String, u64>,
     #[serde(default)]
+    pub(in crate::github) pending_merge_prs: Vec<String>,
+    #[serde(default)]
     pub(in crate::github) exhausted_pr_failures: Vec<((String, u64, String), PrFailureBackoff)>,
     #[serde(default)]
     pub(in crate::github) exhausted_ref_failures: Vec<((String, String), PrFailureBackoff)>,

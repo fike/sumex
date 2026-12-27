@@ -64,6 +64,7 @@ pub struct SpeculativeMergeQueue {
     rejected: VecDeque<String>,
     passed_ready: HashSet<String>,
     epochs: HashMap<String, u64>,
+    promoting_lanes: HashMap<(String, String), usize>,
     next_epoch: u64,
     max_history: usize,
 }
@@ -92,6 +93,7 @@ impl SpeculativeMergeQueue {
             rejected: VecDeque::new(),
             passed_ready: HashSet::new(),
             epochs: HashMap::new(),
+            promoting_lanes: HashMap::new(),
             next_epoch: 0,
             max_history: max_history.max(1),
         }
@@ -160,6 +162,32 @@ impl SpeculativeMergeQueue {
     /// Returns the current speculation epoch assigned to `patch_id`, if actively speculating.
     pub fn speculation_epoch(&self, patch_id: &str) -> Option<u64> {
         self.epochs.get(patch_id).copied()
+    }
+
+    /// Marks `(repo_id, base_commit)` as actively executing external promotion/merge so
+    /// new speculative batches cannot omit the popped lane head.
+    pub fn begin_lane_promotion(&mut self, repo_id: &str, base_commit: &str) {
+        *self
+            .promoting_lanes
+            .entry((repo_id.to_string(), base_commit.to_string()))
+            .or_insert(0) += 1;
+    }
+
+    /// Releases one promotion barrier for `(repo_id, base_commit)`.
+    pub fn end_lane_promotion(&mut self, repo_id: &str, base_commit: &str) {
+        let key = (repo_id.to_string(), base_commit.to_string());
+        if let Some(count) = self.promoting_lanes.get_mut(&key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.promoting_lanes.remove(&key);
+            }
+        }
+    }
+
+    /// Returns `true` while `(repo_id, base_commit)` has an in-flight lane promotion.
+    pub fn is_lane_promoting(&self, repo_id: &str, base_commit: &str) -> bool {
+        self.promoting_lanes
+            .contains_key(&(repo_id.to_string(), base_commit.to_string()))
     }
 
     /// Returns the current queue status for `patch_id`, if still present in the queue.
@@ -838,5 +866,27 @@ mod tests {
         let _ = q.report_outcome_for_epoch("P1", Some(e1), true);
         assert_eq!(q.item_status("P1"), None);
         assert_eq!(q.item_status("P2"), None);
+    }
+
+    #[test]
+    fn issue_352_lane_promotion_barrier_tracks_nested_and_unknown_lanes() {
+        let mut q = SpeculativeMergeQueue::new();
+        assert!(!q.is_lane_promoting("org/repo", "base1"));
+        q.end_lane_promotion("org/repo", "base1");
+        assert!(!q.is_lane_promoting("org/repo", "base1"));
+
+        q.begin_lane_promotion("org/repo", "base1");
+        assert!(q.is_lane_promoting("org/repo", "base1"));
+        assert!(!q.is_lane_promoting("org/repo", "base2"));
+
+        q.begin_lane_promotion("org/repo", "base1");
+        q.end_lane_promotion("org/repo", "base1");
+        assert!(q.is_lane_promoting("org/repo", "base1"));
+
+        q.end_lane_promotion("org/repo", "base1");
+        assert!(!q.is_lane_promoting("org/repo", "base1"));
+
+        q.end_lane_promotion("org/repo", "base1");
+        assert!(!q.is_lane_promoting("org/repo", "base1"));
     }
 }
