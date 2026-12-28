@@ -98,7 +98,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on gRPC listeners and cluster peers |
 | `--grpc-tls-key` | `SUMEX_GRPC_TLS_KEY` | `None` | PEM private key matching `--grpc-tls-cert` |
 | `--grpc-ca-cert` | `SUMEX_GRPC_CA_CERT` | `None` | PEM CA certificate verifying worker/CLI mTLS certificates and peer gRPC servers |
-| `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN domain override when connecting to remote workers |
+| `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN (Subject Alternative Name) domain override when connecting to remote workers |
 | `--provenance-signing` | `SUMEX_PROVENANCE_SIGNING` | `disabled` | Optional SLSA v1.0 provenance signing mode: `disabled`, `cosign-keyless`, or `cosign-key` (applies to passing `post_merge` and `release` runs) |
 | `--provenance-cosign-bin` | `SUMEX_PROVENANCE_COSIGN_BIN` | `cosign` | Path to the `cosign` executable invoked for provenance signing |
 | `--provenance-cosign-key` | `SUMEX_PROVENANCE_COSIGN_KEY` | `None` | Cosign private key path (required when `--provenance-signing=cosign-key`) |
@@ -217,7 +217,7 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | `--grpc-tls-cert` | `SUMEX_GRPC_TLS_CERT` | `None` | PEM certificate enabling TLS (or mTLS with `--grpc-ca-cert`) on `WorkerNodeService` and peer clients |
 | `--grpc-tls-key` | `SUMEX_GRPC_TLS_KEY` | `None` | PEM private key matching `--grpc-tls-cert` |
 | `--grpc-ca-cert` | `SUMEX_GRPC_CA_CERT` | `None` | PEM CA certificate verifying Control Plane identity and incoming mTLS clients |
-| `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN domain override when connecting to Control Plane |
+| `--grpc-tls-domain` | `SUMEX_GRPC_TLS_DOMAIN` | `None` | Optional TLS SAN (Subject Alternative Name) domain override when connecting to Control Plane |
 | `--pool` | `SUMEX_WORKER_POOL` | `warm` | Pool name advertised during registration |
 | `--max-slots` | `SUMEX_WORKER_MAX_SLOTS` | `4` | Maximum concurrent step execution slots |
 | `--capacity-vcpus` | `SUMEX_WORKER_CAPACITY_VCPUS` | OS/cgroup parallelism | Advertised vCPU capacity for weighted scheduling |
@@ -279,7 +279,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/runs/{run_id}` | `GET` | Yes (JSON); No (HTML shell) | Persisted run verdict JSON when Bearer-authorized (including step cache statuses, policy evaluation, diagnostics, `eval_verdicts`, `provenance_cas_hash`, and optional `provenance_bundle_cas_hash`). When `Accept: text/html` is negotiated without Bearer auth, returns `200` static data-free Web Run Inspector HTML shell with `Vary: Accept` without querying SQLite (avoiding run-ID existence oracle); JSON requests strictly require Bearer auth |
 | `/runs/{run_id}/logs` | `GET` | Yes | Secret-redacted, UTF-8-safe tail slice of a step's raw CAS log (`?step=<STEP_ID>&tail_bytes=<N>`, default `65536`, max `1048576`; defaults to the first failing step or first step) |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started` with `worker_id` and `queue_wait_ms`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed` with optional `provenance_bundle_cas_hash`, `log_chunk`). GitHub per-step Check Runs remain `queued` until worker claim, when `step_started` transitions them to `in_progress` with `started_at` and completed summaries report both `Queue Wait` and `Execution Duration`. |
-| `/ui`, `/ui/runs/{run_id}`, `/ui/app.css`, `/ui/app.js` | `GET` | No (data-free shell) | Embedded zero-dependency, read-only Web Run/DAG/FinOps/Cluster/Queue Inspector UI shell served without Bearer auth (Host/Origin validation, rate limiting, and concurrency guards enforced) with strict CSP (`require-trusted-types-for 'script'`), `nosniff`, `DENY`, `no-referrer`, `CORP`/`COOP: same-origin`, `Permissions-Policy`, and `Cache-Control: no-store`. All JSON/SSE data fetches made by the page strictly require in-memory-only Bearer auth |
+| `/ui`, `/ui/runs/{run_id}`, `/ui/app.css`, `/ui/app.js` | `GET` | No (data-free shell) | Embedded zero-dependency, read-only Web Run Inspector shell served with Host/Origin checks, rate/concurrency guards, strict CSP/Trusted Types, `nosniff`, `DENY`, `no-referrer`, `CORP`/`COOP: same-origin`, `Permissions-Policy`, and `no-store` ([Glossary](./glossary.md#browser-security-headers-csp-trusted-types-corp-coop)). All JSON/SSE fetches require in-memory Bearer auth. |
 | `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), and `--gc-runs-max-age-secs` (`2592000 s`) |
 | `/admin/github/rerun` | `POST` | Yes | Clears circuit-breaker/seen state and queues an immediate manual PR re-run for `{ "repo": "owner/repo", "pr_number": 42, "head_sha"?: "<sha>" }` (`202 Accepted`, `400` invalid input, `404` unmonitored repo, `503` poller disabled) |
 

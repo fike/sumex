@@ -47,6 +47,8 @@ REQUIRED_PIPELINE_SKILL_CONCEPTS = (
     "distiller",
     "isolation",
     "concurrency_group",
+    "concurrency",
+    "priority",
     "cancel_on_wave_failure",
     "blocking",
     "on_demand",

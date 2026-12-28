@@ -87,7 +87,7 @@ When a PR run finishes or trips the `RUNNER_ERROR` circuit breaker (`3/3` attemp
 | :--- | :--- | :--- |
 | `/recheck`, `/sumex rerun` | Clears seen/circuit-breaker state and re-runs the PR head commit | Requires human `OWNER`/`MEMBER`/`COLLABORATOR` verified live via `GET /repos/{owner}/{repo}/collaborators/{username}/permission` (fails closed on `read`, `triage`, `none`, `403`, `404`, or errors) |
 | `/test <step-id>...`, `/sumex test <step-id>...` | Runs selected `on_demand` / `pre_pr` steps (max `8` per comment) with transitive `depends_on` CAS reuse | Same live write-permission check; rejects unknown IDs, shell metacharacters, and invalid steps fail-closed with `ON_DEMAND_COMMAND_REJECTED` in `audit.jsonl` |
-| `/merge [sha]`, `/sumex merge`, `/sumex queue` | Enqueues the PR into `SpeculativeMergeQueue` (optional `7..40` hex SHA prefix) | Same live write-permission check; checks comment `created_at` vs. PR `updated_at` against TOCTOU (`#369`). Auto-removes stale/unauthorized/failing `sumex:queue` labels (`Issues: Read & write` App permission) |
+| `/merge [sha]`, `/sumex merge`, `/sumex queue` | Enqueues the PR into `SpeculativeMergeQueue` (optional `7..40` hex SHA prefix) | Same live write-permission check; checks comment `created_at` vs. PR `updated_at` against TOCTOU (*Time-of-Check to Time-of-Use*, `#369`). Auto-removes stale/unauthorized/failing `sumex:queue` labels (`Issues: Read & write` App permission) |
 
    An optional `"head_sha"` field restricts the trigger to a specific commit so stale requests cannot re-run a newer push.
 

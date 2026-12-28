@@ -143,7 +143,7 @@ How `audit-rustsec.sh` works:
 | :--- | :--- | :--- | :--- |
 | **`kataPool.offlineCache`** | crates.io index/cache, Git DBs, RustSec `advisory-db` | `RWX`/`ROX` PVC or OCI `ImageVolume` (`readOnly: true`) | Mandatory for air-gapped Pool B Pods (no outbound `:443`) |
 | **`kataPool.compileCacheSeed`** (`RFC-003`) | Pre-hydrated base `CARGO_TARGET_DIR` (stripped of `incremental/`) | `RWX`/`ROX` PVC or OCI `ImageVolume` (`readOnly: true`) | Accelerating **step 1** of cold `HIGH`-risk Rust runs inside ephemeral Kata Pods |
-| **`compilerCache` PVC** | Local `sccache` disk cache (`--sccache-dir`) | Single-node `RWO` or `RWX` PVC | Single-node clusters or dedicated Pool A hosts |
+| **`compilerCache` PVC** | Local `sccache` disk cache (`--sccache-dir`) | Single-node `RWO` (`ReadWriteOnce`) or `RWX` PVC | Single-node clusters or dedicated Pool A hosts |
 | **`compilerCache.remote` WebDAV** | Content-addressed `sccache` objects over Control Plane `/cache/sccache/` | **None** (uses Control Plane L2 CAS) | **Recommended for multi-node Pool A + Pool B** (RW Pool A / RO Pool B token separation) |
 
 ### Automatic Post-Merge `CARGO_TARGET_DIR` Seed Hydration & Read-Only `sccache`
