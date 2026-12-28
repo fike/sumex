@@ -31,5 +31,8 @@ Many Sumex mechanisms (`VirtualWorkspace`, `EXACT_CAS`, `AST_EARLY_CUTOFF`, `Spe
 1. Never leave raw Markdown backticks in HTML text nodes in `site/index.html` or `site/404.html`—wrap inline code in `<code>...</code>` (`test-site-build.sh` fails on leaked backticks).
 2. Client scripts (`site/scripts/main.js`, `site/mdbook/theme/sumex-book.js`) must never use `.innerHTML`, `.outerHTML`, `insertAdjacentHTML`, `document.write`, `eval()`, or `new Function()`.
 3. Always verify with:
+   `./deploy/scripts/verify-docs-parity.sh`
+   `./deploy/scripts/verify-docs-parity.sh --mode style`
+   `./deploy/scripts/test-verify-docs-parity.sh`
    `./deploy/scripts/test-site-build.sh`
    `uirapia scan .`

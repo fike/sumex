@@ -17,7 +17,7 @@ Closes #
 - [ ] Each commit is an atomic logical change that builds and passes tests independently
 - [ ] `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` pass locally
 - [ ] `cargo test --workspace --locked` and line coverage (`>= 80%`) pass locally
-- [ ] Documentation (`README.md`, `docs/`, `CHANGELOG.md`) and agent harness (`./deploy/scripts/test-sync-agents.sh` / `./deploy/scripts/test-site-build.sh`) updated where applicable
+- [ ] Documentation (`README.md`, `docs/`, `CHANGELOG.md`) and agent harness (`./deploy/scripts/verify-docs-parity.sh` / `./deploy/scripts/test-sync-agents.sh` / `./deploy/scripts/test-site-build.sh`) updated where applicable
 
 ### Security & STRIDE Invariants
 
