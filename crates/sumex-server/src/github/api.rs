@@ -1104,9 +1104,18 @@ mod tests {
                 "month={month}"
             );
         }
-        assert_eq!(parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
-        assert_eq!(parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 UTC"), Some(0));
-        assert_eq!(parse_http_date_unix_secs("Wed, 31 Dec 1969 23:59:59 GMT"), None);
+        assert_eq!(
+            parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 GMT"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 UTC"),
+            Some(0)
+        );
+        assert_eq!(
+            parse_http_date_unix_secs("Wed, 31 Dec 1969 23:59:59 GMT"),
+            None
+        );
         assert_eq!(
             parse_http_date_unix_secs("Thu, 01 Jan 1970 01:02:03 GMT"),
             Some(3_723)
@@ -1129,7 +1138,10 @@ mod tests {
 
         assert_eq!(parse_rfc3339_utc_ms("1970-01-01T00:00:00Z"), Some(0));
         assert_eq!(parse_rfc3339_utc_ms("1969-12-31T23:59:59Z"), None);
-        assert_eq!(parse_rfc3339_utc_ms("1970-01-01T01:02:03Z"), Some(3_723_000));
+        assert_eq!(
+            parse_rfc3339_utc_ms("1970-01-01T01:02:03Z"),
+            Some(3_723_000)
+        );
         assert_eq!(
             parse_rfc3339_utc_ms("1970-01-01T23:59:60Z"),
             Some(86_400_000)
@@ -1150,11 +1162,7 @@ mod tests {
 
         let mut retry_headers = reqwest::header::HeaderMap::new();
         retry_headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
-        assert!(!is_rate_limit_response(
-            StatusCode::OK,
-            &retry_headers,
-            ""
-        ));
+        assert!(!is_rate_limit_response(StatusCode::OK, &retry_headers, ""));
         assert_eq!(
             compute_rate_limit_until_ms_with_body(StatusCode::OK, &retry_headers, None, now_ms),
             None
@@ -1277,30 +1285,34 @@ mod tests {
             )
             .route(
                 "/p1",
-                get(|State(b): State<Arc<tokio::sync::Mutex<String>>>| async move {
-                    let base = b.lock().await.clone();
-                    (
-                        StatusCode::OK,
-                        [
-                            ("etag", "\"p1\"".to_string()),
-                            ("link", format!("<{base}/p2>; rel=\"next\"")),
-                        ],
-                        "[1]",
-                    )
-                }),
+                get(
+                    |State(b): State<Arc<tokio::sync::Mutex<String>>>| async move {
+                        let base = b.lock().await.clone();
+                        (
+                            StatusCode::OK,
+                            [
+                                ("etag", "\"p1\"".to_string()),
+                                ("link", format!("<{base}/p2>; rel=\"next\"")),
+                            ],
+                            "[1]",
+                        )
+                    },
+                ),
             )
             .route("/p2", get(|| async { (StatusCode::OK, "[2]") }))
             .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
             .route(
                 "/p1_then_404",
-                get(|State(b): State<Arc<tokio::sync::Mutex<String>>>| async move {
-                    let base = b.lock().await.clone();
-                    (
-                        StatusCode::OK,
-                        [("link", format!("<{base}/missing>; rel=\"next\""))],
-                        "[1]",
-                    )
-                }),
+                get(
+                    |State(b): State<Arc<tokio::sync::Mutex<String>>>| async move {
+                        let base = b.lock().await.clone();
+                        (
+                            StatusCode::OK,
+                            [("link", format!("<{base}/missing>; rel=\"next\""))],
+                            "[1]",
+                        )
+                    },
+                ),
             )
             .route(
                 "/repos/acme/evil",
@@ -1336,7 +1348,10 @@ mod tests {
         poller.telemetry.write().await.rate_limit_until_unix_ms = 1;
         let mut rl_headers = reqwest::header::HeaderMap::new();
         rl_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
-        rl_headers.insert("x-ratelimit-reset", future_secs.to_string().parse().unwrap());
+        rl_headers.insert(
+            "x-ratelimit-reset",
+            future_secs.to_string().parse().unwrap(),
+        );
         poller
             .record_rate_limit_with_body(StatusCode::FORBIDDEN, &rl_headers, None)
             .await;
@@ -1347,7 +1362,10 @@ mod tests {
 
         let higher_secs = future_secs + 1;
         let higher_ms = higher_secs * 1000 + 250;
-        rl_headers.insert("x-ratelimit-reset", higher_secs.to_string().parse().unwrap());
+        rl_headers.insert(
+            "x-ratelimit-reset",
+            higher_secs.to_string().parse().unwrap(),
+        );
         poller
             .record_rate_limit_with_body(StatusCode::FORBIDDEN, &rl_headers, None)
             .await;
@@ -1410,16 +1428,35 @@ mod tests {
         ));
 
         let p2_err = poller
-            .fetch_paginated_json::<i64>(&format!("{base_url}/p1_then_404"), None, None, true, false)
+            .fetch_paginated_json::<i64>(
+                &format!("{base_url}/p1_then_404"),
+                None,
+                None,
+                true,
+                false,
+            )
             .await
             .err()
             .expect("page 2 404 must error even when allow_404=true");
         assert!(p2_err.to_string().contains("404"));
 
-        assert!(poller.resolve_default_branch("acme/evil", None).await.is_err());
-        assert!(poller.resolve_default_branch("acme/blank", None).await.is_err());
+        assert!(
+            poller
+                .resolve_default_branch("acme/evil", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            poller
+                .resolve_default_branch("acme/blank", None)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            poller.resolve_default_branch("acme/good", None).await.unwrap(),
+            poller
+                .resolve_default_branch("acme/good", None)
+                .await
+                .unwrap(),
             "main"
         );
     }

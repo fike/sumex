@@ -1205,7 +1205,10 @@ mod tests {
     #[test]
     fn issue_319_extract_sarif_message_and_push_capped_fragment() {
         let blank_md = json!({"message": {"markdown": "   "}});
-        assert_eq!(extract_sarif_message(&blank_md, None, None, Some("R1")), "R1");
+        assert_eq!(
+            extract_sarif_message(&blank_md, None, None, Some("R1")),
+            "R1"
+        );
 
         let valid_md = json!({"message": {"markdown": " *md* "}});
         assert_eq!(
@@ -1259,10 +1262,19 @@ mod tests {
     #[test]
     fn issue_319_normalize_sarif_uri_cwe_token_and_push_unique() {
         let bases = HashMap::new();
-        assert_eq!(normalize_sarif_uri("\\etc\\passwd", None, &bases, None), None);
-        assert_eq!(normalize_sarif_uri("C:/foo/bar.rs", None, &bases, None), None);
+        assert_eq!(
+            normalize_sarif_uri("\\etc\\passwd", None, &bases, None),
+            None
+        );
+        assert_eq!(
+            normalize_sarif_uri("C:/foo/bar.rs", None, &bases, None),
+            None
+        );
         assert_eq!(normalize_sarif_uri("src/a\0b.rs", None, &bases, None), None);
-        assert_eq!(normalize_sarif_uri("src/a%00b.rs", None, &bases, None), None);
+        assert_eq!(
+            normalize_sarif_uri("src/a%00b.rs", None, &bases, None),
+            None
+        );
 
         assert_eq!(normalize_cwe_token("CWE:79"), Some("CWE-79".into()));
         assert_eq!(normalize_cwe_token("CWE:abc"), None);
@@ -1392,15 +1404,15 @@ mod tests {
     #[test]
     fn issue_319_taxon_ref_hint_fix_and_code_flow_variants() {
         let mut m_direct = SarifSecurityMetadata::new();
-        m_direct.inspect_taxon_ref(
-            &json!({"id": "79", "toolComponent": {"name": "CWE"}}),
-            &[],
-        );
+        m_direct.inspect_taxon_ref(&json!({"id": "79", "toolComponent": {"name": "CWE"}}), &[]);
         m_direct.inspect_taxon_ref(
             &json!({"id": "CWE-89", "toolComponent": {"name": "Other"}}),
             &[],
         );
-        assert_eq!(m_direct.cwes, vec!["CWE-79".to_string(), "CWE-89".to_string()]);
+        assert_eq!(
+            m_direct.cwes,
+            vec!["CWE-79".to_string(), "CWE-89".to_string()]
+        );
 
         let taxonomies = vec![
             json!({"name": "CWE", "taxa": [{"id": "22"}]}),
@@ -1415,7 +1427,10 @@ mod tests {
             &json!({"index": 0, "toolComponent": {"index": 1}}),
             &taxonomies,
         );
-        assert_eq!(m_idx.cwes, vec!["CWE-22".to_string(), "CWE-502".to_string()]);
+        assert_eq!(
+            m_idx.cwes,
+            vec!["CWE-22".to_string(), "CWE-502".to_string()]
+        );
 
         assert_eq!(
             extract_sarif_hint_and_security(

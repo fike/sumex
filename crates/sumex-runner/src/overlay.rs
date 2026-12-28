@@ -917,20 +917,18 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn issue_319_run_command_with_timeout_and_unmount_command_report_exit_status() {
-        assert_eq!(
+        assert!(
             run_command_with_timeout("sleep", &[], Path::new("0.04"), Duration::from_secs(2))
-                .unwrap(),
-            true
+                .unwrap()
         );
-        assert_eq!(
-            run_command_with_timeout(
+        assert!(
+            !run_command_with_timeout(
                 "test",
                 &["-e"],
                 Path::new("/nonexistent-sumex-319"),
                 Duration::from_secs(2),
             )
-            .unwrap(),
-            false
+            .unwrap()
         );
         assert!(run_unmount_command("test", &["-d"], Path::new("/tmp")));
         assert!(!run_unmount_command(

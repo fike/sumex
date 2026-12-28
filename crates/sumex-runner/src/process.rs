@@ -172,10 +172,7 @@ pub(super) fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
         let keep = max_bytes - marker_bytes.len();
         let keep = (0..=keep)
             .rev()
-            .find(|&i| {
-                buf.get(i)
-                    .is_none_or(|b| (b & 0b1100_0000) != 0b1000_0000)
-            })
+            .find(|&i| buf.get(i).is_none_or(|b| (b & 0b1100_0000) != 0b1000_0000))
             .unwrap_or(0);
         buf.truncate(keep);
         buf.extend_from_slice(marker_bytes);
@@ -1072,10 +1069,10 @@ mod tests {
         let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
         let (mut w_ov2, r_ov2) = tokio::io::duplex(256);
         let t_ov2 = spawn_pipe_reader_with_limit(Some(r_ov2), max_bytes).unwrap();
-        w_ov2.write_all(&vec![b'a'; 10]).await.unwrap();
+        w_ov2.write_all(&[b'a'; 10]).await.unwrap();
         w_ov2.flush().await.unwrap();
         tokio::task::yield_now().await;
-        w_ov2.write_all(&vec![b'b'; 60]).await.unwrap();
+        w_ov2.write_all(&[b'b'; 60]).await.unwrap();
         drop(w_ov2);
         let out_ov2 = t_ov2.await.unwrap();
         assert!(out_ov2.len() <= max_bytes);
@@ -1084,10 +1081,10 @@ mod tests {
         // Overflow on first chunk followed by second chunk stays truncated at <= max_bytes.
         let (mut w_ov1, r_ov1) = tokio::io::duplex(256);
         let t_ov1 = spawn_pipe_reader_with_limit(Some(r_ov1), max_bytes).unwrap();
-        w_ov1.write_all(&vec![b'c'; 70]).await.unwrap();
+        w_ov1.write_all(&[b'c'; 70]).await.unwrap();
         w_ov1.flush().await.unwrap();
         tokio::task::yield_now().await;
-        w_ov1.write_all(&vec![b'd'; 16]).await.unwrap();
+        w_ov1.write_all(&[b'd'; 16]).await.unwrap();
         drop(w_ov1);
         let out_ov1 = t_ov1.await.unwrap();
         assert!(out_ov1.len() <= max_bytes);
@@ -1113,7 +1110,7 @@ mod tests {
         let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
         let mut acc_ov = vec![b'a'];
         let mut truncated_ov = false;
-        append_capped_output(&mut acc_ov, &vec![b'b'; 64], &mut truncated_ov, max_bytes);
+        append_capped_output(&mut acc_ov, &[b'b'; 64], &mut truncated_ov, max_bytes);
         assert!(truncated_ov);
         assert!(acc_ov.len() <= max_bytes);
         assert!(acc_ov.ends_with(marker.as_bytes()));
