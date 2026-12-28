@@ -328,6 +328,7 @@ async fn evidence_markdown_renders_open_failure_cause_policy_and_status_summarie
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
             RunStepResult {
                 step_id: "zero-pii-gate".into(),
@@ -344,6 +345,7 @@ async fn evidence_markdown_renders_open_failure_cause_policy_and_status_summarie
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
         ],
         diagnostics: vec![DistilledDiagnostics {
@@ -1715,6 +1717,7 @@ async fn sticky_pr_comment_caps_history_at_10_dedups_escapes_and_trims_oldest_un
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         }],
         diagnostics: diag_msg
             .map(|m| {
@@ -1902,6 +1905,7 @@ async fn sticky_pr_comment_caps_history_at_10_dedups_escapes_and_trims_oldest_un
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         });
     }
     let huge_head_md = poller.build_evidence_markdown(&huge_res, 9).await;
@@ -2525,6 +2529,7 @@ export default definePipeline({
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
             RunStepResult {
                 step_id: "unit".into(),
@@ -2541,6 +2546,7 @@ export default definePipeline({
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
         ],
         diagnostics: vec![DistilledDiagnostics {
@@ -2679,6 +2685,7 @@ export default definePipeline({
         l1_cache_hits: 0,
         blobs_fetched: 0,
         advisory: false,
+        queue_wait_ms: 0,
     };
     let out = build_step_check_output(&summary, Some(&multi_spec), None, "ok");
     assert!(
@@ -4420,6 +4427,7 @@ async fn wave_d1_github_canonical_labels_contributors_check_dedup_and_sticky_hyg
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         },
         crate::engine::RunStepResult {
             step_id: "unsafe-url".into(),
@@ -4436,6 +4444,7 @@ async fn wave_d1_github_canonical_labels_contributors_check_dedup_and_sticky_hyg
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         },
     ];
     let mut urls = HashMap::new();
@@ -4738,6 +4747,7 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
         l1_cache_hits: 0,
         blobs_fetched: 0,
         advisory: false,
+        queue_wait_ms: 0,
     };
     let out = checks::build_step_check_output_with_redactor(
         &summary,
@@ -4782,6 +4792,7 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
             crate::engine::RunStepResult {
                 step_id: "test-mutation-diff".into(),
@@ -4798,6 +4809,7 @@ async fn issue_299_cancelled_step_renders_neutrally_in_checks_and_sticky_comment
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
         ],
         diagnostics: vec![],
@@ -4874,6 +4886,7 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
         l1_cache_hits: 0,
         blobs_fetched: 0,
         advisory: true,
+        queue_wait_ms: 0,
     };
     let (conc, output) =
         build_completed_step_payload(&adv_summary, None, Some(&adv_diag), "mutant log\n", &|s| {
@@ -4986,6 +4999,7 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: false,
+                queue_wait_ms: 0,
             },
             crate::engine::RunStepResult {
                 step_id: "adv-mut".into(),
@@ -5002,6 +5016,7 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: true,
+                queue_wait_ms: 0,
             },
             crate::engine::RunStepResult {
                 step_id: "adv-ok".into(),
@@ -5018,6 +5033,7 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: true,
+                queue_wait_ms: 0,
             },
         ],
         diagnostics: vec![],
@@ -5058,6 +5074,7 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: true,
+            queue_wait_ms: 0,
         },
     );
     mixed.steps.push(crate::engine::RunStepResult {
@@ -5075,6 +5092,7 @@ async fn issue_337_advisory_steps_render_neutral_checks_warnings_and_sticky_comm
         blobs_fetched: 0,
         output_digests: vec![],
         advisory: false,
+        queue_wait_ms: 0,
     });
     assert!(build_overall_failure_desc(&mixed).starts_with("[blk-real]"));
 
@@ -5280,6 +5298,7 @@ async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         }],
         diagnostics: vec![],
         eval_verdicts: vec![],
@@ -5454,6 +5473,311 @@ async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
         posted_statuses.lock().await.as_slice(),
         &["Sumex CI (On-Demand) / unit".to_string()]
     );
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_372_step_check_runs_stay_queued_until_worker_claim_and_report_wait_and_exec() {
+    // Unit assertions on payload builder and step summary table.
+    let no_start = build_check_run_payload(
+        "Sumex CI / fmt",
+        Some("abcdef"),
+        "queued",
+        None,
+        None,
+        None,
+        serde_json::json!({ "title": "t", "summary": "s" }),
+    );
+    assert!(no_start.get("started_at").is_none());
+    let with_start = build_check_run_payload(
+        "Sumex CI / fmt",
+        None,
+        "in_progress",
+        None,
+        None,
+        Some("2026-12-28T00:00:00Z"),
+        serde_json::json!({ "title": "t", "summary": "s" }),
+    );
+    assert_eq!(with_start["started_at"], "2026-12-28T00:00:00Z");
+
+    let summary_pb = crate::engine::pb::StepSummary {
+        step_id: "fmt".into(),
+        state: crate::engine::pb::RunState::Passed as i32,
+        cache_hit: crate::engine::pb::CacheHitKind::CacheHitNone as i32,
+        duration_ms: 1488,
+        exit_code: 0,
+        flaky_detected: false,
+        raw_log_cas_hash: "sha256:log".into(),
+        runner_backend: "remote_worker_pool".into(),
+        vm_boot_ms: 0,
+        worker_id: "warm-worker-2".into(),
+        l1_cache_hits: 0,
+        blobs_fetched: 0,
+        advisory: false,
+        queue_wait_ms: 450,
+    };
+    let rendered = build_step_check_output(&summary_pb, None, None, "ok");
+    let rendered_summary = rendered["summary"].as_str().unwrap();
+    assert!(
+        rendered_summary.contains("| **Queue Wait** | `450 ms` |"),
+        "{rendered_summary}"
+    );
+    assert!(
+        rendered_summary.contains("| **Execution Duration** | `1488 ms` |"),
+        "{rendered_summary}"
+    );
+    assert!(
+        rendered_summary.contains("`remote_worker_pool` / `warm-worker-2`"),
+        "{rendered_summary}"
+    );
+
+    // Gated runner simulating a saturated worker pool before claim.
+    struct GatedClaimRunner {
+        waiting: Arc<tokio::sync::Notify>,
+        gate: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl sumex_runner::SandboxRunner for GatedClaimRunner {
+        fn backend_name(&self) -> &'static str {
+            "remote_worker_pool"
+        }
+
+        async fn execute_step(
+            &self,
+            _workspace_root: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+        {
+            Ok(sumex_runner::StepExecutionOutput {
+                exit_code: 0,
+                stdout: b"ok\n".to_vec(),
+                stderr: Vec::new(),
+                duration_ms: 19,
+                vm_boot_ms: 0,
+                runner_backend: "remote_worker_pool".into(),
+                worker_id: Some("warm-worker-2".into()),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            })
+        }
+
+        async fn execute_step_with_context(
+            &self,
+            _workspace_root: &Path,
+            _step: &sumex_core::StepSpec,
+            ctx: &sumex_runner::StepDispatchContext,
+        ) -> std::result::Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError>
+        {
+            self.waiting.notify_one();
+            self.gate.notified().await;
+            ctx.notify_claimed(sumex_runner::StepClaimInfo {
+                runner_backend: "remote_worker_pool".into(),
+                worker_id: Some("warm-worker-2".into()),
+                vm_boot_ms: 0,
+                queue_wait_ms: 45,
+            });
+            self.execute_step(_workspace_root, _step).await
+        }
+    }
+
+    let created: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let patches: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let created_c = created.clone();
+    let patches_c = patches.clone();
+    let app = Router::new()
+        .route(
+            "/repos/acme/q372/check-runs",
+            get(|| async { Json(serde_json::json!({ "check_runs": [] })) }).post(
+                move |Json(body): Json<Value>| {
+                    let created_c = created_c.clone();
+                    async move {
+                        created_c.lock().await.push(body.clone());
+                        let id = created_c.lock().await.len() as u64;
+                        Json(serde_json::json!({
+                            "id": id,
+                            "name": body["name"],
+                            "html_url": format!("https://example.test/cr/{id}"),
+                        }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/q372/check-runs/{id}",
+            patch(
+                move |axum::extract::Path(id): axum::extract::Path<u64>,
+                      Json(body): Json<Value>| {
+                    let patches_c = patches_c.clone();
+                    async move {
+                        patches_c.lock().await.push(body);
+                        Json(serde_json::json!({
+                            "id": id,
+                            "html_url": format!("https://example.test/cr/{id}"),
+                        }))
+                    }
+                },
+            ),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    let repo_dir = dir.path().join("repo");
+    std::fs::create_dir_all(repo_dir.join(".sumex")).unwrap();
+    let pipeline_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "q372",
+  steps: [step("sast", { command: ["true"], cache_policy: "disabled" })],
+});"#;
+    std::fs::write(repo_dir.join(".sumex/pipeline.ts"), pipeline_ts).unwrap();
+
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let engine = Arc::new(SumexEngine::new(
+        cas,
+        Arc::new(GatedClaimRunner {
+            waiting: waiting.clone(),
+            gate: gate.clone(),
+        }),
+        None,
+        None,
+        audit,
+        None,
+        SecretVault::new(),
+    ));
+    let poller = Arc::new(
+        GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/q372".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url: format!("http://{addr}"),
+                git_clone_base_url: format!("file://{}", dir.path().display()),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: false,
+                dry_run_status: false,
+            },
+            engine,
+        )
+        .with_per_step_checks(true),
+    );
+
+    let poller_c = poller.clone();
+    let repo_c = repo_dir.clone();
+    let exec_task = tokio::spawn(async move {
+        poller_c
+            .execute_with_live_step_checks(
+                "acme/q372",
+                "abcdef0123456789",
+                "Sumex CI",
+                &repo_c,
+                crate::engine::PatchSubmission {
+                    repo_id: "acme/q372".into(),
+                    base_commit: String::new(),
+                    unified_diff: String::new(),
+                    extra_files: vec![],
+                    actor: sumex_policy::AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "t".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![sumex_core::Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: true,
+                },
+                crate::engine::TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_c.clone()),
+                    trusted_pipeline_ts: Some(pipeline_ts.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), waiting.notified())
+        .await
+        .expect("step must reach gated runner before claim");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    {
+        let created_guard = created.lock().await;
+        assert_eq!(created_guard.len(), 1);
+        assert_eq!(created_guard[0]["status"], "queued");
+        assert!(created_guard[0].get("started_at").is_none());
+        let patches_guard = patches.lock().await;
+        assert!(
+            !patches_guard.iter().any(|p| p["status"] == "in_progress"),
+            "step must remain queued until worker claims execution: {patches_guard:?}"
+        );
+    }
+
+    gate.notify_one();
+    let (run_res, _) = tokio::time::timeout(Duration::from_secs(5), exec_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let res = run_res.unwrap();
+    assert_eq!(res.state, "PASSED");
+    assert!(
+        res.steps[0].queue_wait_ms >= 45,
+        "expected queue_wait_ms >= 45, got {}",
+        res.steps[0].queue_wait_ms
+    );
+
+    let patches_guard = patches.lock().await;
+    let started_patch = patches_guard
+        .iter()
+        .find(|p| p["status"] == "in_progress")
+        .expect("expected in_progress patch after claim");
+    let started_at = started_patch["started_at"]
+        .as_str()
+        .expect("expected ISO-8601 started_at on in_progress patch");
+    assert!(started_at.ends_with('Z'), "{started_at}");
+    assert!(
+        started_patch["output"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("warm-worker-2"),
+        "{started_patch:?}"
+    );
+    assert!(
+        started_patch["output"]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Queue Wait"),
+        "{started_patch:?}"
+    );
+    let completed_patch = patches_guard
+        .iter()
+        .find(|p| p["status"] == "completed")
+        .expect("expected completed patch");
+    assert_eq!(completed_patch["started_at"], started_at);
+    let comp_summary = completed_patch["output"]["summary"].as_str().unwrap();
+    assert!(
+        comp_summary.contains("| **Queue Wait** |"),
+        "{comp_summary}"
+    );
+    assert!(
+        comp_summary.contains("| **Execution Duration** |"),
+        "{comp_summary}"
+    );
+    assert!(comp_summary.contains("warm-worker-2"), "{comp_summary}");
 
     srv.abort();
 }

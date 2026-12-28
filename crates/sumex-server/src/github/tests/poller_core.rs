@@ -947,6 +947,7 @@ async fn dynamic_backtick_fences_escape_embedded_fences_in_evidence_diagnostics_
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         }],
         diagnostics: vec![DistilledDiagnostics {
             schema_version: "1.0".into(),
@@ -3336,6 +3337,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
         l1_cache_hits: 0,
         blobs_fetched: 0,
         advisory: false,
+        queue_wait_ms: 0,
     };
     let out =
         checks::build_step_check_output_with_redactor(&summary, Some(&spec), None, "ok\n", &|s| {
@@ -3411,6 +3413,7 @@ async fn issue_308_check_run_and_sticky_comment_escape_and_redact() {
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         }],
         diagnostics: vec![],
         eval_verdicts: vec![],

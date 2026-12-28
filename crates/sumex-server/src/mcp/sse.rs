@@ -65,6 +65,7 @@ pub(super) fn pb_step_to_json(s: &crate::engine::pb::StepSummary) -> Value {
         "l1_cache_hits": s.l1_cache_hits,
         "blobs_fetched": s.blobs_fetched,
         "advisory": s.advisory,
+        "queue_wait_ms": s.queue_wait_ms,
     })
 }
 
@@ -97,6 +98,8 @@ pub(super) fn run_event_to_sse_with_bundle(
                 "step_id": s.step_id,
                 "runner_backend": s.runner_backend,
                 "vm_boot_ms": s.vm_boot_ms,
+                "worker_id": (!s.worker_id.is_empty()).then_some(&s.worker_id),
+                "queue_wait_ms": s.queue_wait_ms,
             }),
         ),
         Payload::StepFinished(f) => (
@@ -549,9 +552,16 @@ mod tests {
                     step_id: "test".into(),
                     runner_backend: "local".into(),
                     vm_boot_ms: 0,
+                    worker_id: "warm-2".into(),
+                    queue_wait_ms: 42,
                 },
             )),
         };
+        let (started_name, started_json) = run_event_to_sse(&started).unwrap();
+        assert_eq!(started_name, "step_started");
+        let started_val: Value = serde_json::from_str(&started_json).unwrap();
+        assert_eq!(started_val["worker_id"], "warm-2");
+        assert_eq!(started_val["queue_wait_ms"], 42);
         assert!(
             run_event_to_mcp_progress(&started, &tok, 2).unwrap()["params"]["message"]
                 .as_str()
@@ -669,9 +679,11 @@ mod tests {
             step_id: "adv".into(),
             state: crate::engine::pb::RunState::AdvisoryFailed as i32,
             advisory: true,
+            queue_wait_ms: 17,
             ..Default::default()
         });
         assert_eq!(adv_json["state"], "ADVISORY_FAILED");
         assert_eq!(adv_json["advisory"], true);
+        assert_eq!(adv_json["queue_wait_ms"], 17);
     }
 }

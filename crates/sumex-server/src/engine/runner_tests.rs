@@ -2201,6 +2201,7 @@ async fn issue_337_advisory_step_failure_preserves_passing_run_diagnostics_and_s
         blobs_fetched: 0,
         output_digests: vec![],
         advisory: true,
+        queue_wait_ms: 0,
     });
     assert_eq!(sample_pb.state, pb::RunState::AdvisoryFailed as i32);
     assert!(sample_pb.advisory);

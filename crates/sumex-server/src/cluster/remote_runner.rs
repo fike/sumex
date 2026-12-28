@@ -415,6 +415,12 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 }
             };
             self.prune_stale_channels().await;
+            ctx.notify_claimed(sumex_runner::StepClaimInfo {
+                runner_backend: self.backend_name().to_string(),
+                worker_id: Some(lease.worker_id.clone()),
+                vm_boot_ms: 0,
+                queue_wait_ms: queue_elapsed.as_millis() as u64,
+            });
             match self
                 .dispatch_once_or_recover_stale(
                     &lease.endpoint,

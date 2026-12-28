@@ -2562,6 +2562,12 @@ impl K8sSandboxPoolRunner {
         // Release `lease.state` before dispatching the RPC so parallel steps in the same wave
         // execute concurrently up to the worker's advertised `max_slots` (and up to
         // `--k8s-max-claims-per-run` claims) without starting per-step RPC deadlines while queued.
+        ctx.notify_claimed(sumex_runner::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: Some(active.sandbox_name.clone()),
+            vm_boot_ms,
+            queue_wait_ms: wait_start.elapsed().as_millis() as u64,
+        });
         let exec_res = self
             .execute_rpc_on_client(
                 active.client.clone(),
@@ -2704,7 +2710,14 @@ impl SandboxRunner for K8sSandboxPoolRunner {
 
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
+        let claim_wait_start = Instant::now();
         let (active, vm_boot_ms) = self.acquire_new_active_claim(false).await?;
+        ctx.notify_claimed(sumex_runner::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: Some(active.sandbox_name.clone()),
+            vm_boot_ms,
+            queue_wait_ms: claim_wait_start.elapsed().as_millis() as u64,
+        });
         let exec_res = self
             .execute_rpc_on_client(
                 active.client.clone(),

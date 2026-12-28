@@ -969,6 +969,7 @@ mod tests {
                 blobs_fetched: 0,
                 output_digests: vec![],
                 advisory: true,
+                queue_wait_ms: 0,
             }],
             diagnostics: vec![],
             eval_verdicts: vec![],

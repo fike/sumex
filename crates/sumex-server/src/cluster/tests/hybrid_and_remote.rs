@@ -1659,3 +1659,104 @@ fn issue_307_should_convert_to_total_queue_timeout_truth_table() {
         &other_err
     ));
 }
+
+#[tokio::test]
+async fn issue_372_remote_runner_notifies_claim_only_after_worker_slot_acquired() {
+    let srv_dir = tempfile::tempdir().unwrap();
+    let w_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ws_dir.path().join("in.txt"), "ok\n").unwrap();
+
+    let cas = CasStore::open(srv_dir.path()).await.unwrap();
+    let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+    let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+        WorkerRegistryGrpcService::new(registry.clone()),
+    );
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+        let _ = Server::builder()
+            .add_service(reg_svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let w_l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+    let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+        "w1".into(),
+        Arc::new(LocalIsolatedRunner),
+        w_l1,
+        1,
+    ));
+    let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+    let w_grpc = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc);
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+        let _ = Server::builder()
+            .add_service(w_grpc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    registry.register_worker(&pb::RegisterWorkerRequest {
+        worker_id: "w1".into(),
+        endpoint: w_ep,
+        pool: "warm".into(),
+        backend: "local_isolated".into(),
+        max_slots: 1,
+        capacity_vcpus: 2,
+        capacity_memory_mb: 2048,
+        boot_nonce: String::new(),
+    });
+
+    let runner = Arc::new(
+        RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
+            .with_no_worker_timeout(Duration::from_secs(5))
+            .with_queue_timeout(Duration::from_secs(5)),
+    );
+    let step1 = mk_test_step("hold-slot", vec!["sh", "-c", "sleep 0.25 && cat in.txt"]);
+    let step2 = mk_test_step("wait-slot", vec!["cat", "in.txt"]);
+    let claimed_info = Arc::new(std::sync::Mutex::new(None));
+    let claimed_cb = claimed_info.clone();
+    let ctx2 = StepDispatchContext {
+        repo_id: "org/q372".into(),
+        on_claimed: Some(sumex_runner::StepClaimCallback::new(move |info| {
+            *claimed_cb.lock().unwrap() = Some(info);
+        })),
+        ..StepDispatchContext::default()
+    };
+
+    let r1 = runner.clone();
+    let ws1 = ws_dir.path().to_path_buf();
+    let h1 = tokio::spawn(async move { r1.execute_step(&ws1, &step1).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let r2 = runner.clone();
+    let ws2 = ws_dir.path().to_path_buf();
+    let h2 = tokio::spawn(async move { r2.execute_step_with_context(&ws2, &step2, &ctx2).await });
+
+    wait_for_queued_steps(&registry, 1).await;
+    assert!(
+        claimed_info.lock().unwrap().is_none(),
+        "step 2 must not fire on_claimed while w1's only slot is held"
+    );
+
+    let out1 = h1.await.unwrap().unwrap();
+    let out2 = h2.await.unwrap().unwrap();
+    assert_eq!(out1.stdout, b"ok\n");
+    assert_eq!(out2.stdout, b"ok\n");
+
+    let info = claimed_info
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("step 2 must fire on_claimed after acquiring w1");
+    assert_eq!(info.worker_id.as_deref(), Some("w1"));
+    assert_eq!(info.runner_backend, "remote_worker_pool");
+    assert!(
+        info.queue_wait_ms > 0,
+        "expected positive queue_wait_ms after waiting for w1, got {:?}",
+        info
+    );
+}

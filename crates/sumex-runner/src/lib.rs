@@ -179,6 +179,33 @@ pub enum RunnerError {
     ServiceVerificationFailed(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepClaimInfo {
+    pub runner_backend: String,
+    pub worker_id: Option<String>,
+    pub vm_boot_ms: u64,
+    pub queue_wait_ms: u64,
+}
+
+#[derive(Clone)]
+pub struct StepClaimCallback(std::sync::Arc<dyn Fn(StepClaimInfo) + Send + Sync>);
+
+impl StepClaimCallback {
+    pub fn new(f: impl Fn(StepClaimInfo) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    pub fn notify(&self, info: StepClaimInfo) {
+        (self.0)(info);
+    }
+}
+
+impl std::fmt::Debug for StepClaimCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepClaimCallback(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StepDispatchContext {
     pub run_id: Option<String>,
@@ -193,6 +220,15 @@ pub struct StepDispatchContext {
     pub allow_compiler_cache_write: bool,
     pub hydrate_cargo_target_seed: bool,
     pub allow_warm_trunk_routing: bool,
+    pub on_claimed: Option<StepClaimCallback>,
+}
+
+impl StepDispatchContext {
+    pub fn notify_claimed(&self, info: StepClaimInfo) {
+        if let Some(ref cb) = self.on_claimed {
+            cb.notify(info);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -229,8 +265,14 @@ pub trait SandboxRunner: Send + Sync {
         &self,
         workspace_root: &Path,
         step: &StepSpec,
-        _ctx: &StepDispatchContext,
+        ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        ctx.notify_claimed(StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: None,
+            vm_boot_ms: 0,
+            queue_wait_ms: 0,
+        });
         self.execute_step(workspace_root, step).await
     }
 
@@ -2509,5 +2551,31 @@ mod tests {
         assert!(ml_out.mutant_cache_updates.len() <= MAX_MUTANT_CACHE_UPDATES_BYTES);
         assert!(ml_out.mutant_cache_updates.ends_with(b"\n"));
         assert!(!ml_out.mutant_cache_updates.is_empty());
+    }
+
+    #[test]
+    fn issue_372_step_claim_callback_and_debug_format() {
+        let info = StepClaimInfo {
+            runner_backend: "remote_worker_pool".into(),
+            worker_id: Some("warm-1".into()),
+            vm_boot_ms: 12,
+            queue_wait_ms: 345,
+        };
+        let empty_ctx = StepDispatchContext::default();
+        empty_ctx.notify_claimed(info.clone());
+
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let cb = StepClaimCallback::new(move |claimed| {
+            seen_cb.lock().unwrap().push(claimed);
+        });
+        assert_eq!(format!("{cb:?}"), "StepClaimCallback(..)");
+        cb.notify(info.clone());
+        let ctx = StepDispatchContext {
+            on_claimed: Some(cb),
+            ..StepDispatchContext::default()
+        };
+        ctx.notify_claimed(info.clone());
+        assert_eq!(*seen.lock().unwrap(), vec![info.clone(), info]);
     }
 }

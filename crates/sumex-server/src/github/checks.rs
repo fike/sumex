@@ -106,12 +106,13 @@ pub(super) fn check_terminal_delivery_status(
     Ok(())
 }
 
-fn build_check_run_payload(
+pub(super) fn build_check_run_payload(
     check_name: &str,
     sha: Option<&str>,
     status: &str,
     conclusion: Option<&str>,
     details_url: Option<&str>,
+    started_at: Option<&str>,
     output: serde_json::Value,
 ) -> serde_json::Value {
     let mut body = serde_json::json!({
@@ -136,6 +137,12 @@ fn build_check_run_payload(
             obj.insert(
                 "details_url".to_string(),
                 serde_json::Value::String(durl.to_string()),
+            );
+        }
+        if let Some(ts) = started_at {
+            obj.insert(
+                "started_at".to_string(),
+                serde_json::Value::String(ts.to_string()),
             );
         }
     }
@@ -354,6 +361,7 @@ pub(super) struct CheckRunPatch<'a> {
     pub(super) status: &'a str,
     pub(super) conclusion: Option<&'a str>,
     pub(super) details_url: Option<&'a str>,
+    pub(super) started_at: Option<&'a str>,
     pub(super) output: serde_json::Value,
 }
 
@@ -614,10 +622,12 @@ pub(super) fn build_step_check_output_with_redactor(
          | **Step** | {step_label} |\n\
          | **Command** | `{cmd_line}` |\n\
          | **Status** | {status_badge} |\n\
-         | **Duration** | {duration_col} |\n\
+         | **Queue Wait** | `{} ms` |\n\
+         | **Execution Duration** | {duration_col} |\n\
          | **Cache** | {cache_col} |\n\
          | **Runner / Worker** | `{runner_backend_safe}` / `{worker_label_safe}` |\n\
          | **CAS Log SHA-256** | `{cas_hash_safe}` |\n",
+        summary.queue_wait_ms,
     );
 
     let mut text_md = String::new();
@@ -1524,6 +1534,7 @@ impl GitHubPoller {
             params.status,
             params.conclusion,
             params.details_url,
+            None,
             params.output,
         );
         let val = self
@@ -1573,6 +1584,7 @@ impl GitHubPoller {
             patch.status,
             patch.conclusion,
             patch.details_url,
+            patch.started_at,
             patch.output,
         );
         let val = self
@@ -1706,6 +1718,7 @@ impl GitHubPoller {
                         status: "completed",
                         conclusion: Some("cancelled"),
                         details_url: None,
+                        started_at: None,
                         output: output.clone(),
                     },
                 )
@@ -1729,7 +1742,7 @@ impl GitHubPoller {
         );
         let output = serde_json::json!({
             "title": truncate(&format!("Queued — {}", spec.id), 255),
-            "summary": format!("Waiting for upstream DAG waves...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
+            "summary": format!("Queued — waiting for upstream DAG waves and an available worker slot...\n\n- **Command:** `{cmd_preview}`\n- **Stage:** `{}`", spec.stage.as_str()),
         });
         if let Some(entries) = existing_entries
             && let Some((newest, duplicates)) = entries.split_first()
@@ -1751,6 +1764,7 @@ impl GitHubPoller {
                         status: "queued",
                         conclusion: None,
                         details_url: None,
+                        started_at: None,
                         output: output.clone(),
                     },
                 )
@@ -1897,6 +1911,7 @@ impl GitHubPoller {
                                     status: "completed",
                                     conclusion: Some("cancelled"),
                                     details_url: None,
+                                    started_at: None,
                                     output,
                                 },
                             )
@@ -1922,6 +1937,9 @@ impl GitHubPoller {
                 run_id: Option<String>,
                 check_id: u64,
                 runner_backend: String,
+                worker_id: String,
+                queue_wait_ms: u64,
+                started_at_iso: String,
             },
             Finished {
                 step_id: String,
@@ -1929,6 +1947,7 @@ impl GitHubPoller {
                 summary: Box<crate::engine::pb::StepSummary>,
                 diag: Option<Box<sumex_distill::DistilledDiagnostics>>,
                 existing_check: Option<(u64, Option<String>)>,
+                started_at_iso: Option<String>,
             },
         }
         struct LiveUpdateResult {
@@ -1944,6 +1963,7 @@ impl GitHubPoller {
         let mut run_id: Option<String> = None;
         let mut step_diags: HashMap<String, sumex_distill::DistilledDiagnostics> = HashMap::new();
         let mut started_steps: HashSet<String> = HashSet::new();
+        let mut started_at_by_step: HashMap<String, String> = HashMap::new();
         let mut completed_steps: HashSet<String> = HashSet::new();
         let mut step_urls: HashMap<String, String> = HashMap::new();
         let mut step_logs: HashMap<String, String> = HashMap::new();
@@ -2030,6 +2050,7 @@ impl GitHubPoller {
                                             status: "queued",
                                             conclusion: None,
                                             details_url: durl.as_deref(),
+                                            started_at: None,
                                             output,
                                         },
                                     )
@@ -2046,6 +2067,9 @@ impl GitHubPoller {
                                 run_id: ev_run_id,
                                 check_id,
                                 runner_backend,
+                                worker_id,
+                                queue_wait_ms,
+                                started_at_iso,
                             } => {
                                 let check_name = format!("{check_prefix} / {step_id}");
                                 let cmd_line = spec_opt
@@ -2064,9 +2088,30 @@ impl GitHubPoller {
                                 let backend_safe = super::sticky_comment::sanitize_code_cell(
                                     &self.engine.redact_str(&runner_backend),
                                 );
+                                let worker_safe = super::sticky_comment::sanitize_code_cell(
+                                    &self.engine.redact_str(&worker_id),
+                                );
+                                let (title, summary) = if !worker_id.is_empty() {
+                                    (
+                                        truncate(
+                                            &format!("Running on {worker_id} ({runner_backend})..."),
+                                            255,
+                                        ),
+                                        format!(
+                                            "Executing `{step_id_safe}` on `{worker_safe}` (`{backend_safe}`)...\n\n- **Worker:** `{worker_safe}`\n- **Queue Wait:** `{queue_wait_ms} ms`\n- **Command:** `{cmd_line}`"
+                                        ),
+                                    )
+                                } else {
+                                    (
+                                        truncate(&format!("Running on {runner_backend}..."), 255),
+                                        format!(
+                                            "Executing `{step_id_safe}` on `{backend_safe}`...\n\n- **Queue Wait:** `{queue_wait_ms} ms`\n- **Command:** `{cmd_line}`"
+                                        ),
+                                    )
+                                };
                                 let output = serde_json::json!({
-                                    "title": truncate(&format!("Running on {runner_backend}..."), 255),
-                                    "summary": format!("Executing `{step_id_safe}` on `{backend_safe}`...\n\n- **Command:** `{cmd_line}`"),
+                                    "title": title,
+                                    "summary": summary,
                                 });
                                 let durl =
                                     self.details_url_for(ev_run_id.as_deref(), Some(&step_id));
@@ -2079,6 +2124,7 @@ impl GitHubPoller {
                                             status: "in_progress",
                                             conclusion: None,
                                             details_url: durl.as_deref(),
+                                            started_at: Some(started_at_iso.as_str()),
                                             output,
                                         },
                                     )
@@ -2096,6 +2142,7 @@ impl GitHubPoller {
                                 summary,
                                 diag,
                                 existing_check,
+                                started_at_iso,
                             } => {
                                 let check_name = format!("{check_prefix} / {step_id}");
                                 let clean_log =
@@ -2123,6 +2170,7 @@ impl GitHubPoller {
                                                 status: "completed",
                                                 conclusion: Some(conclusion),
                                                 details_url: durl.as_deref(),
+                                                started_at: started_at_iso.as_deref(),
                                                 output: output.clone(),
                                             },
                                         )
@@ -2220,6 +2268,15 @@ impl GitHubPoller {
                             }
                             Some(crate::engine::pb::run_event::Payload::StepStarted(started)) => {
                                 started_steps.insert(started.step_id.clone());
+                                let started_ts_ms = if ev.timestamp_unix_ms > 0 {
+                                    ev.timestamp_unix_ms
+                                } else {
+                                    sumex_core::cas::unix_now_ms()
+                                };
+                                let started_at_iso =
+                                    sumex_policy::slsa::format_rfc3339_utc_ms(started_ts_ms);
+                                started_at_by_step
+                                    .insert(started.step_id.clone(), started_at_iso.clone());
                                 if let Some((check_id, _)) = step_checks.get(&started.step_id) {
                                     enqueue(
                                         started.step_id.clone(),
@@ -2228,6 +2285,9 @@ impl GitHubPoller {
                                             run_id: run_id.clone(),
                                             check_id: *check_id,
                                             runner_backend: started.runner_backend,
+                                            worker_id: started.worker_id,
+                                            queue_wait_ms: started.queue_wait_ms,
+                                            started_at_iso,
                                         },
                                         &mut pending_by_step,
                                         &mut ready_steps,
@@ -2250,6 +2310,7 @@ impl GitHubPoller {
                                 let sid = summary.step_id.clone();
                                 let diag = step_diags.get(&sid).cloned().map(Box::new);
                                 let existing_check = step_checks.get(&sid).cloned();
+                                let started_at_iso = started_at_by_step.get(&sid).cloned();
                                 enqueue(
                                     sid,
                                     LiveStepEvent::Finished {
@@ -2258,6 +2319,7 @@ impl GitHubPoller {
                                         summary: Box::new(summary),
                                         diag,
                                         existing_check,
+                                        started_at_iso,
                                     },
                                     &mut pending_by_step,
                                     &mut ready_steps,
@@ -2351,21 +2413,42 @@ impl GitHubPoller {
             resolved: bool,
             fetched_cache: Option<(String, String)>,
         }
+        struct ReconcileItem {
+            sid: String,
+            check_id: u64,
+            prev_url: Option<String>,
+            cached_log_opt: Option<String>,
+            started_at_iso: Option<String>,
+        }
         let mut unresolved_checks = Vec::new();
-        let reconcile_items: Vec<(String, u64, Option<String>, Option<String>)> = step_checks
+        let reconcile_items: Vec<ReconcileItem> = step_checks
             .iter()
             .filter(|(sid, _)| !completed_steps.contains(sid.as_str()))
             .map(|(sid, (check_id, prev_url))| {
-                let cached = finished_steps_by_id
+                let cached_log_opt = finished_steps_by_id
                     .get(sid.as_str())
                     .and_then(|s| step_logs.get(&s.raw_log_cas_hash).cloned());
-                (sid.clone(), *check_id, prev_url.clone(), cached)
+                let started_at_iso = started_at_by_step.get(sid.as_str()).cloned();
+                ReconcileItem {
+                    sid: sid.clone(),
+                    check_id: *check_id,
+                    prev_url: prev_url.clone(),
+                    cached_log_opt,
+                    started_at_iso,
+                }
             })
             .collect();
         if !reconcile_items.is_empty() {
             let run_id_ref = run_id.as_deref();
             let results: Vec<ReconcileResult> = futures::stream::iter(reconcile_items)
-                .map(|(sid, check_id, prev_url, cached_log_opt)| {
+                .map(
+                    |ReconcileItem {
+                         sid,
+                         check_id,
+                         prev_url,
+                         cached_log_opt,
+                         started_at_iso,
+                     }| {
                     let check_name = format!("{check_prefix} / {sid}");
                     let durl = self.details_url_for(run_id_ref, Some(&sid));
                     let finished_step = finished_steps_by_id.get(sid.as_str()).copied();
@@ -2428,6 +2511,7 @@ impl GitHubPoller {
                                     status: "completed",
                                     conclusion: Some(conclusion),
                                     details_url: durl.as_deref(),
+                                    started_at: started_at_iso.as_deref(),
                                     output: output.clone(),
                                 },
                             )
@@ -2631,6 +2715,7 @@ impl GitHubPoller {
                         status: "in_progress",
                         conclusion: None,
                         details_url: None,
+                        started_at: None,
                         output: output.clone(),
                     },
                 )
@@ -2924,6 +3009,7 @@ impl GitHubPoller {
                         status: "completed",
                         conclusion: Some(params.conclusion),
                         details_url: params.details_url,
+                        started_at: None,
                         output: params.output.clone(),
                     },
                     MAX_TERMINAL_CHECK_RUN_WRITE_ATTEMPTS,

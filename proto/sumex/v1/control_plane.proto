@@ -120,6 +120,7 @@ message StepSummary {
   uint64 l1_cache_hits = 11;
   uint64 blobs_fetched = 12;
   bool advisory = 13;
+  uint64 queue_wait_ms = 14;
 }
 
 message RunEvent {
@@ -147,6 +148,8 @@ message StepStartedEvent {
   string step_id = 1;
   string runner_backend = 2;
   uint64 vm_boot_ms = 3;
+  string worker_id = 4;
+  uint64 queue_wait_ms = 5;
 }
 
 message StepFinishedEvent {

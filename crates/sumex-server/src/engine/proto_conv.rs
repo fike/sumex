@@ -83,5 +83,6 @@ pub fn step_to_pb(s: &RunStepResult) -> pb::StepSummary {
         l1_cache_hits: s.l1_cache_hits,
         blobs_fetched: s.blobs_fetched,
         advisory: s.advisory,
+        queue_wait_ms: s.queue_wait_ms,
     }
 }

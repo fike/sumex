@@ -323,6 +323,12 @@ impl SandboxRunner for LocalIsolatedRunner {
         let mut extra_env = BTreeMap::new();
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
         let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
+        ctx.notify_claimed(crate::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: None,
+            vm_boot_ms: 0,
+            queue_wait_ms: 0,
+        });
         let (mut out, _report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
@@ -394,6 +400,12 @@ impl SandboxRunner for EnvLocalRunner {
         .await;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
+        ctx.notify_claimed(crate::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: None,
+            vm_boot_ms: 0,
+            queue_wait_ms: 0,
+        });
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
@@ -581,6 +593,12 @@ impl SandboxRunner for OverlayIsolatedRunner {
             let mut extra_env = BTreeMap::new();
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
+            ctx.notify_claimed(crate::StepClaimInfo {
+                runner_backend: self.backend_name().to_string(),
+                worker_id: None,
+                vm_boot_ms: 0,
+                queue_wait_ms: 0,
+            });
             let (mut out, _report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
@@ -667,6 +685,12 @@ impl SandboxRunner for EnvOverlayRunner {
             .await;
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
+            ctx.notify_claimed(crate::StepClaimInfo {
+                runner_backend: self.backend_name().to_string(),
+                worker_id: None,
+                vm_boot_ms: 0,
+                queue_wait_ms: 0,
+            });
             let (mut out, report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,

@@ -1397,6 +1397,7 @@ async fn issue_204_poller_pr_failure_backoff_token_singleflight_401_and_write_ga
                     status: "completed",
                     conclusion: Some("success"),
                     details_url: None,
+                    started_at: None,
                     output: serde_json::json!({ "title": "t", "summary": "s" }),
                 },
             )

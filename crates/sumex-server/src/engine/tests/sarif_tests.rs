@@ -2320,6 +2320,7 @@ export default definePipeline({
         raw_log_cas_hash: "sha256:".to_string() + &"0".repeat(64),
         output_digests: vec![],
         advisory: false,
+        queue_wait_ms: 0,
         runner_backend: "local".into(),
         vm_boot_ms: 0,
         worker_id: None,
@@ -2991,6 +2992,7 @@ async fn issue_301_get_step_logs_redacts_secrets_and_cancel_run_stops_active_ste
         blobs_fetched: 0,
         output_digests: vec![],
         advisory: false,
+        queue_wait_ms: 0,
     };
     let empty_step = RunStepResult {
         step_id: "empty".into(),

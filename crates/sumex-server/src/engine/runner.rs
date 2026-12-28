@@ -438,6 +438,7 @@ async fn emit_wave_cancelled_step(
         blobs_fetched: 0,
         output_digests: Vec::new(),
         advisory: notice.advisory,
+        queue_wait_ms: 0,
     };
     emit_run_event(
         notice.tx,
@@ -2478,6 +2479,7 @@ impl SumexEngine {
                                         blobs_fetched: 0,
                                         output_digests,
                                         advisory: !step.blocking,
+                                        queue_wait_ms: 0,
                                     };
                                     if let Some(dj) = &cached.distilled_json
                                         && let Ok(diag) =
@@ -2581,6 +2583,7 @@ impl SumexEngine {
                             allow_compiler_cache_write,
                             hydrate_cargo_target_seed,
                             allow_warm_trunk_routing,
+                            on_claimed: None,
                         };
                         let wave_fail_rx_step = step
                             .cancel_on_wave_failure
@@ -2665,21 +2668,46 @@ impl SumexEngine {
                         }).await);
                     }
 
-                    emit_run_event(
-                        &tx_c,
-                        observer_c.as_ref(),
-                        pb::RunEvent {
-                            run_id: run_id_c.clone(),
-                            timestamp_unix_ms: unix_now_ms(),
-                            payload: Some(pb::run_event::Payload::StepStarted(
-                                pb::StepStartedEvent {
-                                    step_id: step.id.clone(),
-                                    runner_backend: runner.backend_name().to_string(),
-                                    vm_boot_ms: 0,
-                                },
-                            )),
-                        },
-                    );
+                    let claimed_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let claimed_queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let mut dispatch_ctx = dispatch_ctx;
+                    {
+                        let claimed_emitted_cb = Arc::clone(&claimed_emitted);
+                        let claimed_wait_cb = Arc::clone(&claimed_queue_wait_ms);
+                        let tx_claim = tx_c.clone();
+                        let obs_claim = observer_c.clone();
+                        let run_id_claim = run_id_c.clone();
+                        let step_id_claim = step.id.clone();
+                        dispatch_ctx.on_claimed =
+                            Some(sumex_runner::StepClaimCallback::new(move |info| {
+                                if !claimed_emitted_cb
+                                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let total_wait_ms = (step_spawned_at.elapsed().as_millis()
+                                        as u64)
+                                        .max(info.queue_wait_ms);
+                                    claimed_wait_cb
+                                        .store(total_wait_ms, std::sync::atomic::Ordering::SeqCst);
+                                    emit_run_event(
+                                        &tx_claim,
+                                        obs_claim.as_ref(),
+                                        pb::RunEvent {
+                                            run_id: run_id_claim.clone(),
+                                            timestamp_unix_ms: unix_now_ms(),
+                                            payload: Some(pb::run_event::Payload::StepStarted(
+                                                pb::StepStartedEvent {
+                                                    step_id: step_id_claim.clone(),
+                                                    runner_backend: info.runner_backend,
+                                                    vm_boot_ms: info.vm_boot_ms,
+                                                    worker_id: info.worker_id.unwrap_or_default(),
+                                                    queue_wait_ms: total_wait_ms,
+                                                },
+                                            )),
+                                        },
+                                    );
+                                }
+                            }));
+                    }
 
                     let retry_enabled =
                         step.flakiness.retry_on_fail && step.flakiness.max_retries > 0;
@@ -3123,6 +3151,8 @@ impl SumexEngine {
                         blobs_fetched: exec.blobs_fetched,
                         output_digests,
                         advisory: step_is_advisory,
+                        queue_wait_ms: claimed_queue_wait_ms
+                            .load(std::sync::atomic::Ordering::SeqCst),
                     };
 
                     emit_run_event(

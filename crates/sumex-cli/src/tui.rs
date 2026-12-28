@@ -796,6 +796,7 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
                     advisory: false,
+                    queue_wait_ms: 0,
                 });
             }
             false
@@ -807,6 +808,10 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
                     existing.runner_backend = started.runner_backend;
                 }
                 existing.vm_boot_ms = started.vm_boot_ms;
+                if !started.worker_id.is_empty() {
+                    existing.worker_id = started.worker_id;
+                }
+                existing.queue_wait_ms = started.queue_wait_ms;
             } else {
                 resp.steps.push(pb::StepSummary {
                     step_id: started.step_id,
@@ -818,10 +823,11 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
                     raw_log_cas_hash: String::new(),
                     runner_backend: started.runner_backend,
                     vm_boot_ms: started.vm_boot_ms,
-                    worker_id: String::new(),
+                    worker_id: started.worker_id,
                     l1_cache_hits: 0,
                     blobs_fetched: 0,
                     advisory: false,
+                    queue_wait_ms: started.queue_wait_ms,
                 });
             }
             if resp.state == pb::RunState::Queued as i32
@@ -1275,6 +1281,7 @@ mod tests {
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 advisory: false,
+                queue_wait_ms: 0,
             }],
             distilled_diagnostics_json: vec![],
             provenance_cas_hash: String::new(),
@@ -1595,6 +1602,7 @@ mod tests {
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 advisory: false,
+                queue_wait_ms: 0,
             }],
             distilled_diagnostics_json: (1..=18)
                 .map(|i| format!("diag-line-{i}: compiler error sample"))
@@ -1742,6 +1750,8 @@ mod tests {
                 step_id: "check".into(),
                 runner_backend: "overlay".into(),
                 vm_boot_ms: 3,
+                worker_id: String::new(),
+                queue_wait_ms: 0,
             })),
         }))
         .unwrap();
@@ -1764,6 +1774,7 @@ mod tests {
                         l1_cache_hits: 0,
                         blobs_fetched: 0,
                         advisory: false,
+                        queue_wait_ms: 0,
                     }),
                 },
             )),
@@ -1872,7 +1883,7 @@ mod tests {
         assert_eq!(resp.steps[2].step_id, "mut");
         assert_eq!(resp.steps[2].state, pb::RunState::Queued as i32);
 
-        apply_run_event(
+        let started_done = apply_run_event(
             &mut resp,
             pb::RunEvent {
                 run_id: "run_q".into(),
@@ -1881,10 +1892,34 @@ mod tests {
                     step_id: "mut".into(),
                     runner_backend: "warm".into(),
                     vm_boot_ms: 0,
+                    worker_id: "warm-1".into(),
+                    queue_wait_ms: 123,
                 })),
             },
         );
+        assert!(!started_done);
         assert_eq!(resp.steps[2].state, pb::RunState::Running as i32);
+        assert_eq!(resp.steps[2].worker_id, "warm-1");
+        assert_eq!(resp.steps[2].queue_wait_ms, 123);
+
+        // Subsequent StepStarted with empty worker_id must preserve existing worker_id.
+        let started_empty_done = apply_run_event(
+            &mut resp,
+            pb::RunEvent {
+                run_id: "run_q".into(),
+                timestamp_unix_ms: 2,
+                payload: Some(pb::run_event::Payload::StepStarted(pb::StepStartedEvent {
+                    step_id: "mut".into(),
+                    runner_backend: "warm".into(),
+                    vm_boot_ms: 0,
+                    worker_id: String::new(),
+                    queue_wait_ms: 125,
+                })),
+            },
+        );
+        assert!(!started_empty_done);
+        assert_eq!(resp.steps[2].worker_id, "warm-1");
+        assert_eq!(resp.steps[2].queue_wait_ms, 125);
 
         // Late StepQueued must not regress Running back to Queued.
         apply_run_event(
@@ -2659,6 +2694,7 @@ mod tests {
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 advisory: true,
+                queue_wait_ms: 0,
             }],
             ..pb::SubmitPatchResponse::default()
         };
@@ -2735,6 +2771,7 @@ mod tests {
             l1_cache_hits: 0,
             blobs_fetched: 0,
             advisory: false,
+            queue_wait_ms: 0,
         });
         terminal
             .draw(|f| draw_run_ui_with_state(f, &mixed, &mut state))

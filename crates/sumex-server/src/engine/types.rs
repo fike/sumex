@@ -33,6 +33,8 @@ pub struct RunStepResult {
     pub output_digests: Vec<sumex_policy::SlsaArtifactDigest>,
     #[serde(default)]
     pub advisory: bool,
+    #[serde(default)]
+    pub queue_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1663,6 +1663,7 @@ mod tests {
                 l1_cache_hits: 0,
                 blobs_fetched: 0,
                 advisory: false,
+                queue_wait_ms: 0,
             }],
             distilled_diagnostics_json: vec!["{}".into()],
             provenance_cas_hash: String::new(),

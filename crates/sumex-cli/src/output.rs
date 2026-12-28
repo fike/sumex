@@ -25,6 +25,10 @@ pub(crate) struct JsonEvalVerdict {
     pub(crate) reasoning: String,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub(crate) struct JsonStepSummary {
     pub(crate) step_id: String,
@@ -41,6 +45,8 @@ pub(crate) struct JsonStepSummary {
     pub(crate) blobs_fetched: u64,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) advisory: bool,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub(crate) queue_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -148,6 +154,7 @@ fn convert_step(step: &pb::StepSummary) -> JsonStepSummary {
         l1_cache_hits: step.l1_cache_hits,
         blobs_fetched: step.blobs_fetched,
         advisory: step.advisory,
+        queue_wait_ms: step.queue_wait_ms,
     }
 }
 
@@ -430,6 +437,7 @@ mod tests {
             l1_cache_hits: 2,
             blobs_fetched: 1,
             advisory: false,
+            queue_wait_ms: 0,
         }
     }
 
@@ -875,5 +883,28 @@ mod tests {
             "{st_txt}"
         );
         assert!(st_txt.contains("ADVISORY_FAILED [advisory]"), "{st_txt}");
+    }
+
+    #[test]
+    fn issue_372_serializes_nonzero_queue_wait_ms_and_omits_zero() {
+        assert!(is_zero_u64(&0));
+        assert!(!is_zero_u64(&1));
+        let mut zero_step = sample_step("w1");
+        zero_step.queue_wait_ms = 0;
+        let mut waited_step = sample_step("w2");
+        waited_step.step_id = "waited".into();
+        waited_step.queue_wait_ms = 420;
+        let resp = pb::SubmitPatchResponse {
+            run_id: "r-wait".into(),
+            virtual_tree_hash: "tree".into(),
+            state: pb::RunState::Passed as i32,
+            patch_to_feedback_ms: 500,
+            steps: vec![zero_step, waited_step],
+            provenance_cas_hash: "sha256:p".into(),
+            ..Default::default()
+        };
+        let parsed: Value = serde_json::from_str(&format_run_json(&resp).unwrap()).unwrap();
+        assert!(parsed["steps"][0].get("queue_wait_ms").is_none());
+        assert_eq!(parsed["steps"][1]["queue_wait_ms"], 420);
     }
 }

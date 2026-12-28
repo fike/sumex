@@ -146,7 +146,7 @@ pub struct RunMetadata {
     pub finished_on: String,
 }
 
-fn format_rfc3339_utc_ms(unix_ms: u64) -> String {
+pub fn format_rfc3339_utc_ms(unix_ms: u64) -> String {
     let total_secs = unix_ms / 1000;
     let millis = unix_ms % 1000;
     let days = total_secs / 86_400;

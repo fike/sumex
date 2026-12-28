@@ -3890,6 +3890,7 @@ export default definePipeline({
             blobs_fetched: 0,
             output_digests: vec![],
             advisory: false,
+            queue_wait_ms: 0,
         };
         cas.upsert_run(&sumex_core::StoredRun {
             run_id: "run_big".into(),
