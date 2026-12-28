@@ -364,13 +364,10 @@ pub(super) fn compute_rate_limit_until_ms_with_body(
         }
         if let Some(target_secs) = parse_http_date_unix_secs(raw_retry) {
             let target_ms = target_secs.saturating_mul(1000);
-            if target_ms > now_ms {
-                let backoff_ms = target_ms
-                    .saturating_sub(now_ms)
-                    .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
-                return Some(now_ms.saturating_add(backoff_ms));
-            }
-            return Some(now_ms.saturating_add(1000));
+            let backoff_ms = target_ms
+                .saturating_sub(now_ms)
+                .clamp(1000, MAX_RATE_LIMIT_BACKOFF_MS);
+            return Some(now_ms.saturating_add(backoff_ms));
         }
     }
 
@@ -551,11 +548,14 @@ impl GitHubPoller {
         let mut page1_etag: Option<String> = None;
         let mut visited = HashSet::new();
         let mut next_url = Some(initial_url.to_string());
-        let mut page = 0usize;
+        let mut pages_fetched = 0usize;
         let mut truncated = false;
         let mut cycle_detected = false;
 
-        while let Some(url) = next_url.take() {
+        for page in 0usize.. {
+            let Some(url) = next_url.take() else {
+                break;
+            };
             if !visited.insert(url.clone()) {
                 warn!(url = %url, "detected cycle in GitHub Link pagination; stopping");
                 truncated = true;
@@ -634,7 +634,7 @@ impl GitHubPoller {
                 crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
                     .await?;
             items.extend(page_items);
-            page += 1;
+            pages_fetched = page + 1;
             next_url = following;
         }
 
@@ -643,7 +643,7 @@ impl GitHubPoller {
             etag: page1_etag,
             truncated,
             cycle_detected,
-            pages_fetched: page,
+            pages_fetched,
         })
     }
 
@@ -1058,5 +1058,369 @@ impl GitHubPoller {
             PaginatedFetch::Items { items, .. } => Ok(items),
             PaginatedFetch::NotFound | PaginatedFetch::NotModified => Ok(Vec::new()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::SumexEngine;
+    use crate::github::GitHubConfig;
+    use axum::Router;
+    use axum::extract::State;
+    use axum::routing::get;
+    use std::sync::Arc;
+    use sumex_core::CasStore;
+    use sumex_policy::{AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[test]
+    fn issue_319_days_from_civil_and_date_parsers_cover_boundaries() {
+        assert_eq!(days_from_civil(2024, 0, 15), None);
+        assert_eq!(days_from_civil(2024, 13, 15), None);
+        assert_eq!(days_from_civil(2024, 5, 0), None);
+        assert_eq!(days_from_civil(2024, 5, 32), None);
+        assert_eq!(days_from_civil(-1, 12, 31), Some(-719_529));
+        assert_eq!(days_from_civil(2024, 2, 29), Some(19_782));
+
+        for (month, day_offset) in [
+            ("Jan", 0u64),
+            ("Feb", 31),
+            ("Mar", 59),
+            ("Apr", 90),
+            ("May", 120),
+            ("Jun", 151),
+            ("Jul", 181),
+            ("Aug", 212),
+            ("Sep", 243),
+            ("Oct", 273),
+            ("Nov", 304),
+            ("Dec", 334),
+        ] {
+            let hdr = format!("01 {month} 1970 00:00:00 GMT");
+            assert_eq!(
+                parse_http_date_unix_secs(&hdr),
+                Some(day_offset * 86_400),
+                "month={month}"
+            );
+        }
+        assert_eq!(parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(parse_http_date_unix_secs("Thu, 01 Jan 1970 00:00:00 UTC"), Some(0));
+        assert_eq!(parse_http_date_unix_secs("Wed, 31 Dec 1969 23:59:59 GMT"), None);
+        assert_eq!(
+            parse_http_date_unix_secs("Thu, 01 Jan 1970 01:02:03 GMT"),
+            Some(3_723)
+        );
+        assert_eq!(
+            parse_http_date_unix_secs("Thu, 01 Jan 1970 23:59:60 GMT"),
+            Some(86_400)
+        );
+        for bad in [
+            "01 Jan 1970 00:00:00:01 GMT",
+            "01 Jan 1970 24:00:00 GMT",
+            "01 Jan 1970 25:00:00 GMT",
+            "01 Jan 1970 00:60:00 GMT",
+            "01 Jan 1970 00:61:00 GMT",
+            "01 Jan 1970 00:00:61 GMT",
+            "01 Jan 1970 00:00:62 GMT",
+        ] {
+            assert_eq!(parse_http_date_unix_secs(bad), None, "bad={bad}");
+        }
+
+        assert_eq!(parse_rfc3339_utc_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_utc_ms("1969-12-31T23:59:59Z"), None);
+        assert_eq!(parse_rfc3339_utc_ms("1970-01-01T01:02:03Z"), Some(3_723_000));
+        assert_eq!(
+            parse_rfc3339_utc_ms("1970-01-01T23:59:60Z"),
+            Some(86_400_000)
+        );
+        for bad in [
+            "2024-01-01T00:00:00:01Z",
+            "2024-01-01T25:00:00Z",
+            "2024-01-01T00:61:00Z",
+            "2024-01-01T00:00:62Z",
+        ] {
+            assert_eq!(parse_rfc3339_utc_ms(bad), None, "bad={bad}");
+        }
+    }
+
+    #[test]
+    fn issue_319_rate_limit_and_link_header_guards() {
+        let now_ms = 1_000_000u64;
+
+        let mut retry_headers = reqwest::header::HeaderMap::new();
+        retry_headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
+        assert!(!is_rate_limit_response(
+            StatusCode::OK,
+            &retry_headers,
+            ""
+        ));
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(StatusCode::OK, &retry_headers, None, now_ms),
+            None
+        );
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &retry_headers,
+                None,
+                now_ms
+            ),
+            Some(now_ms + 30_000)
+        );
+        assert!(is_secondary_rate_limit_body("API rate limit exceeded"));
+
+        let mut eq_reset = reqwest::header::HeaderMap::new();
+        eq_reset.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        eq_reset.insert("x-ratelimit-reset", "1000".parse().unwrap());
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(
+                StatusCode::FORBIDDEN,
+                &eq_reset,
+                None,
+                1_000_250
+            ),
+            Some(1_000_250 + 60_000)
+        );
+
+        let mut zero_rem = reqwest::header::HeaderMap::new();
+        zero_rem.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(StatusCode::FORBIDDEN, &zero_rem, None, now_ms),
+            Some(now_ms + 60_000)
+        );
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(StatusCode::OK, &zero_rem, None, now_ms),
+            None
+        );
+
+        let empty = reqwest::header::HeaderMap::new();
+        assert_eq!(
+            compute_rate_limit_until_ms_with_body(
+                StatusCode::OK,
+                &empty,
+                Some("secondary rate limit"),
+                now_ms
+            ),
+            None
+        );
+
+        let mut dq_link = reqwest::header::HeaderMap::new();
+        dq_link.insert(
+            reqwest::header::LINK,
+            "<https://api.github.com/items?page=2>; title=\"a,b\"; rel=\"next\""
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            parse_next_link(&dq_link, "https://api.github.com"),
+            Some("https://api.github.com/items?page=2".to_string())
+        );
+
+        let mut sq_link = reqwest::header::HeaderMap::new();
+        sq_link.insert(
+            reqwest::header::LINK,
+            "<https://api.github.com/items?page=2>; title='a,b'; rel='next'"
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            parse_next_link(&sq_link, "https://api.github.com"),
+            Some("https://api.github.com/items?page=2".to_string())
+        );
+
+        let base = reqwest::Url::parse("https://api.github.com").unwrap();
+        assert_eq!(
+            resolve_same_origin_url(&base, "https://evil.example/page=2"),
+            None
+        );
+    }
+
+    async fn mk_test_poller(api_base_url: String) -> (tempfile::TempDir, GitHubPoller) {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let poller = GitHubPoller::new(
+            GitHubConfig {
+                repos: vec!["acme/api".into()],
+                token: None,
+                app_auth: None,
+                poll_interval_secs: 60,
+                api_base_url,
+                git_clone_base_url: "http://127.0.0.1:0".into(),
+                mirrors_dir: dir.path().join("mirrors"),
+                state_path: None,
+                seed_initial_refs: true,
+                dry_run_status: true,
+            },
+            engine,
+        );
+        (dir, poller)
+    }
+
+    #[tokio::test]
+    async fn issue_319_poller_rate_limit_pagination_and_default_branch_checks() {
+        let base_slot = Arc::new(tokio::sync::Mutex::new(String::new()));
+        let app = Router::new()
+            .route(
+                "/single",
+                get(|| async { (StatusCode::OK, [("etag", "\"s1\"")], "[1]") }),
+            )
+            .route(
+                "/p1",
+                get(|State(b): State<Arc<tokio::sync::Mutex<String>>>| async move {
+                    let base = b.lock().await.clone();
+                    (
+                        StatusCode::OK,
+                        [
+                            ("etag", "\"p1\"".to_string()),
+                            ("link", format!("<{base}/p2>; rel=\"next\"")),
+                        ],
+                        "[1]",
+                    )
+                }),
+            )
+            .route("/p2", get(|| async { (StatusCode::OK, "[2]") }))
+            .route("/missing", get(|| async { StatusCode::NOT_FOUND }))
+            .route(
+                "/p1_then_404",
+                get(|State(b): State<Arc<tokio::sync::Mutex<String>>>| async move {
+                    let base = b.lock().await.clone();
+                    (
+                        StatusCode::OK,
+                        [("link", format!("<{base}/missing>; rel=\"next\""))],
+                        "[1]",
+                    )
+                }),
+            )
+            .route(
+                "/repos/acme/evil",
+                get(|| async { (StatusCode::OK, r#"{"default_branch":"../evil"}"#) }),
+            )
+            .route(
+                "/repos/acme/blank",
+                get(|| async { (StatusCode::OK, r#"{"default_branch":""}"#) }),
+            )
+            .route(
+                "/repos/acme/good",
+                get(|| async { (StatusCode::OK, r#"{"default_branch":"main"}"#) }),
+            )
+            .with_state(base_slot.clone());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+        *base_slot.lock().await = base_url.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_dir, poller) = mk_test_poller(base_url.clone()).await;
+
+        // ensure_rate_limit_ok: clear -> Ok, active -> Err.
+        assert!(poller.ensure_rate_limit_ok().await.is_ok());
+
+        // record_rate_limit_with_body: strict `>` does not overwrite when until_ms == current guard.
+        let future_secs = unix_now_ms() / 1000 + 120;
+        let target_ms = future_secs * 1000 + 250;
+        *poller.rate_limit_until_ms.write().await = target_ms;
+        poller.telemetry.write().await.rate_limit_until_unix_ms = 1;
+        let mut rl_headers = reqwest::header::HeaderMap::new();
+        rl_headers.insert("x-ratelimit-remaining", "0".parse().unwrap());
+        rl_headers.insert("x-ratelimit-reset", future_secs.to_string().parse().unwrap());
+        poller
+            .record_rate_limit_with_body(StatusCode::FORBIDDEN, &rl_headers, None)
+            .await;
+        assert_eq!(poller.telemetry.read().await.rate_limit_until_unix_ms, 1);
+
+        let err = poller.ensure_rate_limit_ok().await.unwrap_err();
+        assert!(err.to_string().contains("rate-limit backoff active"));
+
+        let higher_secs = future_secs + 1;
+        let higher_ms = higher_secs * 1000 + 250;
+        rl_headers.insert("x-ratelimit-reset", higher_secs.to_string().parse().unwrap());
+        poller
+            .record_rate_limit_with_body(StatusCode::FORBIDDEN, &rl_headers, None)
+            .await;
+        assert_eq!(
+            poller.telemetry.read().await.rate_limit_until_unix_ms,
+            higher_ms
+        );
+
+        // Reset backoff for pagination / default_branch assertions.
+        *poller.rate_limit_until_ms.write().await = 0;
+
+        match poller
+            .fetch_paginated_json::<i64>(&format!("{base_url}/single"), None, None, false, false)
+            .await
+            .unwrap()
+        {
+            PaginatedFetch::Items {
+                items,
+                etag,
+                pages_fetched,
+                ..
+            } => {
+                assert_eq!(items, vec![1]);
+                assert_eq!(etag.as_deref(), Some("\"s1\""));
+                assert_eq!(pages_fetched, 1);
+            }
+            _ => panic!("expected Items"),
+        }
+
+        match poller
+            .fetch_paginated_json::<i64>(&format!("{base_url}/p1"), None, None, false, false)
+            .await
+            .unwrap()
+        {
+            PaginatedFetch::Items {
+                items,
+                etag,
+                pages_fetched,
+                ..
+            } => {
+                assert_eq!(items, vec![1, 2]);
+                assert_eq!(etag.as_deref(), Some("\"p1\""));
+                assert_eq!(pages_fetched, 2);
+            }
+            _ => panic!("expected Items"),
+        }
+
+        assert!(matches!(
+            poller
+                .fetch_paginated_json::<i64>(
+                    &format!("{base_url}/missing"),
+                    None,
+                    None,
+                    true,
+                    false
+                )
+                .await
+                .unwrap(),
+            PaginatedFetch::NotFound
+        ));
+
+        let p2_err = poller
+            .fetch_paginated_json::<i64>(&format!("{base_url}/p1_then_404"), None, None, true, false)
+            .await
+            .err()
+            .expect("page 2 404 must error even when allow_404=true");
+        assert!(p2_err.to_string().contains("404"));
+
+        assert!(poller.resolve_default_branch("acme/evil", None).await.is_err());
+        assert!(poller.resolve_default_branch("acme/blank", None).await.is_err());
+        assert_eq!(
+            poller.resolve_default_branch("acme/good", None).await.unwrap(),
+            "main"
+        );
     }
 }
