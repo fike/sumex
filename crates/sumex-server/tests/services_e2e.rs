@@ -21,12 +21,28 @@ fn python_bin() -> String {
     }
 }
 
+static SERVICES_E2E_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn is_port_closed(port: u16) -> bool {
-    TcpStream::connect_timeout(
-        &std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(150),
-    )
-    .is_err()
+    let target = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    for _ in 0..3 {
+        match TcpStream::connect_timeout(&target, Duration::from_millis(150)) {
+            Err(_) => return true,
+            Ok(stream) => {
+                // Linux loopback TCP simultaneous-open (self-connect) can succeed when the
+                // kernel assigns `port` itself as the ephemeral source port on a closed port.
+                let self_connected = stream
+                    .local_addr()
+                    .ok()
+                    .is_some_and(|addr| addr.port() == port);
+                drop(stream);
+                if !self_connected {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn bare_step(id: &str, cmd: Vec<String>, timeout_ms: u64, services: Vec<ServiceSpec>) -> StepSpec {
@@ -64,6 +80,7 @@ fn bare_step(id: &str, cmd: Vec<String>, timeout_ms: u64, services: Vec<ServiceS
 
 #[tokio::test]
 async fn pipeline_ts_services_run_molock_and_cow_redis_then_teardown() {
+    let _serial = SERVICES_E2E_SERIAL.lock().await;
     let ws = tempfile::tempdir().unwrap();
     let mocks_dir = ws.path().join(".sumex/mocks");
     let snap_dir = ws.path().join("fixtures/redis");
@@ -256,6 +273,7 @@ export default definePipeline({{
 
 #[tokio::test]
 async fn missing_expected_molock_call_fails_verification_and_tears_down() {
+    let _serial = SERVICES_E2E_SERIAL.lock().await;
     let ws = tempfile::tempdir().unwrap();
     let cfg = serde_json::json!({
         "routes": [{
@@ -318,6 +336,7 @@ async fn missing_expected_molock_call_fails_verification_and_tears_down() {
 
 #[tokio::test]
 async fn step_timeout_tears_down_molock_and_subprocess_services() {
+    let _serial = SERVICES_E2E_SERIAL.lock().await;
     let ws = tempfile::tempdir().unwrap();
     let collector = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let collector_port = collector.local_addr().unwrap().port();
@@ -395,6 +414,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
 #[tokio::test]
 async fn neon_branch_hook_injects_env_and_deletes_on_pass_and_timeout() {
+    let _serial = SERVICES_E2E_SERIAL.lock().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api_port = listener.local_addr().unwrap().port();
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -530,6 +550,7 @@ async fn neon_branch_hook_injects_env_and_deletes_on_pass_and_timeout() {
 
 #[tokio::test]
 async fn cow_postgres_snapshot_and_k8s_volume_snapshot_manifest_injected() {
+    let _serial = SERVICES_E2E_SERIAL.lock().await;
     let ws = tempfile::tempdir().unwrap();
     let snap = ws.path().join("fixtures/pg");
     std::fs::create_dir_all(&snap).unwrap();
@@ -602,6 +623,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn wave_a1_sidecar_subprocess_is_confined_by_landlock() {
+    let _serial = SERVICES_E2E_SERIAL.lock().await;
     let caps = sumex_runner::sandbox::probe_kernel_capabilities(None);
     if caps.landlock_abi.is_none() {
         return;
