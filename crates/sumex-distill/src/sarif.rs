@@ -324,7 +324,6 @@ pub(super) fn map_sarif_severity(
 
     match raw_level.trim().to_ascii_lowercase().as_str() {
         "error" => "error",
-        "warning" => "warning",
         "note" | "none" | "info" => "notice",
         _ => "warning",
     }
@@ -688,7 +687,7 @@ pub(super) fn normalize_sarif_uri(
     workspace_root: Option<&Path>,
 ) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() {
         return None;
     }
     if trimmed.contains("://") && !strip_file_scheme(trimmed).1 {
@@ -697,7 +696,7 @@ pub(super) fn normalize_sarif_uri(
 
     let (after_scheme, had_file_scheme) = strip_file_scheme(trimmed);
     let mut decoded = percent_decode_path(after_scheme)?;
-    if decoded.is_empty() || decoded.contains('\0') {
+    if decoded.is_empty() {
         return None;
     }
 
@@ -763,7 +762,7 @@ pub(super) fn normalize_sarif_uri(
         decoded.as_str()
     };
 
-    if candidate.is_empty() || candidate.starts_with('\\') || has_windows_drive_prefix(candidate) {
+    if candidate.starts_with('\\') || has_windows_drive_prefix(candidate) {
         return None;
     }
 
@@ -1170,4 +1169,295 @@ pub(super) fn extract_sarif_code_flow(
         }
     }
     trace
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn issue_319_sarif_payload_and_obj_detection() {
+        assert!(!is_sarif_payload(
+            br#"{"version":"2.1.0","runs":"bad"}"#,
+            b""
+        ));
+        assert!(!is_sarif_2_1_0_obj(&json!(["not-an-object"])));
+        assert!(!is_sarif_2_1_0_obj(&json!({"version":"2.1.0","runs":{}})));
+        assert!(!is_sarif_2_1_0_obj(&json!({"version":"2.0.0","runs":[]})));
+        assert!(is_sarif_2_1_0_obj(&json!({"version":"2.1.0","runs":[]})));
+    }
+
+    #[test]
+    fn issue_319_extract_sarif_value_candidate_limit_and_indented_offset() {
+        let mut exact_32 = "{}\n".repeat(31);
+        exact_32.push_str(r#"{"version":"2.1.0","runs":[]}"#);
+        assert!(extract_sarif_value(&exact_32).is_some());
+
+        let mut over_32 = "{}\n".repeat(32);
+        over_32.push_str(r#"{"version":"2.1.0","runs":[]}"#);
+        assert!(extract_sarif_value(&over_32).is_none());
+
+        let indented = "prefix\n  {\"version\":\"2.1.0\",\"runs\":[]}\n";
+        assert!(extract_sarif_value(indented).is_some());
+    }
+
+    #[test]
+    fn issue_319_extract_sarif_message_and_push_capped_fragment() {
+        let blank_md = json!({"message": {"markdown": "   "}});
+        assert_eq!(extract_sarif_message(&blank_md, None, None, Some("R1")), "R1");
+
+        let valid_md = json!({"message": {"markdown": " *md* "}});
+        assert_eq!(
+            extract_sarif_message(&valid_md, None, None, Some("R1")),
+            "*md*"
+        );
+
+        let blank_desc_rule = json!({"shortDescription": {"text": "   "}});
+        assert_eq!(
+            extract_sarif_message(&json!({}), Some(&blank_desc_rule), None, None),
+            "SARIF finding"
+        );
+        let valid_desc_rule = json!({"shortDescription": {"text": " desc "}});
+        assert_eq!(
+            extract_sarif_message(&json!({}), Some(&valid_desc_rule), None, None),
+            "desc"
+        );
+
+        let mut out = "abcd".to_string();
+        assert!(push_capped_fragment(&mut out, "0123456789", 8));
+        assert_eq!(out, "abcd0123");
+    }
+
+    #[test]
+    fn issue_319_extract_sarif_location_zero_region_and_hex_val() {
+        let bases = HashMap::new();
+        let res = json!({
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": {"uri": "src/main.rs"},
+                    "region": {"startLine": 0, "startColumn": 0, "endLine": 0}
+                }
+            }]
+        });
+        let loc = extract_sarif_location(&res, &bases, None);
+        assert_eq!(loc.file.as_deref(), Some("src/main.rs"));
+        assert_eq!(loc.line, None);
+        assert_eq!(loc.column, None);
+        assert_eq!(loc.end_line, None);
+
+        assert_eq!(hex_val(b'0'), Some(0));
+        assert_eq!(hex_val(b'9'), Some(9));
+        assert_eq!(hex_val(b'a'), Some(10));
+        assert_eq!(hex_val(b'f'), Some(15));
+        assert_eq!(hex_val(b'A'), Some(10));
+        assert_eq!(hex_val(b'C'), Some(12));
+        assert_eq!(hex_val(b'F'), Some(15));
+        assert_eq!(hex_val(b'G'), None);
+    }
+
+    #[test]
+    fn issue_319_normalize_sarif_uri_cwe_token_and_push_unique() {
+        let bases = HashMap::new();
+        assert_eq!(normalize_sarif_uri("\\etc\\passwd", None, &bases, None), None);
+        assert_eq!(normalize_sarif_uri("C:/foo/bar.rs", None, &bases, None), None);
+        assert_eq!(normalize_sarif_uri("src/a\0b.rs", None, &bases, None), None);
+        assert_eq!(normalize_sarif_uri("src/a%00b.rs", None, &bases, None), None);
+
+        assert_eq!(normalize_cwe_token("CWE:79"), Some("CWE-79".into()));
+        assert_eq!(normalize_cwe_token("CWE:abc"), None);
+
+        let mut vec = Vec::new();
+        push_unique(&mut vec, String::new());
+        assert!(vec.is_empty());
+        push_unique(&mut vec, "CWE-79".into());
+        push_unique(&mut vec, "CWE-79".into());
+        assert_eq!(vec, vec!["CWE-79".to_string()]);
+    }
+
+    #[test]
+    fn issue_319_sarif_security_metadata_is_security_all_fields() {
+        assert!(!SarifSecurityMetadata::new().is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.cwes.push("CWE-79".into());
+        assert!(m.is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.ssvc = Some("ACT".into());
+        assert!(m.is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.reachability = Some("reachable".into());
+        assert!(m.is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.epss = Some("0.5".into());
+        assert!(m.is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.kev = true;
+        assert!(m.is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.security_severity = Some("9.0".into());
+        assert!(m.is_security());
+
+        let mut m = SarifSecurityMetadata::new();
+        m.has_security_tag = true;
+        assert!(m.is_security());
+    }
+
+    #[test]
+    fn issue_319_sarif_security_metadata_inspect_properties() {
+        let mut m = SarifSecurityMetadata::new();
+        m.inspect_properties(&json!({"cwe": "CWE-79"}));
+        assert_eq!(m.cwes, vec!["CWE-79".to_string()]);
+
+        let mut m = SarifSecurityMetadata::new();
+        m.inspect_properties(&json!({"cwes": ["CWE-89", "CWE-22"]}));
+        assert_eq!(m.cwes, vec!["CWE-89".to_string(), "CWE-22".to_string()]);
+
+        for tag in ["kev", "cisa-kev", "external/kev"] {
+            let mut m = SarifSecurityMetadata::new();
+            m.inspect_properties(&json!({"tags": [tag]}));
+            assert!(m.kev, "expected tag {tag} to set kev=true");
+        }
+        let mut m_style = SarifSecurityMetadata::new();
+        m_style.inspect_properties(&json!({"tags": ["style", "reachability:"]}));
+        assert!(!m_style.kev);
+        assert_eq!(m_style.reachability, None);
+
+        let mut m_tag_reach = SarifSecurityMetadata::new();
+        m_tag_reach.inspect_properties(&json!({"tags": ["reachability:reachable"]}));
+        assert_eq!(m_tag_reach.reachability.as_deref(), Some("reachable"));
+
+        let mut m_reach = SarifSecurityMetadata::new();
+        m_reach.inspect_properties(&json!({"reachability": "   "}));
+        assert_eq!(m_reach.reachability, None);
+        m_reach.inspect_properties(&json!({"reachability": " reachable "}));
+        assert_eq!(m_reach.reachability.as_deref(), Some("reachable"));
+
+        let mut m_reach_obj = SarifSecurityMetadata::new();
+        m_reach_obj.inspect_properties(&json!({"reachability": {"status": "   "}}));
+        assert_eq!(m_reach_obj.reachability, None);
+        m_reach_obj.inspect_properties(&json!({"reachability": {"status": "reachable"}}));
+        assert_eq!(m_reach_obj.reachability.as_deref(), Some("reachable"));
+
+        let mut m_reach_state = SarifSecurityMetadata::new();
+        m_reach_state.inspect_properties(&json!({"reachability": {"state": "unknown"}}));
+        assert_eq!(m_reach_state.reachability.as_deref(), Some("unknown"));
+
+        let mut m_epss = SarifSecurityMetadata::new();
+        m_epss.inspect_properties(&json!({"epss": "   "}));
+        assert_eq!(m_epss.epss, None);
+        m_epss.inspect_properties(&json!({"epss": "0.91"}));
+        assert_eq!(m_epss.epss.as_deref(), Some("0.91"));
+
+        let mut m_epss_obj = SarifSecurityMetadata::new();
+        m_epss_obj.inspect_properties(&json!({"epss": {"score": "   "}}));
+        assert_eq!(m_epss_obj.epss, None);
+        m_epss_obj.inspect_properties(&json!({"epss": {"score": "0.55"}}));
+        assert_eq!(m_epss_obj.epss.as_deref(), Some("0.55"));
+
+        for falsy in ["", "   ", "false", "no", "0", "none"] {
+            let mut m = SarifSecurityMetadata::new();
+            m.inspect_properties(&json!({"kev": falsy}));
+            assert!(!m.kev, "expected kev={falsy:?} to be false");
+        }
+        for truthy in ["true", "yes"] {
+            let mut m = SarifSecurityMetadata::new();
+            m.inspect_properties(&json!({"kev": truthy}));
+            assert!(m.kev, "expected kev={truthy:?} to be true");
+        }
+        let mut m_kev_obj = SarifSecurityMetadata::new();
+        m_kev_obj.inspect_properties(&json!({"kev": {"listed": false}}));
+        assert!(!m_kev_obj.kev);
+        m_kev_obj.inspect_properties(&json!({"kev": {"listed": true}}));
+        assert!(m_kev_obj.kev);
+        let mut m_kev_obj2 = SarifSecurityMetadata::new();
+        m_kev_obj2.inspect_properties(&json!({"kev": {"known_exploited": true}}));
+        assert!(m_kev_obj2.kev);
+
+        let mut m_ss = SarifSecurityMetadata::new();
+        m_ss.inspect_properties(&json!({"security-severity": "   "}));
+        assert_eq!(m_ss.security_severity, None);
+        m_ss.inspect_properties(&json!({"security-severity": "8.8"}));
+        assert_eq!(m_ss.security_severity.as_deref(), Some("8.8"));
+        let mut m_ss_num = SarifSecurityMetadata::new();
+        m_ss_num.inspect_properties(&json!({"security-severity": 7.5}));
+        assert_eq!(m_ss_num.security_severity.as_deref(), Some("7.5"));
+    }
+
+    #[test]
+    fn issue_319_taxon_ref_hint_fix_and_code_flow_variants() {
+        let mut m_direct = SarifSecurityMetadata::new();
+        m_direct.inspect_taxon_ref(
+            &json!({"id": "79", "toolComponent": {"name": "CWE"}}),
+            &[],
+        );
+        m_direct.inspect_taxon_ref(
+            &json!({"id": "CWE-89", "toolComponent": {"name": "Other"}}),
+            &[],
+        );
+        assert_eq!(m_direct.cwes, vec!["CWE-79".to_string(), "CWE-89".to_string()]);
+
+        let taxonomies = vec![
+            json!({"name": "CWE", "taxa": [{"id": "22"}]}),
+            json!({"name": "Custom", "taxa": [{"id": "CWE-502"}]}),
+        ];
+        let mut m_idx = SarifSecurityMetadata::new();
+        m_idx.inspect_taxon_ref(
+            &json!({"index": 0, "toolComponent": {"index": 0}}),
+            &taxonomies,
+        );
+        m_idx.inspect_taxon_ref(
+            &json!({"index": 0, "toolComponent": {"index": 1}}),
+            &taxonomies,
+        );
+        assert_eq!(m_idx.cwes, vec!["CWE-22".to_string(), "CWE-502".to_string()]);
+
+        assert_eq!(
+            extract_sarif_hint_and_security(
+                &json!({"fixes": [{"description": {"text": "   "}}]}),
+                None,
+                &[],
+            )
+            .0,
+            None
+        );
+        assert_eq!(
+            extract_sarif_hint_and_security(
+                &json!({"fixes": [{"description": {"text": "Use params"}}]}),
+                None,
+                &[],
+            )
+            .0
+            .as_deref(),
+            Some("Use params")
+        );
+
+        let bases = HashMap::new();
+        let cf_res = json!({
+            "codeFlows": [{
+                "threadFlows": [{
+                    "locations": [
+                        {"location": {"physicalLocation": {"artifactLocation": {"uri": "src/z.rs"}, "region": {"startLine": 0}}, "message": {"text": "zero"}}},
+                        {"location": {"physicalLocation": {"artifactLocation": {"uri": "src/a.rs"}, "region": {"startLine": 10}}}},
+                        {"location": {"physicalLocation": {"artifactLocation": {"uri": "src/b.rs"}}, "message": {"text": "taint"}}},
+                        {"location": {"message": {"text": "sink"}}}
+                    ]
+                }]
+            }]
+        });
+        assert_eq!(
+            extract_sarif_code_flow(&cf_res, &bases, None),
+            vec![
+                "src/z.rs (zero)".to_string(),
+                "src/a.rs:10".to_string(),
+                "src/b.rs (taint)".to_string(),
+                "sink".to_string(),
+            ]
+        );
+    }
 }
