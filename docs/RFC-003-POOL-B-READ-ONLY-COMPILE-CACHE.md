@@ -6,6 +6,9 @@
 - **Tracking:** [#246](https://github.com/fike/sumex/issues/246), [#273](https://github.com/fike/sumex/issues/273) (builds on [#245](https://github.com/fike/sumex/issues/245))
 - **Scope:** `sumex-runner`, `sumex-worker`, `sumex-server`, `proto/sumex/v1/worker_plane.proto`, Helm chart, OPA/Rego policies
 
+> [!NOTE]
+> **Optional / Architecture RFC (Operators & Maintainers):** This design document captures the threat model and trade-offs for Pool B read-only `CARGO_TARGET_DIR` seeding. For day-to-day setup and Helm values, start with [Pool B Offline Dependency Caches](./how-to/kata-offline-cache.md) and [Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md).
+
 ## 1. Problem Statement & Threat Model
 
 Run-scoped Pool B `SandboxClaim` leases (#245) eliminate repeated cold dependency rebuilds across steps 2..N of a single `risk_level: HIGH` PR run. However, **step 1** inside a fresh ephemeral Kata microVM still starts with an empty disposable `CARGO_TARGET_DIR` (`emptyDir: {}`) and must compile the entire workspace dependency graph from scratch under constrained microVM quotas (for example, `4 vCPU` / `4 GiB` in `fike/ibitus-os` PR `#104`: `59.5s` for `check` and `153.0s` for `test-unit` vs. `20.7s` and `27.8s` on warm Pool A workers).

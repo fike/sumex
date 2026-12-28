@@ -9,7 +9,9 @@
 
 ## What Is Speculative CI/CD?
 
-Traditional CI is **reactive**: checks run only *after* `git commit` and `push`, causing `10–22 s` cloud VM boot overhead, noisy `"fixup"` commits, huge raw logs, and serialized `O(N * T)` merge queues. Inspired by CPU speculation and **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—across two loops:
+Traditional CI is **reactive**: checks run only *after* `git commit` and `push`, causing `10–22 s` cloud VM boot overhead, noisy `"fixup"` commits, huge raw logs, and serialized `O(N * T)` merge queues.
+
+Inspired by CPU speculation and **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results if it passes, or discarding the temporary tree with zero Git side effects—across two loops:
 
 1. **Loop 1 — Pre-Commit & AI Agent Speculation (`v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` test your uncommitted diff and new files in an isolated copy of the repo—returning cache hits, policy verdicts, and compact errors with **zero Git commits or working-tree mutations**.
 2. **Loop 2 — Parallel Merge Queue (`v0.2.0`, opt-in):** When concurrent changes queue on the same branch (`--github-speculative-queue` or MCP `speculative_queue: true`), Sumex tests non-conflicting stacked batches (`[P1]`, `[P1+P2]`, ...) in parallel and optionally merges passing batches via `--auto-merge-mode` (`git-ff` or `github`). *(Internals and trust rules: [Speculative Engine](./docs/explanation/speculative-engine.md).)*

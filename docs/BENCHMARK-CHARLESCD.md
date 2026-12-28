@@ -11,7 +11,9 @@ This study evaluates **Sumex** against **GitHub Actions** across identical commi
 > - **`4.4–53.6 ms`** per-step sandbox overhead across Pool A L1 sync, Overlay CoW, Firecracker KVM, and Kata Pool B microVMs.
 
 > [!NOTE]
-> **Baseline Snapshot & `v0.2.0` Soundness Note:** These benchmark sweeps were captured on the initial `v0.1.0` baseline, where the standalone TypeScript service (`butler`) triggered `AST_EARLY_CUTOFF` directly. Starting in `v0.2.0`, Sumex enforces a stricter soundness boundary ([Caching & AST Early Cutoff](./explanation/caching-and-ast-cutoff.md#2-tree-sitter-ast-early-cutoff)): a step's own `inputs` always hash exact bytes so internal breaks cannot hit cache, while downstream consumer steps (`depends_on`) prune in `0 ms` via upstream `interface_inputs` once upstream checks pass. Splitting `butler` into a library step (`butler-core`) and downstream test step (`butler-app`) achieves the same `0 ms` downstream skip under `v0.2.0`.
+> **Baseline Snapshot & `v0.2.0` Soundness Note:**
+> - **`v0.1.0` baseline:** These sweeps were captured on `v0.1.0`, where the standalone TypeScript service (`butler`) triggered `AST_EARLY_CUTOFF` directly.
+> - **`v0.2.0` soundness boundary:** A step's own `inputs` now always hash exact bytes while downstream consumers (`depends_on`) prune in `0 ms` via upstream `interface_inputs` ([Caching & AST Early Cutoff](./explanation/caching-and-ast-cutoff.md#2-tree-sitter-ast-early-cutoff)). Splitting `butler` into `butler-core` + `butler-app` keeps the same `0 ms` downstream skip.
 
 ---
 

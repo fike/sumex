@@ -120,7 +120,17 @@ With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches 
 
 1. **Publication Freshness (`<= 14` days):** Fails if the published API `date` is older than `--max-age-days` (`14` days by default) or if API JSON is missing/unreachable.
 2. **Local vs. API Parity:** Fails if any evaluated local check diverges from the published API score (`abs(local - api) >= 1`), except for the documented `License` `9/10` (local) vs. `10/10` (API) variance.
-3. **API-Only Governance Baseline:** Evaluates `Maintained` (hard floor `1/10` once the repo is `>= 90` days old, target `>= 8/10`; `< 90`-day repositories warn cleanly when `Maintained == 0`), `Packaging` (expected `10` vs `-1` drift warns cleanly until the first release workflow run publishes assets), `Branch-Protection` (target `>= 6/10`), `CI-Tests` (target `>= 5/10`), `CII-Best-Practices` (target `>= 5/10`), `Code-Review` (target `>= 5/10`), and `Signed-Releases` (target `>= 8/10`; keyless Cosign release signing shipped in `v0.2.0` via `.github/workflows/release-binaries.yml`). Checks below target emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed during release readiness audits.
+3. **API-Only Governance Baseline:** Below-target checks emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed:
+
+   | Scorecard Check | Target / Baseline Behavior |
+   | :--- | :--- |
+   | `Maintained` | Hard floor `1/10` once repo is `>= 90` days old (target `>= 8/10`); `< 90`-day repos warn at `0` |
+   | `Packaging` | Expected `10` vs `-1` drift warns cleanly until the first release workflow publishes assets |
+   | `Branch-Protection` | Target `>= 6/10` |
+   | `CI-Tests` | Target `>= 5/10` |
+   | `CII-Best-Practices` | Target `>= 5/10` |
+   | `Code-Review` | Target `>= 5/10` |
+   | `Signed-Releases` | Target `>= 8/10` (keyless Cosign shipped in `v0.2.0` via `release-binaries.yml`) |
 
 ### Common Modes & Divergence Triage
 

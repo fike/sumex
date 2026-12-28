@@ -74,7 +74,9 @@ When a matching passing entry exists in SQLite:
 
 ## 2. Tree-sitter AST Early Cutoff
 
-**What is an AST, and why hash it?** An **AST (Abstract Syntax Tree)** is the structured syntax tree a parser builds from source code—separating external API declarations (`pub fn`, `export interface`, parameter/return types) from comments, formatting, and private implementation bodies (`{ ... }`). Standard SHA-256 byte caching (`EXACT_CAS`) treats every byte equally, so adding a comment in a core library forces downstream consumers to re-run their entire test suite. Using **`tree-sitter`** (an incremental sub-millisecond multi-language parser), Sumex hashes public interface signatures separately—turning downstream false cache misses into **`0 ms`** skips. *(See [What Is an AST — and Why Use AST Caching?](./why-these-technologies.md#5-what-is-an-ast--and-why-use-ast-caching).)*
+**What is an AST, and why hash it?** An **AST (Abstract Syntax Tree)** is the structured syntax tree a parser builds from source code—separating external API declarations (`pub fn`, `export interface`, parameter/return types) from comments, formatting, and private implementation bodies (`{ ... }`).
+
+Standard SHA-256 byte caching (`EXACT_CAS`) treats every byte equally, so adding a comment in a core library forces downstream tests to re-run. Using **`tree-sitter`** (an incremental sub-millisecond multi-language parser), Sumex hashes public signatures separately—turning downstream false cache misses into **`0 ms`** skips ([Why AST Caching?](./why-these-technologies.md#5-what-is-an-ast--and-why-use-ast-caching)).
 
 ![Why a DAG and What Is AST Caching: Parallel Waves and Syntax Tree Cutoff](../assets/diagram-why-dag-and-ast.svg)
 
