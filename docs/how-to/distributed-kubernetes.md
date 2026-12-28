@@ -163,6 +163,19 @@ The Helm chart (`deploy/helm/sumex/values.yaml`, validated by `values.schema.jso
 - **Policy Guardrails (`controlPlane.policy`):** `requireTestsOnSrcChange` (`false`), `blockPipelineEditsByAgent` (`true`), `detectRewardHacking` (`true`), `blockSecrets` (`true`), and `sensitivePathPrefixes` (`[]`).
 - **Pool B Resilience (`kataPool`):** `auth.existingSecret` (fetch-only `kata-worker-auth-token`), `unreconciledGraceSecs` (`30`), `circuitBreakerThreshold` (`3`), and `circuitBreakerBackoffSecs` (`30`).
 
+### CLI Defaults vs. Helm Chart Defaults & Unmapped Flags
+
+Keep these subtle differences in mind when moving from local binaries to Helm (`deploy/helm/sumex/values.yaml`):
+
+| Setting | Binary CLI Default | Helm `values.yaml` Default |
+| :--- | :--- | :--- |
+| **`kernelIsolation` (`--runner local`)** | `off` | `best-effort` (Pool A & Pool B) |
+| **`l1CasMaxGb`** | `10` GiB | `6` GiB (Pool A) / `1` GiB (Pool B) |
+| **`maxCargoTargetGb`** | `0` (unlimited) | `8` GiB (Pool A) / `5` GiB (Pool B) |
+| **`compileCacheSeed.maxCopyMb`** | `2048` MiB | `4096` MiB (Pool B) |
+
+Flags present in `sumex-server` / `sumex-worker` without dedicated `values.yaml` keys yet (configure via `extraEnv` or custom args until chart keys are added): `--github-speculative-queue` (`SUMEX_GITHUB_SPECULATIVE_QUEUE`), `--compiler-cache-rw-token` (`SUMEX_COMPILER_CACHE_RW_TOKEN`), `--compiler-cache-ro-token` (`SUMEX_COMPILER_CACHE_RO_TOKEN`), and worker `--sccache-remote-token` (`SUMEX_WORKER_SCCACHE_REMOTE_TOKEN`).
+
 ## 3. Bare-Metal `systemd` & Raw Kubernetes Manifests
 
 For environments that prefer declarative raw manifests or host-level service units over Helm:

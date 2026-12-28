@@ -81,6 +81,33 @@ export default definePipeline({
 > - **`distiller` Parsers:** Built-in `DiagnosticParser` presets parse `cargo` JSON / `rustc` text / native `cargo test` panics, `tsc`, `jest`/`vitest`, `pytest`/`ruff`/`mypy`, `go`, `junit`/`maven`/`gradle`/`javac` (XXE-safe JUnit XML + Surefire/Gradle/`javac`), `sarif` (SARIF 2.1.0), and `generic` `file:line` patterns (with 8-line tail fallback), capped at `50` stored diagnostics per step and bounded by MCP `max_diagnostics` (default `10`) plus optional `max_tokens` budget, with `tree-sitter` `.scm` `AstContext` enclosing-symbol resolution across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java.
 > - **`evalStep`, `schedule` & `import-gha` Caveats:** When `sumex-server` starts without `--eval-endpoint`, `blocking: true` `evals` gates fail closed with an explicit `SKIPPED (unconfigured)` verdict, while advisory (`blocking: false`) evals emit `SKIPPED (unconfigured)` without failing the run. `model_profile` is restricted to `--eval-model` plus any operator `--eval-allowed-model` entries. `schedule.cron` / `interval_secs` expressions are validated when the background scheduler ticks rather than during `sumex-dsl` evaluation (with `cron` taking precedence over `interval_secs`). When importing YAML via `sumex import-gha`, `run:` blocks emit `sh -ec` / `bash -eo pipefail -c` commands and `${{ secrets.* }}` references are placed in `env_allowlist`, where standard credential names are stripped by the runner's denylist below.
 
+## DAG Dependency & Stage Validation Rules
+
+`DagSpec::validate_and_plan` enforces these structural invariants before any step executes (and `sumex validate` checks them offline):
+
+| Rule (`DagError`) | Constraint |
+| :--- | :--- |
+| **`CrossStageDependencyInversion`** | `pre_pr` → `pre_pr` only; `post_merge` → `pre_pr \| post_merge`; `release` → `pre_pr \| post_merge \| release`; `scheduled` → `pre_pr \| post_merge \| scheduled`; `eval` → `pre_pr \| post_merge \| eval` |
+| **`BlockingDependsOnAdvisory`** | Neither a `blocking: true` step nor a `blocking: true` `evalStep` may depend on a `blocking: false` advisory step |
+| **`RequiredDependsOnOnDemand`** | Non-`on_demand` steps cannot depend on `on_demand: true` steps |
+| **`ScheduleOnNonScheduledStep`** | Per-step `schedule` is valid only when `stage: "scheduled"` |
+| **`InterfaceInputsWithoutDependency`** | Setting `interface_inputs` requires a non-empty `depends_on` list |
+
+### Minimal Advisory (`blocking: false`) & On-Demand (`on_demand: true`) Example
+
+```ts
+step("audit-advisory", {
+  command: ["cargo", "clippy", "--workspace", "--", "-W", "clippy::pedantic"],
+  blocking: false, // Failures emit ADVISORY_FAILED (neutral Check Run, never blocks merge)
+}),
+step("full-mutation-sweep", {
+  stage: "pre_pr",
+  on_demand: true, // Skipped on routine PR runs; triggered via `/test full-mutation-sweep` or `--step`
+  depends_on: ["test-unit"],
+  command: ["sumex-mutants", "-p", "my-core", "--baseline", "skip"],
+}),
+```
+
 ## Complete Example: `inputs` vs. `interface_inputs` & `ast_early_cutoff`
 
 ```ts
@@ -124,7 +151,7 @@ Evaluation gates defined via `evalStep(id, config)` execute after all DAG waves 
 
 | Field | Type | Default | Purpose |
 | :--- | :--- | :--- | :--- |
-| `depends_on` | `string[]` | `undefined` | Optional upstream step IDs evaluated before the gate; evals execute post-DAG |
+| `depends_on` | `string[]` | `undefined` | Optional upstream step IDs evaluated before the gate; evals execute post-DAG (`blocking: true` evals cannot depend on `blocking: false` advisory steps) |
 | `model_profile` | `string` | `"default-judge"` | Model identifier forwarded to the OpenAI-compatible eval endpoint; blank or `"default-judge"` falls back to `--eval-model`, and any other value must appear in `--eval-allowed-model` |
 | `rubric` | `string` | *Required* | Natural-language evaluation prompt judged over the patch diff and step summary |
 | `blocking` | `boolean` | `false` | When `true`, failed eval verdicts fail the overall run |
@@ -202,11 +229,47 @@ step("integration", {
 })
 ```
 
+Minimal `.sumex/mocks/stripe.json` (`MolockConfig` route table; `64 KiB` max HTTP request/response cap, `delay_ms` capped at `30000`, `session_isolation` enforces `X-Molock-Session`):
+
+```json
+{
+  "routes": [
+    {
+      "method": "POST",
+      "path": "/v1/charges",
+      "status": 200,
+      "content_type": "application/json",
+      "headers": { "x-mock-id": "chg_test" },
+      "body": "{\"id\":\"ch_123\",\"paid\":true}",
+      "delay_ms": 0,
+      "expect_calls": 1
+    },
+    {
+      "method": "GET",
+      "path": "/v1/events",
+      "sse_events": ["data: {\"type\":\"charge.succeeded\"}\n\n"]
+    },
+    {
+      "method": "GET",
+      "path": "/v1/flaky",
+      "fault": "reset"
+    }
+  ]
+}
+```
+
 ## Isolated Step Environment, Secret Denylist & `ToolchainCacheLayout`
 
 Each step executes inside an environment cleared to minimal system defaults (`PATH`, `HOME`, `USER`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`), merged with persistent `ToolchainCacheLayout` directories (unless overridden by host/worker config), non-denied static `step.env`, and `step.env_allowlist` (evaluated on the Control Plane host and hashed into `EXACT_CAS` keys).
 
-- **Blocked Environment Variables (Both `env` and `env_allowlist`):** Control Plane credentials and dynamic-linker variables are **silently stripped**—`GITHUB_TOKEN`, `GH_TOKEN`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `SUMEX_AUTH_TOKEN`, `SUMEX_SECRETS_FILE`, `SUMEX_SECRET_*`, `SUMEX_GITHUB_*`, `SUMEX_K8S_*`, `SUMEX_EVAL_*`, `SUMEX_GRPC_*`, `LD_*` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`), and `DYLD_*`. Note that `SecretVault` (`--secrets-file`, `SUMEX_SECRET_*`) is **redaction-only** and never injects secrets into step processes. See [Runtime Credentials vs. `SecretVault` Redaction](../explanation/policy-and-security.md#3-post-execution-scrubbing-provenance--audit-ledger) for safe `post_merge` deployment credentials, [Core Concepts](../explanation/from-ci-to-sumex.md), [Speculative Engine](../explanation/speculative-engine.md), and the [Glossary](./glossary.md).
+- **Blocked & Runner-Protected Environment Variables (Silently Stripped):** `sumex-runner` (`crates/sumex-runner/src/env.rs`) **silently strips** every variable below from `step.env` and `step.env_allowlist`—no error is raised at DSL evaluation time. Note that `SecretVault` (`--secrets-file`, `SUMEX_SECRET_*`) is **redaction-only** and never injects secrets into step processes. See [Runtime Credentials vs. `SecretVault` Redaction](../explanation/policy-and-security.md#3-post-execution-scrubbing-provenance--audit-ledger) for safe `post_merge` deployment credentials, [Core Concepts](../explanation/from-ci-to-sumex.md), [Speculative Engine](../explanation/speculative-engine.md), and the [Glossary](./glossary.md).
+
+| Category | Stripped / Protected Names & Prefixes |
+| :--- | :--- |
+| **Credentials & API tokens** | `GITHUB_TOKEN`, `GH_TOKEN`, `GH_*`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `AWS_*`, `AZURE_*` (`AZURE_CLIENT_SECRET`), `GCP_*` (`GCP_SERVICE_ACCOUNT_KEY`), `GOOGLE_*` (`GOOGLE_APPLICATION_CREDENTIALS`), `NPM_TOKEN`, `NODE_AUTH_TOKEN`, `CARGO_REGISTRY_TOKEN`, `PYPI_TOKEN`, `TWINE_PASSWORD`, `NUGET_API_KEY`, `DOCKER_AUTH_CONFIG`, `DOCKER_PASSWORD`, `VAULT_TOKEN`, `DATABASE_URL`, `PGPASSWORD`, `REDIS_PASSWORD`, `GITLAB_TOKEN`, `CI_JOB_TOKEN`, `NEON_API_KEY`, `ACTIONS_ID_TOKEN_*`, `SUMEX_AUTH_TOKEN`, `SUMEX_WORKER_AUTH_TOKEN`, `SUMEX_KATA_WORKER_AUTH_TOKEN`, `SUMEX_SECRETS_FILE`, `SUMEX_SECRET_*`, `SUMEX_GITHUB_*`, `SUMEX_K8S_*`, `SUMEX_EVAL_*`, `SUMEX_GRPC_*`, `SUMEX_NEON_*`, `SUMEX_PROVENANCE_*` |
+| **Network proxies & SSH sockets** | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `SSH_AUTH_SOCK`, `GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_ASKPASS`, `GIT_EXEC_PATH`, `GIT_TEMPLATE_DIR`, `GIT_PROXY_COMMAND`, `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR`, `GIT_PAGER`, `GIT_EXTERNAL_DIFF`, `GIT_CONFIG_*` |
+| **Dynamic linker, shell & runtime hijack** | `LD_*` (`LD_PRELOAD`, `LD_LIBRARY_PATH`, `LD_AUDIT`), `DYLD_*`, `BASH_ENV`, `ENV`, `BASH_FUNC_*`, `SHELLOPTS`, `BASHOPTS`, `IFS`, `CDPATH`, `ZDOTDIR`, `GCONV_PATH`, `GLIBC_TUNABLES`, `HOSTALIASES`, `LOCPATH`, `NLSPATH`, `RES_OPTIONS`, `NODE_OPTIONS`, `NODE_PATH`, `NODE_EXTRA_CA_CERTS`, `PYTHONSTARTUP`, `PYTHONPATH`, `PYTHONHOME`, `PYTHONUSERBASE`, `PERL5OPT`, `PERL5LIB`, `PERLLIB`, `RUBYOPT`, `RUBYLIB`, `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `JVM_OPTS`, `RUSTC`, `RUSTC_WRAPPER`, `RUSTC_WORKSPACE_WRAPPER`, `CARGO_BUILD_RUSTC*`, `CARGO_REGISTRIES_*`, `COSIGN_*`, `SIGSTORE_*`, `OTEL_EXPORTER_OTLP_*`, `SCCACHE_*`, `KUBERNETES_*` |
+| **Runner-protected (cannot be overwritten)** | `PATH`, `HOME`, `USER`, `CARGO_HOME`, `RUSTUP_HOME`, `TMPDIR`, `CARGO_TARGET_DIR`, `SUMEX_DIFF_FILE`, `SUMEX_MUTANT_CACHE_SEED`, `SUMEX_MUTANT_CACHE_OUT`, `RUSTC_WRAPPER`, `SCCACHE_*`, `GOCACHE`, `GOMODCACHE`, `NPM_CONFIG_CACHE`, `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `PLAYWRIGHT_BROWSERS_PATH` |
 
 | Environment Variable | Subdirectory under `--toolchains-dir` | Toolchain |
 | :--- | :--- | :--- |

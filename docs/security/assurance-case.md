@@ -18,7 +18,20 @@ This document defines Sumex's **Security Assurance Case**—a plain-language con
 - **Pool B Fail-Closed vs. Trusted Fallback When Unconfigured:** In `--runner cluster` or `hybrid` modes, if `--k8s-warm-pool` / `--k8s-api-url` (`kataPool.enabled=true` in Helm) is omitted, explicit `isolation: "ephemeral_vm"` steps and untrusted PRs (`require_ephemeral_vm`) **fail closed** (`RunnerError::Remote`). Only trusted `"HIGH"` risk diffs and `isolation: "auto"` + `stage: "release"` steps fall back to warm Pool A workers (or Tier 0 local). Deploy with `--k8s-warm-pool` + `--k8s-api-url` configured (or `--runner k8s-sandbox` to fail closed at startup if Pool B is unavailable).
 - **Compromised Host Kernel or GitHub App Key Custody:** Sumex assumes the Control Plane host kernel, Kubernetes control plane, and operator-provisioned secret files (`~/.config/sumex/github-app.pem`, K8s Secrets) are protected by the host administrator.
 
-## 2. Trust Boundaries & Data Flow
+## 2. Network & Privacy Model ("What Leaves the Host?")
+
+By default, Sumex initiates **zero outbound internet traffic** on its own. External connections occur only when an operator explicitly enables an integration below (user-defined step commands inside `local`/`overlay` still share host networking unless `--sandbox-isolate-network` or Pool B `NetworkPolicy` is enabled):
+
+| Mode / Feature | Destination | Data Sent |
+| :--- | :--- | :--- |
+| **Local CLI / TUI / MCP default** *(no GitHub/eval/OTLP/Cosign flags)* | None (loopback `:50051` / `:8080` only) | Nothing leaves the host from Sumex itself |
+| **Outbound GitHub Poller** (`--github-repo`) | `--github-api-url` (`api.github.com`) & `--github-clone-url` | Conditional `If-None-Match` ETag polls, Git mirror fetches, redacted Check Run summaries/logs, PR comments, and collaborator/label API calls |
+| **Optional LLM Evals** (`--eval-endpoint`) | Configured OpenAI-compatible `<endpoint>/chat/completions` (`https://` required for non-loopback with API key) | `rubric`, `step_summary_json` (`<= 16 KiB`), and truncated `unified_diff` (`<= 8000 B`; untracked `extra_files` are omitted) |
+| **Optional OTLP Telemetry** (`--otlp-endpoint`) | `<endpoint>/v1/metrics` | Aggregated Prometheus/OTel counters & histograms only (no source code, diffs, or logs) |
+| **Optional Cosign Signing** (`--provenance-signing`) | Sigstore Fulcio / Rekor v2 or `--provenance-tsa-url` | Artifact digest / SLSA statement metadata on authoritative `post_merge` / `release` runs only |
+| **Optional `branch_hook: "neon"`** | Configured Neon `api_base_url` | Branch create/delete API calls using `SUMEX_NEON_API_KEY` |
+
+## 3. Trust Boundaries & Data Flow
 
 ![Sumex Trust Boundaries B1–B4, PolicyEngine Guardrails, and Post-Run Provenance](../assets/diagram-policy-governance-provenance.svg)
 
@@ -29,7 +42,7 @@ This document defines Sumex's **Security Assurance Case**—a plain-language con
 | **B3 — Control Plane to Pool A Warm Workers** | Workspace manifests, CAS blob requests, step output artifacts | gRPC TLS/mTLS (`--grpc-tls-*`), dedicated `--worker-auth-token` (falling back to `--auth-token`), optional `--allowed-worker-hosts` allowlist, and non-loopback `sumex-worker` fail-closed auth; SHA-256 verification on both `FetchBlobs` (`L1CasStore::put_verified`) and step output write-back; strict relative-path sanitization (`sanitize_rel_path`) + `cap-std` workspace confinement. |
 | **B4 — Control Plane to Pool B Ephemeral Kata Sandboxes** | Untrusted execution code, build scripts, test payloads | With `--k8s-run-scoped-leases=true` (default), non-release `HIGH`-risk steps within a single `run_id` may share an ephemeral `SandboxClaim` / `emptyDir` destroyed when the run finishes, while `stage: "release"` and explicit `isolation: "ephemeral_vm"` always use 1 single-use VM per step; KVM/Cloud Hypervisor hardware VM (`kata-clh-runtime-rs` / `kata-clh`); fetch-only `--kata-worker-auth-token` (`FetchBlobs` only) and read-only `/cache/sccache` (`--compiler-cache-ro-token` / `--kata-worker-auth-token` fallback; writes return `403`); read-only `compileCacheSeed` / `offlineCache` mounts; `NetworkPolicy` allowing only Control Plane gRPC, optional read-only compiler-cache port, & `kube-dns`; `automountServiceAccountToken: false`; zero SSH/GitHub secrets mounted. |
 
-## 3. Application of Secure Design Principles
+## 4. Application of Secure Design Principles
 
 | Principle | How Sumex Implements It |
 | :--- | :--- |
@@ -39,7 +52,7 @@ This document defines Sumex's **Security Assurance Case**—a plain-language con
 | **Fail-Safe Defaults** | All edits to `.sumex/` (regardless of `actor.kind`) and deleted test assertions escalate to human review; secret matches abort execution pre-dispatch (`BLOCKED_BY_POLICY`); `ephemeral_vm` and untrusted fork PRs fail closed without Pool B; listeners bind `127.0.0.1` by default and fail closed on non-loopback without auth. |
 | **Economy of Mechanism** | Content-addressed workspace snapshots and `.sumex/pipeline.ts` SDK reuse a small Rust core (`sumex-core`, `sumex-policy`, `sumex-runner`) audited in CI with mutation testing (`cargo-mutants`). |
 
-## 4. Mitigation of Common Weaknesses (`CWE` — Common Weakness Enumeration)
+## 5. Mitigation of Common Weaknesses (`CWE` — Common Weakness Enumeration)
 
 | Weakness Class (`CWE`) | Architectural & Code Mitigation | Verification Evidence |
 | :--- | :--- | :--- |

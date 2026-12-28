@@ -241,7 +241,7 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 
 ### 4.1 HTTP REST & MCP Endpoints
 
-When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protected endpoints require `Authorization: Bearer <SUMEX_AUTH_TOKEN>`.
+When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protected endpoints require `Authorization: Bearer <SUMEX_AUTH_TOKEN>`. All non-`/healthz` HTTP routes also enforce global `Host` / `Origin` DNS-rebinding guards (`#366`: loopback, explicit non-`0.0.0.0` bind IP, or `--http-allowed-host` / `--http-allowed-origin`), and batched JSON-RPC responses on `POST /mcp` are capped at **`4 MiB`** aggregate (`413` / JSON-RPC `-32000`).
 
 | Endpoint | Method | Bearer Auth | Purpose |
 | :--- | :---: | :---: | :--- |
@@ -285,7 +285,7 @@ Tools are advertised via MCP `tools/list` and invoked via `tools/call`:
   - **Input:** `required: ["run_id"]` (non-empty `string`).
   - **Response:** Requests cooperative cancellation of an active speculative or asynchronous run and returns `{ run_id, cancelled, state, message }` (`cancelled: true, state: "CANCELLING"` when active; `cancelled: false` with the terminal state when already finished; `isError: true` when not found).
 - **`get_step_logs`**:
-  - **Input:** `required: ["run_id", "step_id"]` (non-empty `string`s), optional `tail_lines` (`integer >= 0`), and optional `max_tokens` (`integer >= 0`, approximate 4-byte/token budget, default `16384`).
+  - **Input:** `required: ["run_id", "step_id"]` (non-empty `string`s), optional `tail_lines` (`integer >= 0`), and optional `max_tokens` (`integer >= 0`, approximate 4-byte/token budget, default `16384`, hard-capped at `262144` / `1 MiB` per `#366`).
   - **Response:** Reads raw CAS logs for `(run_id, step_id)`, scrubs secrets via `SecretVault`, applies optional `tail_lines` and UTF-8-safe `max_tokens` tail slicing, and returns `{ run_id, step_id, raw_log_cas_hash, logs, total_lines, returned_lines, total_bytes, returned_bytes, estimated_tokens, truncated }`.
 
 ### 4.3 gRPC Services (`proto/sumex/v1/*.proto`)
