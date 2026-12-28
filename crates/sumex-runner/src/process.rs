@@ -67,6 +67,28 @@ impl Drop for ProcessGroupGuard {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+const WAITID_UNREAPED_OPTIONS: libc::c_int = libc::WEXITED + libc::WNOHANG + libc::WNOWAIT;
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaitidErrAction {
+    Retry,
+    Unsupported,
+    Fatal,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+fn classify_waitid_error(err: &std::io::Error) -> WaitidErrAction {
+    if err.kind() == std::io::ErrorKind::Interrupted {
+        WaitidErrAction::Retry
+    } else if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
+        WaitidErrAction::Unsupported
+    } else {
+        WaitidErrAction::Fatal
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub(super) fn poll_child_unreaped(pid: u32) -> std::io::Result<Option<bool>> {
     loop {
         // SAFETY: `libc::siginfo_t` is a plain C ABI struct where all-zeros is a valid
@@ -80,35 +102,41 @@ pub(super) fn poll_child_unreaped(pid: u32) -> std::io::Result<Option<bool>> {
                 libc::P_PID,
                 pid as libc::id_t,
                 &raw mut siginfo,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                WAITID_UNREAPED_OPTIONS,
             )
         };
         if rc == 0 {
             return Ok((siginfo.si_signo != 0).then_some(true));
         }
         let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::Interrupted {
-            continue;
+        match classify_waitid_error(&err) {
+            WaitidErrAction::Retry => continue,
+            WaitidErrAction::Unsupported => return Ok(Some(false)),
+            WaitidErrAction::Fatal => return Err(err),
         }
-        if matches!(err.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EINVAL)) {
-            return Ok(Some(false));
-        }
-        return Err(err);
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(unix)]
 pub(super) async fn wait_child_unreaped(
     pid: u32,
     sigchld: &mut tokio::signal::unix::Signal,
 ) -> std::io::Result<bool> {
-    loop {
-        if let Some(done) = poll_child_unreaped(pid)? {
-            return Ok(done);
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    {
+        loop {
+            if let Some(done) = poll_child_unreaped(pid)? {
+                return Ok(done);
+            }
+            if sigchld.recv().await.is_none() {
+                return Ok(false);
+            }
         }
-        if sigchld.recv().await.is_none() {
-            return Ok(false);
-        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+    {
+        let _ = (pid, sigchld);
+        Ok(false)
     }
 }
 
@@ -137,29 +165,18 @@ where
     status
 }
 
-#[cfg(all(
-    unix,
-    not(any(target_os = "linux", target_os = "android", target_os = "macos"))
-))]
-pub(super) async fn wait_child_unreaped(
-    _pid: u32,
-    _sigchld: &mut tokio::signal::unix::Signal,
-) -> std::io::Result<bool> {
-    Ok(false)
-}
-
 pub(super) fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
     let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
     let marker_bytes = marker.as_bytes();
     if max_bytes >= marker_bytes.len() {
-        let mut keep = max_bytes - marker_bytes.len();
-        while keep > 0
-            && buf
-                .get(keep)
-                .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
-        {
-            keep -= 1;
-        }
+        let keep = max_bytes - marker_bytes.len();
+        let keep = (0..=keep)
+            .rev()
+            .find(|&i| {
+                buf.get(i)
+                    .is_none_or(|b| (b & 0b1100_0000) != 0b1000_0000)
+            })
+            .unwrap_or(0);
         buf.truncate(keep);
         buf.extend_from_slice(marker_bytes);
     } else {
@@ -190,14 +207,10 @@ where
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if buf.len() < max_bytes {
-                            let avail = max_bytes - buf.len();
-                            let take = avail.min(n);
-                            buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
-                            if take < n {
-                                truncated = true;
-                            }
-                        } else {
+                        let avail = max_bytes.saturating_sub(buf.len());
+                        let take = avail.min(n);
+                        buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+                        if take < n {
                             truncated = true;
                         }
                     }
@@ -821,7 +834,10 @@ mod tests {
             cache_policy: CachePolicy::Disabled,
             ast_early_cutoff: AstEarlyCutoffConfig::default(),
             flakiness: FlakinessConfig::default(),
-            resources: ResourceLimits::default(),
+            resources: ResourceLimits {
+                timeout_ms: 5_000,
+                ..ResourceLimits::default()
+            },
             distiller: DistillerKind::Auto,
             isolation: IsolationTier::Auto,
             concurrency_group: None,
@@ -945,5 +961,161 @@ mod tests {
             env_on.get("CARGO_HOME").map(String::as_str),
             Some(eph.cargo_home.to_string_lossy().as_ref())
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[test]
+    fn issue_319_waitid_unreaped_options_and_error_classification() {
+        assert_eq!(
+            WAITID_UNREAPED_OPTIONS,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT
+        );
+        assert_eq!(
+            classify_waitid_error(&std::io::Error::from(std::io::ErrorKind::Interrupted)),
+            WaitidErrAction::Retry
+        );
+        assert_eq!(
+            classify_waitid_error(&std::io::Error::from_raw_os_error(libc::ENOSYS)),
+            WaitidErrAction::Unsupported
+        );
+        assert_eq!(
+            classify_waitid_error(&std::io::Error::from_raw_os_error(libc::EINVAL)),
+            WaitidErrAction::Unsupported
+        );
+        assert_eq!(
+            classify_waitid_error(&std::io::Error::from_raw_os_error(libc::ECHILD)),
+            WaitidErrAction::Fatal
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_319_process_group_guard_disarm_clears_pgid() {
+        let mut guard = ProcessGroupGuard::new(Some(999_999));
+        guard.disarm();
+        assert!(guard.pgid.is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+    #[tokio::test]
+    async fn issue_319_poll_child_unreaped_reports_running_and_exited() {
+        let mut sleeper = Command::new("sleep").arg("0.4").spawn().unwrap();
+        let sleeper_pid = sleeper.id().unwrap();
+        assert_eq!(poll_child_unreaped(sleeper_pid).unwrap(), None);
+        let _ = sleeper.kill().await;
+        let _ = sleeper.wait().await;
+
+        let mut quick = Command::new("true").spawn().unwrap();
+        let quick_pid = quick.id().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut observed_done = false;
+        while Instant::now() < deadline {
+            if poll_child_unreaped(quick_pid).unwrap() == Some(true) {
+                observed_done = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = quick.wait().await;
+        assert!(
+            observed_done,
+            "poll_child_unreaped must report Some(true) for exited unreaped child within 500ms"
+        );
+    }
+
+    #[test]
+    fn issue_319_truncate_buf_to_limit_respects_utf8_and_exact_boundaries() {
+        let max_bytes = 64usize;
+        let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
+        let keep = max_bytes - marker.len();
+        assert_eq!(keep, 21);
+
+        // ASCII '@' (0x40 = 0b0100_0000) right at index `keep` must keep full prefix untouched.
+        let mut ascii = vec![b'a'; keep];
+        ascii.push(b'@');
+        ascii.extend_from_slice(b"trailing-bytes");
+        truncate_buf_to_limit(&mut ascii, max_bytes);
+        let mut expected_ascii = vec![b'a'; keep];
+        expected_ascii.extend_from_slice(marker.as_bytes());
+        assert_eq!(ascii, expected_ascii);
+
+        // 4-byte UTF-8 crab emoji straddling `keep` (starts at index 19, bytes 19..23).
+        let mut utf8 = vec![b'x'; keep - 2];
+        utf8.extend_from_slice("🦀".as_bytes());
+        utf8.extend_from_slice(b"overflow-tail-bytes");
+        truncate_buf_to_limit(&mut utf8, max_bytes);
+        let expected_utf8 = format!("{}{marker}", "x".repeat(keep - 2));
+        assert_eq!(utf8, expected_utf8.as_bytes());
+
+        // All continuation bytes (0x80) collapse prefix to 0.
+        let mut cont = vec![0x80u8; max_bytes + 5];
+        truncate_buf_to_limit(&mut cont, max_bytes);
+        assert_eq!(cont, marker.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn issue_319_spawn_pipe_reader_with_limit_handles_chunk_boundaries() {
+        use tokio::io::AsyncWriteExt;
+
+        // Exact fit across two chunks must NOT truncate.
+        let (mut w_exact, r_exact) = tokio::io::duplex(256);
+        let t_exact = spawn_pipe_reader_with_limit(Some(r_exact), 8).unwrap();
+        w_exact.write_all(b"aaaa").await.unwrap();
+        w_exact.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        w_exact.write_all(b"bbbb").await.unwrap();
+        drop(w_exact);
+        assert_eq!(t_exact.await.unwrap(), b"aaaabbbb");
+
+        // Overflow on second chunk truncates to <= max_bytes with marker.
+        let max_bytes = 64usize;
+        let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
+        let (mut w_ov2, r_ov2) = tokio::io::duplex(256);
+        let t_ov2 = spawn_pipe_reader_with_limit(Some(r_ov2), max_bytes).unwrap();
+        w_ov2.write_all(&vec![b'a'; 10]).await.unwrap();
+        w_ov2.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        w_ov2.write_all(&vec![b'b'; 60]).await.unwrap();
+        drop(w_ov2);
+        let out_ov2 = t_ov2.await.unwrap();
+        assert!(out_ov2.len() <= max_bytes);
+        assert!(out_ov2.ends_with(marker.as_bytes()));
+
+        // Overflow on first chunk followed by second chunk stays truncated at <= max_bytes.
+        let (mut w_ov1, r_ov1) = tokio::io::duplex(256);
+        let t_ov1 = spawn_pipe_reader_with_limit(Some(r_ov1), max_bytes).unwrap();
+        w_ov1.write_all(&vec![b'c'; 70]).await.unwrap();
+        w_ov1.flush().await.unwrap();
+        tokio::task::yield_now().await;
+        w_ov1.write_all(&vec![b'd'; 16]).await.unwrap();
+        drop(w_ov1);
+        let out_ov1 = t_ov1.await.unwrap();
+        assert!(out_ov1.len() <= max_bytes);
+        assert!(out_ov1.ends_with(marker.as_bytes()));
+    }
+
+    #[test]
+    fn issue_319_append_capped_output_guards_truncated_empty_and_overflow() {
+        let mut acc = b"kept".to_vec();
+        let mut truncated = true;
+        append_capped_output(&mut acc, b"more", &mut truncated, 64);
+        assert_eq!(acc, b"kept");
+        assert!(truncated);
+
+        let mut acc_empty = b"kept".to_vec();
+        let mut truncated_empty = false;
+        append_capped_output(&mut acc_empty, b"", &mut truncated_empty, 64);
+        assert_eq!(acc_empty, b"kept");
+        assert!(!truncated_empty);
+
+        // len=1, chunk=64, max=64 -> 1 + 64 > 64 (unlike 1 * 64 <= 64).
+        let max_bytes = 64usize;
+        let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
+        let mut acc_ov = vec![b'a'];
+        let mut truncated_ov = false;
+        append_capped_output(&mut acc_ov, &vec![b'b'; 64], &mut truncated_ov, max_bytes);
+        assert!(truncated_ov);
+        assert!(acc_ov.len() <= max_bytes);
+        assert!(acc_ov.ends_with(marker.as_bytes()));
     }
 }
