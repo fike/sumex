@@ -11,8 +11,8 @@
 
 Traditional CI is **reactive**: checks run only *after* `git commit` and `push`, causing `10–22 s` cloud VM boot overhead, noisy `"fixup"` commits, huge raw logs, and serialized `O(N * T)` merge queues. Inspired by CPU speculation and **Optimistic Concurrency Control (OCC)**, Sumex executes your pipeline against a disposable **hypothetical state** (*"what if this uncommitted diff or stacked PR batch were already merged?"*)—keeping verified results and cache entries if it passes, or discarding the temporary tree with zero Git side effects if it fails—across two loops:
 
-1. **Loop 1 — Pre-Commit & MCP Patch Speculation (Shipped in `v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` send uncommitted `unified_diff` + `extra_files` into an isolated `VirtualWorkspace` (`git archive` + `git apply` + `cap-std`), executing `.sumex/pipeline.ts`, `PolicyEngine`, `EXACT_CAS` / `AST_EARLY_CUTOFF`, and `SecretVault` with **zero Git commits or working-tree mutations**.
-2. **Loop 2 — OCC Merge Queue (`SpeculativeMergeQueue`, Shipped in `v0.2.0` — `#67`, `#303`):** Opt-in `speculative_queue: true` (on gRPC `SubmitPatchRequest` / MCP `submit_patch`, not a `.sumex/pipeline.ts` field) and outbound `GitHubPoller` PR lane stacking (`--github-speculative-queue`) execute non-conflicting cumulative batches (`[P1]`, `[P1+P2]`, ...) on `(repo_id, base_commit)` lanes toward `O(T + log N)` using `VirtualWorkspace::materialize_stack`, with out-of-order `PassedWaitingHead` promotions, downstream re-speculation on mid-queue ejection, and opt-in `--auto-merge-mode` (`git-ff` or `github`) after combined `PolicyEngine` re-evaluation ([`#67`](https://github.com/fike/sumex/issues/67), [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323)).
+1. **Loop 1 — Pre-Commit & AI Agent Speculation (`v0.2.0`):** `sumex run`, `sumex watch`, and MCP `submit_patch` test your uncommitted diff and new files in an isolated copy of the repo—returning cache hits, policy verdicts, and compact errors with **zero Git commits or working-tree mutations**.
+2. **Loop 2 — Parallel Merge Queue (`v0.2.0`, opt-in):** When concurrent changes queue on the same branch (`--github-speculative-queue` or MCP `speculative_queue: true`), Sumex tests non-conflicting stacked batches (`[P1]`, `[P1+P2]`, ...) in parallel and optionally merges passing batches via `--auto-merge-mode` (`git-ff` or `github`). *(Internals and trust rules: [Speculative Engine](./docs/explanation/speculative-engine.md).)*
 
 ![Why Speculative CI/CD: Pre-Commit Patch Speculation and OCC Merge Queue](./docs/assets/diagram-speculative-cicd.svg)
 
@@ -40,6 +40,16 @@ Controlled A/B measurements on **CharlesCD** (an open-source 7-service polyglot 
 - **Warm + AST Developer/Agent Loop (`7` jobs):** **`0.85 s`** local / **`0.92 s`** 3-Pod Kubernetes Wall-Clock E2E vs **`98.0 s`** on GitHub Actions (**`106.5x–115.3x` faster**), cutting active Total Job Time **`474x`** (`0.54 s` vs `256.0 s`).
 - **Clean-CAS Cold Build (`7` jobs — Go, TypeScript, Java, Kotlin, SAST):** **`24.43 s`** local (`3.5x` faster than GHA's `85.0 s`), and **`46.38 s`** on a compact `8`-vCPU hybrid setup outperforming `~28` cloud vCPUs on GitHub-hosted runners.
 - **Isolation Overhead per Step:** **`4.4 ms`** Kubernetes Pool A (warm worker Pods) L1 delta sync (`99.97%` hit rate), **`8.4 ms`** rootless `fuse-overlayfs` CoW, **`52.6 ms`** Firecracker KVM microVM, and **`53.6 ms`** Kata Pool B (single-use microVM Pods). See the [full CharlesCD benchmark study](./docs/BENCHMARK-CHARLESCD.md).
+
+---
+
+## Start Here by Role
+
+| I am a... | Fast Path |
+| :--- | :--- |
+| **Local developer** | Run the [Quickstart Tutorial](./docs/tutorials/quickstart.md) (`sumex-server` -> `sumex init` -> `sumex run --tui`) to verify uncommitted edits in `<1 s` |
+| **AI coding agent user** | Run `sumex init --agents` and follow the [MCP Setup & Agent Pack guide](./docs/how-to/github-dogfood-agents.md#3-connect-ai-coding-agents-via-mcp--sumex-agent-pack) |
+| **Self-hosted GitHub / K8s operator** | Start with [Self-Hosted GitHub App CI/CD](./docs/how-to/github-dogfood-agents.md), then scale with [Docker Compose, Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md) |
 
 ---
 

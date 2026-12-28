@@ -48,8 +48,8 @@ A **DAG (Directed Acyclic Graph)** models your CI pipeline as a graph of individ
 
 If you currently put `cargo fmt && cargo check && cargo clippy && cargo test` inside a single shell script—or wire coarse job matrices in YAML—switching to a fine-grained step DAG delivers four measurable gains:
 
-1. **Automatic Topological Wave Parallelism:** Steps with no unmet dependencies run concurrently in the same **DAG wave**. Your wait time becomes the **critical path** (the longest single chain) rather than the sum of every job running back to back.
-2. **Fail-Fast Short-Circuiting:** If Wave 1 (`check` or `fmt`) fails, Sumex stops before dispatching Wave 2 (`clippy`, `test-unit`) or Wave 3 (`test-e2e`), saving compute and giving developers or AI agents immediate root-cause diagnostics.
+1. **Dependency-Driven Ready-Queue Parallelism:** Independent steps start concurrently in topological order, and each downstream step dispatches **as soon as its own `depends_on` predecessors pass** (`DagReadyQueue` with Longest-Processing-Time-First / LPT ordering, replacing rigid global wave barriers). Your wait time approaches the **critical path** (the longest dependency chain) rather than the sum of every job.
+2. **Fail-Fast Short-Circuiting:** If a blocking step fails, Sumex stops dispatching downstream dependents immediately; in-flight siblings opting into `cancel_on_wave_failure: true` cancel right away to free worker slots, while normal siblings finish reporting diagnostics.
 3. **Granular `0 ms` Cache & Blast-Radius Boundaries:** When each step declares narrow `inputs` globs, editing `docs/` skips Rust compilation (`0 ms` `EXACT_CAS`), and editing a private function body inside a core library can skip downstream consumer suites (`0 ms` `AST_EARLY_CUTOFF`). A monolithic `ci.sh` script invalidates the *entire* pipeline on any one-line edit.
 4. **One Graph Sliced by Lifecycle or Target (`--stage`, `--step`):** The same `.sumex/pipeline.ts` DAG drives local `pre_pr` runs, `post_merge` site builds, `release` packaging, `scheduled` security audits, and targeted single-step loops (`sumex run --step clippy`) without maintaining separate pipeline files.
 

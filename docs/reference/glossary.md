@@ -20,8 +20,8 @@ Persistent Rust daemon listening on gRPC (`:50051`) and HTTP/MCP (`:8080`). Hold
 ### DAG (Directed Acyclic Graph)
 A dependency graph of pipeline steps (`nodes`) connected by `depends_on` requirements (`directed edges`) with no circular loops (`acyclic`). Modeling CI as a DAG lets Sumex run independent steps concurrently in topological waves, short-circuit downstream waves immediately on upstream failure, and slice execution cleanly by `--stage` or `--step` ([Why a DAG?](../explanation/why-these-technologies.md#2-why-a-dag-in-cicd--and-what-you-gain)).
 
-### DAG Wave
-A parallel batch of pipeline steps grouped topologically from `depends_on` dependencies (analogous to GitHub Actions `jobs.<id>.needs`). Steps in wave `k` execute concurrently; downstream wave `k+1` starts only when wave `k` passes.
+### DAG Wave & Ready-Queue (`DagReadyQueue`)
+Topological depth level computed from `depends_on` dependencies (analogous to GitHub Actions `jobs.<id>.needs`). At runtime (`v0.2.0` `#342`), `DagReadyQueue` replaces global wave barriers: each step dispatches **as soon as all of its own `depends_on` predecessors pass**, ordered Longest-Processing-Time-First (LPT) from historical durations. When a blocking step fails, new ready steps stop dispatching and siblings with `cancel_on_wave_failure: true` cancel immediately while normal siblings finish reporting diagnostics.
 
 ### `extra_files` (`upsert` / `delete`)
 Array of structured file deltas accompanying `unified_diff` in `sumex run`, `sumex watch`, and MCP `submit_patch`. Carries untracked text files, deletions, or POSIX executable `mode` flags (e.g., `0o100755`) so brand-new local files are validated without running `git add`.
