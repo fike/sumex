@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::PatchError;
-use super::index::read_full_unix_mode;
+use super::index::{read_full_unix_mode, walkdir_io_err_with_rel_path};
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::io::{Read, Write};
@@ -319,7 +319,7 @@ pub(super) fn verify_symlink_contained(root: &Path, link_rel: &Path) -> Result<(
 pub(super) fn validate_workspace_symlinks(root: &Path) -> Result<(), PatchError> {
     ensure_no_symlink_in_path(root, Path::new(".sumex/pipeline.ts"), true)?;
     for entry_res in WalkDir::new(root).min_depth(1).follow_links(false) {
-        let entry = entry_res.map_err(std::io::Error::from)?;
+        let entry = entry_res.map_err(|e| walkdir_io_err_with_rel_path(e, root))?;
         if !entry.file_type().is_symlink() {
             continue;
         }

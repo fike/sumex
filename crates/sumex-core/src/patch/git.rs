@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::PatchError;
-use super::index::should_descend_workspace_entry;
+use super::index::{
+    io_err_with_rel_path, should_descend_workspace_entry, walkdir_io_err_with_rel_path,
+};
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
@@ -243,25 +245,27 @@ pub(super) fn copy_tree_with_filter(
         .into_iter()
         .filter_entry(|e| !filter_noise || should_descend_workspace_entry(e, Some(".sumex-data")))
     {
-        let entry = entry_res.map_err(std::io::Error::from)?;
+        let entry = entry_res.map_err(|e| walkdir_io_err_with_rel_path(e, src))?;
         let Ok(rel) = entry.path().strip_prefix(src) else {
             continue;
         };
         let target = dst.join(rel);
         if entry.path_is_symlink() {
             if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
+                std::fs::create_dir_all(p).map_err(|e| io_err_with_rel_path(e, rel))?;
             }
-            let link_target = std::fs::read_link(entry.path())?;
+            let link_target =
+                std::fs::read_link(entry.path()).map_err(|e| io_err_with_rel_path(e, rel))?;
             #[cfg(unix)]
-            std::os::unix::fs::symlink(link_target, &target)?;
+            std::os::unix::fs::symlink(link_target, &target)
+                .map_err(|e| io_err_with_rel_path(e, rel))?;
         } else if entry.file_type().is_dir() {
-            std::fs::create_dir_all(&target)?;
+            std::fs::create_dir_all(&target).map_err(|e| io_err_with_rel_path(e, rel))?;
         } else if entry.file_type().is_file() {
             if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
+                std::fs::create_dir_all(p).map_err(|e| io_err_with_rel_path(e, rel))?;
             }
-            std::fs::copy(entry.path(), &target)?;
+            std::fs::copy(entry.path(), &target).map_err(|e| io_err_with_rel_path(e, rel))?;
         }
     }
     Ok(())

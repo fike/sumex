@@ -663,7 +663,7 @@ impl SumexEngine {
             })
             .await
             .context("virtual workspace materialization task panicked")?
-            .context("failed to materialize virtual workspace")?;
+            .map_err(|e| anyhow::anyhow!("failed to materialize virtual workspace: {e}"))?;
             drop(_mat_guard);
             ws_res
         };
@@ -1138,8 +1138,9 @@ impl SumexEngine {
                         return Err(anyhow::anyhow!(conflict_msg));
                     }
                     Err(e) => {
-                        return Err(anyhow::Error::from(e)
-                            .context("failed to materialize stacked virtual workspace"));
+                        return Err(anyhow::anyhow!(
+                            "failed to materialize stacked virtual workspace: {e}"
+                        ));
                     }
                 }
             };

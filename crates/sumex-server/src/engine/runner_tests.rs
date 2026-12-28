@@ -2650,3 +2650,66 @@ async fn issue_334_on_demand_steps_skipped_by_default_and_reuse_cas_prerequisite
         "NONE"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn issue_384_execute_patch_reports_relative_path_on_permission_denied_materialization() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms(std::path::PathBuf, u32);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let ws_dir = dir.path().join("ws");
+    let secret = ws_dir.join("private/secret.txt");
+    std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+    std::fs::write(&secret, b"secret").unwrap();
+    let _restore = RestorePerms(secret.clone(), 0o644);
+    std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&secret).is_ok() {
+        return;
+    }
+
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let engine = SumexEngine::new(
+        cas,
+        Arc::new(sumex_runner::LocalIsolatedRunner),
+        None,
+        None,
+        sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+        None,
+        sumex_policy::SecretVault::new(),
+    );
+    let mut sub = issue_331_mk_sub("acme/issue-384");
+    sub.base_commit = String::new();
+    let err = engine
+        .execute_patch_with_options(
+            sub,
+            TrustedExecutionOptions {
+                trusted_base_repo: Some(ws_dir.clone()),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("failed to materialize virtual workspace"),
+        "unexpected error message: {msg}"
+    );
+    assert!(
+        msg.contains("private/secret.txt"),
+        "expected relative path in error message: {msg}"
+    );
+    assert!(
+        !msg.contains(&ws_dir.display().to_string()),
+        "error message leaked host workspace path: {msg}"
+    );
+}

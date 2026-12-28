@@ -59,8 +59,9 @@ fn ignore_vanished_io_err<T>(res: std::io::Result<T>) -> std::io::Result<Option<
 }
 
 impl WorkspaceFileIndex {
-    /// Walks `root` once (pruning only depth-1 `.git`, `target`, and `node_modules` directories)
-    /// and indexes regular files (including Unix executable bits) and symlinks.
+    /// Walks `root` once (pruning root `.git`, `target`, and `node_modules` directories plus
+    /// nested build `target` directories) and indexes regular files (including Unix executable
+    /// bits) and symlinks.
     pub fn scan(root: &Path) -> Result<Self, std::io::Error> {
         let _ = std::fs::metadata(root)?;
         let mut files = BTreeMap::new();
@@ -71,7 +72,9 @@ impl WorkspaceFileIndex {
             .into_iter()
             .filter_entry(|e| should_descend_workspace_entry(e, None))
         {
-            let Some(entry) = ignore_vanished_io_err(entry_res.map_err(std::io::Error::from))?
+            let Some(entry) = ignore_vanished_io_err(
+                entry_res.map_err(|e| walkdir_io_err_with_rel_path(e, root)),
+            )?
             else {
                 continue;
             };
@@ -82,7 +85,10 @@ impl WorkspaceFileIndex {
                 continue;
             }
             if entry.file_type().is_symlink() {
-                let Some(target) = ignore_vanished_io_err(std::fs::read_link(entry.path()))? else {
+                let Some(target) = ignore_vanished_io_err(
+                    std::fs::read_link(entry.path()).map_err(|e| io_err_with_rel_path(e, rel)),
+                )?
+                else {
                     continue;
                 };
                 symlinks.insert(
@@ -91,11 +97,17 @@ impl WorkspaceFileIndex {
                 );
                 path_symlinks.insert(rel.to_path_buf(), target.into_os_string());
             } else if entry.file_type().is_file() {
-                let Some(meta) = ignore_vanished_io_err(std::fs::symlink_metadata(entry.path()))?
+                let Some(meta) = ignore_vanished_io_err(
+                    std::fs::symlink_metadata(entry.path())
+                        .map_err(|e| io_err_with_rel_path(e, rel)),
+                )?
                 else {
                     continue;
                 };
-                let Some(bytes) = ignore_vanished_io_err(std::fs::read(entry.path()))? else {
+                let Some(bytes) = ignore_vanished_io_err(
+                    std::fs::read(entry.path()).map_err(|e| io_err_with_rel_path(e, rel)),
+                )?
+                else {
                     continue;
                 };
                 let digest = sha256_hex(&bytes);
@@ -294,8 +306,8 @@ impl WorkspaceFileIndex {
     }
 
     /// Incrementally refreshes only `rel_paths` in this index without re-scanning untouched files.
-    /// Preserves `WorkspaceFileIndex::scan` pruning rules (depth-1 `.git`, `target`, `node_modules`)
-    /// and invalidates `ast_cache` entries for refreshed paths.
+    /// Preserves `WorkspaceFileIndex::scan` pruning rules (root `.git`, `target`, `node_modules`
+    /// plus nested build `target` directories) and invalidates `ast_cache` entries for refreshed paths.
     pub fn refresh_paths(
         &mut self,
         root: &Path,
@@ -316,7 +328,7 @@ impl WorkspaceFileIndex {
             }
             self.ast_cache.remove(&clean_rel);
 
-            if is_pruned_workspace_rel_path(&clean_rel) {
+            if is_pruned_workspace_rel_path(root, &clean_rel) {
                 self.remove_exact_entry(&clean_rel);
                 continue;
             }
@@ -427,12 +439,67 @@ pub(super) fn normalize_refresh_rel_path(raw: &str) -> Result<PathBuf, std::io::
     Ok(clean)
 }
 
-pub(super) fn is_pruned_workspace_rel_path(clean_rel: &Path) -> bool {
-    let mut comps = clean_rel.components();
-    let Some(std::path::Component::Normal(first)) = comps.next() else {
+pub(super) fn io_err_with_rel_path(err: std::io::Error, rel: &Path) -> std::io::Error {
+    std::io::Error::new(err.kind(), format!("{}: {err}", rel.display()))
+}
+
+pub(super) fn walkdir_io_err_with_rel_path(err: walkdir::Error, root: &Path) -> std::io::Error {
+    if let Some(rel) = err
+        .path()
+        .and_then(|p| p.strip_prefix(root).ok())
+        .filter(|p| !p.as_os_str().is_empty())
+        && let Some(inner) = err.io_error()
+    {
+        return std::io::Error::new(inner.kind(), format!("{}: {inner}", rel.display()));
+    }
+    std::io::Error::from(err)
+}
+
+pub(super) fn is_nested_build_target_dir(dir_path: &Path) -> bool {
+    if let Some(parent) = dir_path.parent()
+        && (parent.join("Cargo.toml").is_file() || parent.join("pom.xml").is_file())
+    {
+        return true;
+    }
+    dir_path.join("CACHEDIR.TAG").is_file()
+}
+
+pub(super) fn is_pruned_workspace_dir_name(
+    depth: usize,
+    name: &std::ffi::OsStr,
+    dir_path: &Path,
+    extra_root_dir: Option<&str>,
+) -> bool {
+    if depth == 0 {
         return false;
-    };
-    comps.next().is_some() && (first == ".git" || first == "target" || first == "node_modules")
+    }
+    if depth == 1 {
+        if name == ".git" || name == "target" || name == "node_modules" {
+            return true;
+        }
+        return extra_root_dir.is_some_and(|extra| name == extra);
+    }
+    name == "target" && is_nested_build_target_dir(dir_path)
+}
+
+pub(super) fn is_pruned_workspace_rel_path(root: &Path, clean_rel: &Path) -> bool {
+    let mut comps = clean_rel.components().peekable();
+    let mut cur = root.to_path_buf();
+    let mut depth = 0usize;
+    while let Some(comp) = comps.next() {
+        let std::path::Component::Normal(seg) = comp else {
+            return false;
+        };
+        if comps.peek().is_none() {
+            return false;
+        }
+        depth += 1;
+        cur.push(seg);
+        if is_pruned_workspace_dir_name(depth, seg, &cur, None) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn has_blocked_ancestor(root: &Path, clean_rel: &Path) -> Result<bool, std::io::Error> {
@@ -458,18 +525,13 @@ pub(super) fn should_descend_workspace_entry(
     entry: &walkdir::DirEntry,
     extra_root_dir: Option<&str>,
 ) -> bool {
-    if entry.depth() == 1 && entry.file_type().is_dir() {
-        let name = entry.file_name();
-        if name == ".git" || name == "target" || name == "node_modules" {
-            return false;
-        }
-        if let Some(extra) = extra_root_dir
-            && name == extra
-        {
-            return false;
-        }
-    }
-    true
+    !(entry.file_type().is_dir()
+        && is_pruned_workspace_dir_name(
+            entry.depth(),
+            entry.file_name(),
+            entry.path(),
+            extra_root_dir,
+        ))
 }
 
 pub(super) fn read_exec_bits(meta: &std::fs::Metadata) -> u32 {

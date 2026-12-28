@@ -3994,4 +3994,233 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn issue_384_nested_build_target_pruning_and_relative_path_permission_errors() {
+        #[cfg(unix)]
+        struct RestorePerms(Vec<(PathBuf, u32)>);
+        #[cfg(unix)]
+        impl Drop for RestorePerms {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                for (path, mode) in self.0.drain(..).rev() {
+                    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+
+        // 1. Cargo sub-crate (`fuzz/Cargo.toml` + `fuzz/target/debug/incremental/.../*.lock`).
+        std::fs::create_dir_all(repo.join("fuzz/src")).unwrap();
+        std::fs::write(repo.join("fuzz/Cargo.toml"), "[package]\nname = \"f\"\n").unwrap();
+        std::fs::write(repo.join("fuzz/src/lib.rs"), "pub fn f() {}\n").unwrap();
+        let fuzz_inc = repo.join("fuzz/target/debug/incremental/crate");
+        std::fs::create_dir_all(&fuzz_inc).unwrap();
+        let fuzz_lock = fuzz_inc.join("s.lock");
+        std::fs::write(&fuzz_lock, b"locked").unwrap();
+
+        // 2. Deep nested Cargo sub-crate with unreadable `target/` dir itself.
+        std::fs::create_dir_all(repo.join("crates/subcrate/src")).unwrap();
+        std::fs::write(
+            repo.join("crates/subcrate/Cargo.toml"),
+            "[package]\nname = \"sub\"\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("crates/subcrate/src/lib.rs"), "pub fn s() {}\n").unwrap();
+        let sub_target = repo.join("crates/subcrate/target");
+        std::fs::create_dir_all(&sub_target).unwrap();
+
+        // 3. Maven sub-module (`java-mod/pom.xml`, no `Cargo.toml` or `CACHEDIR.TAG`).
+        std::fs::create_dir_all(repo.join("java-mod/src")).unwrap();
+        std::fs::write(repo.join("java-mod/pom.xml"), "<project/>").unwrap();
+        std::fs::write(repo.join("java-mod/src/App.java"), "class App {}\n").unwrap();
+        let java_cls = repo.join("java-mod/target/classes/App.class");
+        std::fs::create_dir_all(java_cls.parent().unwrap()).unwrap();
+        std::fs::write(&java_cls, b"class").unwrap();
+
+        // 4. Standalone Cargo target dir (`CACHEDIR.TAG`, no `Cargo.toml` or `pom.xml`).
+        std::fs::create_dir_all(repo.join("custom-out/target/debug")).unwrap();
+        std::fs::write(
+            repo.join("custom-out/target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        let custom_lock = repo.join("custom-out/target/debug/lock");
+        std::fs::write(&custom_lock, b"locked").unwrap();
+
+        // 5. Regular source directory named `target` (must be preserved).
+        std::fs::create_dir_all(repo.join("src/target")).unwrap();
+        std::fs::write(repo.join("src/target/mod.rs"), "pub fn keep() {}\n").unwrap();
+
+        #[cfg(unix)]
+        let mut _guard = RestorePerms(Vec::new());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for (path, lock_mode, restore_mode) in [
+                (&fuzz_lock, 0o000, 0o644),
+                (&sub_target, 0o000, 0o755),
+                (&java_cls, 0o000, 0o644),
+                (&custom_lock, 0o000, 0o644),
+            ] {
+                _guard.0.push((path.clone(), restore_mode));
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(lock_mode)).unwrap();
+            }
+        }
+
+        let ws = VirtualWorkspace::materialize(Some(&repo), "", "", &[]).unwrap();
+        for kept in [
+            "fuzz/Cargo.toml",
+            "fuzz/src/lib.rs",
+            "crates/subcrate/Cargo.toml",
+            "crates/subcrate/src/lib.rs",
+            "java-mod/pom.xml",
+            "java-mod/src/App.java",
+            "src/target/mod.rs",
+        ] {
+            assert!(ws.root.join(kept).is_file(), "expected {kept} copied");
+            assert!(
+                ws.initial_index.files().contains_key(kept),
+                "expected {kept} indexed"
+            );
+        }
+        for pruned in [
+            "fuzz/target",
+            "crates/subcrate/target",
+            "java-mod/target",
+            "custom-out/target",
+        ] {
+            assert!(!ws.root.join(pruned).exists(), "expected {pruned} excluded");
+            assert!(
+                !ws.initial_index
+                    .files()
+                    .keys()
+                    .any(|k| k == pruned || k.starts_with(&format!("{pruned}/"))),
+                "expected {pruned} absent from index"
+            );
+        }
+
+        let scanned = WorkspaceFileIndex::scan(&repo).unwrap();
+        assert_eq!(scanned.files(), ws.initial_index.files());
+
+        // 6. Root directory itself named `target` whose parent contains `Cargo.toml` (depth == 0 boundary).
+        let target_as_root_parent = dir.path().join("parent_crate");
+        let target_as_root = target_as_root_parent.join("target");
+        std::fs::create_dir_all(&target_as_root).unwrap();
+        std::fs::write(
+            target_as_root_parent.join("Cargo.toml"),
+            "[package]\nname = \"p\"\n",
+        )
+        .unwrap();
+        std::fs::write(target_as_root.join("inside.txt"), "keep-me").unwrap();
+        let root_idx = WorkspaceFileIndex::scan(&target_as_root).unwrap();
+        assert!(root_idx.files().contains_key("inside.txt"));
+        let root_ws = VirtualWorkspace::materialize(Some(&target_as_root), "", "", &[]).unwrap();
+        assert!(root_ws.root.join("inside.txt").is_file());
+        assert!(root_ws.initial_index.files().contains_key("inside.txt"));
+
+        // 7. refresh_paths parity with WorkspaceFileIndex::scan on nested build targets.
+        let mut refreshed = WorkspaceFileIndex::scan(&repo).unwrap();
+        refreshed
+            .refresh_paths(
+                &repo,
+                &[
+                    "fuzz/target/debug/new.lock".into(),
+                    "java-mod/target/x".into(),
+                    "custom-out/target/y".into(),
+                    "src/target/mod.rs".into(),
+                ],
+            )
+            .unwrap();
+        assert_eq!(refreshed.files(), scanned.files());
+
+        // 8. Non-ignored PermissionDenied diagnostics include relative path and omit host root prefix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let bad_file_repo = dir.path().join("bad_file_repo");
+            let secret = bad_file_repo.join("private/secret.txt");
+            std::fs::create_dir_all(secret.parent().unwrap()).unwrap();
+            std::fs::write(&secret, b"secret").unwrap();
+            let mut _bad_file_guard = RestorePerms(vec![(secret.clone(), 0o644)]);
+            std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&secret).is_err() {
+                let host_prefix = bad_file_repo.display().to_string();
+                let mat_err = match VirtualWorkspace::materialize(Some(&bad_file_repo), "", "", &[])
+                {
+                    Ok(_) => panic!("expected PermissionDenied on non-ignored file"),
+                    Err(e) => e,
+                };
+                match mat_err {
+                    PatchError::Io(io_err) => {
+                        assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+                        let msg = io_err.to_string();
+                        assert!(
+                            msg.contains("private/secret.txt"),
+                            "expected relative path in materialize error, got: {msg}"
+                        );
+                        assert!(
+                            !msg.contains(&host_prefix),
+                            "materialize error leaked host path: {msg}"
+                        );
+                    }
+                    other => panic!("expected PatchError::Io, got: {other:?}"),
+                }
+                let scan_err = WorkspaceFileIndex::scan(&bad_file_repo).unwrap_err();
+                assert_eq!(scan_err.kind(), std::io::ErrorKind::PermissionDenied);
+                let scan_msg = scan_err.to_string();
+                assert!(
+                    scan_msg.contains("private/secret.txt"),
+                    "expected relative path in scan error, got: {scan_msg}"
+                );
+                assert!(
+                    !scan_msg.contains(&host_prefix),
+                    "scan error leaked host path: {scan_msg}"
+                );
+            }
+
+            let bad_dir_repo = dir.path().join("bad_dir_repo");
+            let locked_dir = bad_dir_repo.join("private_dir");
+            std::fs::create_dir_all(&locked_dir).unwrap();
+            let mut _bad_dir_guard = RestorePerms(vec![(locked_dir.clone(), 0o755)]);
+            std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read_dir(&locked_dir).is_err() {
+                let host_prefix = bad_dir_repo.display().to_string();
+                let mat_err = match VirtualWorkspace::materialize(Some(&bad_dir_repo), "", "", &[])
+                {
+                    Ok(_) => panic!("expected PermissionDenied on non-ignored dir"),
+                    Err(e) => e,
+                };
+                match mat_err {
+                    PatchError::Io(io_err) => {
+                        assert_eq!(io_err.kind(), std::io::ErrorKind::PermissionDenied);
+                        let msg = io_err.to_string();
+                        assert!(
+                            msg.contains("private_dir"),
+                            "expected relative path in materialize dir error, got: {msg}"
+                        );
+                        assert!(
+                            !msg.contains(&host_prefix),
+                            "materialize dir error leaked host path: {msg}"
+                        );
+                    }
+                    other => panic!("expected PatchError::Io, got: {other:?}"),
+                }
+                let scan_err = WorkspaceFileIndex::scan(&bad_dir_repo).unwrap_err();
+                assert_eq!(scan_err.kind(), std::io::ErrorKind::PermissionDenied);
+                let scan_msg = scan_err.to_string();
+                assert!(
+                    scan_msg.contains("private_dir"),
+                    "expected relative path in scan dir error, got: {scan_msg}"
+                );
+                assert!(
+                    !scan_msg.contains(&host_prefix),
+                    "scan dir error leaked host path: {scan_msg}"
+                );
+            }
+        }
+    }
 }
