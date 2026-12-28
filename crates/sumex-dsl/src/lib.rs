@@ -1415,17 +1415,35 @@ mod tests {
             ("test-mutation-core-3", "test-mutation-core-0"),
             ("test-mutation-runner-sandbox", "test-mutation-core-3"),
             ("test-mutation-runner-seed", "test-mutation-runner-sandbox"),
+            ("test-mutation-runner-exec", "test-mutation-runner-seed"),
+            ("test-mutation-server-github-0", "test-mutation-runner-exec"),
             ("test-mutation-dsl", "test-unit"),
             ("test-mutation-runner-env", "test-mutation-dsl"),
             ("test-mutation-policy-1", "test-mutation-runner-env"),
             ("test-mutation-core-1", "test-mutation-policy-1"),
             ("test-mutation-core-4", "test-mutation-core-1"),
             ("test-mutation-distill-parsers", "test-mutation-core-4"),
+            (
+                "test-mutation-distill-sarif",
+                "test-mutation-distill-parsers",
+            ),
+            (
+                "test-mutation-server-github-1",
+                "test-mutation-distill-sarif",
+            ),
             ("test-mutation-distill-core", "test-unit"),
             ("test-mutation-policy-2", "test-mutation-distill-core"),
             ("test-mutation-core-2", "test-mutation-policy-2"),
             ("test-mutation-core-5", "test-mutation-core-2"),
             ("test-mutation-server-engine", "test-mutation-core-5"),
+            (
+                "test-mutation-server-cluster",
+                "test-mutation-server-engine",
+            ),
+            (
+                "test-mutation-server-github-2",
+                "test-mutation-server-cluster",
+            ),
         ] {
             let sweep_step = dag
                 .steps
@@ -1447,6 +1465,60 @@ mod tests {
                 vec![expected_dep.to_string()],
                 "step '{sweep_id}' must stay chained in its non-overlapping mutation lane"
             );
+        }
+        for (step_id, expected_files, expected_shard) in [
+            (
+                "test-mutation-runner-exec",
+                vec![
+                    "crates/sumex-runner/src/overlay.rs",
+                    "crates/sumex-runner/src/process.rs",
+                ],
+                None,
+            ),
+            (
+                "test-mutation-distill-sarif",
+                vec!["crates/sumex-distill/src/sarif.rs"],
+                None,
+            ),
+            (
+                "test-mutation-server-cluster",
+                vec!["crates/sumex-server/src/cluster/endpoint.rs"],
+                None,
+            ),
+            (
+                "test-mutation-server-github-0",
+                vec!["crates/sumex-server/src/github/api.rs"],
+                Some("0/3"),
+            ),
+            (
+                "test-mutation-server-github-1",
+                vec!["crates/sumex-server/src/github/api.rs"],
+                Some("1/3"),
+            ),
+            (
+                "test-mutation-server-github-2",
+                vec!["crates/sumex-server/src/github/api.rs"],
+                Some("2/3"),
+            ),
+        ] {
+            let sweep_step = dag
+                .steps
+                .iter()
+                .find(|s| s.id == step_id)
+                .unwrap_or_else(|| panic!("expected step '{step_id}' in repo .sumex/pipeline.ts"));
+            let files: Vec<&str> = sweep_step
+                .command
+                .windows(2)
+                .filter(|w| w[0] == "-f")
+                .map(|w| w[1].as_str())
+                .collect();
+            assert_eq!(files, expected_files, "unexpected -f files for '{step_id}'");
+            let shard = sweep_step
+                .command
+                .windows(2)
+                .find(|w| w[0] == "--shard")
+                .map(|w| w[1].as_str());
+            assert_eq!(shard, expected_shard, "unexpected --shard for '{step_id}'");
         }
 
         let sdk_ts =
