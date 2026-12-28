@@ -328,3 +328,52 @@ pub(super) fn check_grpc_bearer_auth<T>(
         Err(Status::unauthenticated("invalid or missing bearer token"))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue_319_endpoint_constants_and_url_validation_boundaries() {
+        assert_eq!(MAX_FETCH_RESPONSE_BYTES, 32 * 1024 * 1024);
+        assert_eq!(MAX_SINGLE_FETCH_BLOB_BYTES, 63 * 1024 * 1024);
+        assert_eq!(MAX_FETCH_REQUEST_BYTES, 1024 * 1024);
+
+        assert!(validate_k8s_api_url("https://user@k8s.local").is_err());
+        assert!(validate_k8s_api_url("https://:pass@k8s.local").is_err());
+
+        assert_eq!(
+            validate_grpc_endpoint_url("https://worker.local:50051", false).unwrap(),
+            "https://worker.local:50051"
+        );
+
+        assert_eq!(
+            socket_addr_to_grpc_endpoint("10.0.0.5:50051".parse().unwrap(), false),
+            "http://10.0.0.5:50051"
+        );
+    }
+
+    #[test]
+    fn issue_319_build_budgeted_digest_batch_enforces_exact_budget() {
+        let remaining: VecDeque<String> = ["aaaa", "bbbb", "cccc"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        // Always emits at least one digest even if smaller than overhead + entry.
+        assert_eq!(
+            build_budgeted_digest_batch(&remaining, "abcd", 10, 10),
+            vec!["aaaa".to_string()]
+        );
+        // base_overhead = 2 + 4 + 16 = 22; entry_bytes = 2 + 4 = 6.
+        // 2 items = 34 (exact fit); 3rd item would be 40 > 34 and 40 > 35.
+        assert_eq!(
+            build_budgeted_digest_batch(&remaining, "abcd", 10, 34),
+            vec!["aaaa".to_string(), "bbbb".to_string()]
+        );
+        assert_eq!(
+            build_budgeted_digest_batch(&remaining, "abcd", 10, 35),
+            vec!["aaaa".to_string(), "bbbb".to_string()]
+        );
+    }
+}
