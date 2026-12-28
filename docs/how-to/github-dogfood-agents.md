@@ -11,12 +11,16 @@ This guide explains how to run Sumex as a 100% self-hosted GitHub CI/CD control 
 
 Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) force platform teams to punch inbound firewall holes, manage ngrok/Cloudflare tunnels, or expose a public ingress URL inside a private VPC. Sumex eliminates inbound endpoints by polling GitHub strictly outbound using conditional `If-None-Match` ETags—unchanged `304 Not Modified` responses do not count against GitHub API rate-limit quota.
 
-1. Create a GitHub App with **Webhooks disabled** and grant these repository permissions:
+1. Create a GitHub App with **Webhooks disabled** and grant these base repository permissions:
    - **Checks:** `Read & write` (publishes per-step Check Runs, inline diff annotations, and sanitized CAS console logs)
    - **Commit statuses:** `Read & write`
    - **Pull requests:** `Read & write`
    - **Contents:** `Read-only`
    - **Metadata:** `Read-only`
+
+   *Additional permissions for optional `v0.2.0` features:*
+   - **`--auto-merge-mode github`:** Raise **Contents** to `Read & write` so the App can merge passing PRs.
+   - **Trusted PR commands (`/merge`, `/recheck`, `/test`) & `sumex:queue` label hygiene:** Grant **Issues: `Read & write`** so the poller can remove stale/unauthorized `sumex:queue` labels, and ensure the token can read collaborator permission levels (`GET /repos/{owner}/{repo}/collaborators/{username}/permission`).
 2. Download the RSA private key PEM and restrict permissions to owner-read-only:
 
    ```bash
