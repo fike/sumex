@@ -72,7 +72,7 @@
   <text x="724" y="200" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#15803d">Green -&gt; commit clean tree</text>
   <text x="724" y="216" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">Red -&gt; edit diff &amp; rerun</text>
   <rect x="32" y="274" width="896" height="198" rx="6" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.2"/>
-  <text x="46" y="294" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#5b21b6">LOOP 2 · OCC SPECULATIVE MERGE QUEUE (gRPC/MCP &amp; POLLER --speculative-queue — v0.2.0 SHIPPED)</text>
+  <text x="46" y="294" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#5b21b6">LOOP 2 · OCC SPECULATIVE MERGE QUEUE (gRPC/MCP &amp; POLLER --github-speculative-queue — v0.2.0 SHIPPED)</text>
   <rect x="48" y="304" width="252" height="154" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
   <text x="60" y="324" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">Why OCC: Serial vs. Parallel</text>
   <text x="60" y="340" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#b45309">Serial Queue: O(N * T)</text>
@@ -104,7 +104,7 @@
   <text x="662" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#15803d">  + Auto re-speculate after fail</text>
   <text x="662" y="388" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#15803d">  + Opt-in --auto-merge-mode</text>
   <text x="662" y="404" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#15803d">  + GitHubPoller PR stacking</text>
-  <text x="662" y="420" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">  (--speculative-queue)</text>
+  <text x="662" y="420" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">  (--github-speculative-queue)</text>
   <text x="662" y="436" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  (combined policy re-eval)</text>
   <line x1="32" y1="486" x2="928" y2="486" stroke="#cbd5e1" stroke-width="1"/>
   <text x="32" y="509" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Loop 1 avoids Git/agent rework before commit; Loop 2 scales multi-PR merge validation via OCC</text>

@@ -120,7 +120,7 @@ With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches 
 
 1. **Publication Freshness (`<= 14` days):** Fails if the published API `date` is older than `--max-age-days` (`14` days by default) or if API JSON is missing/unreachable.
 2. **Local vs. API Parity:** Fails if any evaluated local check diverges from the published API score (`abs(local - api) >= 1`), except for the documented `License` `9/10` (local) vs. `10/10` (API) variance.
-3. **API-Only Governance Baseline:** Evaluates `Maintained` (hard floor `1/10` once the repo is `>= 90` days old, target `>= 8/10`; `< 90`-day repositories warn cleanly when `Maintained == 0`), `Packaging` (expected `10` vs `-1` drift warns cleanly until the first release workflow run publishes assets), `Branch-Protection` (target `>= 6/10`), `CI-Tests` (target `>= 5/10`), `CII-Best-Practices` (target `>= 5/10`), `Code-Review` (target `>= 5/10`), and `Signed-Releases` (target `>= 8/10`, tracked in [`#70`](https://github.com/fike/sumex/issues/70)). Checks below target emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed during release readiness audits.
+3. **API-Only Governance Baseline:** Evaluates `Maintained` (hard floor `1/10` once the repo is `>= 90` days old, target `>= 8/10`; `< 90`-day repositories warn cleanly when `Maintained == 0`), `Packaging` (expected `10` vs `-1` drift warns cleanly until the first release workflow run publishes assets), `Branch-Protection` (target `>= 6/10`), `CI-Tests` (target `>= 5/10`), `CII-Best-Practices` (target `>= 5/10`), `Code-Review` (target `>= 5/10`), and `Signed-Releases` (target `>= 8/10`; keyless Cosign release signing shipped in `v0.2.0` via `.github/workflows/release-binaries.yml`). Checks below target emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed during release readiness audits.
 
 ### Common Modes & Divergence Triage
 
@@ -180,7 +180,7 @@ Use this checklist before registering or updating `fike/sumex` at [bestpractices
 - [x] **Public VCS & Issue Templates:** GitHub repository hosts public issue tracking ([`.github/ISSUE_TEMPLATE/`](https://github.com/fike/sumex/tree/main/.github/ISSUE_TEMPLATE)) and [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).
 - [x] **Verified Release Archives:** `deploy/scripts/package-release.sh` produces `--locked` builds with `SHA256SUMS`; `deploy/scripts/install.sh` enforces HTTPS-only downloads and fail-closed SHA-256 verification.
 - [ ] **Branch Protection / Rulesets on `main`:** Require pull requests, passing status checks, and up-to-date branches so OpenSSF Scorecard `Branch-Protection` meets `>= 6/10`.
-- [ ] **Cryptographic Release Signing (`#70`):** `package-release.sh --sign` produces reproducible tarballs, CycloneDX 1.5 SBOMs, SLSA v1.0 statements, and Cosign/TSA `.sigstore.json` bundles; enable keyless signing on published GitHub Releases to satisfy `Signed-Releases >= 8/10`.
+- [x] **Cryptographic Release Signing (`#70`):** `package-release.sh --sign` produces reproducible tarballs, CycloneDX 1.5 SBOMs, SLSA v1.0 statements, and Cosign/TSA `.sigstore.json` bundles; `.github/workflows/release-binaries.yml` publishes keyless-signed assets on `v*` tags (shipped in `v0.2.0`).
 
 ### Security, CVD & Threat Modeling
 

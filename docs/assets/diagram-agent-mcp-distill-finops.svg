@@ -45,6 +45,8 @@
   <text x="44" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">2. get_run_status</text>
   <text x="44" y="341" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">3. get_distilled_diagnostics</text>
   <text x="44" y="362" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">4. get_finops</text>
+  <text x="44" y="383" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">5. cancel_run</text>
+  <text x="44" y="404" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#334155">6. get_step_logs</text>
   <path d="M 238 172 L 306 172" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
   <rect x="239.5" y="149" width="65" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
   <text x="272" y="160" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#0369a1">POST /mcp</text>

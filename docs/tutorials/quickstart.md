@@ -32,11 +32,13 @@ export PATH="$HOME/.local/bin:$PATH"
 sumex --version && sumex-server --version
 ```
 
-### Option B: `cargo-binstall`
+### Option B: `cargo-binstall` (from GitHub Releases)
+
+*(Crates are not published on crates.io yet; pass `--git` so `cargo-binstall` resolves release archives directly from GitHub.)*
 
 ```bash
-cargo binstall sumex-cli
-cargo binstall sumex-server   # Installs both sumex-server and sumex-worker
+cargo binstall --git https://github.com/fike/sumex sumex-cli
+cargo binstall --git https://github.com/fike/sumex sumex-server   # Installs both sumex-server and sumex-worker
 ```
 
 ### Option C: Build From Source

@@ -56,22 +56,22 @@ Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
   - `check`: `cargo check --workspace --message-format=json`
   - `clippy`: `cargo clippy --workspace --all-targets -- -D warnings`
   - `test-unit`: `cargo test --workspace --lib --bins`
+  - `test-doc`: `cargo test --workspace --doc`
   - `test-e2e`: `cargo test --workspace --test '*'`
-  - `test-mutation-dsl`: `cargo mutants -p sumex-dsl --no-shuffle -j 4 --timeout 30` (0 surviving mutants)
-  - `test-mutation`: `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30` (0 surviving mutants, scoped `EXACT_CAS` inheritance via `interface_inputs`)
-  - `test-mutation-core-{0..5}`: `cargo mutants -p sumex-core --no-shuffle --shard {0..5}/6 -j 4 --timeout 30 --cargo-test-arg=--lib` (`post_merge` via `./deploy/scripts/run-mutants.sh`)
-  - `test-mutation-diff`: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (auto-uses `cargo-nextest` + `lld` and `SUMEX_DIFF_FILE` in `pre_pr`, paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
-  - `test-coverage`: `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
+  - `verify-perf-cache-gate`: `cargo test --locked -p sumex-core --test perf_regression`
+  - `test-mutation-diff-{0..2}` *(pre_pr)* & `test-mutation-diff-full{,-0..-2}` *(on_demand `/test`)*: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (auto-uses `cargo-nextest` + `lld`, `--coverage .sumex-coverage/lcov.info`, and `SUMEX_DIFF_FILE`, paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
+  - **Nightly `scheduled` mutation sweeps (`0 3 * * *` UTC, `cache_policy: "read_write"`):** `test-mutation-diff-crate` (`sumex-diff`), `test-mutation-dsl` (`sumex-dsl`), `test-mutation` / `test-mutation-policy-{1,2}` (`sumex-policy` shards `0/3..2/3`), `test-mutation-core-{0..5}` (`sumex-core` shards `0/6..5/6`, `--cargo-test-arg=--lib`), `test-mutation-runner-{env,sandbox,seed}`, `test-mutation-distill-{core,parsers}`, and `test-mutation-server-engine` (0 surviving mutants via `./deploy/scripts/run-mutants.sh`)
+  - `test-coverage`: `./deploy/scripts/run-coverage.sh --lcov-out .sumex-coverage/lcov.info` (`cargo llvm-cov --workspace --summary-only --fail-under-lines 80`)
   - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys)
   - `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
   - `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
-  - `verify-versions`: `./deploy/scripts/verify-versions.sh` (checks version parity across `Cargo.toml`, `sdks/typescript/package.json`, `deploy/helm/sumex/Chart.yaml`, and `CHANGELOG.md`)
+  - `verify-versions`: `./deploy/scripts/verify-versions.sh` (checks version parity across `Cargo.toml`, `sdks/typescript/package.json`, `deploy/helm/sumex/Chart.yaml`, `CHANGELOG.md`, `site/`, and `run-mutants*.sh`)
   - `verify-install` / `verify-cross-build`: `./deploy/scripts/test-install.sh` and `./deploy/scripts/test-cross-build.sh` (`cross-build.sh`)
   - `verify-scorecard-compare` / `verify-helm-sdk` / `verify-infra-policies` / `verify-docker-compose-static` / `lint-shell` / `lint-actions`: release-gate verification scripts (`run-scorecard.sh`, Helm/SDK, Conftest/Uirapia/Hadolint, Compose static checks, ShellCheck & actionlint)
   - `audit-rustsec` / `deny-rust`: `./deploy/scripts/audit-rustsec.sh` and `./deploy/scripts/check-cargo-deny.sh` ([`deny.toml`](./deny.toml))
   - `fuzz-smoke` / `fuzz-scheduled`: `./deploy/scripts/run-fuzz.sh --smoke` (`pre_pr`) and `--scheduled`
   - `ossf-scorecard-pr` *(workflow/deploy PRs)* & `ossf-scorecard` *(scheduled)*: `./deploy/scripts/run-scorecard.sh --local-only --offline` and `--compare-api`
-- **Thin GitHub-Hosted OIDC / Release Workflows ([`.github/workflows/`](./.github/workflows/)):** Runs SHA-pinned OpenSSF Scorecard (`scorecard.yml`), CodeQL (`codeql.yml`), container/Chart signing (`release-containers.yml`), and tag/dispatch macOS smoke tests (`macos-smoke.yml`) without duplicating Linux Rust PR suites.
+- **Thin GitHub-Hosted OIDC / Release Workflows ([`.github/workflows/`](./.github/workflows/)):** Runs SHA-pinned OpenSSF Scorecard (`scorecard.yml`), CodeQL (`codeql.yml`), signed binary/SBOM/SLSA & `@sumex/sdk` npm releases (`release-binaries.yml`), container/Chart signing (`release-containers.yml`), and tag/dispatch macOS smoke tests (`macos-smoke.yml`) without duplicating Linux Rust PR suites.
 
 ## 7. AI Agent Harness (`AGENTS.md` & `.agents/`)
 

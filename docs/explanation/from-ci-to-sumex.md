@@ -49,7 +49,7 @@ Sumex combines concepts from Bazel/Nx build caching, Linux microVMs, and AI agen
 | **`Pool B`** | Single-use ephemeral Kubernetes Kata microVM Pods claimed from a warm pool (`SandboxWarmPool`) for `HIGH`-risk diffs and `release` builds | Ephemeral per-job VM (`ubuntu-latest`), booted ahead of time |
 | **`Model C`** | Scaling Pool A workers automatically based on live `queued_steps` count (`GET /cluster/status` + KEDA) | Queue-depth autoscaling (faster than reactive CPU HPA) |
 | **`SecretVault`** | **Redaction-only** log/output scrubber (`[REDACTED_BY_SUMEX]`); **never** injects secrets into build steps | Output secret masking (`::add-mask::`), *not* HashiCorp Vault |
-| **`SpeculativeMergeQueue`** | Optimistic Concurrency Control (OCC) stacked merge-queue engine (`#67` & `#303` shipped in `v0.2.0` for gRPC/MCP `speculative_queue: true` and outbound `GitHubPoller` `--speculative-queue` PR stacking with opt-in `--auto-merge-mode`) | GitHub Merge Queue / Bors |
+| **`SpeculativeMergeQueue`** | Optimistic Concurrency Control (OCC) stacked merge-queue engine (`#67` & `#303` shipped in `v0.2.0` for gRPC/MCP `speculative_queue: true` and outbound `GitHubPoller` `--github-speculative-queue` PR stacking with opt-in `--auto-merge-mode`) | GitHub Merge Queue / Bors |
 
 ---
 
@@ -96,7 +96,7 @@ You do not need an all-or-nothing migration on day one:
 Traditional merge-queue tools (GitHub Merge Queue, Bors, Aviator) use *speculative execution* exclusively for parallelizing stacked PR merges. Sumex uses the word in two distinct, complementary ways *(see [Why Speculative CI/CD & How It Is Implemented](./why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it))*:
 
 1. **Pre-Commit Patch Speculation (default for `sumex run`, `sumex watch`, MCP `submit_patch`):** Validating *what would happen if a diff were applied* (`VirtualWorkspace` + DAG + `PolicyEngine`) without creating a Git commit, branch, or push.
-2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true` or `--speculative-queue`):** When concurrent patches queue up (visible via `GET /queue`), the OCC merge-queue executes stacked combinations (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently via `VirtualWorkspace::materialize_stack` with opt-in `--auto-merge-mode`, including outbound `GitHubPoller` PR stacking ([`#67`](https://github.com/fike/sumex/issues/67), [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323), shipped in `v0.2.0`).
+2. **Optimistic Concurrency Control Merge Queue (`SpeculativeMergeQueue`, opt-in via gRPC/MCP `speculative_queue: true` or `--github-speculative-queue`):** When concurrent patches queue up (visible via `GET /queue`), the OCC merge-queue executes stacked combinations (`[P1]`, `[P1+P2]`, `[P1+P2+P3]`) concurrently via `VirtualWorkspace::materialize_stack` with opt-in `--auto-merge-mode`, including outbound `GitHubPoller` PR stacking ([`#67`](https://github.com/fike/sumex/issues/67), [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323), shipped in `v0.2.0`).
 
 ---
 

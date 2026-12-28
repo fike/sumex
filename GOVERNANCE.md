@@ -34,7 +34,7 @@ Sumex currently operates under a **Lead Maintainer (BDFL) model with open RFC st
 To guarantee that issue triage, PR merges, and new releases can resume within **7 days** even if a primary maintainer becomes unavailable:
 - **Escrowed Administrative Continuity:** GitHub repository administrative recovery credentials (`2FA` hardware key backup) and crate/package maintainer succession instructions are maintained in offline encrypted escrow for designated successor access within 7 days.
 - **Public Supply-Chain & Keyless OIDC Attestation:** Supply-chain hygiene, OpenSSF Scorecard telemetry, and CodeQL static analysis run via thin SHA-pinned GitHub OIDC workflows ([`.github/workflows/`](./.github/workflows/)), avoiding long-lived static signing secrets tied to a single workstation.
-- **Complete Public Technical Documentation:** Architectural designs live in [`docs/RFC-001.md`](./docs/RFC-001.md) and [`docs/RFC-002-DISTRIBUTED-K8S.md`](./docs/RFC-002-DISTRIBUTED-K8S.md); full verification runs deterministically via [`.sumex/pipeline.ts`](./.sumex/pipeline.ts) and [`deploy/scripts/`](./deploy/scripts/); and dependencies are governed under [Apache-2.0](./LICENSE) + [`deny.toml`](./deny.toml).
+- **Complete Public Technical Documentation:** Architectural designs live in [`docs/RFC-001.md`](./docs/RFC-001.md), [`docs/RFC-002-DISTRIBUTED-K8S.md`](./docs/RFC-002-DISTRIBUTED-K8S.md), and [`docs/RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md`](./docs/RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md); full verification runs deterministically via [`.sumex/pipeline.ts`](./.sumex/pipeline.ts) and [`deploy/scripts/`](./deploy/scripts/); and dependencies are governed under [Apache-2.0](./LICENSE) + [`deny.toml`](./deny.toml).
 
 ## 3. Issue-First Engineering & RFC Workflow
 
