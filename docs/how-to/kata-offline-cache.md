@@ -137,6 +137,15 @@ How `audit-rustsec.sh` works:
 
 ## 4. Extending Pool B for Additional Toolchains
 
+### When to Choose Each Rust / Pool B Cache Option
+
+| Option | What It Caches | Storage Needed | Best Fit |
+| :--- | :--- | :--- | :--- |
+| **`kataPool.offlineCache`** | crates.io index/cache, Git DBs, RustSec `advisory-db` | `RWX`/`ROX` PVC or OCI `ImageVolume` (`readOnly: true`) | Mandatory for air-gapped Pool B Pods (no outbound `:443`) |
+| **`kataPool.compileCacheSeed`** (`RFC-003`) | Pre-hydrated base `CARGO_TARGET_DIR` (stripped of `incremental/`) | `RWX`/`ROX` PVC or OCI `ImageVolume` (`readOnly: true`) | Accelerating **step 1** of cold `HIGH`-risk Rust runs inside ephemeral Kata Pods |
+| **`compilerCache` PVC** | Local `sccache` disk cache (`--sccache-dir`) | Single-node `RWO` or `RWX` PVC | Single-node clusters or dedicated Pool A hosts |
+| **`compilerCache.remote` WebDAV** | Content-addressed `sccache` objects over Control Plane `/cache/sccache/` | **None** (uses Control Plane L2 CAS) | **Recommended for multi-node Pool A + Pool B** (RW Pool A / RO Pool B token separation) |
+
 ### Automatic Post-Merge `CARGO_TARGET_DIR` Seed Hydration & Read-Only `sccache`
 
 In addition to manual hydration via `./deploy/scripts/hydrate-cargo-target-seed.sh`, trusted **Pool A** workers can automatically publish updated multi-profile (`debug`, `release`, `llvm-cov-target`) seeds after passing `post_merge` steps (rate-limited per `(repo_id, rustc_fingerprint)`):

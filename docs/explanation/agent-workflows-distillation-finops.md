@@ -59,6 +59,50 @@ Every step selects a preset via `distiller` (or `"auto"`, which probes `Diagnost
 - **Tree-sitter `AstContext` enclosing symbol:** `extract_snippet` enforces workspace path containment (`canonicalize`), caps file reads at `2 MiB`, extracts a 4-line source window (`line - 2 ..= line + 1`), and resolves `ast_context.enclosing_symbol` (and `symbol_signature`) via `sumex-core`'s declarative `tree-sitter` `.scm` queries across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java (`256 KiB` AST parse cap, skipping leading `@` annotations, with a lightweight line-prefix fallback for unsupported languages).
 - **Per-step cap, `max_tokens` & compression accounting:** `SumexEngine` stores up to `50` diagnostics per failed step (`DEFAULT_STEP_STORED_MAX_DIAGNOSTICS`), bounded across steps by MCP `max_diagnostics` (default `10`) and optional `max_tokens` (4-byte/token greedy truncation that updates `truncated_count`), and estimates `estimated_tokens_saved = raw_bytes.saturating_sub(distilled_bytes) / 4` (a 4-byte/token heuristic measured against pre-redaction report JSON).
 
+### Minimal `get_distilled_diagnostics` Response Example
+
+```json
+{
+  "run_id": "run_01JXYZ...",
+  "diagnostics": [
+    {
+      "schema_version": "1.0",
+      "run_id": "run_01JXYZ...",
+      "step_id": "test-unit",
+      "flakiness": { "verified_deterministic": true, "reexecutions": 0, "flaky_detected": false },
+      "compression": { "raw_bytes": 18420, "distilled_bytes": 462, "compression_ratio": 0.975, "estimated_tokens_saved": 4489 },
+      "raw_log_cas_hash": "sha256:9f86d0...",
+      "diagnostics": [
+        {
+          "id": "diag-0",
+          "severity": "error",
+          "category": "compiler",
+          "code": "E0308",
+          "file": "crates/app/src/lib.rs",
+          "line": 42,
+          "column": 12,
+          "end_line": 42,
+          "symbol_signature": "pub fn add(a: i32, b: i32) -> i32",
+          "ast_context": { "enclosing_symbol": "add", "snippet": "41 | pub fn add(a: i32, b: i32) -> i32 {\n42 |     \"oops\"\n43 | }" },
+          "message": "mismatched types: expected `i32`, found `&str`",
+          "clean_stack_trace": [],
+          "hint": "return an integer expression"
+        }
+      ],
+      "truncated_count": 0
+    }
+  ]
+}
+```
+
+### Extending `sumex-distill` (`DiagnosticParser` Contract)
+
+Custom parsers implement `trait DiagnosticParser: Send + Sync` in `crates/sumex-distill/src/registry.rs`:
+
+- **Required methods:** `id(&self) -> &'static str` (canonical lowercase ID) and `parse(&self, input: &ParserInput<'_>) -> ParseOutcome`.
+- **Optional hooks:** `matches_alias(&self, name)`, `auto_priority(&self) -> u16` (lower probes earlier; default `100`), `parse_with_limit(&self, input, max_diagnostics)`, and `is_confident_auto_match(&self, outcome)`.
+- **Registration & probe order:** Call `DiagnosticParserRegistry::register(Box::new(MyParser))` (replaces any existing parser with the same `id()`). Built-in `"auto"` order: `sarif`, `junit`, `cargo`, `tsc`, `jest`, `pytest`, `go`, `generic`. Set `ParseOutcome.suppress_tail_fallback = true` for valid zero-finding payloads (e.g., clean SARIF or JUnit XML). Individual `message`, `hint`, and `snippet` fields cap at `2048` bytes.
+
 ---
 
 ## 3. LLM-as-a-Judge Pipeline Gates (`evalStep`)
@@ -70,6 +114,18 @@ Traditional CI checks *syntax, types, and unit tests*—it cannot evaluate wheth
 - **Current scope limits to keep in mind:**
   1. **Diff truncation & `extra_files`:** `EvalClient` truncates `unified_diff` at `8000` UTF-8 bytes (with an explicit `[TRUNCATED: ...]` warning telling the judge to evaluate conservatively) and does not yet forward untracked `extra_files` contents in the prompt.
   2. **Targeted runs (`--step`):** Naming an eval ID directly in `target_steps` still enforces that every `depends_on` step passed in that run before the eval executes.
+
+### Minimal `eval_verdicts` Entry Example
+
+```json
+{
+  "eval_id": "diff-safety",
+  "model": "qwen2.5-coder:32b",
+  "passed": true,
+  "score": 0.92,
+  "reasoning": "No permission bypasses or hardcoded credentials detected in the diff."
+}
+```
 
 ---
 

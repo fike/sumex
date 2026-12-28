@@ -123,6 +123,18 @@ See the full TypeScript configuration in [TypeScript Pipeline DSL & `@sumex/sdk`
 | Public `pub fn` signature change inside `crates/my-core/` | Runs live | Runs live | Upstream `interface_inputs` AST signature changed |
 | Comment or body edit inside `crates/my-app/` | **`EXACT_CAS` (`0 ms`)** | Runs live | Files matching `app-test.inputs` always hash exact bytes |
 
+### Extending Language Packs (`.scm` Queries & `wasm-grammars` Contract)
+
+Additional AST languages implement three declarative Tree-sitter query files (`crates/sumex-core/src/ast/queries.rs`) using these capture names:
+
+| Query File | Required Captures | Purpose |
+| :--- | :--- | :--- |
+| **`public_api.scm`** | `@api.item`, `@api.exact` | Extracts public API declarations (`@api.item`) or marks constructs forcing exact-byte fallback (`@api.exact`) |
+| **`test_integrity.scm`** | `@test_fn`, `@assertion`, `@suppression` | Counts test functions, assertions, and lint/skip suppressions for *Test Integrity Delta* |
+| **`enclosing_symbol.scm`** | `@symbol.def`, `@symbol.name` | Resolves enclosing symbol names for `sumex-distill` `AstContext` snippets |
+
+Library callers enabling `--features sumex-core/wasm-grammars` can load external grammars via `WasmGrammarManifest` (`language_id` matching `[a-z][a-z0-9_-]{0,63}`, `extensions`, `wasm_sha256`, plus the three `.scm` query strings). `CasGrammarCache` stores verified binaries under `<toolchains_dir>/grammars/<language_id>-<sha256>.wasm` (max `16 MiB`, validating the `\0asm` magic header and SHA-256 digest while rejecting symlinked directories or files).
+
 ---
 
 ## 3. Shared-Nothing Worker Sync (`L1 CAS` / `L1CasStore` & `FetchBlobs`)
