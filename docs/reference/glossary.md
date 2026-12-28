@@ -32,6 +32,11 @@ Fair multi-tenant admission scheduler enforcing `concurrency_group` limits acros
 ### `extra_files` (`upsert` / `delete`)
 Array of structured file deltas accompanying `unified_diff` in `sumex run`, `sumex watch`, and MCP `submit_patch`. Carries untracked text files, deletions, or POSIX executable `mode` flags (e.g., `0o100755`) so brand-new local files are validated without running `git add`.
 
+### Fast-Lane Scheduling, `SJF` & `priority`
+Scheduling controls (`#396`) reducing compile contention while keeping fast checks responsive across concurrent runs:
+- **`priority` & `concurrency`:** Steps set `priority` (`high`/`light`/`fast`, `normal`, or `low`/`heavy`/`background`) and optional `concurrency: { group, max_parallel }` (effective cap = `min` of step `max_parallel`, `pipeline.concurrency_limits`, and server `--concurrency-group-limit`).
+- **SJF & backfill:** **Shortest-Job-First (`SJF`)** fast-lane fairness reserves only the least-loaded worker for an oversized head waiter while faster steps backfill onto remaining workers (bounded bypass anti-starvation cap: `2`).
+
 ### `gRPC`
 High-speed binary Remote Procedure Call protocol built over HTTP/2 and strongly typed Protobuf schemas (`proto/sumex/v1/*.proto`). Powers CLI-to-server submissions (`:50051`) and remote worker CAS transfers (`FetchBlobs`, `:50052`).
 
@@ -98,6 +103,9 @@ Linux `ioctl` operation that clones files instantaneously on supported filesyste
 ### `interface_inputs`
 Optional `StepInput` glob list scoping which upstream dependency files are eligible for `AST_EARLY_CUTOFF` (requires `depends_on`). When omitted on a downstream step, Sumex inherits all transitive `depends_on` step `inputs` and `interface_inputs` into the downstream cache key (even when `ast_early_cutoff` is disabled). Always pair `interface_inputs` with narrowed self-step `inputs` (otherwise default `["**/*"]` exact-hashes everything and disables AST cutoff).
 
+### Kubernetes PVC Access Modes (`RWO`, `ROX`, `RWX`)
+Standard PersistentVolumeClaim sharing modes referenced in Helm deployment guides: **`RWO`** (*ReadWriteOnce*, single node), **`ROX`** (*ReadOnlyMany*, shared read-only across nodes), and **`RWX`** (*ReadWriteMany*, shared read-write across nodes). Air-gapped Pool B caches use `ROX`/`RWX` PVCs (or OCI `ImageVolume`), while Pool A avoids `RWX` via L1 CAS.
+
 ### `L1 CAS` (`L1CasStore`) vs. `L2 CAS`
 Sumex's two-level content-addressed blob storage, analogous to CPU L1/L2 caches:
 - **L2 CAS (`CasStore`):** Global store inside `sumex-server --data-dir` holding workspace file blobs, declared `step.outputs`, SLSA JSON statements, and raw/scrubbed logs by SHA-256 (pruned by periodic GC and `POST /admin/gc`).
@@ -121,6 +129,11 @@ Embedded single-file SQLite database mode allowing concurrent reads without lock
 
 ### `AF_VSOCK`
 Linux kernel virtio socket family allowing a host hypervisor (`FirecrackerRunner`) and guest VM to exchange byte streams directly without configuring virtual Ethernet NICs, IP routing, or TCP firewalls. Inside Sumex's Firecracker rootfs (`deploy/scripts/build-rootfs.sh`), guest `/init` listens on `VSOCK` port `5000` via `socat ... EXEC:'/bin/sh'`.
+
+### Circuit Breakers (PR `RUNNER_ERROR` & Pool B)
+Sumex uses two separate circuit breakers to prevent runaway retries:
+- **PR `RUNNER_ERROR` (`3/3`):** Stops re-running repeated runner failures on the same commit until a new push or manual re-run (`/recheck`, GitHub UI Re-run, `POST /admin/github/rerun`).
+- **Pool B availability (`--k8s-circuit-breaker-threshold`):** Opens after consecutive Kata claim failures (default `3`) for `--k8s-circuit-breaker-backoff-secs` to avoid thrashing an unhealthy cluster.
 
 ### `ConsistentHashRing` & `fetch_lock` Coalescing
 Pool A cluster scheduling and transfer strategy: a 64-virtual-node SHA-256 consistent hash ring keyed by `repo_id` routes repeat runs back to warm affinity Pods (paired with least-loaded spillover `(oversized_penalty, load_milli, ring_rank)`), while a per-worker `fetch_lock` mutex serializes `L1CasStore` checks and `FetchBlobs` RPCs so overlapping cold workspace blobs download once (`1x` instead of `Nx`; disjoint fetches on the same worker wait behind the lock).
@@ -153,6 +166,9 @@ A lightweight hardware-virtualized Linux KVM virtual machine running its own ded
 
 ### Model C (Queue-Driven Horizontal Autoscaling)
 Autoscaling pattern in [RFC-002](../RFC-002-DISTRIBUTED-K8S.md) using `GET /cluster/status` (`cluster.queued_steps`, `total_workers`, `total_slots`, `in_flight_slots`) to drive a KEDA `ScaledObject` so Pool A scales immediately on queued CI steps rather than waiting for reactive Pod CPU saturation.
+
+### `mTLS` (Mutual TLS) & `SAN`
+**`mTLS`** (*Mutual TLS*) authenticates both sides of a gRPC connection: `sumex-server` and `sumex-worker` verify each other's PEM certificates against `--grpc-ca-cert`. **`SAN`** (*Subject Alternative Name*) lists valid hostnames/IPs inside a TLS certificate (overridable via `--grpc-tls-domain`).
 
 ### `OverlayIsolatedRunner` (`--runner overlay`)
 Rootless fast-path runner combining `LocalIsolatedRunner`'s env/process isolation with `fuse-overlayfs` (or kernel overlay) Copy-on-Write workspace layering (`~8.4 ms` overhead) and automatic filtered-copy fallback on macOS or containers without FUSE. Defaults on Linux to `--kernel-isolation best-effort` (cgroups v2, Landlock with RO `$CARGO_HOME`, `seccomp-bpf` with x32 ABI block, and namespaces with graceful degradation).
@@ -193,6 +209,12 @@ Optional post-DAG semantic evaluation gate (`evals: [evalStep(...)]`) calling an
 ### MCP (`submit_patch`, `get_run_status`, `get_distilled_diagnostics`, `get_finops`, `cancel_run`, `get_step_logs`)
 Model Context Protocol Streamable HTTP/SSE interface (`POST /mcp`, `GET /mcp`, protocol `2025-03-26`) letting AI coding agents validate diffs synchronously, asynchronously (`wait_for_completion: false`), or with `notifications/progress` SSE streaming, cancel active runs, inspect secret-redacted raw step logs, poll run status, read compact failure diagnostics, and query convergence FinOps without host shell access or Git branch commits.
 
+### `OTLP` (OpenTelemetry Protocol)
+Standard HTTP/protobuf telemetry export protocol enabled via `--otlp-endpoint` to push OpenTelemetry metrics (`<endpoint>/v1/metrics`) alongside Prometheus `GET /metrics`.
+
+### Semantic AST Diff
+Compact PR review summary rendered in `Sumex Policy` Check Runs and sticky PR comments (`+added`, `~modified`, `-removed/breaking` public API symbols vs. internal-only files), computed via `tree-sitter` so reviewers spot breaking interface changes quickly.
+
 ### Sumex Agent Pack
 Distributable Apache-2.0 bundle of 5 CI/CD skills (`sumex-precommit-verify`, `sumex-pipeline-author`, `sumex-migrate-gha`, `sumex-triage-diagnostics`, `sumex-ops-and-runners`), the `sumex-ci-architect` subagent, and MCP client configs installed by `sumex init --agents`.
 
@@ -206,11 +228,20 @@ Append-only SHA-256 hash-chained ledger under `--data-dir/audit.jsonl` recording
 ### Blast Radius
 Pre-execution risk heuristic scored before step dispatch from normalized touched file count and 12 default sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`, `package.json`, `go.mod`, `pom.xml`, `build.gradle`, `build.gradle.kts`, `pyproject.toml`, `Dockerfile`): `min(files / 20, 0.6) + (0.50 + (sensitive_hits - 1) * 0.15).min(0.80)` when `sensitive_hits > 0`, clamped to `1.0`. Even 1 sensitive hit scores `>= 0.55` and elevates `"AUTO_MERGE"` patches to `"MEDIUM"` risk and `"HUMAN_REVIEW_REQUIRED"`, while Stage 1 violations (`"HIGH"` risk) trigger Pool B microVMs when configured.
 
+### Browser Security Headers (`CSP`, `Trusted Types`, `CORP`, `COOP`)
+Hardening headers applied to the embedded `/ui` Web Run Inspector: **`CSP`** (*Content Security Policy*) and **Trusted Types** block DOM script injection; **`CORP`** (*Cross-Origin-Resource-Policy*) and **`COOP`** (*Cross-Origin-Opener-Policy*) restrict `/ui` to `same-origin`.
+
 ### `cap-std` (Capability-Based Filesystem Confinement)
 Rust filesystem library enforcing directory-handle confinement so operations cannot traverse outside a workspace root via `..`, Windows drive prefixes, or symlink escapes—used across `VirtualWorkspace`, `sumex-runner`, `sumex-worker`, and `sumex-distill`.
 
 ### `DSSE`, `PAE`, `Rekor v2` & `RFC 3161 TSA`
 Cryptographic provenance signing primitives: **DSSE** (*Dead Simple Signing Envelope*) wraps in-toto/SLSA statements using canonical **PAE** (*Pre-Authentication Encoding*). Optional Cosign signing records transparency proofs in **Rekor v2** and automatically fails over to an **RFC 3161 TSA** (*Time Stamping Authority*) when Rekor is unreachable.
+
+### Future Governance Terms (`PEP`, `SPIFFE`, `OpenVEX`)
+Roadmap governance standards (`v0.3.0`–`v1.0.0`): **`PEP`** (*Policy Enforcement Point*, planned Cedar runtime evaluator), **`SPIFFE`** (*Secure Production Identity Framework for Everyone*, cryptographic X.509-SVID workload identity), and **`OpenVEX`** (*Vulnerability Exploitability eXchange*, machine-readable exploitability statements paired with SBOMs).
+
+### `OPA` & `Rego` (Offline IaC Policies)
+*Open Policy Agent* and its declarative policy language (`Rego`), used strictly offline via `conftest` (`deploy/policies/`) in CI to enforce Helm, Kubernetes, and Docker security invariants—never embedded in runtime binaries.
 
 ### Opt-in TDD Gate (`--require-tests-on-src-change`)
 Optional policy check (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE=true`, disabled by default) flagging patches that modify production code under `src/` without adding or updating test files or inline tests (`MISSING_TESTS_FOR_CODE_CHANGE`).
@@ -255,6 +286,9 @@ OASIS Static Analysis Results Interchange Format—the standard JSON output prod
 
 ### SLSA v1.0 Provenance
 Content-addressed **in-toto v1 / SLSA Provenance v1.0** JSON statement stored in local L2 CAS (`provenance_cas_hash`) linking virtual workspace digests, `base_commit`, actor metadata, runner backend, and step log SHA-256 hashes. Supports canonical DSSE v1 envelopes and optional Cosign signing (`--provenance-signing`, Rekor v2 -> RFC 3161 TSA failover, stored at `provenance_bundle_cas_hash`, `#70`).
+
+### `SSRF`, `XXE` & `TOCTOU`
+Web/security flaw classes mitigated by Sumex: **`SSRF`** (*Server-Side Request Forgery*, blocked on `evalStep` URLs/redirects), **`XXE`** (*XML External Entity* injection, blocked by ignoring `DOCTYPE`/`ENTITY` in the `junit` distiller), and **`TOCTOU`** (*Time-of-Check to Time-of-Use*, prevented on `/merge` via SHA pinning and timestamp checks).
 
 ### `SSVC` (`ACT` / `ATTEND` / `TRACK*` / `TRACK`), `KEV`, `EPSS`, `CVSS` & `CWE`
 Vulnerability triage taxonomy surfaced in SARIF/Uirapia PR review summaries:
