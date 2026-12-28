@@ -29,12 +29,13 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
    - Assign `concurrency_group: "mutation"` (and optional `concurrency_limits: { mutation: 2 }` on `definePipeline`) to heavy workload classes so simultaneous steps stay cleanly `queued` under DRR fairness instead of saturating worker CPUs. Server policy (`--concurrency-group-limit`) always caps pipeline limits via `min`.
    - Set `distiller` (`"cargo"`, `"tsc"`, `"jest"`/`"vitest"`, `"pytest"`, `"go"`, `"junit"`/`"maven"`/`"gradle"`/`"javac"`, `"sarif"`, `"generic"`, or `"auto"`) for token-compressed failure diagnostics.
    - Use `isolation: "ephemeral_vm"` for untrusted code or kernel-boundary workloads (Firecracker / Pool B Kata microVMs; fails closed with `RunnerError::Remote` when Pool B is unconfigured, as do untrusted fork PRs) and `"warm"` / `"auto"` for trusted fast-path compilation.
+   - Set `blocking: false` for advisory non-blocking checks (`ADVISORY_FAILED`; blocking steps/evals cannot depend on advisory steps), `on_demand: true` for PR comment-triggered optional steps (`/test <step-id>`), per-step `schedule` on `stage: "scheduled"` steps for multi-cadence runs, `cancel_on_wave_failure: true` to release queued slots quickly on sibling failure, and declarative `services: [...]` (`molock`, `postgres`, `redis`) for ephemeral loopback sidecars.
 
 ## 3. Rust Mutation Testing, Coverage & Pool A/B Sizing
 
 1. **Use Built-In Worker Helpers (`sumex-mutants-diff` / `sumex-mutants`):** Images `sumex-worker:*-rust` and `*-polyglot` ship `/usr/local/bin/sumex-mutants-diff` and `/usr/local/bin/sumex-mutants` (v`0.2.0`, plus `cargo-mutants` `27.1.0` on `amd64`), eliminating repo-local wrapper scripts. Both automatically enable `cargo-nextest`, `lld`, `CARGO_PROFILE_*_DEBUG=0`, `-j > 1 -> 1` clamping when `CARGO_TARGET_DIR` is set, `--sharding round-robin` balance across crates, and `--list` pre-checks that exit `0` without compiling an unmutated baseline on `0`-mutant diffs or collapsed shards (`--min-mutants-per-shard`, default `8`).
 2. **Stage Split (`pre_pr` vs. `post_merge` / `scheduled`):**
-   - Run **diff-scoped** mutation gates in `pre_pr` with `sumex-mutants-diff` (`env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE"]`, `--allow-no-git`, `--baseline skip`, `--build-timeout 600`, `--timeout 120`, `--min-mutants-per-shard 8`).
+   - Run **diff-scoped** mutation gates in `pre_pr` with `sumex-mutants-diff` (`env_allowlist: ["CARGO_TARGET_DIR", "SUMEX_DIFF_FILE", "SUMEX_MUTANT_CACHE_SEED", "SUMEX_MUTANT_CACHE_OUT"]`, `--allow-no-git`, `--baseline skip`, `--build-timeout 600`, `--timeout 120`, `--min-mutants-per-shard 8`, optional `--coverage .sumex-coverage/lcov.info` and `--baseline-file <path>` ratchet).
    - Move **full-crate** sweeps (`sumex-mutants -p <crate> -j 1 --timeout 60 --baseline skip --build-timeout 600`) to `stage: "post_merge"` (`isolation: "warm"`, `cache_policy: "disabled"`) or `stage: "scheduled"` so PR latency stays bounded.
 3. **Serialized Coverage (`cargo llvm-cov`):** Put `cargo llvm-cov` under `concurrency_group: "coverage"` (`concurrency_limits: { coverage: 1 }`), set `CARGO_PROFILE_TEST_DEBUG: "0"`, and allowlist `CARGO_TARGET_DIR` so parallel coverage runs never contend on shared `llvm-cov-target` outputs.
 4. **Size Timeouts for Pool B Kata (Never Only Pool A):** Never ship `240s`-only timeouts sized solely for 8-vCPU warm Pool A workers when `HIGH`-risk diffs execute on cold 4-vCPU Pool B Kata microVMs:
@@ -49,4 +50,5 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
 
 ## 4. Validation
 
-1. Run `sumex run` (or MCP `submit_patch`) to confirm `sumex-dsl` evaluates `.sumex/pipeline.ts` cleanly within `200 ms` and executes the intended DAG waves.
+1. Run `sumex validate` offline first to catch DAG, cross-stage, broad `ast_early_cutoff` input, and short timeout warnings without contacting the server.
+2. Run `sumex run` (or MCP `submit_patch`) to confirm `sumex-dsl` evaluates `.sumex/pipeline.ts` cleanly within `200 ms` and executes the intended DAG waves.

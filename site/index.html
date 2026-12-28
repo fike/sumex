@@ -801,11 +801,11 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
           </article>
           <article class="crate-cell">
             <h3>Control Plane &amp; Workers (<code>sumex-server</code>)</h3>
-            <p>HTTP/MCP/<code>/metrics</code>/<code>/finops</code> server, gRPC (with optional TLS/mTLS), <code>sumex-worker</code> nodes, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
+            <p>HTTP/MCP/<code>/metrics</code>/<code>/finops</code> server, embedded read-only Web Run Inspector (<code>/ui</code>), remote WebDAV <code>/cache/sccache</code>, gRPC (with optional TLS/mTLS), <code>sumex-worker</code> nodes, Pool A/B cluster scheduler, and outbound GitHub App ETag poller.</p>
           </article>
           <article class="crate-cell">
             <h3>Developer CLI &amp; TUI (<code>sumex-cli</code>)</h3>
-            <p>Terminal CLI and scrollable Ratatui TUI (<code>init</code> with Java Maven/Gradle detection, <code>run</code>, <code>watch</code>, <code>status</code>, polyglot <code>import-gha</code>, and <code>doctor</code>) streaming uncommitted Git diffs.</p>
+            <p>Terminal CLI and scrollable Ratatui TUI (<code>init</code> with Java Maven/Gradle detection, <code>run</code>, <code>watch</code>, <code>status</code>, <code>cancel</code>, <code>logs</code>, <code>runs</code>, <code>finops</code>, <code>validate</code>, polyglot <code>import-gha</code>, and <code>doctor</code>) streaming uncommitted Git diffs.</p>
           </article>
           <article class="crate-cell">
             <h3>Typed Pipeline SDK (<code>@sumex/sdk</code>)</h3>

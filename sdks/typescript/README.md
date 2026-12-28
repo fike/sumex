@@ -15,8 +15,8 @@ npm install -D @sumex/sdk
 | Helper | Purpose |
 | :--- | :--- |
 | `definePipeline(config)` | Returns a schema `1.0` pipeline DAG (`name`, `steps`, optional `evals`, `schedule`, and `concurrency_limits` integers `1..=64`) |
-| `step(id, config)` | Defines a DAG node (`command` or multi-step `commands`, static `env`, `inputs`, `interface_inputs`, `concurrency_group`, `services`, polyglot `distiller`: `auto`/`cargo`/`tsc`/`jest`/`pytest`/`go`/`junit`/`sarif`/`generic`) |
-| `parallel(steps)` | Marks independent steps to run concurrently in the same topological wave |
+| `step(id, config)` | Defines a DAG node (`command` or multi-step `commands`, static `env`, `inputs`, `interface_inputs`, `blocking` advisory mode, `on_demand` `/test` trigger, per-step `schedule`, `cancel_on_wave_failure`, `concurrency_group`, `services`, polyglot `distiller`: `auto`/`cargo`/`tsc`/`jest`/`vitest`/`pytest`/`go`/`junit`/`maven`/`gradle`/`javac`/`sarif`/`generic`) |
+| `parallel(steps)` | Readability grouping helper returning `steps` unchanged (spread via `...parallel([...])`; actual DAG parallelism is computed strictly from `depends_on`) |
 | `evalStep(id, config)` | Defines an optional post-DAG LLM-as-a-Judge gate (executes when `sumex-server --eval-endpoint` is set) |
 
 ## Example `.sumex/pipeline.ts`
@@ -56,7 +56,7 @@ export default definePipeline({
       interface_inputs: ["packages/core/**/*.ts"],
       ast_early_cutoff: { enabled: true, languages: ["typescript"] },
       flakiness: { retry_on_fail: true, max_retries: 2 },
-      distiller: "tsc",
+      distiller: "jest",
     }),
   ],
   // Optional LLM-as-a-Judge check (runs only when sumex-server --eval-endpoint is configured)

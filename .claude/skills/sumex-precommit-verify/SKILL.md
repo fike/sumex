@@ -25,10 +25,12 @@ Prefer the **Sumex MCP** (`http://127.0.0.1:8080/mcp`) when connected:
    - `extra_files`: optional array of `{"path", "op": "upsert" | "delete", "content_utf8", "mode"}` for untracked, executable (`mode: 33261` / `0o100755`), or deleted files;
    - `actor`: optional `{"agent_id", "model", "session_id", "origin_ref"}` metadata recorded in `AuditLog` and FinOps telemetry;
    - `speculative_queue`: optional boolean (default `false`) to enqueue into the OCC `SpeculativeMergeQueue`;
+   - `wait_for_completion`: optional boolean (default `true`); set `false` for immediate `QUEUED` dispatch with `events_url` (or send `Accept: text/event-stream` with `params._meta.progressToken` to stream `notifications/progress` SSE updates);
    - `stage`: `"pre_pr"` (default), or `"post_merge"`, `"release"`, `"scheduled"`, `"eval"`, `"all"`;
    - `target_steps`: optional step subset (e.g. `["check", "test-unit"]`) during rapid iteration, followed by a full unfiltered `"pre_pr"` run before committing.
+   - Use `cancel_run` to cooperatively stop an active run and `get_step_logs` to inspect redacted raw log tails when distilled diagnostics are insufficient.
 2. If MCP is not configured in the current client, run:
-   `sumex run` (or `sumex run --json`, `sumex run --step <step_id>`, `sumex run --stage pre_pr`).
+   `sumex run` (or `sumex run --json`, `sumex run --step <step_id>`, `sumex run --stage pre_pr`), and inspect or manage runs with `sumex validate`, `sumex runs`, `sumex logs <run_id>`, `sumex cancel <run_id>`, and `sumex finops`.
 
 ## 3. Interpret Cache Hits, Policy & Verdict
 

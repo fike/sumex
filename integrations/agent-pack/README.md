@@ -4,7 +4,7 @@ Distributable **Apache-2.0** CI/CD skills, subagent, and MCP client configs for 
 
 ## Prerequisites
 
-1. Install **`sumex`** and **`sumex-server`** (via `install.sh --components all` or `cargo binstall sumex-cli sumex-server` — see the [Quickstart Tutorial](../../docs/tutorials/quickstart.md)).
+1. Install **`sumex`** and **`sumex-server`** (via `install.sh --components all` or `cargo binstall --git https://github.com/fike/sumex sumex-cli sumex-server` — see the [Quickstart Tutorial](../../docs/tutorials/quickstart.md)).
 2. Keep **`sumex-server` running** so MCP clients can reach `http://127.0.0.1:8080/mcp` (default):
 
    ```bash

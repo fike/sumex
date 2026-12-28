@@ -14,7 +14,7 @@ body:
     id: version
     attributes:
       label: Sumex Version & Environment
-      description: Output of `sumex --version`, OS, kernel version, and runner mode (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`).
+      description: Output of `sumex --version`, OS, kernel version, and runner mode (`local`, `overlay`, `firecracker`, `cluster`, `hybrid`, `k8s-sandbox`).
       placeholder: "sumex 0.2.0 (Linux x86_64, runner=hybrid)"
     validations:
       required: true
@@ -23,6 +23,7 @@ body:
     attributes:
       label: Affected Crate / Component
       options:
+        - crates/sumex-diff (unified diff parser & path safety helpers)
         - crates/sumex-core (DAG planner, CAS, AST Early Cutoff, merge queue)
         - crates/sumex-dsl (oxc + rquickjs `.sumex/pipeline.ts` evaluator)
         - crates/sumex-runner (local, overlay, Firecracker runners)

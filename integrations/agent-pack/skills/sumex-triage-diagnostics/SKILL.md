@@ -16,7 +16,7 @@ Never dump thousands of lines of raw compiler output into context when `sumex-di
 2. Read each `DistilledDiagnostic` entry:
    - `file`, `line`, `column`, `severity`, `code`, `message`, and `ast_context` (`{ enclosing_symbol, snippet }`, extracted via `tree-sitter` `.scm` queries across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java for `cargo`/`rustc`/`cargo test`, `tsc`, `jest`/`vitest`, `pytest`/`ruff`/`mypy`, `go`, `junit`/`maven`/`gradle`/`javac`, `sarif`, and `generic` outputs);
    - Check `flakiness` telemetry (`reexecutions`, `flaky_detected`) to distinguish transient test failures from deterministic regressions.
-3. Only inspect the `raw_log_cas_hash` blob via `/runs/<run_id>` if `truncated_count > 0` or a non-compiler runtime panic occurred outside structured output.
+3. When `truncated_count > 0` or a non-compiler runtime panic occurred outside structured output, call MCP **`get_step_logs`** (with `run_id`, `step_id`, and optional `tail_lines` / `max_tokens`) or run **`sumex logs <run_id> --step <step_id>`** before falling back to raw CAS blobs.
 
 ## 2. Remediate `PolicyEngine` Verdicts Safely
 
