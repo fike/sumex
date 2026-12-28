@@ -2361,6 +2361,7 @@ export default definePipeline({
 
     // 3. Circuit breaker opens after 3 repeated RUNNER_ERROR failures and stops retrying.
     let pr_bad = mk_pr("0000000000000000000000000000000000000001");
+    *head_sha_state.lock().await = pr_bad.head.sha.clone();
     patches.lock().await.clear();
     let _ = poller.process_pr("acme/app", &pr_bad, 1).await.unwrap_err();
     {
@@ -2522,6 +2523,7 @@ export default definePipeline({
             .success()
     );
     patches.lock().await.clear();
+    *head_sha_state.lock().await = sha_broken_pipe.clone();
     let broken_err = poller
         .process_pr("acme/app", &mk_pr(&sha_broken_pipe), 1)
         .await
@@ -2554,6 +2556,7 @@ export default definePipeline({
 
     // poll_open_prs caches ETag only once attempts reach max_pr_failure_attempts (3).
     *pulls_sha_state.lock().await = "0000000000000000000000000000000000000001".into();
+    *head_sha_state.lock().await = "0000000000000000000000000000000000000001".into();
     poller.etags.write().await.clear();
     poller.pr_failures.write().await.clear();
     poller.poll_open_prs("acme/app", None).await.unwrap();
@@ -2574,6 +2577,7 @@ export default definePipeline({
 
     // Simulate pr_failures populated and verify new SHA clears stale entries cleanly.
     *pulls_sha_state.lock().await = sha1.clone();
+    *head_sha_state.lock().await = sha1.clone();
     poller.etags.write().await.clear();
     let stale_key = (
         "acme/app".to_string(),
