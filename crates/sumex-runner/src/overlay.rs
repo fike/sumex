@@ -309,25 +309,41 @@ fn run_unmount_command(program: &str, args: &[&str], merged_dir: &Path) -> bool 
     run_command_with_timeout(program, args, merged_dir, OVERLAY_UNMOUNT_TIMEOUT).unwrap_or(false)
 }
 
+fn retry_sync_unmount(
+    max_attempts: usize,
+    mut try_once: impl FnMut() -> bool,
+    mut on_retry: impl FnMut(),
+) -> bool {
+    for attempt in 0..max_attempts {
+        if try_once() {
+            return true;
+        }
+        if attempt + 1 < max_attempts {
+            on_retry();
+        }
+    }
+    false
+}
+
 fn unmount_overlay_with(
     backend: OverlayBackend,
     merged_dir: &Path,
-    sleep_on_retry: bool,
+    on_retry: impl FnMut(),
     mut run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
 ) -> bool {
     const MAX_SYNC_ATTEMPTS: usize = 5;
     match backend {
         OverlayBackend::FuseOverlayfs => {
-            for attempt in 0..MAX_SYNC_ATTEMPTS {
-                if run_cmd("fusermount3", &["-u"], merged_dir)
-                    || run_cmd("fusermount", &["-u"], merged_dir)
-                    || run_cmd("umount", &[], merged_dir)
-                {
-                    return true;
-                }
-                if sleep_on_retry && attempt + 1 < MAX_SYNC_ATTEMPTS {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+            if retry_sync_unmount(
+                MAX_SYNC_ATTEMPTS,
+                || {
+                    run_cmd("fusermount3", &["-u"], merged_dir)
+                        || run_cmd("fusermount", &["-u"], merged_dir)
+                        || run_cmd("umount", &[], merged_dir)
+                },
+                on_retry,
+            ) {
+                return true;
             }
             warn!(
                 merged_dir = %merged_dir.display(),
@@ -338,13 +354,12 @@ fn unmount_overlay_with(
                 || run_cmd("umount", &["-l"], merged_dir)
         }
         OverlayBackend::KernelOverlay => {
-            for attempt in 0..MAX_SYNC_ATTEMPTS {
-                if run_cmd("umount", &[], merged_dir) {
-                    return true;
-                }
-                if sleep_on_retry && attempt + 1 < MAX_SYNC_ATTEMPTS {
-                    std::thread::sleep(Duration::from_millis(15));
-                }
+            if retry_sync_unmount(
+                MAX_SYNC_ATTEMPTS,
+                || run_cmd("umount", &[], merged_dir),
+                on_retry,
+            ) {
+                return true;
             }
             warn!(
                 merged_dir = %merged_dir.display(),
@@ -360,10 +375,10 @@ fn cleanup_overlay_parts(
     backend: OverlayBackend,
     merged_dir: &Path,
     work_root: Option<TempDir>,
-    sleep_on_retry: bool,
+    on_retry: impl FnMut(),
     run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
 ) -> bool {
-    let unmounted = unmount_overlay_with(backend, merged_dir, sleep_on_retry, run_cmd);
+    let unmounted = unmount_overlay_with(backend, merged_dir, on_retry, run_cmd);
     if unmounted {
         drop(work_root);
     } else if let Some(work_root) = work_root {
@@ -382,7 +397,10 @@ impl OverlayMount {
     /// Explicitly unmounts this overlay and cleans up its temporary work root.
     /// Returns `true` when unmounted cleanly (or already copy-fallback), `false` if unmount failed.
     pub fn unmount(&mut self) -> bool {
-        self.cleanup_with(true, run_unmount_command)
+        self.cleanup_with(
+            || std::thread::sleep(Duration::from_millis(15)),
+            run_unmount_command,
+        )
     }
 
     /// Asynchronously unmounts this overlay on Tokio's blocking thread pool.
@@ -394,14 +412,14 @@ impl OverlayMount {
 
     fn cleanup_with(
         &mut self,
-        sleep_on_retry: bool,
+        on_retry: impl FnMut(),
         run_cmd: impl FnMut(&str, &[&str], &Path) -> bool,
     ) -> bool {
         let unmounted = cleanup_overlay_parts(
             self.backend,
             &self.merged_dir,
             self._work_root.take(),
-            sleep_on_retry,
+            on_retry,
             run_cmd,
         );
         if unmounted {
@@ -430,13 +448,18 @@ impl Drop for OverlayMount {
                     backend,
                     &merged_dir,
                     work_root,
-                    true,
+                    || std::thread::sleep(Duration::from_millis(15)),
                     run_unmount_command,
                 );
             });
         } else {
-            let _ =
-                cleanup_overlay_parts(backend, &merged_dir, work_root, true, run_unmount_command);
+            let _ = cleanup_overlay_parts(
+                backend,
+                &merged_dir,
+                work_root,
+                || std::thread::sleep(Duration::from_millis(15)),
+                run_unmount_command,
+            );
         }
     }
 }
@@ -630,7 +653,7 @@ mod tests {
         let ok = unmount_overlay_with(
             OverlayBackend::FuseOverlayfs,
             merged,
-            false,
+            || {},
             |prog, args, _| {
                 calls.push((
                     prog.to_string(),
@@ -647,7 +670,7 @@ mod tests {
         let lazy_ok = unmount_overlay_with(
             OverlayBackend::FuseOverlayfs,
             merged,
-            false,
+            || {},
             |prog, args, _| {
                 fallback_calls.push((
                     prog.to_string(),
@@ -674,7 +697,7 @@ mod tests {
         let kern_ok = unmount_overlay_with(
             OverlayBackend::KernelOverlay,
             merged,
-            false,
+            || {},
             |prog, args, _| {
                 kern_calls.push((
                     prog.to_string(),
@@ -694,7 +717,7 @@ mod tests {
         assert!(unmount_overlay_with(
             OverlayBackend::CopyFallback,
             merged,
-            false,
+            || {},
             |_, _, _| {
                 copy_calls += 1;
                 true
@@ -723,7 +746,7 @@ mod tests {
             merged_dir: merged_fail,
             backend: OverlayBackend::KernelOverlay,
         };
-        assert!(!mount_fail.cleanup_with(false, |_, _, _| false));
+        assert!(!mount_fail.cleanup_with(|| {}, |_, _, _| false));
         drop(mount_fail);
         assert!(
             root_fail_path.exists(),
@@ -741,7 +764,7 @@ mod tests {
             merged_dir: merged_ok,
             backend: OverlayBackend::KernelOverlay,
         };
-        assert!(mount_ok.cleanup_with(false, |_, _, _| true));
+        assert!(mount_ok.cleanup_with(|| {}, |_, _, _| true));
         drop(mount_ok);
         assert!(
             !root_ok_path.exists(),
@@ -872,5 +895,106 @@ mod tests {
             "failed FuseOverlayfs drop must preserve work_root instead of deleting it"
         );
         let _ = std::fs::remove_dir_all(&kept_path);
+    }
+
+    #[test]
+    fn issue_319_build_overlay_mount_opts_formats_and_validates_all_paths() {
+        assert_eq!(
+            build_overlay_mount_opts(Path::new("/a"), Path::new("/b"), Path::new("/c")).unwrap(),
+            "lowerdir=/a,upperdir=/b,workdir=/c"
+        );
+        for (l, u, w) in [
+            ("/a,bad", "/b", "/c"),
+            ("/a", "/b:bad", "/c"),
+            ("/a", "/b", "/c\\bad"),
+        ] {
+            let err =
+                build_overlay_mount_opts(Path::new(l), Path::new(u), Path::new(w)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_319_run_command_with_timeout_and_unmount_command_report_exit_status() {
+        assert_eq!(
+            run_command_with_timeout("sleep", &[], Path::new("0.04"), Duration::from_secs(2))
+                .unwrap(),
+            true
+        );
+        assert_eq!(
+            run_command_with_timeout(
+                "test",
+                &["-e"],
+                Path::new("/nonexistent-sumex-319"),
+                Duration::from_secs(2),
+            )
+            .unwrap(),
+            false
+        );
+        assert!(run_unmount_command("test", &["-d"], Path::new("/tmp")));
+        assert!(!run_unmount_command(
+            "test",
+            &["-e"],
+            Path::new("/nonexistent-sumex-319"),
+        ));
+    }
+
+    #[test]
+    fn issue_319_retry_sync_unmount_and_fuse_lazy_fallbacks() {
+        let merged = Path::new("/tmp/fake-merged");
+
+        // All 5 attempts fail -> on_retry invoked exactly 4 times.
+        let mut fuse_retries = 0usize;
+        assert!(!unmount_overlay_with(
+            OverlayBackend::FuseOverlayfs,
+            merged,
+            || fuse_retries += 1,
+            |_, _, _| false,
+        ));
+        assert_eq!(fuse_retries, 4);
+
+        let mut kern_retries = 0usize;
+        assert!(!unmount_overlay_with(
+            OverlayBackend::KernelOverlay,
+            merged,
+            || kern_retries += 1,
+            |_, _, _| false,
+        ));
+        assert_eq!(kern_retries, 4);
+
+        // Succeeds on attempt 0 -> 0 retries.
+        let mut zero_retries = 0usize;
+        assert!(retry_sync_unmount(5, || true, || zero_retries += 1));
+        assert_eq!(zero_retries, 0);
+
+        // Succeeds on attempt 1 -> 1 retry.
+        let mut calls = 0usize;
+        let mut one_retry = 0usize;
+        assert!(retry_sync_unmount(
+            5,
+            || {
+                calls += 1;
+                calls == 2
+            },
+            || one_retry += 1,
+        ));
+        assert_eq!(one_retry, 1);
+
+        // FUSE lazy fallback succeeds on `fusermount -u -z`.
+        assert!(unmount_overlay_with(
+            OverlayBackend::FuseOverlayfs,
+            merged,
+            || {},
+            |prog, args, _| prog == "fusermount" && args == ["-u", "-z"],
+        ));
+
+        // FUSE lazy fallback succeeds on `umount -l`.
+        assert!(unmount_overlay_with(
+            OverlayBackend::FuseOverlayfs,
+            merged,
+            || {},
+            |prog, args, _| prog == "umount" && args == ["-l"],
+        ));
     }
 }
