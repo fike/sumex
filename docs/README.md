@@ -60,7 +60,7 @@ Read the full first-principles breakdown in [Why Speculative CI/CD and How Sumex
 
 ## Benchmarks, Roadmap & RFCs
 
-- **[Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](./BENCHMARK-CHARLESCD.md)** — Empirical A/B measurements across 7 parallel jobs (`Go`, `Node/TS`, `Java`, `Kotlin`, and SAST) comparing GitHub Actions against local, hybrid, and Kubernetes Sumex topologies.
+- **[Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD)](./BENCHMARK-CHARLESCD.md)** — Empirical A/B measurements across 8 parallel jobs (`Go`, `Node/TS core->tests`, `Java`, `Kotlin`, and SAST) comparing GitHub Actions against local, hybrid, and Kubernetes Sumex topologies, plus `v0.1.0 -> v0.2.0+` analysis and Suite E capabilities.
 - **[Project Roadmap & Maintenance Policy](./explanation/roadmap.md)** — Roadmap from `v0.2.0` (current shipped release) through `v0.3.0` (Cedar Policy-as-Code & SPIFFE/mTLS), `v0.4.0` (S3/OCI CAS, TIA, warm browsers, lazy VFS & `IbitusOS` runner), and `v1.0.0` (HA PostgreSQL, multi-forge & SemVer freeze), plus non-goals and upgrade policy (mirrors [`ROADMAP.md`](https://github.com/fike/sumex/blob/main/ROADMAP.md)).
 - **[RFC-001: Agent-Native Speculative CI/CD Engine](./RFC-001.md)** — Foundational single-host hypotheses, protocols, and initial microVM prototype measurements.
 - **[RFC-002: Distributed Workers & Multi-Tier Kubernetes](./RFC-002-DISTRIBUTED-K8S.md)** — Shared-nothing gRPC blob sync, Consistent Hashing with `fetch_lock` coalescing, Pool A/B routing, and multi-PR concurrency telemetry.

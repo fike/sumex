@@ -87,7 +87,7 @@
   <path d="M 624 436 L 652 436" fill="none" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow-slate)"/>
   <rect x="652" y="336" width="260" height="62" rx="5" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
   <text x="664" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">Materialized Step Workspace</text>
-  <text x="664" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Hardlink/copy (99.97% L1 hit, 4.4 ms)</text>
+  <text x="664" y="372" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Hardlink/copy (99.84% L1 hit, 5.6 ms)</text>
   <text x="664" y="387" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Preserves exec_mode &amp; Git symlinks</text>
   <rect x="652" y="406" width="260" height="62" rx="5" fill="#f8fafc" stroke="#64748b" stroke-width="1.4"/>
   <text x="664" y="426" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">ToolchainCacheLayout</text>
@@ -95,5 +95,5 @@
   <text x="664" y="457" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Opt-in slot CARGO_TARGET_DIR</text>
   <line x1="32" y1="498" x2="928" y2="498" stroke="#cbd5e1" stroke-width="1"/>
   <text x="32" y="521" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">Soundness first: AST_EARLY_CUTOFF never skips a step when its own inputs change or upstream steps fail</text>
-  <text x="928" y="521" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">99.97% L1 hit rate (4.4 ms delta sync)</text>
+  <text x="928" y="521" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">99.84% L1 hit rate (5.6 ms delta sync)</text>
 </svg>

@@ -105,7 +105,7 @@ CAS is not a Sumex invention—it is a proven systems pattern powering tools mos
 | **Git** (*Pro Git: Git Objects*) | Stores file blobs, directory trees, and commits in `.git/objects/<2-hex>/...` addressed by content hash | `CasStore` stores immutable workspace blobs, logs, outputs, and SLSA JSON under `cas/objects/<2-hex>/<64-hex>` |
 | **Bazel & Remote Execution API** (*REAPI*, **NativeLink**, **Buildbarn**) | Separates a **CAS** (immutable file blobs) from an **Action Cache** (maps `hash(command + env + input digests)` to cached results) | `cas/objects/` (L2 Blob Store) paired with SQLite WAL `action_cache` (`EXACT_CAS` and `AST_EARLY_CUTOFF` keys) |
 | **pnpm** | Keeps one global content-addressable store and projects files into multiple workspaces via zero-copy **hard links** | `L1CasStore` stores read-only (`0o444`) blobs per worker Pod and stages step workspaces via hard links / OverlayFS |
-| **Docker / OCI Images** | Identifies image layers by `sha256:...` digests; `docker pull` skips layers that `Already exist` locally | Shared-nothing `L2 -> L1` delta sync over gRPC `FetchBlobs` (`99.97%` L1 hit rate, zero `RWX` NFS or `git clone`) |
+| **Docker / OCI Images** | Identifies image layers by `sha256:...` digests; `docker pull` skips layers that `Already exist` locally | Shared-nothing `L2 -> L1` delta sync over gRPC `FetchBlobs` (`99.84%` warm L1 hit rate, `3.2×` fewer cold blobs, zero `RWX` NFS) |
 | **Turborepo / Nx** | Fingerprints each task from its command, env vars, input files, and upstream dependencies to skip unchanged tasks | `EXACT_CAS` action keys skip passing steps in `0 ms` and replay logs, diagnostics, and declared `outputs` |
 | **Nix** (*Content-Addressed Store*) & **Restic** | Verifies downloaded objects against their content hash without blind trust, and reclaims unreferenced blobs via mark-and-sweep GC | `CasStore::get_blob` / `L1CasStore::put_verified` recompute SHA-256 on read/write; `/admin/gc` sweeps unreferenced blobs safely |
 
@@ -121,7 +121,7 @@ Just like Bazel's Remote Execution API, Sumex splits storage into two distinct l
 1. **`0 ms` Safe Step Skipping (Memoization):** Unlike `actions/cache`, which still boots a VM and re-runs tests after unpacking tarballs, an Action Cache hit proves the exact inputs, command, environment, and platform already passed—replaying logs and restoring `step.outputs` in `0 ms`.
 2. **Automatic Deduplication Across PRs & Agent Loops:** When an AI agent iterates 6 times on a single 20-line file in a 3,300-file repository, the other 3,299 blobs already exist once in CAS.
 3. **Self-Verifying Integrity:** Because every blob's path *is* its SHA-256 hash, silent disk corruption or truncated network transfers are caught immediately when Sumex verifies the digest on read (`get_blob`) or worker ingest (`put_verified`).
-4. **Millisecond Worker Sync Without Shared Storage (`RWX` NFS):** Remote `sumex-worker` Pods only fetch missing `sha256:...` digests from `sumex-server` into their local `L1CasStore`—cutting warm workspace sync to **`4.4 ms`** in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md).
+4. **Millisecond Worker Sync Without Shared Storage (`RWX` NFS):** Remote `sumex-worker` Pods only fetch missing `sha256:...` digests from `sumex-server` into their local `L1CasStore`—cutting warm workspace sync to **`5.6 ms`** in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md).
 
 *(See [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md) for the exact action key layout, on-disk sharding, `L1CasStore` delta sync, and concurrent garbage collection.)*
 
@@ -143,7 +143,7 @@ Standard file caches (`EXACT_CAS`) compute a SHA-256 hash over **exact file byte
 1. Raw SHA-256 changes (`8f2a...` -> `3c41...`), so `core-test` **must re-run** to verify your internal logic still passes.
 2. Under byte-only caching, every downstream service (`app-test`, `api-test`) that `depends_on: ["core-test"]` *also* invalidates and re-runs its full test suite—even though no public function signature changed.
 
-With **`AST_EARLY_CUTOFF`**, once `core-test` passes, `sumex-core` parses `interface_inputs` (`core-lib`) with `tree-sitter`, strips comments and private bodies, sorts normalized public signatures, and hashes them (`ast_sha256:...`). When `app-test`'s own `inputs` match exact bytes and the upstream public signature matches a previous passing run, `app-test` skips in **`0 ms`**—cutting the CharlesCD TypeScript/Jest suite (`butler`) from `52.0 s` to `0.00 s`.
+With **`AST_EARLY_CUTOFF`**, once `core-test` passes, `sumex-core` parses `interface_inputs` (`core-lib`) with `tree-sitter`, strips comments and private bodies, sorts normalized public signatures, and hashes them (`ast_sha256:...`). When `app-test`'s own `inputs` match exact bytes and the upstream signature matches, `app-test` skips in **`0 ms`**—so in CharlesCD, `butler-core` rebuilds honestly (`~7.9 s`) while `65` Jest tests (`59 s` on GHA / `15.5 s` cold) skip in `0 ms`, and untouched edits skip all `8/8` jobs in `0.09–0.34 s`.
 
 And when static local inspection cannot prove safety (e.g., top-level Rust macros, `pub const fn`, or TypeScript exports missing explicit return types), `sumex-core` automatically falls back to exact whole-file SHA-256 hashing (`needs_exact`). See [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md#2-tree-sitter-ast-early-cutoff).
 
@@ -159,7 +159,7 @@ Every CI platform wrestles with the **Isolation Trilemma**:
 
 Running every keystroke inside a heavy cloud VM wastes `10–22 s` per job (`87%–96%` of total wall time on warm Go microservices in Sumex's benchmark), while running untrusted code on a shared host risks kernel escapes. **Risk-Tiered Isolation** resolves the trade-off dynamically per patch and step:
 
-- **Low-risk inner loops** (`pre_pr` with `LOW`/`MEDIUM` risk) run in **`4.4–8.4 ms`** via rootless `overlay` Copy-on-Write or warm **Pool A** container Pods.
+- **Low-risk inner loops** (`pre_pr` with `LOW`/`MEDIUM` risk) run in **`5.6–25 ms`** via warm **Pool A** container Pods or rootless `overlay` Copy-on-Write (`~97 ms` with default Linux kernel sandbox).
 - **High-risk or sensitive work** (`HIGH` risk from `PolicyEngine`, `stage: "release"`, or `isolation: "ephemeral_vm"`) routes automatically to single-use hardware **MicroVMs** (**`Firecracker`** on bare-metal Linux or **Kata Containers Pool B** on Kubernetes).
 
 ![Why Risk-Tiered Isolation: Processes, Containers, MicroVMs, and Cloud VMs](../assets/diagram-containers-vs-microvms.svg)
@@ -168,7 +168,7 @@ Running every keystroke inside a heavy cloud VM wastes `10–22 s` per job (`87%
 
 - **Container (`Docker` / standard Kubernetes Pod):** Isolates processes with Linux **namespaces** and **cgroups**, but **every container on a node shares the same Linux kernel**. One kernel exploit compromises the host.
 - **Traditional Cloud VM (`ubuntu-latest`):** Hardware-virtualized with its own Linux kernel, but emulates legacy PC hardware (BIOS, PCI/USB controllers, full guest OS services), taking `10–22 s` to boot and check out code.
-- **MicroVM (`Firecracker` / `Kata Cloud Hypervisor`):** Uses Linux **KVM** hardware virtualization and a **dedicated guest Linux kernel**—delivering real VM-grade kernel isolation—while stripping all legacy PC hardware down to minimal `virtio` devices. Combined with **memory snapshot restore** (`Firecracker`, `4.4 ms` VM restore / `52.6 ms` E2E) or pre-booted Pod pools (**Kata `SandboxWarmPool`**, `23.6 ms` claim / `53.6 ms` E2E), each untrusted step gets its own disposable VM and is destroyed right after completion.
+- **MicroVM (`Firecracker` / `Kata Cloud Hypervisor`):** Uses Linux **KVM** hardware virtualization and a **dedicated guest Linux kernel** without legacy PC emulation. Memory snapshot restore (`Firecracker`: `4.8 ms` restore / `61.2 ms` E2E) or pre-booted Pod pools (**Kata `SandboxWarmPool`**: `28 ms` claim / `114.4 ms` single-use E2E; `0 ms` claim on steps 2..N via run-scoped leases) give untrusted steps a disposable VM.
 
 *(See [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md) for all six `--runner` backends and Pool B fallback boundaries.)*
 
@@ -184,10 +184,10 @@ If you encounter an unfamiliar Rust crate, Linux primitive, or Kubernetes CRD an
 | **`gRPC`** | High-speed binary Remote Procedure Call protocol over HTTP/2 using typed Protobuf schemas | Powers low-latency streaming between `sumex` CLI -> `sumex-server` (`:50051`) and remote worker blob transfers (`FetchBlobs`, `:50052`) |
 | **`OCC` (Optimistic Concurrency Control)** | Concurrency pattern that validates concurrent changes in parallel assuming conflicts are rare, rolling back only on real conflicts | Allows `SpeculativeMergeQueue` to batch compatible PRs instead of validating one PR at a time |
 | **`SQLite WAL`** | Embedded single-file database configured in Write-Ahead Logging mode for fast concurrent reads with zero external DB server | Stores `action_cache`, persisted runs, and `/finops` metrics inside `--data-dir` |
-| **Copy-on-Write (`OverlayFS` & `fuse-overlayfs`)** | Filesystem layering where reads come from a shared base tree and writes go to a thin private scratch layer without copying every file upfront | Isolates workspace edits in `~8.4 ms` (`--runner overlay`) without root privileges |
+| **Copy-on-Write (`OverlayFS` & `fuse-overlayfs`)** | Filesystem layering where reads come from a shared base tree and writes go to a thin private scratch layer without copying every file upfront | Isolates workspace edits in `~25 ms` (`~97 ms` with default Linux kernel isolation) without root privileges |
 | **`oxc` & `rquickjs`** | `oxc` is a high-speed Rust JavaScript/TypeScript parser/transpiler; `rquickjs` embeds the lightweight QuickJS engine into Rust | Evaluates `.sumex/pipeline.ts` safely in `16 MiB` / `200 ms` with zero Node.js installation |
 | **`AF_VSOCK`** | A Linux kernel socket family connecting a host hypervisor directly to a guest VM by `(CID, port)` without virtual NICs or TCP/IP | Lets `FirecrackerRunner` send steps and receive logs from a Firecracker microVM without configuring guest networking |
-| **Kata Containers & `agent-sandbox`** | Kata runs Kubernetes Pods inside Cloud Hypervisor microVMs; `kubernetes-sigs/agent-sandbox` adds `SandboxWarmPool` and `SandboxClaim` CRDs | Keeps idle Kata microVM Pods pre-booted so claiming a sterile VM takes `23.6 ms` instead of `4–7 s` |
+| **Kata Containers & `agent-sandbox`** | Kata runs Kubernetes Pods inside Cloud Hypervisor microVMs; `kubernetes-sigs/agent-sandbox` adds `SandboxWarmPool` and `SandboxClaim` CRDs | Keeps idle Kata microVM Pods pre-booted so claiming a sterile VM takes `28 ms` instead of `4–7 s` (and `0 ms` on steps 2..N via run-scoped leases) |
 | **KEDA** | Kubernetes Event-Driven Autoscaling controller that scales Deployments from external metrics rather than CPU alone | Scales Pool A `sumex-worker` Pods from `0..N` directly off `GET /cluster/status` (`cluster.queued_steps`) |
 | **OCI `ImageVolume` (`KEP-4639`)** | Kubernetes `>= 1.31` (`1.33+` beta) feature mounting an immutable OCI container image read-only into a Pod | Distributes pre-hydrated Cargo dependencies to air-gapped Pool B Kata Pods without `ReadWriteMany` (`RWX`) storage |
 | **`cap-std`** | Rust standard-library replacement enforcing **capability-based** path access confined inside a specific directory handle | Prevents path traversal (`..`) and symlink escapes across `VirtualWorkspace`, workers, and diagnostic snippets |

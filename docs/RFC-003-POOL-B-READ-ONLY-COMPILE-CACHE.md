@@ -69,3 +69,14 @@ Trusted default-branch (`main` / `post_merge`) builds populate seeds under:
 - `sumex_pool_b_compile_cache_seed_ms` histogram (OTel `sumex.pool_b.compile_cache_seed_ms`)
 - `sumex_compiler_cache_hits_total`, `sumex_compiler_cache_misses_total`, `sumex_compiler_cache_hit_ratio` (OTel `sumex.compiler_cache.{hits,misses}_total`)
 - `sumex_cargo_target_seed_hydration_total{outcome="<outcome>"}` and `sumex_cargo_target_seed_hydration_ms` histogram (OTel `sumex.cargo_target_seed_hydration.{total,ms}`)
+
+## 7. Empirical Verification (`v0.2.0+`, Pool B Kata, 25 Rust Crates Offline)
+
+Measured inside ephemeral `kata-clh-runtime-rs` (`6.18.62`) microVMs compiling a `25`-crate offline Rust workspace (Suite E3 in [CharlesCD Benchmark](./BENCHMARK-CHARLESCD.md#6-new-v020-capabilities-benchmark-suite-e)):
+
+| Configuration | E2E Latency | Step Latency | Observed Telemetry |
+| :--- | ---: | ---: | :--- |
+| **Cold Pool B Kata** (empty target, no `sccache`) | `12.07 s` | `11.88 s` | Baseline cold compilation |
+| **Pool B + Manual RO `compileCacheSeed`** (`318 MiB`) | `15.31 s` | `11.89 s` | `outcome="hit_copy"`, `3.32 s` copy *(overlay fallback; mismatched path prevented reuse)* |
+| **Pool A Populate WebDAV `sccache`** (trusted) | `7.31 s` | `7.24 s` | `compiler_cache_misses_total = 25` |
+| **Pool B + Remote RO `sccache` WebDAV** | **`4.71 s`** | **`4.31 s`** | **`2.56×` faster E2E (`2.76×` step)**, **`25/25` hits, `0` new misses** (RO enforced) |

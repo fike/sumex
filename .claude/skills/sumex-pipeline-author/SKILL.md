@@ -25,7 +25,7 @@ Use this guide when creating or modifying `.sumex/pipeline.ts` with `@sumex/sdk`
    - Runners scrub host environment variables by default; declare fixed variables cleanly in static `env: { KEY: "value" }` (secret and `LD_*`/`DYLD_*` variables are rejected and values are included in `EXACT_CAS` keys) and list only required host variables in `env_allowlist` (e.g. `["CARGO_TARGET_DIR"]`).
    - Set `cache_policy: "disabled"` on `stage: "post_merge"` or `stage: "release"` deployment/publishing steps that perform external side effects.
 5. **Explicit `resources`, `distiller` & `isolation`:**
-   - Set `resources: { vcpus, memory_mb, timeout_ms }` on every step so cluster scheduling and watchdogs remain predictable.
+   - Set `resources: { vcpus, memory_mb, timeout_ms }` on every step so cluster scheduling and watchdogs remain predictable. On Jest steps under Linux `cgroups v2`, pass `--maxWorkers=<vcpus>` (or `--runInBand`) so Jest does not spawn host-CPU-count workers inside a bounded cgroup (`sumex validate` emits `UNBOUNDED_JEST_WORKERS`).
    - Cap heavy steps with `concurrency: { group: "mutation", max_parallel: 2 }` (mutually exclusive with `concurrency_group`; effective limit is the `min` of step `max_parallel`, `pipeline.concurrency_limits[group]`, and server `--concurrency-group-limit`).
    - Set `priority` (`"high"`/`"light"`/`"fast"`, `"normal"`, or `"low"`/`"heavy"`/`"background"`) for fast-lane Shortest-Job-First (SJF) scheduling with multi-worker backfill and bounded anti-starvation bypass.
    - Set `distiller` (`"cargo"`, `"tsc"`, `"jest"`/`"vitest"`, `"pytest"`, `"go"`, `"junit"`/`"maven"`/`"gradle"`/`"javac"`, `"sarif"`, `"generic"`, or `"auto"`) for token-compressed failure diagnostics.

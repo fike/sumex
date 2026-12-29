@@ -25,7 +25,7 @@ Deep dive: [Why Speculative CI/CD and How Sumex Implements It](./docs/explanatio
 ## Why Sumex
 
 - **One Pipeline Before Commit, via MCP, or on GitHub:** Run the same step dependency graph (DAG) on uncommitted diffs (`sumex run` / `sumex watch`), AI agent patches (`POST /mcp`), or GitHub PRs via outbound ETag `304` polling—zero open firewall ports.
-- **`0 ms` Action & AST Caching:** Skips unchanged steps via SHA-256 Content-Addressed Storage (`EXACT_CAS`), skips downstream tests when only upstream comments or private code change (`AST_EARLY_CUTOFF` via declarative `.scm` queries for Rust, TypeScript/TSX, Python, Go, and Java), and syncs worker file deltas in `4.4 ms` (zero `RWX` NFS).
+- **`0 ms` Action & AST Caching:** Skips unchanged steps via SHA-256 Content-Addressed Storage (`EXACT_CAS`), skips downstream tests when only upstream comments or private code change (`AST_EARLY_CUTOFF` via declarative `.scm` queries for Rust, TypeScript/TSX, Python, Go, and Java), and syncs worker file deltas in `5.6 ms` (`3.2×` fewer cold blobs via `StepManifestFilter`, zero `RWX` NFS).
 - **Hermetic TypeScript Pipelines (No Node.js Runtime):** Author typed DAGs in `.sumex/pipeline.ts` (or migrate YAML with `sumex import-gha`) evaluated inside an embedded Rust JS/TS sandbox (`oxc` + `rquickjs`, `16 MiB` heap, `200 ms` timeout).
 - **Guardrails, Distilled Errors & Tiered Sandboxes:** Pre-run policy rules block secret leaks and deleted tests (reporting Blast Radius path contributors); redaction-only `SecretVault` log scrubbing and compact JSON errors (80%–98% smaller) pair with SLSA v1.0 / DSSE provenance (optional Cosign/TSA signing), Linux kernel isolation (`--kernel-isolation`), declarative step `services`, and Firecracker or Kata microVMs for high-risk runs.
 
@@ -35,13 +35,14 @@ New to Sumex terminology? Start with [From GitHub Actions to Sumex](./docs/expla
 
 ## Empirical Performance (CharlesCD Polyglot Benchmark)
 
-Controlled A/B measurements on **CharlesCD** (an open-source 7-service polyglot monorepo spanning Go, Node/TypeScript, Java, Kotlin, and SAST) distinguish **Wall-Clock E2E** (developer wait) from **Total Job Time** (cumulative runner compute):
+Controlled A/B measurements on **CharlesCD** (an open-source **8-job** polyglot monorepo spanning Go, Node/TypeScript `butler-core -> butler-tests`, Java, Kotlin, and `uirapia v0.4.0` SAST) distinguish **Wall-Clock E2E** (developer wait) from **Total Job Time** (cumulative compute):
 
 ![Sumex Deployment Topologies vs GitHub Actions](./docs/assets/benchmark-topologies-overview.svg)
 
-- **Warm + AST Developer/Agent Loop (`7` jobs):** **`0.85 s`** local / **`0.92 s`** 3-Pod Kubernetes Wall-Clock E2E vs **`98.0 s`** on GitHub Actions (**`106.5x–115.3x` faster**), cutting active Total Job Time **`474x`** (`0.54 s` vs `256.0 s`).
-- **Clean-CAS Cold Build (`7` jobs — Go, TypeScript, Java, Kotlin, SAST):** **`24.43 s`** local (`3.5x` faster than GHA's `85.0 s`), and **`46.38 s`** on a compact `8`-vCPU hybrid setup outperforming `~28` cloud vCPUs on GitHub-hosted runners.
-- **Isolation Overhead per Step:** **`4.4 ms`** Kubernetes Pool A (warm worker Pods) L1 delta sync (`99.97%` hit rate), **`8.4 ms`** rootless `fuse-overlayfs` CoW, **`52.6 ms`** Firecracker KVM microVM, and **`53.6 ms`** Kata Pool B (single-use microVM Pods). See the [full CharlesCD benchmark study](./docs/BENCHMARK-CHARLESCD.md).
+- **Pure Warm & Targeted Go Fix:** Editing `README.md` hits `8/8 EXACT_CAS` in **`0.27 s`** local (`0.09 s` repeat) / **`0.34 s`** K8s vs **`135.0 s`** on GHA (**`500×`** faster); editing one Go file (`gate`) takes **`1.17 s`** vs **`104.0 s`** (**`88.9×`** faster wall, **`248×`** less compute).
+- **Warm + Sound AST & 5-Commit Loop:** Comment edits in TypeScript/NestJS rebuild `butler-core` (`~8 s`) while skipping `65` Jest tests in **`0 ms`** (**`8.46 s`** local / **`9.06–9.68 s`** K8s vs **`106–142 s`** GHA). Cumulative 5-commit wait drops **`12.8×`** (**`47.33 s`** vs **`608.0 s`**; **`20.8×`** less compute).
+- **Clean-CAS Cold Build (`8` jobs):** **`29.02 s`** local (`4.2×` vs GHA's `121.0 s`), **`36.63 s`** on 3 K8s Pods (**`3,143`** cold blobs, **`3.2×`** less network than `v0.1.0`), and **`68.66 s`** on just **`8` vCPUs** (beating `~32` cloud vCPUs on GHA).
+- **Isolation Overhead & `v0.2.0+` Wins:** **`5.6 ms`** Pool A warm L1 sync (`99.84%` hit rate), **`24.8 ms`** rootless `fuse-overlayfs` CoW (`97.4 ms` default Landlock), **`61.2 ms`** Firecracker KVM (`4.8 ms` restore), and **`114.4 ms`** Kata single-use (**`0 ms`** claim on steps 2..N via run-scoped leases, **`2.56×`** faster Rust with RO `sccache`). See the [full CharlesCD benchmark study](./docs/BENCHMARK-CHARLESCD.md).
 
 ---
 

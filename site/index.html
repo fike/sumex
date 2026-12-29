@@ -93,10 +93,10 @@
           </p>
 
           <ul class="tolerance-strip" aria-label="Verified benchmark tolerances">
-            <li class="tolerance-pill"><strong>0.85 s</strong> warm + AST (vs 98.0 s GHA)</li>
+            <li class="tolerance-pill"><strong>0.27 s</strong> pure warm &middot; <strong>8.46 s</strong> sound AST</li>
             <li class="tolerance-pill"><strong>0 inbound ports</strong> outbound ETag GitHub polling</li>
-            <li class="tolerance-pill"><strong>99.97%</strong> K8s worker blob reuse</li>
-            <li class="tolerance-pill"><strong>&gt;80&ndash;98%</strong> log compression</li>
+            <li class="tolerance-pill"><strong>99.84%</strong> K8s L1 blob reuse</li>
+            <li class="tolerance-pill"><strong>75&ndash;96%</strong> real-world log compression</li>
           </ul>
 
           <div class="install-console" aria-label="Quick installation commands">
@@ -199,7 +199,7 @@
             <li class="channel-item">
               <span class="channel-name">Multi-Tier Runners &amp; MicroVMs</span>
               <span class="channel-meta">Rootless Overlay CoW, Firecracker KVM &amp; K8s Pool A / Kata Pool B</span>
-              <span class="channel-badge">4.4&ndash;53.6 ms</span>
+              <span class="channel-badge">5.6&ndash;114 ms</span>
             </li>
             <li class="channel-item">
               <span class="channel-name">PolicyEngine &amp; Outbound GitHub</span>
@@ -209,8 +209,8 @@
           </ul>
 
           <div class="plate-footer">
-            <span>SUITE B 7-JOB COLD: <strong>24.43 s (3.5x VS GHA)</strong></span>
-            <span>PR #2 WARM ACTIVE COMPUTE: <strong>0.54 s (VS 256 s GHA)</strong></span>
+            <span>8-JOB COLD BUILD: <strong>29.02 s (4.2x VS GHA)</strong></span>
+            <span>5-COMMIT LOOP: <strong>47.33 s (12.8x VS GHA)</strong></span>
           </div>
         </aside>
       </div>
@@ -258,7 +258,7 @@
               <span class="plate-status">HUMANS + AGENTS</span>
             </div>
             <p class="speculative-body">
-              Developers get <strong>&lt;1 s</strong> local polyglot feedback before pushing, while AI coding agents iterate safely in memory over <code>/mcp</code> with <strong>&gt;80&ndash;98%</strong> smaller JSON errors and zero WIP branches. Both loops run the exact same <code>.sumex/pipeline.ts</code> DAG used to publish decoupled <code>Sumex CI</code> and <code>Sumex Policy</code> GitHub Check Runs.
+              Developers get <strong>&lt;1 s</strong> local polyglot feedback before pushing, while AI coding agents iterate safely in memory over <code>/mcp</code> with <strong>75&ndash;96%</strong> smaller JSON errors and zero WIP branches. Both loops run the exact same <code>.sumex/pipeline.ts</code> DAG used to publish decoupled <code>Sumex CI</code> and <code>Sumex Policy</code> GitHub Check Runs.
             </p>
             <div class="plate-footer">
               <span>ONE PIPELINE DAG</span>
@@ -291,7 +291,7 @@
           </article>
           <article class="crate-cell">
             <h3>Risk-Tiered Isolation</h3>
-            <p>Execute routine <code>pre_pr</code> steps in <code>4.4&ndash;8.4 ms</code> on OverlayFS or warm <strong>Pool A</strong> workers (persistent cluster Pods); route high-risk and <code>release</code> builds to Firecracker or single-use Kata <strong>Pool B</strong> microVMs.</p>
+            <p>Execute routine <code>pre_pr</code> steps in <code>5.6&ndash;25 ms</code> on OverlayFS or warm <strong>Pool A</strong> workers (persistent cluster Pods); route high-risk and <code>release</code> builds to Firecracker (<code>61 ms</code>) or Kata <strong>Pool B</strong> microVMs (<code>28 ms</code> claim, <code>0 ms</code> on steps 2..N via run-scoped leases).</p>
           </article>
         </div>
 
@@ -368,7 +368,7 @@ sumex run --tui
             <div class="panel-inner">
               <div class="panel-copy">
                 <h3>API-first MCP feedback with compact distilled diagnostics</h3>
-                <p>Autonomous agents call <code>submit_patch</code> over Streamable HTTP/SSE (<code>/mcp</code>) without polluting Git branches. <code>sumex-distill</code> compresses noisy build output by &gt;80&ndash;98% while <code>PolicyEngine</code> enforces trust separation and SLSA provenance.</p>
+                <p>Autonomous agents call <code>submit_patch</code> over Streamable HTTP/SSE (<code>/mcp</code>) without polluting Git branches. <code>sumex-distill</code> compresses noisy build output by 75&ndash;96% while <code>PolicyEngine</code> enforces trust separation and SLSA provenance.</p>
                 <ul class="panel-facts">
                   <li><span>Agent onboarding</span><strong><code>sumex init --agents</code> (5 CI/CD skills + MCP config)</strong></li>
                   <li><span>Exposed MCP tools</span><strong><code>submit_patch</code>, <code>get_run_status</code>, <code>get_distilled_diagnostics</code>, <code>get_finops</code>, <code>cancel_run</code>, <code>get_step_logs</code></strong></li>
@@ -491,16 +491,16 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
     <section id="benchmarks" class="dossier-section" aria-labelledby="benchmarks-heading">
       <div class="container">
         <div class="section-header">
-          <h2 id="benchmarks-heading">Empirical benchmarks across a 7-job polyglot monorepo</h2>
-          <p>Controlled A/B measurements on the open-source <strong>CharlesCD</strong> repository (<code>Go 1.24</code>, <code>Node 22 / 65 Jest tests</code>, <code>Java 17 / Maven</code>, <code>Kotlin</code>, and 3,373-file SAST) comparing GitHub-hosted <code>ubuntu-latest</code> VMs (~28 vCPUs) against Sumex single-node, <code>4-vCPU</code> cgroup-throttled, and Kubernetes topologies across both <strong>Wall-Clock E2E</strong> (developer wait) and <strong>Total Job Time</strong> (cumulative runner-seconds).</p>
+          <h2 id="benchmarks-heading">Empirical benchmarks across an 8-job polyglot monorepo</h2>
+          <p>Controlled A/B measurements on the open-source <strong>CharlesCD</strong> repository (<code>Go 1.26</code>, <code>Node 22</code> split into <code>butler-core</code> &rarr; <code>butler-tests</code> with <code>65</code> Jest tests for sound AST verification, <code>Java 17 / Maven</code>, <code>Kotlin</code>, and 3,373-file <code>uirapia v0.4.0</code> SAST) comparing GitHub-hosted <code>ubuntu-latest</code> VMs (~32 vCPUs) against Sumex across <strong>Wall-Clock E2E</strong> (developer wait) and <strong>Total Job Time</strong> (cumulative compute).</p>
         </div>
 
         <div class="bench-charts-grid" aria-label="CharlesCD benchmark and isolation latency charts">
           <figure id="chart-e2e-wallclock" class="calibration-plate chart-plate" data-zoomable-chart>
             <div class="plate-header">
-              <span class="plate-title">5-COMMIT A/B PROGRESSION · GHA VS SUMEX</span>
+              <span class="plate-title">5-COMMIT A/B PROGRESSION &middot; GHA VS SUMEX (8 JOBS)</span>
               <div class="plate-header-actions">
-                <span class="plate-status">PEAK 100.3x (115.3x SINGLE-PR CLEAN)</span>
+                <span class="plate-status">12.8x 5-COMMIT WALL &middot; UP TO 500x PURE WARM</span>
                 <button type="button" class="chart-zoom-btn" data-zoom-target="chart-e2e-wallclock" aria-label="Zoom chart: 5-Commit A/B Progression">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
                     <circle cx="11" cy="11" r="7"/>
@@ -511,121 +511,121 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
               </div>
             </div>
             <div class="chart-legend">
-              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex E2E</span></span>
-              <span class="legend-item"><span class="legend-swatch legend-swatch-muted" aria-hidden="true"></span><span>GitHub Actions baseline</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex E2E (v0.2.0+)</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-muted" aria-hidden="true"></span><span>GitHub Actions (ubuntu-latest, 8 VMs)</span></span>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #1 Cold · 6 svcs (GHA)">PR #1 Cold · 6 svcs (GHA)</span>
+                <span class="chart-row-label" title="c1 Cold · 8 jobs (GHA)">c1 Cold &middot; 8 jobs (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="68.97" height="18"/>
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="85.21" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val">80.00 s</span>
+                <span class="chart-row-val">121.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #1 Cold · 6 svcs (Sumex)">PR #1 Cold · 6 svcs (Sumex)</span>
+                <span class="chart-row-label" title="c1 Cold · 8 jobs (Sumex)">c1 Cold &middot; 8 jobs (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="17.41" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="20.44" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">20.20 s (4.0x)</span>
+                <span class="chart-row-val delta-good">29.02 s (4.2x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #1 Fix · 6 svcs (GHA)">PR #1 Fix · 6 svcs (GHA)</span>
+                <span class="chart-row-label" title="c2 Go Fix · gate (GHA)">c2 Go Fix &middot; gate (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="89.66" height="18"/>
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="73.24" height="18"/>
                   </svg>
                 </span>
                 <span class="chart-row-val">104.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #1 Fix · 6 svcs (Sumex)">PR #1 Fix · 6 svcs (Sumex)</span>
-                <span class="chart-track">
-                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.05" height="18"/>
-                  </svg>
-                </span>
-                <span class="chart-row-val delta-good">2.38 s (43.7x)</span>
-              </li>
-              <li class="chart-row">
-                <span class="chart-row-label" title="PR #1 Warm+AST · 6 svcs (GHA)">PR #1 Warm+AST · 6 svcs (GHA)</span>
-                <span class="chart-track">
-                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="100" height="18"/>
-                  </svg>
-                </span>
-                <span class="chart-row-val">116.00 s</span>
-              </li>
-              <li class="chart-row">
-                <span class="chart-row-label" title="PR #1 Warm+AST · 6 svcs (Sumex)">PR #1 Warm+AST · 6 svcs (Sumex)</span>
+                <span class="chart-row-label" title="c2 Go Fix · gate (Sumex)">c2 Go Fix &middot; gate (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
                     <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.2" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">1.16 s (100.3x)</span>
+                <span class="chart-row-val delta-good">1.17 s (88.9x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #2 Cold+SAST · 7j (GHA)">PR #2 Cold+SAST · 7j (GHA)</span>
+                <span class="chart-row-label" title="c3 Pure Warm · README (GHA)">c3 Pure Warm (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="73.28" height="18"/>
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="95.07" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val">85.00 s</span>
+                <span class="chart-row-val">135.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #2 Cold+SAST · 7j (Sumex)">PR #2 Cold+SAST · 7j (Sumex)</span>
+                <span class="chart-row-label" title="c3 Pure Warm · README (Sumex)">c3 Pure Warm (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="16.11" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.0" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">18.69 s (4.5x)</span>
+                <span class="chart-row-val delta-good">0.27 s (500x)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #2 Warm+AST · 7j (GHA)">PR #2 Warm+AST · 7j (GHA)</span>
+                <span class="chart-row-label" title="c4 Sound AST #1 (GHA)">c4 Sound AST #1 (GHA)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="84.48" height="18"/>
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="74.65" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val">98.00 s</span>
+                <span class="chart-row-val">106.00 s</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="PR #2 Warm+AST · 7j (Sumex)">PR #2 Warm+AST · 7j (Sumex)</span>
+                <span class="chart-row-label" title="c4 Sound AST #1 (Sumex)">c4 Sound AST #1 (Sumex)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.54" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="5.96" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">1.79 s (54.7x)</span>
+                <span class="chart-row-val delta-good">8.46 s (12.5x)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label" title="c5 Sound AST #2 (GHA)">c5 Sound AST #2 (GHA)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-muted" fill="#334155" x="0" y="0" width="100" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val">142.00 s</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label" title="c5 Sound AST #2 (Sumex)">c5 Sound AST #2 (Sumex)</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="5.92" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">8.41 s (16.9x)</span>
               </li>
               <li class="chart-row chart-row-total">
-                <span class="chart-row-label" title="5-Commit Total Wait (vs 483 s)">5-Commit Total Wait (vs 483 s)</span>
+                <span class="chart-row-label" title="5-Commit Total Wait (vs 608 s)">5-Commit Total Wait (vs 608 s)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="9.16" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="7.78" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">44.22 s (10.9x)</span>
+                <span class="chart-row-val delta-good">47.33 s (12.8x)</span>
               </li>
             </ol>
             <figcaption class="plate-footer">
-              <span>SEQUENTIAL PR #1 &rarr; PR #2 · MOOVE CAS HIT IN PR #2</span>
+              <span>SOUND AST: BUTLER-CORE REBUILDS, 65 JEST SKIP IN 0 MS</span>
               <span><strong><a href="./docs/BENCHMARK-CHARLESCD.html">Full Study</a></strong></span>
             </figcaption>
           </figure>
 
           <figure id="chart-isolation-latency" class="calibration-plate chart-plate" data-zoomable-chart>
             <div class="plate-header">
-              <span class="plate-title">PER-STEP ISOLATION LATENCY · AVG E2E</span>
+              <span class="plate-title">PER-STEP ISOLATION OVERHEAD &middot; AVG E2E</span>
               <div class="plate-header-actions">
-                <span class="plate-status">4.4 &ndash; 53.6 ms</span>
+                <span class="plate-status">3.8 &ndash; 114.4 ms (0 ms LEASE REUSE)</span>
                 <button type="button" class="chart-zoom-btn" data-zoom-target="chart-isolation-latency" aria-label="Zoom chart: Per-Step Isolation Latency">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
                     <circle cx="11" cy="11" r="7"/>
@@ -636,54 +636,63 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
               </div>
             </div>
             <div class="chart-legend">
-              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex Multi-Tier Execution</span></span>
-              <span class="legend-item"><span class="legend-swatch legend-swatch-signal" aria-hidden="true"></span><span>Legacy subprocess claim baseline</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-accent" aria-hidden="true"></span><span>Sumex v0.2.0+ Post-Fix</span></span>
+              <span class="legend-item"><span class="legend-swatch legend-swatch-signal" aria-hidden="true"></span><span>Legacy kubectl claim baseline</span></span>
             </div>
             <ol class="chart-list">
               <li class="chart-row">
-                <span class="chart-row-label" title="K8s Pool A · Warm L1 Sync">K8s Pool A · Warm L1 Sync</span>
+                <span class="chart-row-label" title="Local Runner (ki=off)">Local Runner (ki=off)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.31" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.13" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">4.4 ms (0 ms boot)</span>
+                <span class="chart-row-val delta-good">3.8 ms (0 ms boot)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="K8s Pool A · Cold (10 blobs)">K8s Pool A · Cold (10 blobs)</span>
+                <span class="chart-row-label" title="K8s Pool A · Warm L1 Sync">K8s Pool A &middot; Warm L1 Sync</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.78" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="1.66" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">6.0 ms (delta)</span>
+                <span class="chart-row-val delta-good">5.6 ms (0 ms boot)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="Local Overlay CoW Runner">Local Overlay CoW Runner</span>
+                <span class="chart-row-label" title="Overlay CoW (ki=off)">Overlay CoW (ki=off)</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="2.49" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="7.36" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">8.4 ms (0 ms)</span>
+                <span class="chart-row-val delta-good">24.8 ms (0 ms boot)</span>
               </li>
               <li class="chart-row">
                 <span class="chart-row-label" title="Firecracker KVM Snapshot">Firecracker KVM Snapshot</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="15.60" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="18.15" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">52.6 ms (4.4 ms vm)</span>
+                <span class="chart-row-val delta-good">61.2 ms (4.8 ms vm)</span>
               </li>
               <li class="chart-row">
-                <span class="chart-row-label" title="Pool B · Kata WarmPool">Pool B · Kata WarmPool</span>
+                <span class="chart-row-label" title="Overlay + Landlock Default">Overlay + Landlock Default</span>
                 <span class="chart-track">
                   <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
-                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="15.90" height="18"/>
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="28.89" height="18"/>
                   </svg>
                 </span>
-                <span class="chart-row-val delta-good">53.6 ms (23.6 ms claim)</span>
+                <span class="chart-row-val delta-good">97.4 ms (kernel)</span>
+              </li>
+              <li class="chart-row">
+                <span class="chart-row-label" title="Pool B · Kata Single-Use">Pool B &middot; Kata Single-Use</span>
+                <span class="chart-track">
+                  <svg class="chart-bar-svg" width="100%" height="18" viewBox="0 0 100 18" preserveAspectRatio="none" aria-hidden="true">
+                    <rect class="bar-fill-accent" fill="#0369a1" x="0" y="0" width="33.94" height="18"/>
+                  </svg>
+                </span>
+                <span class="chart-row-val delta-good">114.4 ms (28 ms claim)</span>
               </li>
               <li class="chart-row chart-row-total">
                 <span class="chart-row-label" title="Legacy kubectl claim (opt)">Legacy kubectl claim (opt)</span>
@@ -696,74 +705,74 @@ helm install sumex ./deploy/helm/sumex -n sumex-system --create-namespace</code>
               </li>
             </ol>
             <figcaption class="plate-footer">
-              <span>DIRECT HTTP/TLS K8S CLIENT · NO KUBECTL</span>
+              <span>POOL B RUN-SCOPED LEASE: 0 MS CLAIM ON STEPS 2..N</span>
               <span><strong><a href="./docs/RFC-002-DISTRIBUTED-K8S.html">RFC-002 Telemetry</a></strong></span>
             </figcaption>
           </figure>
         </div>
 
         <div class="crate-grid bench-decoder-grid" aria-label="Benchmark key architectural explanations">
-              <article class="crate-cell">
-            <h3>87%&ndash;96% Ephemeral VM Tax</h3>
-            <p>On warm Go microservices (<code>gate</code>, <code>compass</code>, <code>hermes</code> in CharlesCD), GitHub Actions spends <code>20&ndash;22 s</code> booting VMs, checking out Git, and restoring caches for <code>1&ndash;3 s</code> of <code>go test</code>. Sumex skips unchanged services in <code>0 ms</code> via <code>EXACT_CAS</code>.</p>
+          <article class="crate-cell">
+            <h3>Pure Warm (0.27 s) vs Sound AST (8.46 s)</h3>
+            <p>Unchanged edits (such as <code>README.md</code>) hit <code>8/8 EXACT_CAS</code> in <strong>0.27 s</strong> (<code>0.09 s</code> repeat; <code>500x</code> vs GHA). Comment edits in TypeScript or NestJS rebuild only <code>butler-core</code> (<code>~8 s</code>) while skipping <code>65</code> Jest tests in <strong>0 ms</strong>.</p>
           </article>
           <article class="crate-cell">
-            <h3>0 ms AST Cutoff vs 0.54 s Compute</h3>
-            <p>Internal or comment edits in TypeScript (the CharlesCD <code>butler</code> service; <code>v0.1.0</code> baseline before the <code>v0.2.0</code> lib/app split) leave normalized public signatures unchanged via <code>tree-sitter</code>, pruning <code>52 s</code> of Node/Jest to <code>0 ms</code> and leaving only <code>0.54 s</code> of live SAST work (<code>474x</code> less than GHA&rsquo;s <code>256.0 s</code>).</p>
+            <h3>3.2x Less K8s Traffic &amp; 99.84% L1 Reuse</h3>
+            <p><code>StepManifestFilter</code> cuts cold 3-Pod Kubernetes downloads from <code>9,966</code> blobs (<code>v0.1.0</code>) to <strong>3,143 blobs</strong>. On a warm NestJS AST edit, the worker fetches only <strong>3 blobs</strong> and reuses <strong>1,826</strong> locally (<code>99.84%</code> L1 hit rate, zero shared NFS).</p>
           </article>
           <article class="crate-cell">
-            <h3>4-vCPU Parity &amp; 4-PR Swarms</h3>
-            <p>Cgroup-throttled to <code>8</code> total vCPUs (<code>4 vCPU</code> host + <code>1</code> K8s Pod = <code>46.38 s</code>), Sumex beats <code>~28</code> cloud vCPUs on GHA (<code>85.0 s</code>), while 4-worker K8s and Hybrid spillover cut 4-PR swarm latency by <code>1.58x&ndash;2.59x</code>.</p>
+            <h3>v0.2.0+ Scale, Kata sccache &amp; Fast-Lane</h3>
+            <p>Just <strong>8 vCPUs</strong> on 2 K8s Pods beat <code>~32</code> GHA vCPUs (<code>68.66 s</code> vs <code>121.0 s</code>). New <code>v0.2.0+</code> features cut Kata Rust builds <strong>2.56x</strong> (RO <code>sccache</code>), stacked merge queues <strong>2.88x</strong>, and fast-lane waits to <strong>10 ms</strong>.</p>
           </article>
         </div>
 
         <div tabindex="0" role="region" aria-labelledby="topo-caption" class="table-wrapper">
           <table class="data-table">
-            <caption id="topo-caption" class="table-caption">Clean-CAS 7-job topology comparison on CharlesCD (3,382 workspace blobs; all 7 jobs compiled cold from empty CAS; 5 EXACT_CAS + 1 AST_EARLY_CUTOFF + live SAST on Warm)</caption>
+            <caption id="topo-caption" class="table-caption">Clean-CAS 8-job topology comparison on CharlesCD (v0.2.0+ post-fix; zero workarounds on Kubernetes; 5-commit loop totals 47.33 s vs 608.0 s GHA)</caption>
             <thead>
               <tr>
                 <th scope="col">Topology / Mode</th>
-                <th scope="col" class="num">Cold E2E</th>
-                <th scope="col" class="num">Cold Job Time</th>
-                <th scope="col" class="num">Warm + AST E2E</th>
+                <th scope="col" class="num">Cold E2E (Job Time)</th>
+                <th scope="col" class="num">Pure Warm</th>
+                <th scope="col" class="num">Warm + Sound AST</th>
                 <th scope="col">Architectural Highlight</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <th scope="row">GitHub Actions (<code>ubuntu-latest</code>)</th>
-                <td data-label="Cold E2E" class="num">85.00 s</td>
-                <td data-label="Cold Job Time" class="num">415.00 s</td>
-                <td data-label="Warm + AST E2E" class="num delta-warn">98.00 s</td>
-                <td data-label="Architectural Highlight">7 parallel ephemeral cloud VMs (~28 vCPUs)</td>
+                <th scope="row">GitHub Actions (<code>ubuntu-latest</code>, 8 VMs)</th>
+                <td data-label="Cold E2E (Job Time)" class="num">121.00 s (444.0 s)</td>
+                <td data-label="Pure Warm" class="num delta-warn">135.00 s</td>
+                <td data-label="Warm + Sound AST" class="num delta-warn">106.00 s</td>
+                <td data-label="Architectural Highlight">8 parallel ephemeral cloud VMs (~32 vCPUs)</td>
               </tr>
               <tr class="row-baseline">
-                <th scope="row">Sumex Local (<code>OverlayIsolatedRunner</code>)</th>
-                <td data-label="Cold E2E" class="num delta-good">24.43 s (3.5x)</td>
-                <td data-label="Cold Job Time" class="num">60.00 s (6.9x less)</td>
-                <td data-label="Warm + AST E2E" class="num delta-good">0.85 s (115.3x)</td>
-                <td data-label="Architectural Highlight">Zero-network rootless CoW isolation + CAS</td>
-              </tr>
-              <tr>
-                <th scope="row">Sumex Hybrid (<code>Local Tier 0 + 3 Pool A Pods</code>)</th>
-                <td data-label="Cold E2E" class="num delta-good">24.93 s (3.4x)</td>
-                <td data-label="Cold Job Time" class="num">62.26 s (6.7x less)</td>
-                <td data-label="Warm + AST E2E" class="num delta-good">0.88 s (111.6x)</td>
-                <td data-label="Architectural Highlight">4 local host jobs + 3 in K8s on Cold; 7/7 local on Warm</td>
+                <th scope="row">Sumex Local (<code>OverlayIsolatedRunner</code>, <code>ki=off</code>)</th>
+                <td data-label="Cold E2E (Job Time)" class="num delta-good">29.02 s (63.84 s)</td>
+                <td data-label="Pure Warm" class="num delta-good">0.27 s (500x)</td>
+                <td data-label="Warm + Sound AST" class="num delta-good">8.46 s (12.5x)</td>
+                <td data-label="Architectural Highlight">Zero-network CoW; <code>go_fix</code> in <code>1.17 s</code> (88.9x); NestJS AST <code>8.56 s</code></td>
               </tr>
               <tr>
                 <th scope="row">Sumex Distributed K8s (<code>3 Pool A Pods</code>)</th>
-                <td data-label="Cold E2E" class="num delta-good">32.18 s (2.6x)</td>
-                <td data-label="Cold Job Time" class="num">106.27 s (3.9x less)</td>
-                <td data-label="Warm + AST E2E" class="num delta-good">0.92 s (106.5x)</td>
-                <td data-label="Architectural Highlight"><code>99.97%</code> L1 hit rate on Warm (1 blob / 3,381 hits)</td>
+                <td data-label="Cold E2E (Job Time)" class="num delta-good">36.63 s (117.12 s)</td>
+                <td data-label="Pure Warm" class="num delta-good">0.34 s (397x)</td>
+                <td data-label="Warm + Sound AST" class="num delta-good">9.68 s (11.0x)</td>
+                <td data-label="Architectural Highlight"><code>3,143</code> cold blobs (3.2x less); NestJS AST <code>9.06 s</code> (<code>99.84%</code> L1 hit)</td>
               </tr>
               <tr>
-                <th scope="row">Sumex Compact Hybrid (<code>4 vCPUs + 1 Pod</code>)</th>
-                <td data-label="Cold E2E" class="num delta-good">46.38 s (1.8x)</td>
-                <td data-label="Cold Job Time" class="num">87.06 s (4.8x less)</td>
-                <td data-label="Warm + AST E2E" class="num">&mdash;</td>
-                <td data-label="Architectural Highlight">8 total vCPUs outperforming 28 vCPUs on GitHub Actions</td>
+                <th scope="row">Sumex Hybrid (<code>Tier 0 + 3 Pool A Pods</code>)</th>
+                <td data-label="Cold E2E (Job Time)" class="num delta-good">42.44 s (109.25 s)</td>
+                <td data-label="Pure Warm" class="num delta-good">0.18 s (750x)</td>
+                <td data-label="Warm + Sound AST" class="num delta-good">8.94 s (11.9x)</td>
+                <td data-label="Architectural Highlight"><code>1,971</code> cold blobs (5 local / 3 K8s); <code>0</code> blobs on Warm/AST</td>
+              </tr>
+              <tr>
+                <th scope="row">Sumex Compact K8s (<code>2 Pods &middot; 8 vCPUs</code>)</th>
+                <td data-label="Cold E2E (Job Time)" class="num delta-good">68.66 s (105.19 s)</td>
+                <td data-label="Pure Warm" class="num">&mdash;</td>
+                <td data-label="Warm + Sound AST" class="num">&mdash;</td>
+                <td data-label="Architectural Highlight">8 total vCPUs beating ~32 cloud vCPUs on GitHub Actions (1.76x)</td>
               </tr>
             </tbody>
           </table>

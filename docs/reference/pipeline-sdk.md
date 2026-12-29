@@ -289,7 +289,7 @@ Each step executes inside an environment cleared to minimal system defaults (`PA
 | `GOCACHE` | `go-build` | Go compiler build cache |
 | `GOMODCACHE` | `go-mod` | Go module cache |
 | `CARGO_TARGET_DIR` | `cargo-target` | Rust Cargo target directory *(per-repo/slot isolated when shared)* |
-| `MAVEN_OPTS` | `m2-repository` | Maven repository + `file-lock` syncContext |
+| `MAVEN_OPTS` | `m2-repository` | Maven repository + `file-lock` syncContext + `file-gav` nameMapper |
 | `npm_config_cache` | `npm-cache` | npm package cache |
 | `BUN_INSTALL_CACHE_DIR` | `bun-cache` | Bun install cache |
 | `UV_CACHE_DIR` | `uv-cache` | Python `uv` cache |

@@ -38,7 +38,7 @@ Running `sumex init --agents` installs the open-source **Sumex Agent Pack** alon
 **Diagnostic distillation** separates *archival logs for humans* from *compact error payloads for agents and TUIs*:
 
 - Full secret-scrubbed stdout and stderr are always saved in L2 CAS and published to GitHub Check Runs (`Sumex CI / <step>`).
-- In parallel, `sumex-distill` strips ANSI CSI/OSC terminal color/cursor escape codes and parses build/test failures into compact JSON objects (`file`, `line`, `col`, `code`, `message`, `hint`, `ast_context`, `clean_stack_trace`), shrinking diagnostic payloads by **>80%–98%**.
+- In parallel, `sumex-distill` strips ANSI CSI/OSC terminal color/cursor escape codes and parses build/test failures into compact JSON objects (`file`, `line`, `col`, `code`, `message`, `hint`, `ast_context`, `clean_stack_trace`). In `v0.2.0+` Suite E benchmarks, reductions reached **`maven 95.6%`**, **`cargo 94.6%`**, **`tsc 88.7%`**, **`jest 75.3%`**, and **`sarif 49.9%`**.
 
 ### Built-In Distillers (`DiagnosticParserRegistry`)
 

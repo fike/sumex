@@ -238,6 +238,7 @@ How to read that summary:
 | `failed to connect to http://127.0.0.1:50051` | Terminal 1 `sumex-server` is not running (or ports `:50051`/`:8080` differ) | Start `sumex-server` in Terminal 1, or pass `--server http://<host>:<port>` |
 | `cargo: No such file` / `could not find Cargo.toml` | Running the default Rust starter in a non-Rust repository | Update `command`/`inputs` in `.sumex/pipeline.ts` or run `sumex import-gha` |
 | `Policy: risk=HIGH decision=HUMAN_REVIEW_REQUIRED` on first run | Any uncommitted `.sumex/` edit (including `sumex init` or `sumex init --agents`) unconditionally escalates (`PIPELINE_MODIFIED`, Blast Radius `>= 0.50`) | Expected governance escalation; commit your setup files so subsequent diffs return `LOW / AUTO_MERGE` |
+| `sumex doctor` warns about `apparmor_restrict_unprivileged_userns=1` | Ubuntu 24.04/26.04 restricts unprivileged user namespaces | Default `--kernel-isolation best-effort` degrades namespaces cleanly while keeping Landlock/`seccomp`/cgroups; `--kernel-isolation strict` fails closed unless an AppArmor profile allows `userns` |
 
 ---
 

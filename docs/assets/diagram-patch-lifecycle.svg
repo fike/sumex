@@ -91,8 +91,8 @@
   <text x="584" y="218" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#dc2626">Secret/Bin</text>
   <rect x="704" y="232" width="196" height="80" rx="5" fill="#f5f3ff" stroke="#6d28d9" stroke-width="1.4"/>
   <text x="716" y="252" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#5b21b6">4. Tiered Runners</text>
-  <text x="716" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">local / overlay (8.4 ms)</text>
-  <text x="716" y="283" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Pool A (L1 CAS, 4.4 ms)</text>
+  <text x="716" y="268" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">local / overlay (4–25 ms)</text>
+  <text x="716" y="283" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">Pool A (L1 CAS, 5.6 ms)</text>
   <text x="716" y="298" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">firecracker / Kata Pool B</text>
   <path d="M 796 202 L 796 232" fill="none" stroke="#6d28d9" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
   <rect x="779.0" y="207" width="34" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
@@ -105,7 +105,7 @@
   <text x="294" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Never injects into steps</text>
   <rect x="492" y="360" width="212" height="60" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
   <text x="504" y="380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">Distill &amp; Check Runs</text>
-  <text x="504" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">sumex-distill (&gt;80-98% cut)</text>
+  <text x="504" y="396" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">sumex-distill (75-96% cut)</text>
   <text x="504" y="410" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Sumex CI vs. Sumex Policy</text>
   <rect x="716" y="360" width="198" height="60" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
   <text x="728" y="380" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Provenance &amp; Audit</text>

@@ -113,6 +113,7 @@ Because false-green CI hits are unacceptable, `sumex-core` intentionally falls b
 - **Default `inputs: ["**/*"]` trap:** If you enable `ast_early_cutoff` and `interface_inputs` on a downstream step without narrowing its own `inputs`, default `["**/*"]` matches every file in the repo as a self-step input, leaving zero upstream-only files and silently disabling `AST_EARLY_CUTOFF`.
 - **Targeted runs (`--step` / `target_steps`):** If you invoke `sumex run --step app-test` directly without its upstream `core-test` dependency, upstream dependencies did not pass in the current run, so `AST_EARLY_CUTOFF` is skipped for safety.
 - **Other languages (Kotlin, C++, etc.):** Fall back cleanly to exact byte hashing (`EXACT_CAS`) unless loaded via `CasGrammarCache` with `--features sumex-core/wasm-grammars` ([`#68`](https://github.com/fike/sumex/issues/68)).
+- **TypeScript imported framework types:** `TsScope` separates `import` bindings from locally declared types, so internal comments inside exported NestJS, Express, or React classes preserve `0 ms` `AST_EARLY_CUTOFF` (verified on CharlesCD's `http-exception.filter.ts`).
 - **Note on `exec_mode`:** Upstream files hashed via AST still include Unix executable permission bits in the action key (`<ast_hash>:<exec_mode>`) and are decoded as UTF-8.
 
 ### Worked Example (`core-lib` -> `app-service`)
@@ -153,7 +154,7 @@ Instead, Sumex mirrors how a CPU splits **L2 shared cache** from **per-core L1 c
 1. **Manifest filtering (`StepManifestFilter`):** Rather than sending the entire monorepo to every worker, the Control Plane filters the step's workspace manifest down to files matching `step.inputs`, `interface_inputs`, upstream `inputs`, standard lockfiles (`Cargo.toml`, `Cargo.lock`, `package.json`, `go.mod`, etc.), `workdir` files, and transitive symlinks, then registers a scoped `workspace_token`.
 2. **Local L1 check + `FetchBlobs` gRPC:** Upon receiving `ExecuteRemoteStep`, the worker checks which requested SHA-256 digests already exist in its `L1CasStore` and calls `WorkerRegistryService/FetchBlobs` over gRPC for only the missing digests (in `1 MiB` request / `32 MiB` response chunks). Every fetched blob is SHA-256 verified (`L1CasStore::put_verified`) before entering L1 storage.
 3. **Coalesced cold transfers (`fetch_lock`):** If multiple parallel steps on a cold worker need the same missing file at once, only one download happens—each worker protects its L1 lookup and `FetchBlobs` loop with a per-worker async mutex (`fetch_lock`), downloading overlapping workspace blobs **`1x` instead of `Nx`** (subsequent steps find the blobs already populated in `L1CasStore`; note that because `fetch_lock` is worker-wide, concurrent steps with disjoint missing blobs serialize behind that worker's fetch lock).
-4. **Fast workspace staging:** Blobs are materialized into the step's isolated run workspace via zero-copy hardlinks (for read-only files or the lowerdir of `overlay_isolated`) or file copy, preserving executable bits and relative Git symbolic links (`120000`). On warm incremental runs in the [CharlesCD benchmark](../BENCHMARK-CHARLESCD.md), this achieved a **`99.97%` L1 hit rate** (`1` changed blob fetched out of `3,382`) and **`4.4 ms`** sync latency.
+4. **Fast workspace staging:** Blobs stage into isolated workspaces via hardlinks (read-only files or `overlay_isolated` lowerdir) or copy, preserving executable bits and symlinks (`120000`). On CharlesCD, `StepManifestFilter` cut cold transfers **`3.2×`** (`9,966 → 3,143` blobs), and warm NestJS edits hit **`99.84%` L1 reuse** (`3` fetched / `1,826` hits; **`5.6 ms`** warm sync).
 
 ---
 
@@ -168,7 +169,7 @@ Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `
 | Environment Variable | Subdirectory | Ecosystem |
 | :--- | :--- | :--- |
 | `GOCACHE` / `GOMODCACHE` | `go-build`, `go-mod` | Go build and module caches |
-| `MAVEN_OPTS` | `m2-repository` | Maven repository + `-Daether.syncContext.named.factory=file-lock` |
+| `MAVEN_OPTS` | `m2-repository` | Maven repository + `-Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav` |
 | `npm_config_cache` | `npm-cache` | npm package cache |
 | `BUN_INSTALL_CACHE_DIR` | `bun-cache` | Bun install cache |
 | `UV_CACHE_DIR` / `PIP_CACHE_DIR` | `uv-cache`, `pip-cache` | Python `uv` and `pip` caches |
@@ -177,7 +178,7 @@ Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `
 
 **Scope boundaries:**
 - Active on `sumex-worker` with `--runner local` or `--runner overlay` (not forwarded into Firecracker guest VMs).
-- Active on `sumex-server` **Tier 0** local slots when running `--runner hybrid`, not on standalone `--runner local` or `--runner overlay`.
+- Active on `sumex-server` standalone `--runner overlay` (under `<data_dir>/toolchains`) and **Tier 0** local slots when running `--runner hybrid`, not on standalone `--runner local`.
 - On remote `sumex-worker` processes (`WorkerNodeService::execute_remote_step`), `CargoTargetSlotAllocator` derives Cargo slot scope from `Cargo.toml`/`.sumex/pipeline.ts` hashes on the staged workspace.
 
 ### `kataPool.offlineCache` & `kataPool.compileCacheSeed` (Air-Gapped Ephemeral MicroVMs)
@@ -208,7 +209,7 @@ Because CAS blobs are shared across concurrent runs and remote workers, Sumex en
 | :--- | :--- | :---: | :---: | :--- |
 | **L2 CAS & Action Cache** | `sumex-server` (`--data-dir`) | Yes (by SHA-256) | Yes (`--gc-max-age-secs`) | Immutable blobs + SQLite WAL (`EXACT_CAS` + `AST_EARLY_CUTOFF` keys) |
 | **L1 CAS (`L1CasStore`)** | Remote `sumex-worker` (`--data-dir`) | Yes (per worker Pod) | No (worker Pod lifecycle) | SHA-256 verified on write + isolated step workspace hardlink/CoW |
-| **`ToolchainCacheLayout`** | `sumex-worker` (`--toolchains-dir`) & `hybrid` Tier 0 | Yes (Go/Maven/npm/Bun/`uv`/pip/Playwright default; Cargo opt-in) | No | Shared compiler caches; working directory stays isolated per step |
+| **`ToolchainCacheLayout`** | `sumex-worker` (`--toolchains-dir`), standalone `--runner overlay` & `hybrid` Tier 0 | Yes (Go/Maven/npm/Bun/`uv`/pip/Playwright default; Cargo opt-in) | No | Shared compiler caches; working directory stays isolated per step |
 | **`kataPool.offlineCache`** | Kubernetes Pool B PVC / OCI `ImageVolume` | Read-only shared | No | Read-only mount + writable unpack on ephemeral Pod `emptyDir` |
 | **`kataPool.compileCacheSeed`** | Kubernetes Pool B PVC / OCI `ImageVolume` (`RFC-003`) | Read-only base seed | No | Repo + `rustc` scoped, symlink-checked, CoW overlay / bounded copy into ephemeral `emptyDir` |
 
