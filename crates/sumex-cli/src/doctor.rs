@@ -718,17 +718,58 @@ fn lsm_has_landlock(raw: &str) -> bool {
     raw.split(',').any(|e| e.trim() == "landlock")
 }
 
+fn parse_proc_status_euid(raw: &str) -> Option<u32> {
+    raw.lines().find_map(|line| {
+        let rest = line.strip_prefix("Uid:")?;
+        rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+    })
+}
+
+fn classify_userns_restriction(
+    euid: Option<u32>,
+    userns_clone: Option<&str>,
+    apparmor_restrict: Option<&str>,
+) -> Option<&'static str> {
+    if euid == Some(0) {
+        return None;
+    }
+    if userns_clone.is_some_and(|s| s.trim() == "0") {
+        return Some("unprivileged_userns_clone=0");
+    }
+    if apparmor_restrict.is_some_and(|s| s.trim() == "1") {
+        return Some("apparmor_restrict_unprivileged_userns=1");
+    }
+    None
+}
+
 fn kernel_sandbox_check_from_flags(
     has_landlock: bool,
     has_cgroups_v2: bool,
     has_user_ns: bool,
+    userns_restriction: Option<&str>,
 ) -> DoctorCheck {
     if has_landlock && has_cgroups_v2 && has_user_ns {
-        pass(
-            "kernel_sandbox",
-            "security",
-            "Linux Landlock + cgroups v2 + user namespaces available",
-        )
+        if let Some(reason) = userns_restriction {
+            let hint = if reason == "unprivileged_userns_clone=0" {
+                "use `--kernel-isolation best-effort` (default on overlay), enable `sysctl -w kernel.unprivileged_userns_clone=1`, or use Kata/Firecracker for strict isolation"
+            } else {
+                "use `--kernel-isolation best-effort` (default on overlay), configure an AppArmor profile for `sumex-server`/`sumex-worker`, or use Kata/Firecracker for strict isolation"
+            };
+            warn(
+                "kernel_sandbox",
+                "security",
+                format!(
+                    "Linux Landlock + cgroups v2 available, but unprivileged user namespaces restricted ({reason})"
+                ),
+                hint,
+            )
+        } else {
+            pass(
+                "kernel_sandbox",
+                "security",
+                "Linux Landlock + cgroups v2 + user namespaces available",
+            )
+        }
     } else {
         let mut missing = Vec::new();
         if !has_landlock {
@@ -756,7 +797,19 @@ fn check_kernel_sandbox() -> DoctorCheck {
             std::fs::read_to_string("/sys/kernel/security/lsm").is_ok_and(|s| lsm_has_landlock(&s));
         let has_cgroups_v2 = Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
         let has_user_ns = Path::new("/proc/self/ns/user").exists();
-        kernel_sandbox_check_from_flags(has_landlock, has_cgroups_v2, has_user_ns)
+        let euid = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|s| parse_proc_status_euid(&s));
+        let userns_clone =
+            std::fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone").ok();
+        let apparmor_restrict =
+            std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").ok();
+        let restriction = classify_userns_restriction(
+            euid,
+            userns_clone.as_deref(),
+            apparmor_restrict.as_deref(),
+        );
+        kernel_sandbox_check_from_flags(has_landlock, has_cgroups_v2, has_user_ns, restriction)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -1224,18 +1277,70 @@ mod tests {
         assert!(lsm_has_landlock("selinux,landlock,bpf"));
         assert!(!lsm_has_landlock("selinux,bpf"));
         assert_eq!(
-            kernel_sandbox_check_from_flags(true, true, true).status,
+            parse_proc_status_euid("Name:\tsumex\nUid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
+        assert_eq!(parse_proc_status_euid("Uid:\t1000\t0\t0\t0\n"), Some(0));
+        assert_eq!(parse_proc_status_euid("Name:\tsumex\n"), None);
+        assert_eq!(
+            classify_userns_restriction(Some(0), Some("0"), Some("1")),
+            None
+        );
+        assert_eq!(
+            classify_userns_restriction(Some(1000), Some("0"), Some("0")),
+            Some("unprivileged_userns_clone=0")
+        );
+        assert_eq!(
+            classify_userns_restriction(Some(1000), Some("1"), Some("1")),
+            Some("apparmor_restrict_unprivileged_userns=1")
+        );
+        assert_eq!(
+            classify_userns_restriction(Some(1000), Some("1"), Some("0")),
+            None
+        );
+        assert_eq!(classify_userns_restriction(None, None, None), None);
+        assert_eq!(
+            kernel_sandbox_check_from_flags(true, true, true, None).status,
             CheckStatus::Pass
         );
-        let miss_ll = kernel_sandbox_check_from_flags(false, true, true);
+        let restricted = kernel_sandbox_check_from_flags(
+            true,
+            true,
+            true,
+            Some("apparmor_restrict_unprivileged_userns=1"),
+        );
+        assert_eq!(restricted.status, CheckStatus::Warn);
+        assert!(
+            restricted
+                .summary
+                .contains("apparmor_restrict_unprivileged_userns=1")
+        );
+        assert!(
+            restricted
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("best-effort") && h.contains("AppArmor"))
+        );
+        let sysctl_restricted =
+            kernel_sandbox_check_from_flags(true, true, true, Some("unprivileged_userns_clone=0"));
+        assert_eq!(sysctl_restricted.status, CheckStatus::Warn);
+        assert!(
+            sysctl_restricted
+                .summary
+                .contains("unprivileged_userns_clone=0")
+        );
+        assert!(sysctl_restricted.hint.as_deref().is_some_and(|h| {
+            h.contains("sysctl -w kernel.unprivileged_userns_clone=1") && !h.contains("AppArmor")
+        }));
+        let miss_ll = kernel_sandbox_check_from_flags(false, true, true, None);
         assert_eq!(miss_ll.status, CheckStatus::Warn);
         assert_eq!(miss_ll.summary, "kernel sandbox features missing: landlock");
-        let miss_cg = kernel_sandbox_check_from_flags(true, false, true);
+        let miss_cg = kernel_sandbox_check_from_flags(true, false, true, None);
         assert_eq!(
             miss_cg.summary,
             "kernel sandbox features missing: cgroups-v2"
         );
-        let miss_ns = kernel_sandbox_check_from_flags(true, true, false);
+        let miss_ns = kernel_sandbox_check_from_flags(true, true, false, None);
         assert_eq!(miss_ns.summary, "kernel sandbox features missing: user-ns");
         let tools = check_container_and_k8s_tools();
         assert!(tools.iter().any(|c| c.id == "tool_cosign"));

@@ -57,6 +57,32 @@ fn resolve_kernel_sandbox_config(
     cfg
 }
 
+fn resolve_abs_toolchains_root(root: PathBuf) -> PathBuf {
+    if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&root))
+            .unwrap_or(root)
+    }
+}
+
+fn initialize_local_toolchain_env_with(
+    data_dir: &std::path::Path,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let tc_root = resolve_abs_toolchains_root(data_dir.join("toolchains"));
+    let tc_layout = ToolchainCacheLayout::initialize(&tc_root)
+        .with_context(|| format!("initialize toolchain cache at {}", tc_root.display()))?;
+    Ok(tc_layout.env_overrides_with(false, lookup))
+}
+
+fn initialize_local_toolchain_env(
+    data_dir: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    initialize_local_toolchain_env_with(data_dir, |k| std::env::var(k).ok())
+}
+
 fn kernel_sandbox_startup_capabilities(
     cfg: &KernelSandboxConfig,
 ) -> Option<sumex_runner::KernelCapabilities> {
@@ -1322,6 +1348,7 @@ async fn run_server_with_shutdown(
             Arc::new(LocalIsolatedRunner::with_sandbox(sandbox_cfg))
         }
         RunnerBackend::Overlay => {
+            let extra_env = initialize_local_toolchain_env(&args.data_dir)?;
             let sandbox_cfg = resolve_kernel_sandbox_config(
                 args.kernel_isolation,
                 KernelIsolationMode::BestEffort,
@@ -1342,7 +1369,7 @@ async fn run_server_with_shutdown(
                     "configured Linux kernel isolation for overlay runner"
                 );
             }
-            Arc::new(OverlayIsolatedRunner::with_sandbox(sandbox_cfg))
+            Arc::new(OverlayIsolatedRunner::with_extra_env(extra_env).with_sandbox(sandbox_cfg))
         }
         RunnerBackend::Firecracker => {
             let cfg = FirecrackerConfig {
@@ -1392,10 +1419,7 @@ async fn run_server_with_shutdown(
             ))
         }
         RunnerBackend::Hybrid => {
-            let tc_root = args.data_dir.join("toolchains");
-            let tc_layout = ToolchainCacheLayout::initialize(&tc_root)
-                .with_context(|| format!("initialize toolchain cache at {}", tc_root.display()))?;
-            let extra_env = tc_layout.env_overrides(false);
+            let extra_env = initialize_local_toolchain_env(&args.data_dir)?;
             let local_runner: Arc<dyn SandboxRunner> = match args.hybrid_local_backend {
                 HybridLocalBackend::Overlay => {
                     let sandbox_cfg = resolve_kernel_sandbox_config(
@@ -2340,6 +2364,63 @@ mod tests {
         assert!(should_expose_worker_registry(&RunnerBackend::Cluster));
         assert!(should_expose_worker_registry(&RunnerBackend::Hybrid));
         assert!(should_expose_worker_registry(&RunnerBackend::K8sSandbox));
+    }
+
+    #[test]
+    fn initialize_local_toolchain_env_resolves_relative_roots_and_maven_file_gav() {
+        let dir = tempfile::tempdir().unwrap();
+        let rel = PathBuf::from(format!("target/tmp-tc-test-{}", std::process::id()));
+        let abs_expected = resolve_abs_toolchains_root(rel.join("toolchains"));
+        let env = initialize_local_toolchain_env_with(&rel, |_| None).unwrap();
+        let _ = std::fs::remove_dir_all(&rel);
+
+        for key in [
+            "GOCACHE",
+            "GOMODCACHE",
+            "npm_config_cache",
+            "BUN_INSTALL_CACHE_DIR",
+            "UV_CACHE_DIR",
+            "PIP_CACHE_DIR",
+            "PLAYWRIGHT_BROWSERS_PATH",
+        ] {
+            let val = env.get(key).unwrap();
+            assert!(
+                std::path::Path::new(val).is_absolute(),
+                "{key} must be absolute, got {val}"
+            );
+            assert!(val.starts_with(abs_expected.to_string_lossy().as_ref()));
+        }
+        let maven_opts = env.get("MAVEN_OPTS").unwrap();
+        assert!(maven_opts.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(maven_opts.contains("-Daether.syncContext.named.nameMapper=file-gav"));
+        assert!(maven_opts.contains(&abs_expected.join("m2-repository").display().to_string()));
+
+        let abs_env = initialize_local_toolchain_env_with(dir.path(), |_| None).unwrap();
+        assert!(
+            abs_env
+                .get("GOCACHE")
+                .unwrap()
+                .starts_with(dir.path().to_string_lossy().as_ref())
+        );
+
+        let override_env = initialize_local_toolchain_env_with(dir.path(), |k| {
+            (k == "GOCACHE").then(|| "/custom/go-build".to_string())
+        })
+        .unwrap();
+        assert_eq!(override_env.get("GOCACHE").unwrap(), "/custom/go-build");
+        assert!(
+            override_env
+                .get("GOMODCACHE")
+                .unwrap()
+                .starts_with(dir.path().to_string_lossy().as_ref())
+        );
+
+        let ambient = initialize_local_toolchain_env(dir.path()).unwrap();
+        let ambient_gocache = ambient.get("GOCACHE").unwrap();
+        assert!(std::path::Path::new(ambient_gocache).is_absolute());
+        let ambient_maven = ambient.get("MAVEN_OPTS").unwrap();
+        assert!(ambient_maven.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(ambient_maven.contains("-Daether.syncContext.named.nameMapper=file-gav"));
     }
 
     #[test]

@@ -7,7 +7,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use sumex_core::boundary::SafeGitRev;
-use sumex_core::patch::{is_safe_repo_slug, is_valid_git_oid, scrub_git_env};
+use sumex_core::patch::{
+    is_safe_repo_slug, is_valid_git_oid, safe_directory_for_path, scrub_git_env,
+};
 use sumex_core::{FileDelta, QueuedPatch, VirtualWorkspace};
 use sumex_policy::{PolicyDecision, PolicyEngine, PolicyEvaluation, PolicyFileDelta, RiskLevel};
 use tokio::sync::{Notify, watch};
@@ -146,6 +148,9 @@ fn hermetic_git_cmd(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
     scrub_git_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    if let Some(safe_dir) = safe_directory_for_path(cwd) {
+        cmd.arg("-c").arg(format!("safe.directory={safe_dir}"));
+    }
     cmd
 }
 

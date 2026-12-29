@@ -100,6 +100,12 @@ const SYSTEM_RO_PATHS: &[&str] = &[
     "/etc/services",
     "/etc/profile",
     "/etc/bash.bashrc",
+    "/etc/maven",
+    "/etc/java",
+    "/etc/java-11-openjdk",
+    "/etc/java-17-openjdk",
+    "/etc/java-21-openjdk",
+    "/etc/java-25-openjdk",
 ];
 
 /// Returns the Landlock filesystem access bitmask handled for a given kernel ABI version.
@@ -831,6 +837,16 @@ mod tests {
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/shadow")));
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/ssh")));
         assert!(!policy.ro_paths.contains(&PathBuf::from("/etc/kubernetes")));
+        for toolchain_cfg in ["/etc/maven", "/etc/java-17-openjdk"] {
+            assert!(
+                policy.ro_paths.contains(&PathBuf::from(toolchain_cfg)),
+                "expected curated toolchain config dir {toolchain_cfg} in ro_paths"
+            );
+            assert!(
+                !policy.rw_paths.contains(&PathBuf::from(toolchain_cfg)),
+                "toolchain config dir {toolchain_cfg} must remain read-only"
+            );
+        }
         assert!(!policy.ro_paths.contains(&PathBuf::from("/proc")));
         assert!(!policy.ro_paths.contains(&PathBuf::from("/proc/self")));
         for static_proc in [

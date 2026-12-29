@@ -265,7 +265,7 @@ impl FirecrackerRunner {
             vsock_exec(
                 &vsock_path,
                 self.config.vsock_port,
-                "echo READY\n",
+                "echo READY\nexit\n",
                 "READY",
                 Duration::from_secs(5),
             )
@@ -1110,7 +1110,10 @@ mod tests {
                 let reader = tokio::spawn(async move {
                     let mut total = 0usize;
                     let mut buf = [0u8; 8192];
-                    while let Ok(n) = r.read(&mut buf).await {
+                    while total < expected_len {
+                        let Ok(n) = r.read(&mut buf).await else {
+                            break;
+                        };
                         if n == 0 {
                             break;
                         }
@@ -1130,6 +1133,47 @@ mod tests {
             .unwrap();
         assert!(out.contains("EARLY_OUTPUT"));
         assert!(out.contains("DONE"));
+    }
+
+    #[tokio::test]
+    async fn vsock_exec_keeps_writer_open_until_completion_marker() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("socat_like.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let mut hs = [0u8; 64];
+                let _ = s.read(&mut hs).await;
+                let _ = s.write_all(b"OK 5000\n").await;
+                let mut req = [0u8; 64];
+                let n = s.read(&mut req).await.unwrap_or(0);
+                assert!(n > 0);
+                // Simulate socat tearing down immediately if client half-closes stdin (SHUT_WR)
+                // before the completion marker has been flushed back.
+                let mut probe = [0u8; 16];
+                if matches!(
+                    tokio::time::timeout(Duration::from_millis(80), s.read(&mut probe)).await,
+                    Ok(Ok(0))
+                ) {
+                    return;
+                }
+                let _ = s.write_all(b"READY\n").await;
+            }
+        });
+
+        let out = vsock_exec(
+            &sock,
+            5000,
+            "echo READY\nexit\n",
+            "READY",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("READY"));
     }
 
     #[test]
@@ -1313,12 +1357,14 @@ mod tests {
 
         let script = build_guest_script("", &step, &markers).unwrap();
         assert!(script.contains("export SAFE_VAR='it'\\''s ok'"));
-        assert!(script.contains("env -- 'custom-key=v1' 'echo' 'one' >>/tmp/_sout 2>>/tmp/_serr"));
         assert!(
             script.contains(
-                "env -- 'custom-key=v1' 'echo' 'it'\\''s two' >>/tmp/_sout 2>>/tmp/_serr"
+                "env -- 'custom-key=v1' 'echo' 'one' </dev/null >>/tmp/_sout 2>>/tmp/_serr"
             )
         );
+        assert!(script.contains(
+            "env -- 'custom-key=v1' 'echo' 'it'\\''s two' </dev/null >>/tmp/_sout 2>>/tmp/_serr"
+        ));
         assert!(script.contains("(\ncd -- '.' || exit 1\n"));
         assert!(script.contains("if [ \"$EC\" -eq 0 ]; then"));
         assert!(!script.contains("LD_PRELOAD"));

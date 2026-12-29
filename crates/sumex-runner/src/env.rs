@@ -234,15 +234,16 @@ pub fn resolve_allowlisted_env(step: &StepSpec) -> Vec<(String, Option<String>)>
     resolved
 }
 
+fn is_protected_maven_flag(unquoted: &str) -> bool {
+    unquoted.starts_with("-Dmaven.repo.local=")
+        || unquoted.starts_with("-Daether.syncContext.named.factory=")
+        || unquoted.starts_with("-Daether.syncContext.named.nameMapper=")
+}
+
 fn strip_protected_maven_flags(raw: &str) -> String {
     split_quoted_flags(raw)
         .into_iter()
-        .filter(|tok| {
-            !tok.unquoted.starts_with("-Dmaven.repo.local=")
-                && !tok
-                    .unquoted
-                    .starts_with("-Daether.syncContext.named.factory=")
-        })
+        .filter(|tok| !is_protected_maven_flag(&tok.unquoted))
         .map(|tok| tok.raw)
         .collect::<Vec<_>>()
         .join(" ")
@@ -259,11 +260,7 @@ pub(super) fn insert_step_env_var(
         if let Some(extra_maven) = extra_env.get("MAVEN_OPTS") {
             let mut merged = sanitized;
             for tok in split_quoted_flags(extra_maven) {
-                if tok.unquoted.starts_with("-Dmaven.repo.local=")
-                    || tok
-                        .unquoted
-                        .starts_with("-Daether.syncContext.named.factory=")
-                {
+                if is_protected_maven_flag(&tok.unquoted) {
                     let next =
                         force_maven_flag((!merged.is_empty()).then_some(merged.as_str()), &tok.raw);
                     merged = next;

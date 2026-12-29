@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub(super) const MAVEN_FILE_LOCK_FLAG: &str = "-Daether.syncContext.named.factory=file-lock";
+pub(super) const MAVEN_FILE_LOCK_NAME_MAPPER_FLAG: &str =
+    "-Daether.syncContext.named.nameMapper=file-gav";
 /// Persistent per-worker toolchain cache directories managed alongside L1 CAS.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainCacheLayout {
@@ -463,12 +465,30 @@ pub(super) fn format_maven_repo_flag(maven_repo_local: &Path) -> String {
     }
 }
 
-/// Ensures `-Dmaven.repo.local=<path>` and `-Daether.syncContext.named.factory=file-lock`
+/// Ensures `-Dmaven.repo.local=<path>`, `-Daether.syncContext.named.factory=file-lock`,
+/// and (when using `file-lock`) `-Daether.syncContext.named.nameMapper=file-gav`
 /// are present in `MAVEN_OPTS` without overwriting existing flags or corrupting spaced paths.
 pub fn merge_maven_opts(existing: Option<&str>, maven_repo_local: &Path) -> String {
     let repo_flag = format_maven_repo_flag(maven_repo_local);
     let with_repo = merge_maven_flag(existing, &repo_flag);
-    merge_maven_flag(Some(&with_repo), MAVEN_FILE_LOCK_FLAG)
+    let with_lock = merge_maven_flag(Some(&with_repo), MAVEN_FILE_LOCK_FLAG);
+    let uses_file_lock = split_quoted_flags(&with_lock)
+        .iter()
+        .any(|tok| tok.unquoted == MAVEN_FILE_LOCK_FLAG);
+    if uses_file_lock {
+        let has_file_mapper = split_quoted_flags(&with_lock).iter().any(|tok| {
+            tok.unquoted
+                .strip_prefix("-Daether.syncContext.named.nameMapper=")
+                .is_some_and(|val| val.starts_with("file-"))
+        });
+        if has_file_mapper {
+            with_lock
+        } else {
+            force_maven_flag(Some(&with_lock), MAVEN_FILE_LOCK_NAME_MAPPER_FLAG)
+        }
+    } else {
+        with_lock
+    }
 }
 
 pub(super) fn force_maven_flag(existing: Option<&str>, flag: &str) -> String {
@@ -881,5 +901,33 @@ mod tests {
                 .join("marker.txt")
                 .is_file()
         );
+    }
+
+    #[test]
+    fn issue_402_merge_maven_opts_replaces_non_file_name_mapper_when_using_file_lock() {
+        let repo = Path::new("/var/cache/m2");
+        let replaced = merge_maven_opts(Some("-Daether.syncContext.named.nameMapper=gav"), repo);
+        assert!(replaced.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(replaced.contains("-Daether.syncContext.named.nameMapper=file-gav"));
+        assert!(!replaced.contains("nameMapper=gav"));
+
+        let kept_file_mapper = merge_maven_opts(
+            Some("-Daether.syncContext.named.nameMapper=file-hgav"),
+            repo,
+        );
+        assert!(kept_file_mapper.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(kept_file_mapper.contains("-Daether.syncContext.named.nameMapper=file-hgav"));
+        assert!(!kept_file_mapper.contains("nameMapper=file-gav"));
+
+        let kept_rwlock = merge_maven_opts(
+            Some(
+                "-Daether.syncContext.named.factory=rwlock-local -Daether.syncContext.named.nameMapper=gav",
+            ),
+            repo,
+        );
+        assert!(kept_rwlock.contains("-Daether.syncContext.named.factory=rwlock-local"));
+        assert!(kept_rwlock.contains("-Daether.syncContext.named.nameMapper=gav"));
+        assert!(!kept_rwlock.contains("file-lock"));
+        assert!(!kept_rwlock.contains("file-gav"));
     }
 }

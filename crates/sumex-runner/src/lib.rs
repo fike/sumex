@@ -425,24 +425,25 @@ mod tests {
         assert!(layout.playwright_browsers.is_dir());
 
         let m2 = layout.maven_repo_local.display().to_string();
+        let expected_lock = format!("{MAVEN_FILE_LOCK_FLAG} {MAVEN_FILE_LOCK_NAME_MAPPER_FLAG}");
         assert_eq!(
             merge_maven_opts(None, &layout.maven_repo_local),
-            format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}")
+            format!("-Dmaven.repo.local={m2} {expected_lock}")
         );
         assert_eq!(
             merge_maven_opts(Some("  "), &layout.maven_repo_local),
-            format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}")
+            format!("-Dmaven.repo.local={m2} {expected_lock}")
         );
         assert_eq!(
             merge_maven_opts(Some("-Xmx512m"), &layout.maven_repo_local),
-            format!("-Xmx512m -Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}")
+            format!("-Xmx512m -Dmaven.repo.local={m2} {expected_lock}")
         );
         assert_eq!(
             merge_maven_opts(
                 Some("-Xmx1g -Dmaven.repo.local=/custom/m2"),
                 &layout.maven_repo_local
             ),
-            format!("-Xmx1g -Dmaven.repo.local=/custom/m2 {MAVEN_FILE_LOCK_FLAG}")
+            format!("-Xmx1g -Dmaven.repo.local=/custom/m2 {expected_lock}")
         );
         assert_eq!(
             merge_maven_opts(
@@ -489,7 +490,7 @@ mod tests {
         );
         assert_eq!(
             no_cargo.get("MAVEN_OPTS").map(String::as_str),
-            Some(format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
+            Some(format!("-Dmaven.repo.local={m2} {expected_lock}").as_str())
         );
         assert!(!no_cargo.contains_key("CARGO_TARGET_DIR"));
 
@@ -508,7 +509,7 @@ mod tests {
         });
         assert_eq!(
             merged_env.get("MAVEN_OPTS").map(String::as_str),
-            Some(format!("-Xmx1024m -Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
+            Some(format!("-Xmx1024m -Dmaven.repo.local={m2} {expected_lock}").as_str())
         );
         assert_eq!(merged_env.get("PATH").map(String::as_str), Some("/usr/bin"));
 
@@ -518,7 +519,7 @@ mod tests {
         });
         assert_eq!(
             allow_empty_maven.get("MAVEN_OPTS").map(String::as_str),
-            Some(format!("-Dmaven.repo.local={m2} {MAVEN_FILE_LOCK_FLAG}").as_str())
+            Some(format!("-Dmaven.repo.local={m2} {expected_lock}").as_str())
         );
 
         let proc_env = layout.env_overrides(true);
@@ -893,7 +894,52 @@ mod tests {
             merged.contains("-Daether.syncContext.named.factory=file-lock"),
             "build_step_env dropped file-lock flag: {merged:?}"
         );
+        assert!(
+            merged.contains("-Daether.syncContext.named.nameMapper=file-gav"),
+            "build_step_env dropped file-gav nameMapper flag: {merged:?}"
+        );
         assert!(merged.contains("-Xmx1g"));
+    }
+
+    #[test]
+    fn merge_maven_opts_pairs_file_lock_with_file_gav_and_protects_name_mapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let m2 = dir.path().join("m2");
+
+        // Existing file-lock without nameMapper must append file-gav.
+        let lock_only = merge_maven_opts(Some("-Daether.syncContext.named.factory=file-lock"), &m2);
+        assert!(
+            lock_only.contains("-Daether.syncContext.named.nameMapper=file-gav"),
+            "expected file-gav nameMapper in {lock_only:?}"
+        );
+
+        // Explicit custom nameMapper must be preserved.
+        let custom_mapper = merge_maven_opts(
+            Some(
+                "-Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-hgav",
+            ),
+            &m2,
+        );
+        assert!(custom_mapper.contains("-Daether.syncContext.named.nameMapper=file-hgav"));
+        assert!(!custom_mapper.contains("-Daether.syncContext.named.nameMapper=file-gav"));
+
+        // Explicit rwlock-local factory must NOT append file-gav.
+        let rwlock = merge_maven_opts(Some("-Daether.syncContext.named.factory=rwlock-local"), &m2);
+        assert!(!rwlock.contains("-Daether.syncContext.named.nameMapper="));
+
+        // Untrusted step.env must not override or poison nameMapper.
+        let mut extra = BTreeMap::new();
+        extra.insert("MAVEN_OPTS".to_string(), merge_maven_opts(None, &m2));
+        let mut step = mk_step(vec!["echo"], 1000);
+        step.env.insert(
+            "MAVEN_OPTS".to_string(),
+            "-Xmx512m -Daether.syncContext.named.nameMapper=gav".to_string(),
+        );
+        let built = build_step_env(&step, &extra, |_| None);
+        let got = built.get("MAVEN_OPTS").unwrap();
+        assert!(got.contains("-Xmx512m"));
+        assert!(got.contains("-Daether.syncContext.named.nameMapper=file-gav"));
+        assert!(!got.contains("nameMapper=gav"));
     }
 
     #[tokio::test]
@@ -1509,7 +1555,7 @@ mod tests {
         );
         extra.insert(
             "MAVEN_OPTS".to_string(),
-            "-Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock".to_string(),
+            "-Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav".to_string(),
         );
         extra.insert("CUSTOM_MANAGED".to_string(), "/safe/custom".to_string());
 
@@ -1608,6 +1654,7 @@ mod tests {
         assert!(maven_opts.contains("-Dmaven.repo.local=/safe/m2"));
         assert!(!maven_opts.contains("/evil"));
         assert!(maven_opts.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(maven_opts.contains("-Daether.syncContext.named.nameMapper=file-gav"));
         assert!(!maven_opts.contains("factory=noop"));
     }
 
@@ -1644,6 +1691,8 @@ mod tests {
         assert_ne!(m2_a, m2_b);
         assert!(m2_a.contains("-Daether.syncContext.named.factory=file-lock"));
         assert!(m2_b.contains("-Daether.syncContext.named.factory=file-lock"));
+        assert!(m2_a.contains("-Daether.syncContext.named.nameMapper=file-gav"));
+        assert!(m2_b.contains("-Daether.syncContext.named.nameMapper=file-gav"));
         assert_ne!(env_a.get("CARGO_TARGET_DIR"), env_b.get("CARGO_TARGET_DIR"));
     }
 
@@ -1654,10 +1703,9 @@ mod tests {
         let pid_file = dir.path().join("orphan.pid");
         let mut cmd = Command::new("sh");
         cmd.arg("-c")
-            .arg(format!(
-                "sleep 60 & echo $! > '{}'; exit 0",
-                pid_file.display()
-            ))
+            .arg("sleep 60 & echo $! > \"$1\"; exit 0")
+            .arg("--")
+            .arg(&pid_file)
             .process_group(0)
             .kill_on_drop(true);
         let mut child = cmd.spawn().unwrap();
@@ -2295,13 +2343,13 @@ mod tests {
         let mut extra = BTreeMap::new();
         extra.insert(
             "MAVEN_OPTS".into(),
-            "-Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock".into(),
+            "-Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav".into(),
         );
         let merged = build_step_env(&step, &extra, |_| None);
         assert_eq!(
             merged.get("MAVEN_OPTS").map(String::as_str),
             Some(
-                "-Xmx512m -Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock"
+                "-Xmx512m -Dmaven.repo.local=/safe/m2 -Daether.syncContext.named.factory=file-lock -Daether.syncContext.named.nameMapper=file-gav"
             )
         );
 

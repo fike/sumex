@@ -486,6 +486,13 @@ fn build_worker_extra_env_with(
     let root = toolchains_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(|| data_dir.join("toolchains"));
+    let root = if root.is_absolute() {
+        root
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&root))
+            .unwrap_or(root)
+    };
     let layout = ToolchainCacheLayout::initialize(&root)
         .with_context(|| format!("initialize toolchain cache at {}", root.display()))?;
     // Never let an inherited host CARGO_TARGET_DIR bypass the worker's cache root;
@@ -2180,6 +2187,11 @@ mod tests {
         assert!(
             default_env["MAVEN_OPTS"].contains("-Daether.syncContext.named.factory=file-lock"),
             "worker MAVEN_OPTS must enable file-lock sync context: {:?}",
+            default_env["MAVEN_OPTS"]
+        );
+        assert!(
+            default_env["MAVEN_OPTS"].contains("-Daether.syncContext.named.nameMapper=file-gav"),
+            "worker MAVEN_OPTS must enable file-gav nameMapper: {:?}",
             default_env["MAVEN_OPTS"]
         );
         assert!(!default_env.contains_key("CARGO_TARGET_DIR"));

@@ -182,7 +182,7 @@ pub(super) async fn vsock_exec_bytes_for_step(
                 let script_bytes = script.as_bytes();
                 let write_fut = async {
                     writer.write_all(script_bytes).await?;
-                    writer.shutdown().await
+                    writer.flush().await
                 };
                 tokio::pin!(write_fut);
                 let deadline_sleep =

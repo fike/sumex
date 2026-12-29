@@ -894,6 +894,9 @@ fn git_command(repo_dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(repo_dir);
     sumex_core::patch::scrub_git_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    if let Some(safe_dir) = sumex_core::patch::safe_directory_for_path(repo_dir) {
+        cmd.arg("-c").arg(format!("safe.directory={safe_dir}"));
+    }
     cmd
 }
 

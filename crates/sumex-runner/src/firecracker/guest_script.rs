@@ -127,7 +127,7 @@ pub(super) fn build_guest_script_with_uid(
     for argv in commands {
         let cmd_str = shell_join(argv);
         cmds_block.push_str(&format!(
-            "if [ \"$EC\" -eq 0 ]; then\n  {drop_prefix}{env_prefix}{cmd_str} >>/tmp/_sout 2>>/tmp/_serr\n  EC=$?\nfi\n"
+            "if [ \"$EC\" -eq 0 ]; then\n  {drop_prefix}{env_prefix}{cmd_str} </dev/null >>/tmp/_sout 2>>/tmp/_serr\n  EC=$?\nfi\n"
         ));
     }
 
