@@ -359,6 +359,7 @@ a:hover code {
   font-family: var(--sumex-font-mono);
   font-size: 1.3rem;
   color: var(--icons);
+  cursor: zoom-in;
 }
 
 .sumex-chart-hint {
@@ -377,14 +378,25 @@ a:hover code {
 }
 
 .sumex-zoom-dialog {
-  inline-size: min(95dvw, 76rem);
-  max-inline-size: 76rem;
-  max-block-size: 92dvh;
+  box-sizing: border-box;
+  inline-size: calc(100dvw - 2.4rem);
+  block-size: calc(100dvh - 2.4rem);
+  max-inline-size: calc(100dvw - 2.4rem);
+  max-block-size: calc(100dvh - 2.4rem);
   margin: auto;
   padding: 0;
   border: 1px solid var(--sumex-rule-strong);
   background: var(--theme-popup-bg);
   color: var(--fg);
+}
+
+@media (max-width: 640px) {
+  .sumex-zoom-dialog {
+    inline-size: calc(100dvw - 1.6rem);
+    block-size: calc(100dvh - 1.6rem);
+    max-inline-size: calc(100dvw - 1.6rem);
+    max-block-size: calc(100dvh - 1.6rem);
+  }
 }
 
 .sumex-zoom-dialog[open] {
@@ -394,16 +406,19 @@ a:hover code {
 
 .sumex-zoom-header {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 0.65rem 1rem;
-  padding: 0.75rem 1rem;
+  padding: 0.75rem 1.2rem;
   border-block-end: 1px solid var(--sidebar-spacer);
   background: var(--sidebar-bg);
 }
 
 .sumex-zoom-title {
+  flex: 1 1 24rem;
+  min-inline-size: 0;
   margin: 0;
   font-family: var(--sumex-font-mono);
   font-size: 1.4rem;
@@ -457,27 +472,39 @@ a:hover code {
 }
 
 .sumex-zoom-stage {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   overflow: auto;
   flex: 1 1 auto;
-  padding: 1rem;
+  min-block-size: 0;
+  padding: 1.2rem;
   background: var(--bg);
   cursor: zoom-in;
 }
 
 .sumex-zoom-stage[data-magnified="true"] {
+  display: block;
   cursor: zoom-out;
 }
 
 .sumex-zoom-img {
   display: block;
   inline-size: 100%;
-  block-size: auto;
-  margin: 0 auto;
+  block-size: 100%;
+  max-inline-size: 100%;
+  max-block-size: 100%;
+  object-fit: contain;
+  margin: auto;
 }
 
 .sumex-zoom-stage[data-magnified="true"] .sumex-zoom-img {
-  inline-size: 150%;
+  inline-size: max(150%, 96rem);
+  block-size: auto;
   max-inline-size: none;
+  max-block-size: none;
+  object-fit: initial;
 }
 
 @media (forced-colors: active) {

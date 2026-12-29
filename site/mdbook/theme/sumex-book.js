@@ -46,7 +46,9 @@ function summarizeCaption(text) {
 }
 
 (function initDocChartZoom() {
-  const images = document.querySelectorAll('#mdbook-content main img[src$=".svg"], #content main img[src$=".svg"]');
+  const images = Array.from(
+    document.querySelectorAll('#mdbook-content main img[src$=".svg"], #content main img[src$=".svg"]'),
+  );
   if (images.length === 0) return;
 
   const dialog = document.createElement("dialog");
@@ -88,6 +90,11 @@ function summarizeCaption(text) {
   closeBtn.textContent = "Close [Esc]";
 
   closeForm.append(closeBtn);
+  closeForm.addEventListener("submit", (event) => {
+    // mdBook's searcher.js cancels all document-level submit events via
+    // preventDefault(); stop bubbling so native <form method="dialog"> closes.
+    event.stopPropagation();
+  });
   actions.append(scaleBtn, rawLink, closeForm);
   header.append(titleEl, actions);
 
@@ -111,7 +118,7 @@ function summarizeCaption(text) {
     if (magnified) {
       stage.setAttribute("data-magnified", "true");
       scaleBtn.setAttribute("aria-pressed", "true");
-      scaleBtn.textContent = "100% Fit";
+      scaleBtn.textContent = "Fit to Screen";
     } else {
       stage.removeAttribute("data-magnified");
       scaleBtn.setAttribute("aria-pressed", "false");
@@ -135,8 +142,35 @@ function summarizeCaption(text) {
     dialog.showModal();
   }
 
+  document.documentElement.addEventListener("keydown", (event) => {
+    if (!dialog.open) return;
+    if (event.key === "Escape") {
+      // Stop mdBook's searcher.js from calling preventDefault() on Escape,
+      // preserving native <dialog> CloseWatcher dismissal and focus return.
+      event.stopPropagation();
+      return;
+    }
+    if (
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      (event.key === "ArrowLeft" ||
+        event.key === "ArrowRight" ||
+        event.key === "?" ||
+        event.key === "s" ||
+        event.key === "/")
+    ) {
+      // Prevent mdBook chapter navigation, search, and help shortcuts from
+      // firing behind the open modal while keeping native stage scrolling.
+      event.stopPropagation();
+    }
+  });
+
   for (const img of images) {
-    if (img.closest("a, button, .sumex-chart-figure")) continue;
+    if (!img.isConnected || img.closest("a, button, .sumex-chart-figure, .img-wrapper")) continue;
+
+    const checkboxLabel = img.closest("label.checkbox-label");
+    const mountTarget = checkboxLabel || img;
 
     const label = (img.getAttribute("alt") || "Diagram").trim();
     const figure = document.createElement("figure");
@@ -159,13 +193,29 @@ function summarizeCaption(text) {
 
     caption.append(capText, hint);
 
-    const parent = img.parentNode;
+    const parent = mountTarget.parentElement;
     if (!parent) continue;
-    parent.insertBefore(figure, img);
+    const replaceWrapperP =
+      parent.tagName === "P" &&
+      Array.from(parent.childNodes).every(
+        (node) =>
+          node === mountTarget ||
+          (node.nodeType === Node.TEXT_NODE && node.textContent.trim() === ""),
+      );
     trigger.append(img);
     figure.append(trigger, caption);
+    if (replaceWrapperP) {
+      parent.replaceWith(figure);
+    } else {
+      mountTarget.replaceWith(figure);
+    }
 
     trigger.addEventListener("click", () => openImage(img, trigger));
+    caption.addEventListener("click", () => {
+      const selection = window.getSelection();
+      if (selection && selection.toString().trim().length > 0) return;
+      openImage(img, trigger);
+    });
   }
 
   scaleBtn.addEventListener("click", () => {

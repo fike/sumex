@@ -211,6 +211,34 @@ def eval_js(cdp: CdpClient, session_id: str, expression: str):
     return res.get("result", {}).get("value")
 
 
+def dispatch_key(
+    cdp: CdpClient, session_id: str, key: str, code: str, virtual_key_code: int
+) -> None:
+    params = {
+        "key": key,
+        "code": code,
+        "windowsVirtualKeyCode": virtual_key_code,
+        "nativeVirtualKeyCode": virtual_key_code,
+    }
+    cdp.call("Input.dispatchKeyEvent", {"type": "rawKeyDown", **params}, session_id=session_id)
+    cdp.call("Input.dispatchKeyEvent", {"type": "keyUp", **params}, session_id=session_id)
+    time.sleep(0.15)
+
+
+def click_point(cdp: CdpClient, session_id: str, x: float, y: float) -> None:
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+        session_id=session_id,
+    )
+    cdp.call(
+        "Input.dispatchMouseEvent",
+        {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        session_id=session_id,
+    )
+    time.sleep(0.15)
+
+
 def navigate_and_wait(
     cdp: CdpClient,
     session_id: str,
@@ -707,19 +735,158 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
             sid,
             """(() => {
               const caps = Array.from(document.querySelectorAll(".sumex-chart-bar > span:first-child")).map(el => el.textContent.length);
+              const checkboxLabels = document.querySelectorAll("label.checkbox-label").length;
+              const figureCount = document.querySelectorAll(".sumex-chart-figure").length;
               const trig = document.querySelector(".sumex-chart-trigger");
               if (!trig) return { hasTrigger: false };
               trig.click();
               const titleTag = document.getElementById("sumex-zoom-title").tagName;
               const open = Boolean(document.querySelector(".sumex-zoom-dialog[open]"));
-              return { hasTrigger: true, maxCap: Math.max(0, ...caps), titleTag, open };
+              return {
+                hasTrigger: true,
+                checkboxLabels,
+                figureCount,
+                maxCap: Math.max(0, ...caps),
+                titleTag,
+                open,
+                overflowX: document.documentElement.scrollWidth - window.innerWidth,
+              };
             })()""",
         )
         assert lb["hasTrigger"] and lb["open"], f"mdBook chart zoom lightbox failed: {lb}"
+        assert lb["checkboxLabels"] == 0, f"mdBook leftover label.checkbox-label found: {lb}"
+        assert lb["figureCount"] == 3, f"expected 3 benchmark SVG figures, got {lb['figureCount']}"
         assert lb["maxCap"] <= 100, f"mdBook caption too verbose: maxCap={lb['maxCap']}"
         assert lb["titleTag"] == "H2", f"mdBook zoom dialog title must be H2, got {lb['titleTag']}"
+        assert lb["overflowX"] <= 1, f"mdBook mobile lightbox overflowX={lb['overflowX']}"
+        dispatch_key(cdp, sid, "Escape", "Escape", 27)
+        mob_open_after_esc = eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)")
+        assert not mob_open_after_esc, "mdBook mobile lightbox did not close on Escape"
 
-        print("Headless Chromium UI/a11y gate passed across all 8 scenarios (0 errors, 0 contrast failures, 0 overflow).")
+        # 9. mdBook desktop SVG lightbox sizing, dismissal, caption click, and shortcut isolation (1440x900)
+        navigate_and_wait(
+            cdp, sid, f"{origin}docs/explanation/speculative-engine.html", 1440, 900, mobile=False, dark=False
+        )
+        lb_d = eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const figs = Array.from(document.querySelectorAll(".sumex-chart-figure"));
+              const firstFig = figs[0];
+              if (firstFig) firstFig.scrollIntoView({ block: "center" });
+              const img = firstFig ? firstFig.querySelector(".sumex-chart-trigger img") : null;
+              const bar = firstFig ? firstFig.querySelector(".sumex-chart-bar") : null;
+              return {
+                urlBefore: location.href,
+                checkboxLabels: document.querySelectorAll("label.checkbox-label").length,
+                checkboxInputs: document.querySelectorAll("input.checkbox-img").length,
+                imgWrappers: document.querySelectorAll(".img-wrapper").length,
+                figureCount: figs.length,
+                figInsideLabel: figs.some(f => Boolean(f.closest("label"))),
+                imgRect: img ? img.getBoundingClientRect().toJSON() : null,
+                barRect: bar ? bar.getBoundingClientRect().toJSON() : null,
+              };
+            })()""",
+        )
+        assert lb_d["checkboxLabels"] == 0, f"mdBook desktop leftover label.checkbox-label: {lb_d}"
+        assert lb_d["checkboxInputs"] == 0, f"mdBook desktop leftover input.checkbox-img: {lb_d}"
+        assert lb_d["imgWrappers"] == 0, f"mdBook desktop leftover .img-wrapper: {lb_d}"
+        assert lb_d["figureCount"] == 2, f"expected 2 speculative-engine figures, got {lb_d['figureCount']}"
+        assert not lb_d["figInsideLabel"], "mdBook .sumex-chart-figure must not be nested inside <label>"
+
+        ir = lb_d["imgRect"]
+        click_point(cdp, sid, ir["left"] + ir["width"] / 2, ir["top"] + ir["height"] / 2)
+        opened_d = eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const dlg = document.querySelector(".sumex-zoom-dialog");
+              const img = dlg ? dlg.querySelector(".sumex-zoom-img") : null;
+              const title = document.getElementById("sumex-zoom-title");
+              const closeBtn = dlg ? dlg.querySelector('button[type="submit"]') : null;
+              return {
+                open: Boolean(dlg && dlg.open),
+                dlgRect: dlg ? dlg.getBoundingClientRect().toJSON() : null,
+                zoomImgRect: img ? img.getBoundingClientRect().toJSON() : null,
+                titleRect: title ? title.getBoundingClientRect().toJSON() : null,
+                closeBtnRect: closeBtn ? closeBtn.getBoundingClientRect().toJSON() : null,
+              };
+            })()""",
+        )
+        assert opened_d["open"], "clicking diagram image did not open mdBook lightbox"
+        assert opened_d["dlgRect"]["width"] >= 1440 * 0.90, f"mdBook lightbox width < 90% viewport: {opened_d['dlgRect']}"
+        assert opened_d["dlgRect"]["height"] >= 900 * 0.90, f"mdBook lightbox height < 90% viewport: {opened_d['dlgRect']}"
+        assert opened_d["zoomImgRect"]["width"] > ir["width"] * 1.4, (
+            f"mdBook lightbox SVG not enlarged vs inline ({opened_d['zoomImgRect']['width']} <= {ir['width']} * 1.4)"
+        )
+        save_screenshot(cdp, sid, shots_dir, "docs-lightbox-desktop-1440.png")
+
+        dispatch_key(cdp, sid, "Escape", "Escape", 27)
+        assert not eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)"), (
+            "mdBook desktop lightbox did not close on Escape"
+        )
+
+        # Re-open via caption bar click, then click non-focusable title and press Escape
+        br = lb_d["barRect"]
+        click_point(cdp, sid, br["left"] + br["width"] - 40, br["top"] + br["height"] / 2)
+        assert eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)"), (
+            "clicking '+ Click to zoom' caption bar did not open mdBook lightbox"
+        )
+        tr = opened_d["titleRect"]
+        click_point(cdp, sid, tr["left"] + 16, tr["top"] + tr["height"] / 2)
+        dispatch_key(cdp, sid, "Escape", "Escape", 27)
+        assert not eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)"), (
+            "mdBook lightbox did not close on Escape after focusing non-focusable title"
+        )
+
+        # Re-open via trigger and close via Close [Esc] submit button
+        click_point(cdp, sid, ir["left"] + ir["width"] / 2, ir["top"] + ir["height"] / 2)
+        cr = opened_d["closeBtnRect"]
+        click_point(cdp, sid, cr["left"] + cr["width"] / 2, cr["top"] + cr["height"] / 2)
+        assert not eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)"), (
+            "clicking 'Close [Esc]' button did not close mdBook lightbox"
+        )
+
+        # Re-open, toggle 150% Detail, verify pannable overflow, block ArrowRight, and test backdrop light-dismiss
+        click_point(cdp, sid, ir["left"] + ir["width"] / 2, ir["top"] + ir["height"] / 2)
+        mag = eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const dlg = document.querySelector(".sumex-zoom-dialog");
+              const scaleBtn = dlg.querySelector("button.sumex-zoom-btn[aria-pressed]");
+              const stage = dlg.querySelector(".sumex-zoom-stage");
+              scaleBtn.click();
+              return {
+                magnified: stage.getAttribute("data-magnified"),
+                scrollWidth: stage.scrollWidth,
+                clientWidth: stage.clientWidth,
+                dlgWidth: dlg.getBoundingClientRect().width,
+                scaleLabel: scaleBtn.textContent.trim(),
+              };
+            })()""",
+        )
+        assert mag["magnified"] == "true", f"150% Detail toggle failed: {mag}"
+        assert mag["scrollWidth"] > mag["clientWidth"], f"150% Detail stage not horizontally scrollable: {mag}"
+        assert mag["dlgWidth"] >= 1440 * 0.90, f"magnified dialog shrank below 90% viewport: {mag}"
+        save_screenshot(cdp, sid, shots_dir, "docs-lightbox-magnified-1440.png")
+
+        dispatch_key(cdp, sid, "ArrowRight", "ArrowRight", 39)
+        time.sleep(0.35)
+        after_arrow = eval_js(
+            cdp,
+            sid,
+            "({ href: location.href, open: Boolean(document.querySelector('.sumex-zoom-dialog')?.open) })",
+        )
+        assert after_arrow["href"] == lb_d["urlBefore"], f"ArrowRight navigated behind open modal: {after_arrow}"
+        assert after_arrow["open"], "ArrowRight unexpectedly closed mdBook lightbox"
+
+        click_point(cdp, sid, 4, 4)
+        assert not eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)"), (
+            "clicking backdrop did not light-dismiss mdBook lightbox"
+        )
+
+        print("Headless Chromium UI/a11y gate passed across all 9 scenarios (0 errors, 0 contrast failures, 0 overflow).")
     finally:
         if cdp is not None:
             cdp.close()
