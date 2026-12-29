@@ -262,6 +262,28 @@ pub(super) fn append_capped_output(
     *truncated = true;
 }
 
+pub(super) fn append_cgroup_oom_note_if_needed(
+    stderr_acc: &mut Vec<u8>,
+    stderr_truncated: &mut bool,
+    exit_code: i32,
+    stats: Option<&super::sandbox::cgroups::CgroupV2Stats>,
+    resources: &sumex_core::ResourceLimits,
+) {
+    if exit_code == 0 {
+        return;
+    }
+    if let Some(note) = stats.and_then(|s| {
+        super::sandbox::cgroups::format_cgroup_oom_note(s, resources.vcpus, resources.memory_mb)
+    }) {
+        append_capped_output(
+            stderr_acc,
+            note.as_bytes(),
+            stderr_truncated,
+            MAX_STEP_OUTPUT_BYTES,
+        );
+    }
+}
+
 pub(super) const ETXTBSY_MAX_SPAWN_ATTEMPTS: usize = 8;
 
 pub async fn retry_spawn_on_etxtbsy<T, F>(mut spawn_fn: F) -> std::io::Result<T>
@@ -769,6 +791,28 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         _ => Ok(()),
     };
     services_guard.shutdown().await;
+    let cgroup_stats = sandbox.read_cgroup_stats();
+    if let Some(ref stats) = cgroup_stats {
+        if stats.is_heavily_throttled() {
+            tracing::warn!(
+                step = %step.id,
+                vcpus = step.resources.vcpus,
+                nr_throttled = stats.nr_throttled,
+                throttled_ms = stats.throttled_usec / 1_000,
+                memory_peak_bytes = stats.memory_peak_bytes,
+                "step hit heavy cgroup v2 CPU quota throttling; consider bounding worker concurrency (e.g. --maxWorkers) to match resources.vcpus"
+            );
+        }
+        if let Ok(code) = exec_res {
+            append_cgroup_oom_note_if_needed(
+                &mut stderr_acc,
+                &mut stderr_truncated,
+                code,
+                Some(stats),
+                &step.resources,
+            );
+        }
+    }
     let _ = sandbox.cleanup().await;
 
     let last_exit_code = exec_res?;
@@ -1116,5 +1160,46 @@ mod tests {
         assert!(truncated_ov);
         assert!(acc_ov.len() <= max_bytes);
         assert!(acc_ov.ends_with(marker.as_bytes()));
+    }
+
+    #[test]
+    fn issue_401_append_cgroup_oom_note_respects_exit_code_and_oom_state() {
+        let resources = sumex_core::ResourceLimits {
+            vcpus: 4,
+            memory_mb: 2048,
+            timeout_ms: 180_000,
+        };
+        let oom = crate::sandbox::cgroups::CgroupV2Stats {
+            oom_kill: 1,
+            ..crate::sandbox::cgroups::CgroupV2Stats::default()
+        };
+        let no_oom = crate::sandbox::cgroups::CgroupV2Stats::default();
+
+        // Exit code 0 never appends OOM note.
+        let mut ok_err = Vec::new();
+        let mut ok_trunc = false;
+        append_cgroup_oom_note_if_needed(&mut ok_err, &mut ok_trunc, 0, Some(&oom), &resources);
+        assert!(ok_err.is_empty());
+
+        // Non-zero without OOM never appends OOM note.
+        let mut plain_err = b"boom".to_vec();
+        let mut plain_trunc = false;
+        append_cgroup_oom_note_if_needed(
+            &mut plain_err,
+            &mut plain_trunc,
+            1,
+            Some(&no_oom),
+            &resources,
+        );
+        assert_eq!(plain_err, b"boom");
+
+        // Non-zero with OOM appends actionable diagnostic note.
+        let mut oom_err = b"killed".to_vec();
+        let mut oom_trunc = false;
+        append_cgroup_oom_note_if_needed(&mut oom_err, &mut oom_trunc, -1, Some(&oom), &resources);
+        let text = String::from_utf8(oom_err).unwrap();
+        assert!(text.starts_with("killed\n[sumex: step killed by cgroup v2 OOM"));
+        assert!(text.contains("--maxWorkers=4"));
+        assert!(text.contains("memory_mb=2048"));
     }
 }

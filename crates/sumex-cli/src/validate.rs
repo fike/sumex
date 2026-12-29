@@ -68,6 +68,66 @@ fn has_broad_default_inputs(step: &StepSpec) -> bool {
     })
 }
 
+fn is_vitest_command(step: &StepSpec) -> bool {
+    step.effective_commands().iter().any(|argv| {
+        argv.iter().any(|tok| {
+            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+            matches!(base, "vitest" | "vitest.cmd" | "vitest.js" | "vitest.mjs")
+        })
+    })
+}
+
+fn is_jest_prog_basename(tok: &str) -> bool {
+    let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    matches!(base, "jest" | "jest.cmd" | "jest.js")
+}
+
+fn is_jest_command_argv(argv: &[String]) -> bool {
+    let Some((first, rest)) = argv.split_first() else {
+        return false;
+    };
+    if is_jest_prog_basename(first) {
+        return true;
+    }
+    let prog = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    if matches!(
+        prog,
+        "npx" | "npx.cmd" | "pnpm" | "pnpm.cmd" | "yarn" | "yarn.cmd" | "bunx"
+    ) {
+        return rest
+            .iter()
+            .filter(|tok| !tok.starts_with('-') && !matches!(tok.as_str(), "exec" | "dlx" | "run"))
+            .take(1)
+            .any(|tok| is_jest_prog_basename(tok));
+    }
+    false
+}
+
+fn is_jest_step(step: &StepSpec) -> bool {
+    !is_vitest_command(step)
+        && (step.distiller == DistillerKind::Jest
+            || step
+                .effective_commands()
+                .iter()
+                .any(|argv| is_jest_command_argv(argv)))
+}
+
+fn has_jest_worker_bound(step: &StepSpec) -> bool {
+    step.effective_commands().iter().any(|argv| {
+        argv.iter().any(|tok| {
+            tok == "--maxWorkers"
+                || tok.starts_with("--maxWorkers=")
+                || tok == "--max-workers"
+                || tok.starts_with("--max-workers=")
+                || tok == "-w"
+                || tok.strip_prefix("-w").is_some_and(|rest| {
+                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                })
+                || matches!(tok.as_str(), "--runInBand" | "--run-in-band" | "-i")
+        })
+    })
+}
+
 pub(crate) fn lint_dag(dag: &DagSpec) -> Vec<ValidateFinding> {
     let mut findings = Vec::new();
     for step in &dag.steps {
@@ -97,6 +157,21 @@ pub(crate) fn lint_dag(dag: &DagSpec) -> Vec<ValidateFinding> {
                 ),
                 hint: "Increase `resources.timeout_ms` to at least 300000 (5 min) to avoid cold compilation or ephemeral Kata VM timeouts."
                     .to_string(),
+            });
+        }
+        if is_jest_step(step) && !has_jest_worker_bound(step) {
+            let vcpus = step.resources.vcpus.max(1);
+            findings.push(ValidateFinding {
+                code: "UNBOUNDED_JEST_WORKERS",
+                severity: ValidateSeverity::Warning,
+                step_id: Some(step.id.clone()),
+                message: format!(
+                    "step '{}' runs Jest without bounding worker concurrency (resources.vcpus={}, memory_mb={})",
+                    step.id, vcpus, step.resources.memory_mb
+                ),
+                hint: format!(
+                    "Pass '--maxWorkers={vcpus}' (or '--runInBand') so Jest does not spawn host-CPU-count workers inside a cgroup v2 sandbox."
+                ),
             });
         }
     }
@@ -372,5 +447,80 @@ export default definePipeline({
             assert!(!sym_report.ok);
             assert_eq!(sym_report.findings[0].code, "PIPELINE_SYMLINK_REJECTED");
         }
+    }
+
+    #[test]
+    fn issue_401_validate_warns_on_unbounded_jest_workers_and_skips_bounded_or_vitest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".sumex")).unwrap();
+
+        let ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "jest-lint",
+  steps: [
+    step("jest-unbounded-npm", {
+      command: ["npm", "test", "--", "--watchAll=false"],
+      distiller: "jest",
+      inputs: ["package.json"],
+      resources: { vcpus: 4, memory_mb: 2048, timeout_ms: 180000 }
+    }),
+    step("jest-unbounded-npx", {
+      command: ["npx", "--yes", "jest", "--ci"],
+      inputs: ["package.json"],
+      resources: { vcpus: 2, memory_mb: 1024, timeout_ms: 180000 }
+    }),
+    step("jest-max-eq", {
+      command: ["npm", "test", "--", "--maxWorkers=4"],
+      distiller: "jest",
+      inputs: ["package.json"]
+    }),
+    step("jest-max-split", {
+      command: ["npx", "jest", "--maxWorkers", "2"],
+      inputs: ["package.json"]
+    }),
+    step("jest-kebab-eq", {
+      command: ["npx", "jest", "--max-workers=2"],
+      inputs: ["package.json"]
+    }),
+    step("jest-short-w", {
+      command: ["npx", "jest", "-w", "2"],
+      inputs: ["package.json"]
+    }),
+    step("jest-short-w-attached", {
+      command: ["npx", "jest", "-w4"],
+      inputs: ["package.json"]
+    }),
+    step("jest-in-band", {
+      command: ["npm", "test", "--", "--runInBand"],
+      distiller: "jest",
+      inputs: ["package.json"]
+    }),
+    step("jest-flag-i", {
+      command: ["npx", "jest", "-i"],
+      inputs: ["package.json"]
+    }),
+    step("vitest-ok", {
+      command: ["npx", "vitest", "run"],
+      distiller: "jest",
+      inputs: ["package.json"]
+    })
+  ]
+});"#;
+        std::fs::write(root.join(".sumex/pipeline.ts"), ts).unwrap();
+        let report = validate_pipeline_file(Path::new(".sumex/pipeline.ts"), root);
+        assert!(report.ok, "{report:?}");
+        let jest_warnings: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "UNBOUNDED_JEST_WORKERS")
+            .filter_map(|f| f.step_id.as_deref())
+            .collect();
+        assert_eq!(
+            jest_warnings,
+            vec!["jest-unbounded-npm", "jest-unbounded-npx"]
+        );
+        assert!(report.findings[0].hint.contains("--maxWorkers=4"));
+        assert!(report.findings[1].hint.contains("--maxWorkers=2"));
     }
 }

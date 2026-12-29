@@ -433,6 +433,17 @@ impl PreparedStepSandbox {
         }
     }
 
+    pub(crate) fn read_cgroup_stats(&self) -> Option<cgroups::CgroupV2Stats> {
+        #[cfg(target_os = "linux")]
+        {
+            self.cgroup.as_ref().map(cgroups::CgroupV2Guard::read_stats)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub(crate) async fn cleanup(self: std::sync::Arc<Self>) -> bool {
         match std::sync::Arc::try_unwrap(self) {
             Ok(mut owned) => {
@@ -762,6 +773,20 @@ mod tests {
             cgroup: Some(cg_root.1),
             ..PreparedStepSandbox::disabled()
         });
+        assert_eq!(PreparedStepSandbox::disabled().read_cgroup_stats(), None);
+        #[cfg(target_os = "linux")]
+        {
+            let mem_events = cg_dir.join("memory.events");
+            std::fs::write(&mem_events, "oom_kill 3\n").unwrap();
+            assert_eq!(
+                unique.read_cgroup_stats(),
+                Some(cgroups::CgroupV2Stats {
+                    oom_kill: 3,
+                    ..cgroups::CgroupV2Stats::default()
+                })
+            );
+            std::fs::remove_file(&mem_events).unwrap();
+        }
         assert!(unique.cleanup().await);
         assert!(!step_tmp_path.exists());
         #[cfg(target_os = "linux")]

@@ -55,6 +55,112 @@ pub fn format_memory_max(memory_mb: u32) -> String {
     format!("{}", u64::from(memory_mb.max(16)) * 1024 * 1024)
 }
 
+/// Cumulative CFS CPU throttling duration (10 s) above which `sumex-runner` logs a warning.
+pub const CGROUP_THROTTLE_WARN_USEC: u64 = 10_000_000;
+
+/// Best-effort cgroup v2 resource telemetry captured before tearing down a step cgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CgroupV2Stats {
+    pub oom_kill: u64,
+    pub oom_group_kill: u64,
+    pub nr_throttled: u64,
+    pub throttled_usec: u64,
+    pub memory_peak_bytes: Option<u64>,
+}
+
+impl CgroupV2Stats {
+    /// Returns `true` when the kernel recorded any OOM kill inside the step cgroup.
+    pub fn had_oom_kill(&self) -> bool {
+        self.oom_kill > 0 || self.oom_group_kill > 0
+    }
+
+    /// Returns `true` when cumulative CFS quota throttling reached `CGROUP_THROTTLE_WARN_USEC`.
+    pub fn is_heavily_throttled(&self) -> bool {
+        self.throttled_usec >= CGROUP_THROTTLE_WARN_USEC
+    }
+}
+
+/// Extracts `(oom_kill, oom_group_kill)` counters from cgroup v2 `memory.events`.
+pub fn parse_cgroup_memory_events(raw: &str) -> (u64, u64) {
+    let mut oom_kill = 0u64;
+    let mut oom_group_kill = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        if let Ok(val) = val_str.parse::<u64>() {
+            match key {
+                "oom_kill" => oom_kill = val,
+                "oom_group_kill" => oom_group_kill = val,
+                _ => {}
+            }
+        }
+    }
+    (oom_kill, oom_group_kill)
+}
+
+/// Extracts `(nr_throttled, throttled_usec)` counters from cgroup v2 `cpu.stat`.
+pub fn parse_cgroup_cpu_stat(raw: &str) -> (u64, u64) {
+    let mut nr_throttled = 0u64;
+    let mut throttled_usec = 0u64;
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else {
+            continue;
+        };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        if let Ok(val) = val_str.parse::<u64>() {
+            match key {
+                "nr_throttled" => nr_throttled = val,
+                "throttled_usec" => throttled_usec = val,
+                _ => {}
+            }
+        }
+    }
+    (nr_throttled, throttled_usec)
+}
+
+/// Reads best-effort cgroup v2 memory/CPU event counters from `step_dir`.
+#[cfg(target_os = "linux")]
+pub fn read_cgroup_stats_from_dir(step_dir: &Path) -> CgroupV2Stats {
+    let (oom_kill, oom_group_kill) = std::fs::read_to_string(step_dir.join("memory.events"))
+        .map(|raw| parse_cgroup_memory_events(&raw))
+        .unwrap_or((0, 0));
+    let (nr_throttled, throttled_usec) = std::fs::read_to_string(step_dir.join("cpu.stat"))
+        .map(|raw| parse_cgroup_cpu_stat(&raw))
+        .unwrap_or((0, 0));
+    let memory_peak_bytes = std::fs::read_to_string(step_dir.join("memory.peak"))
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok());
+    CgroupV2Stats {
+        oom_kill,
+        oom_group_kill,
+        nr_throttled,
+        throttled_usec,
+        memory_peak_bytes,
+    }
+}
+
+/// Formats an actionable stderr diagnostic note when a step cgroup recorded an OOM kill.
+pub fn format_cgroup_oom_note(stats: &CgroupV2Stats, vcpus: u8, memory_mb: u32) -> Option<String> {
+    if !stats.had_oom_kill() {
+        return None;
+    }
+    Some(format!(
+        "\n[sumex: step killed by cgroup v2 OOM (memory_mb={}, oom_kill={}, oom_group_kill={}); bound test worker concurrency (e.g. Jest --maxWorkers={}) or increase resources.memory_mb]\n",
+        memory_mb.max(16),
+        stats.oom_kill,
+        stats.oom_group_kill,
+        vcpus.max(1),
+    ))
+}
+
 /// Sanitizes a step ID into a safe cgroup directory name segment (`[a-zA-Z0-9_-]`, max 40 chars).
 pub fn sanitize_cgroup_step_component(step_id: &str) -> String {
     let mut out = String::with_capacity(step_id.len().min(40));
@@ -355,6 +461,10 @@ impl CgroupV2Guard {
 
     pub(crate) fn summary(&self) -> &str {
         &self.summary
+    }
+
+    pub(crate) fn read_stats(&self) -> CgroupV2Stats {
+        read_cgroup_stats_from_dir(&self.step_dir)
     }
 
     pub(crate) async fn cleanup_async(mut self) {
@@ -827,5 +937,102 @@ mod tests {
             !dir.exists(),
             "offloaded CgroupV2Guard::drop must remove cgroup dir without blocking current_thread worker"
         );
+    }
+
+    #[test]
+    fn issue_401_parses_cgroup_events_stats_and_formats_oom_note() {
+        assert_eq!(parse_cgroup_memory_events(""), (0, 0));
+        assert_eq!(
+            parse_cgroup_memory_events(
+                "low 0\nhigh 3\nmax 12\noom 4\noom_kill 2\noom_group_kill 0\n"
+            ),
+            (2, 0)
+        );
+        assert_eq!(
+            parse_cgroup_memory_events("oom_kill 0\noom_group_kill 1\nbadline\noom_kill nope\n"),
+            (0, 1)
+        );
+        assert_eq!(
+            parse_cgroup_memory_events("oom_kill 3\noom_group_kill 2\n"),
+            (3, 2)
+        );
+
+        assert_eq!(parse_cgroup_cpu_stat(""), (0, 0));
+        assert_eq!(
+            parse_cgroup_cpu_stat(
+                "usage_usec 1234\nnr_periods 90\nnr_throttled 45\nthrottled_usec 10000000\nbad\nnr_throttled nope\n"
+            ),
+            (45, 10_000_000)
+        );
+
+        let none = CgroupV2Stats::default();
+        assert!(!none.had_oom_kill());
+        assert!(!none.is_heavily_throttled());
+        assert_eq!(format_cgroup_oom_note(&none, 4, 2048), None);
+
+        let just_below = CgroupV2Stats {
+            throttled_usec: CGROUP_THROTTLE_WARN_USEC - 1,
+            ..CgroupV2Stats::default()
+        };
+        assert!(!just_below.is_heavily_throttled());
+
+        let at_limit = CgroupV2Stats {
+            throttled_usec: CGROUP_THROTTLE_WARN_USEC,
+            ..CgroupV2Stats::default()
+        };
+        assert!(at_limit.is_heavily_throttled());
+
+        let oom_only = CgroupV2Stats {
+            oom_kill: 1,
+            ..CgroupV2Stats::default()
+        };
+        assert!(oom_only.had_oom_kill());
+        let note = format_cgroup_oom_note(&oom_only, 0, 1).unwrap();
+        assert_eq!(
+            note,
+            "\n[sumex: step killed by cgroup v2 OOM (memory_mb=16, oom_kill=1, oom_group_kill=0); bound test worker concurrency (e.g. Jest --maxWorkers=1) or increase resources.memory_mb]\n"
+        );
+
+        let group_oom = CgroupV2Stats {
+            oom_group_kill: 2,
+            ..CgroupV2Stats::default()
+        };
+        assert!(group_oom.had_oom_kill());
+        assert!(
+            format_cgroup_oom_note(&group_oom, 4, 2048)
+                .unwrap()
+                .contains("memory_mb=2048, oom_kill=0, oom_group_kill=2")
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            std::fs::write(
+                tmp.path().join("memory.events"),
+                "oom_kill 5\noom_group_kill 1\n",
+            )
+            .unwrap();
+            std::fs::write(
+                tmp.path().join("cpu.stat"),
+                "nr_throttled 77\nthrottled_usec 25000000\n",
+            )
+            .unwrap();
+            std::fs::write(tmp.path().join("memory.peak"), "2147483648\n").unwrap();
+            let stats = read_cgroup_stats_from_dir(tmp.path());
+            assert_eq!(
+                stats,
+                CgroupV2Stats {
+                    oom_kill: 5,
+                    oom_group_kill: 1,
+                    nr_throttled: 77,
+                    throttled_usec: 25_000_000,
+                    memory_peak_bytes: Some(2_147_483_648),
+                }
+            );
+            let procs_file = tmp.path().join("cgroup.procs");
+            std::fs::write(&procs_file, "").unwrap();
+            let guard = CgroupV2Guard::from_test_file(tmp.path().to_path_buf(), &procs_file);
+            assert_eq!(guard.read_stats(), stats);
+        }
     }
 }
