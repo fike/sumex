@@ -73,16 +73,22 @@ impl TsScope {
                     let mut imported = HashSet::new();
                     collect_ts_import_names(child, src, &mut imported);
                     for name in imported {
+                        if next
+                            .import_stmts
+                            .get(&name)
+                            .is_some_and(|existing| existing.iter().any(|s| s == &stmt))
+                        {
+                            continue;
+                        }
                         if next.import_bindings_count >= max_import_bindings {
                             next.import_overflowed = true;
                             break;
                         }
-                        let entry = next.import_stmts.entry(name).or_default();
-                        if !entry.iter().any(|existing| existing == &stmt) {
-                            entry.push(Arc::clone(&stmt));
-                            next.import_bindings_count =
-                                next.import_bindings_count.saturating_add(1);
-                        }
+                        next.import_stmts
+                            .entry(name)
+                            .or_default()
+                            .push(Arc::clone(&stmt));
+                        next.import_bindings_count = next.import_bindings_count.saturating_add(1);
                     }
                 }
                 "import_alias" => {
