@@ -3,18 +3,33 @@
 use super::normalize::{
     is_comment_kind, node_code, signature_before_node, signature_without_body, strip_trailing_semi,
 };
-use super::rust::with_attrs;
-use std::collections::HashSet;
+use super::rust::{ExtractMode, with_attrs};
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tree_sitter::Node;
+
+pub(super) const MAX_TS_SCOPE_IMPORT_BINDINGS: usize = 8_192;
 
 #[derive(Default, Clone)]
 pub(super) struct TsScope {
-    all_names: HashSet<String>,
-    type_names: HashSet<String>,
+    local_all_names: HashSet<String>,
+    local_type_names: HashSet<String>,
+    import_stmts: HashMap<String, Vec<Arc<str>>>,
+    import_bindings_count: usize,
+    import_overflowed: bool,
 }
 
 impl TsScope {
     fn extend_from_block(&self, node: Node<'_>, src: &[u8]) -> Self {
+        self.extend_from_block_with_cap(node, src, MAX_TS_SCOPE_IMPORT_BINDINGS)
+    }
+
+    pub(super) fn extend_from_block_with_cap(
+        &self,
+        node: Node<'_>,
+        src: &[u8],
+        max_import_bindings: usize,
+    ) -> Self {
         let mut next = self.clone();
         let mut cursor = node.walk();
         for raw_child in node.children(&mut cursor) {
@@ -28,44 +43,53 @@ impl TsScope {
                 | "generator_function_declaration"
                 | "function_signature" => {
                     if let Some(name) = child.child_by_field_name("name") {
-                        next.all_names.insert(node_code(name, src));
+                        next.local_all_names.insert(node_code(name, src));
                     }
                 }
                 "class_declaration" | "abstract_class_declaration" | "enum_declaration" => {
                     if let Some(name) = child.child_by_field_name("name") {
                         let text = node_code(name, src);
-                        next.all_names.insert(text.clone());
-                        next.type_names.insert(text);
+                        next.local_all_names.insert(text.clone());
+                        next.local_type_names.insert(text);
                     }
                 }
                 "interface_declaration" | "type_alias_declaration" => {
                     if let Some(name) = child.child_by_field_name("name") {
                         let text = node_code(name, src);
-                        next.all_names.insert(text.clone());
-                        next.type_names.insert(text);
+                        next.local_all_names.insert(text.clone());
+                        next.local_type_names.insert(text);
                     }
                 }
                 "internal_module" | "module" => {
                     if let Some(name) = child.child_by_field_name("name")
                         && let Some(root_id) = leftmost_identifier(name, src)
                     {
-                        next.all_names.insert(root_id.clone());
-                        next.type_names.insert(root_id);
+                        next.local_all_names.insert(root_id.clone());
+                        next.local_type_names.insert(root_id);
                     }
                 }
                 "import_statement" => {
+                    let stmt: Arc<str> = Arc::from(strip_trailing_semi(&node_code(child, src)));
                     let mut imported = HashSet::new();
                     collect_ts_import_names(child, src, &mut imported);
                     for name in imported {
-                        next.all_names.insert(name.clone());
-                        next.type_names.insert(name);
+                        if next.import_bindings_count >= max_import_bindings {
+                            next.import_overflowed = true;
+                            break;
+                        }
+                        let entry = next.import_stmts.entry(name).or_default();
+                        if !entry.iter().any(|existing| existing == &stmt) {
+                            entry.push(Arc::clone(&stmt));
+                            next.import_bindings_count =
+                                next.import_bindings_count.saturating_add(1);
+                        }
                     }
                 }
                 "import_alias" => {
                     if let Some(id) = child.named_child(0) {
                         let text = node_code(id, src);
-                        next.all_names.insert(text.clone());
-                        next.type_names.insert(text);
+                        next.local_all_names.insert(text.clone());
+                        next.local_type_names.insert(text);
                     }
                 }
                 "lexical_declaration" | "variable_declaration" => {
@@ -74,7 +98,7 @@ impl TsScope {
                         if item.kind() == "variable_declarator"
                             && let Some(name) = item.child_by_field_name("name")
                         {
-                            collect_ts_pattern_names(name, src, &mut next.all_names);
+                            collect_ts_pattern_names(name, src, &mut next.local_all_names);
                         }
                     }
                 }
@@ -159,13 +183,33 @@ pub(super) fn collect_ts_import_names(root: Node<'_>, src: &[u8], out: &mut Hash
     }
 }
 
-pub(super) fn has_ts_local_ref_before(
+fn record_import_stmt(referenced_imports: &mut HashSet<Arc<str>>, scope: &TsScope, name: &str) {
+    if let Some(stmts) = scope.import_stmts.get(name) {
+        for stmt in stmts {
+            referenced_imports.insert(Arc::clone(stmt));
+        }
+    }
+}
+
+pub(super) fn scan_ts_decorator_refs(
+    decos: &[Node<'_>],
+    src: &[u8],
+    scope: &TsScope,
+    referenced_imports: &mut HashSet<Arc<str>>,
+) -> bool {
+    decos
+        .iter()
+        .any(|deco| scan_identifiers_in(*deco, src, scope, referenced_imports))
+}
+
+pub(super) fn scan_ts_refs_before(
     root: Node<'_>,
     src: &[u8],
     scope: &TsScope,
     stop_byte: usize,
+    referenced_imports: &mut HashSet<Arc<str>>,
 ) -> bool {
-    if scope.all_names.is_empty() {
+    if scope.local_all_names.is_empty() && scope.import_stmts.is_empty() {
         return false;
     }
     let mut stack = vec![root];
@@ -175,30 +219,37 @@ pub(super) fn has_ts_local_ref_before(
         }
         match node.kind() {
             "type_identifier" => {
-                if scope.type_names.contains(&node_code(node, src)) {
+                let name = node_code(node, src);
+                if scope.local_type_names.contains(&name) {
                     return true;
                 }
+                record_import_stmt(referenced_imports, scope, &name);
             }
             "nested_type_identifier" => {
-                if node
+                if let Some(id) = node
                     .child_by_field_name("module")
                     .and_then(|m| leftmost_identifier(m, src))
-                    .is_some_and(|id| scope.all_names.contains(&id))
                 {
-                    return true;
+                    if scope.local_all_names.contains(&id) {
+                        return true;
+                    }
+                    record_import_stmt(referenced_imports, scope, &id);
                 }
             }
-            "extends_clause" | "type_query" => {
-                if contains_any_identifier_in(node, src, &scope.all_names) {
+            "extends_clause" | "type_query" | "decorator" => {
+                if scan_identifiers_in(node, src, scope, referenced_imports) {
                     return true;
                 }
             }
             "required_parameter" | "optional_parameter" => {
-                if node.child_by_field_name("type").is_none()
-                    && let Some(val) = node.child_by_field_name("value")
-                    && contains_any_identifier_in(val, src, &scope.all_names)
-                {
-                    return true;
+                if let Some(val) = node.child_by_field_name("value") {
+                    if node.child_by_field_name("type").is_none() {
+                        if scan_identifiers_in(val, src, scope, referenced_imports) {
+                            return true;
+                        }
+                    } else {
+                        scan_import_identifiers_in(val, src, scope, referenced_imports);
+                    }
                 }
                 let mut cursor = node.walk();
                 for child in node.children(&mut cursor) {
@@ -216,17 +267,40 @@ pub(super) fn has_ts_local_ref_before(
     false
 }
 
-pub(super) fn contains_any_identifier_in(
+fn scan_import_identifiers_in(
     root: Node<'_>,
     src: &[u8],
-    names: &HashSet<String>,
+    scope: &TsScope,
+    referenced_imports: &mut HashSet<Arc<str>>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "identifier" {
+            let name = node_code(node, src);
+            record_import_stmt(referenced_imports, scope, &name);
+            continue;
+        }
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push(child);
+        }
+    }
+}
+
+pub(super) fn scan_identifiers_in(
+    root: Node<'_>,
+    src: &[u8],
+    scope: &TsScope,
+    referenced_imports: &mut HashSet<Arc<str>>,
 ) -> bool {
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         if node.kind() == "identifier" {
-            if names.contains(&node_code(node, src)) {
+            let name = node_code(node, src);
+            if scope.local_all_names.contains(&name) {
                 return true;
             }
+            record_import_stmt(referenced_imports, scope, &name);
             continue;
         }
         let mut cursor = node.walk();
@@ -241,9 +315,23 @@ pub(super) struct TsCollector<'a> {
     pub(super) src: &'a [u8],
     pub(super) out: &'a mut Vec<String>,
     pub(super) needs_exact: &'a mut bool,
+    pub(super) mode: ExtractMode,
+    pub(super) referenced_imports: HashSet<Arc<str>>,
 }
 
 impl TsCollector<'_> {
+    pub(super) fn flush_referenced_imports(&mut self) {
+        if self.mode == ExtractMode::HashSound {
+            let mut imports: Vec<String> = self
+                .referenced_imports
+                .drain()
+                .map(|s| s.to_string())
+                .collect();
+            imports.sort();
+            self.out.extend(imports);
+        }
+    }
+
     pub(super) fn collect_public(
         &mut self,
         node: Node<'_>,
@@ -257,10 +345,14 @@ impl TsCollector<'_> {
         }
         let src = self.src;
         let scope = outer_scope.extend_from_block(node, src);
+        if scope.import_overflowed {
+            *self.needs_exact = true;
+        }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             if child.kind() == "ambient_declaration" {
-                if has_ts_local_ref_before(child, src, &scope, usize::MAX) {
+                if scan_ts_refs_before(child, src, &scope, usize::MAX, &mut self.referenced_imports)
+                {
                     *self.needs_exact = true;
                 }
                 self.out.push(apply_ts_prefix(
@@ -305,7 +397,13 @@ impl TsCollector<'_> {
                             *self.needs_exact = true;
                         }
                         if let Some(body) = inner.child_by_field_name("body") {
-                            if has_ts_local_ref_before(child, src, &scope, body.start_byte()) {
+                            if scan_ts_refs_before(
+                                child,
+                                src,
+                                &scope,
+                                body.start_byte(),
+                                &mut self.referenced_imports,
+                            ) {
                                 *self.needs_exact = true;
                             }
                             let sig = signature_before_node(child, src, body);
@@ -321,10 +419,15 @@ impl TsCollector<'_> {
                         self.collect_class(inner, prefix, export_kw, &export_decos, &scope);
                     }
                     _ => {
-                        if inner.kind() != "identifier"
-                            || scope.all_names.contains(&node_code(inner, src))
-                        {
+                        if inner.kind() != "identifier" {
                             *self.needs_exact = true;
+                        } else {
+                            let id = node_code(inner, src);
+                            if scope.local_all_names.contains(&id) {
+                                *self.needs_exact = true;
+                            } else {
+                                record_import_stmt(&mut self.referenced_imports, &scope, &id);
+                            }
                         }
                         self.out.push(apply_ts_prefix(
                             prefix,
@@ -335,7 +438,7 @@ impl TsCollector<'_> {
             } else {
                 // Re-exports and export clauses: `export { ... }`, `export { ... } from ...`, `export * from ...`, etc.
                 if child.child_by_field_name("source").is_none()
-                    && export_clause_references_local(child, src, &scope.all_names)
+                    && scan_export_clause_refs(child, src, &scope, &mut self.referenced_imports)
                 {
                     *self.needs_exact = true;
                 }
@@ -365,7 +468,7 @@ impl TsCollector<'_> {
                 let stop_byte = decl
                     .child_by_field_name("body")
                     .map_or(usize::MAX, |b| b.start_byte());
-                if has_ts_local_ref_before(decl, src, scope, stop_byte) {
+                if scan_ts_refs_before(decl, src, scope, stop_byte, &mut self.referenced_imports) {
                     *self.needs_exact = true;
                 }
                 let sig = signature_without_body(decl, src, "statement_block");
@@ -377,7 +480,7 @@ impl TsCollector<'_> {
             | "type_alias_declaration"
             | "enum_declaration"
             | "ambient_declaration" => {
-                if has_ts_local_ref_before(decl, src, scope, usize::MAX) {
+                if scan_ts_refs_before(decl, src, scope, usize::MAX, &mut self.referenced_imports) {
                     *self.needs_exact = true;
                 }
                 let sig = strip_trailing_semi(&node_code(decl, src));
@@ -386,10 +489,13 @@ impl TsCollector<'_> {
             }
             "import_alias" => {
                 if let Some(target) = decl.named_child(1)
-                    && leftmost_identifier(target, src)
-                        .is_some_and(|id| scope.all_names.contains(&id))
+                    && let Some(id) = leftmost_identifier(target, src)
                 {
-                    *self.needs_exact = true;
+                    if scope.local_all_names.contains(&id) {
+                        *self.needs_exact = true;
+                    } else {
+                        record_import_stmt(&mut self.referenced_imports, scope, &id);
+                    }
                 }
                 let sig = strip_trailing_semi(&node_code(decl, src));
                 self.out
@@ -422,17 +528,35 @@ impl TsCollector<'_> {
                                 let stop_byte = inner
                                     .child_by_field_name("body")
                                     .map_or(usize::MAX, |b| b.start_byte());
-                                if has_ts_local_ref_before(item, src, scope, stop_byte) {
+                                if scan_ts_refs_before(
+                                    item,
+                                    src,
+                                    scope,
+                                    stop_byte,
+                                    &mut self.referenced_imports,
+                                ) {
                                     *self.needs_exact = true;
                                 }
-                            } else if type_node
-                                .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
-                            {
+                            } else if type_node.is_none_or(|t| {
+                                scan_ts_refs_before(
+                                    t,
+                                    src,
+                                    scope,
+                                    usize::MAX,
+                                    &mut self.referenced_imports,
+                                )
+                            }) {
                                 *self.needs_exact = true;
                             }
-                        } else if type_node
-                            .is_none_or(|t| has_ts_local_ref_before(t, src, scope, usize::MAX))
-                        {
+                        } else if type_node.is_none_or(|t| {
+                            scan_ts_refs_before(
+                                t,
+                                src,
+                                scope,
+                                usize::MAX,
+                                &mut self.referenced_imports,
+                            )
+                        }) {
                             *self.needs_exact = true;
                         }
                         let sig = extract_ts_declarator(item, src);
@@ -466,9 +590,18 @@ impl TsCollector<'_> {
         scope: &TsScope,
     ) {
         let src = self.src;
+        if scan_ts_decorator_refs(export_decos, src, scope, &mut self.referenced_imports) {
+            *self.needs_exact = true;
+        }
         let body_opt = class_node.child_by_field_name("body");
         let stop_byte = body_opt.map_or(usize::MAX, |b| b.start_byte());
-        if has_ts_local_ref_before(class_node, src, scope, stop_byte) {
+        if scan_ts_refs_before(
+            class_node,
+            src,
+            scope,
+            stop_byte,
+            &mut self.referenced_imports,
+        ) {
             *self.needs_exact = true;
         }
         let header = signature_without_body(class_node, src, "class_body");
@@ -495,6 +628,9 @@ impl TsCollector<'_> {
             if is_private_ts_member(member, src) {
                 continue;
             }
+            if scan_ts_decorator_refs(&decs, src, scope, &mut self.referenced_imports) {
+                *self.needs_exact = true;
+            }
             match member.kind() {
                 "method_definition" => {
                     let is_ctor = is_ts_constructor(member, src);
@@ -506,7 +642,8 @@ impl TsCollector<'_> {
                     let mstop = member
                         .child_by_field_name("body")
                         .map_or(usize::MAX, |b| b.start_byte());
-                    if has_ts_local_ref_before(member, src, scope, mstop) {
+                    if scan_ts_refs_before(member, src, scope, mstop, &mut self.referenced_imports)
+                    {
                         *self.needs_exact = true;
                     }
                     let sig = prepend_ts_decos(
@@ -517,7 +654,13 @@ impl TsCollector<'_> {
                     self.out.push(format!("{full_header} :: {sig}"));
                 }
                 "abstract_method_signature" | "method_signature" | "index_signature" => {
-                    if has_ts_local_ref_before(member, src, scope, usize::MAX) {
+                    if scan_ts_refs_before(
+                        member,
+                        src,
+                        scope,
+                        usize::MAX,
+                        &mut self.referenced_imports,
+                    ) {
                         *self.needs_exact = true;
                     }
                     let sig =
@@ -538,17 +681,35 @@ impl TsCollector<'_> {
                             let fstop = inner
                                 .child_by_field_name("body")
                                 .map_or(usize::MAX, |b| b.start_byte());
-                            if has_ts_local_ref_before(member, src, scope, fstop) {
+                            if scan_ts_refs_before(
+                                member,
+                                src,
+                                scope,
+                                fstop,
+                                &mut self.referenced_imports,
+                            ) {
                                 *self.needs_exact = true;
                             }
                         } else if !has_type && !is_ts_simple_literal(inner) {
                             *self.needs_exact = true;
                         } else if let Some(type_node) = member.child_by_field_name("type")
-                            && has_ts_local_ref_before(type_node, src, scope, usize::MAX)
+                            && scan_ts_refs_before(
+                                type_node,
+                                src,
+                                scope,
+                                usize::MAX,
+                                &mut self.referenced_imports,
+                            )
                         {
                             *self.needs_exact = true;
                         }
-                    } else if has_ts_local_ref_before(member, src, scope, usize::MAX) {
+                    } else if scan_ts_refs_before(
+                        member,
+                        src,
+                        scope,
+                        usize::MAX,
+                        &mut self.referenced_imports,
+                    ) {
                         *self.needs_exact = true;
                     }
                     let sig =
@@ -561,12 +722,13 @@ impl TsCollector<'_> {
     }
 }
 
-pub(super) fn export_clause_references_local(
+pub(super) fn scan_export_clause_refs(
     export_stmt: Node<'_>,
     src: &[u8],
-    local_names: &HashSet<String>,
+    scope: &TsScope,
+    referenced_imports: &mut HashSet<Arc<str>>,
 ) -> bool {
-    if local_names.is_empty() {
+    if scope.local_all_names.is_empty() && scope.import_stmts.is_empty() {
         return false;
     }
     let mut cursor = export_stmt.walk();
@@ -576,9 +738,12 @@ pub(super) fn export_clause_references_local(
             for spec in child.children(&mut scursor) {
                 if spec.kind() == "export_specifier"
                     && let Some(name) = spec.child_by_field_name("name")
-                    && local_names.contains(&node_code(name, src))
                 {
-                    return true;
+                    let id = node_code(name, src);
+                    if scope.local_all_names.contains(&id) {
+                        return true;
+                    }
+                    record_import_stmt(referenced_imports, scope, &id);
                 }
             }
         }

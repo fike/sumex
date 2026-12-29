@@ -108,12 +108,38 @@ pub fn scrub_git_env(cmd: &mut Command, env_keys: impl IntoIterator<Item = OsStr
     cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
     cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("LC_ALL", "C");
+    cmd.env("LANGUAGE", "C");
+}
+
+/// Returns a canonicalized path string suitable for Git's `-c safe.directory=<path>` flag,
+/// or `None` if the path is empty, wildcard (`*`), or contains NUL/newline control characters.
+pub fn safe_directory_for_path(cwd: &Path) -> Option<String> {
+    if cwd.as_os_str().is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let raw = canon.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    if stripped.is_empty() || stripped == "*" || stripped.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+pub(super) fn is_git_ownership_error(err: &PatchError) -> bool {
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("dubious ownership")
 }
 
 pub(super) fn git_command(cwd: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.current_dir(cwd);
     scrub_git_env(&mut cmd, std::env::vars_os().map(|(k, _)| k));
+    if let Some(safe_dir) = safe_directory_for_path(cwd) {
+        cmd.arg("-c").arg(format!("safe.directory={safe_dir}"));
+    }
     cmd
 }
 

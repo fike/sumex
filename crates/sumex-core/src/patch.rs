@@ -15,7 +15,7 @@ pub use cache::{
 pub use diff_parse::{contains_git_binary_patch, extract_touched_paths_from_diff};
 pub use git::{
     SCRUBBED_GIT_ENV_VARS, is_safe_repo_slug, is_scrubbed_git_config_env, is_valid_git_oid,
-    scrub_git_env,
+    safe_directory_for_path, scrub_git_env,
 };
 pub use index::{
     ActionKeyInputs, WorkspaceFileIndex, default_action_platform, read_full_unix_mode,
@@ -3903,6 +3903,100 @@ mod tests {
     }
 
     #[test]
+    fn git_command_sets_safe_directory_and_materialize_base_fails_closed_for_explicit_oid() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "ci@sumex.dev"]);
+        run_git(&["config", "user.name", "Sumex"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-q", "-m", "init"]);
+
+        let canon = std::fs::canonicalize(&repo).unwrap();
+        let args: Vec<String> = git_command(&repo)
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let expected_cfg = format!(
+            "safe.directory={}",
+            canon
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .unwrap_or(&canon.to_string_lossy())
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-c", expected_cfg.as_str()]),
+            "expected `-c {expected_cfg}` in git_command args: {args:?}"
+        );
+
+        let provider = CachedWorkspaceProvider::new(2);
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let missing_oid = "f".repeat(40);
+        assert!(
+            provider
+                .materialize_base(&repo, &missing_oid, &dst)
+                .is_err(),
+            "explicit nonexistent 40-char OID must fail closed instead of falling back to copy_tree"
+        );
+        assert!(is_git_ownership_error(&PatchError::Io(
+            std::io::Error::other("fatal: detected dubious ownership in repository at '/repo'")
+        )));
+        assert!(!is_git_ownership_error(&PatchError::Io(
+            std::io::Error::other("fatal: Needed a single revision")
+        )));
+
+        // Explicit 40-char OID on a non-Git directory skips git resolution and falls back to copy_tree.
+        let non_git = dir.path().join("non_git");
+        std::fs::create_dir_all(&non_git).unwrap();
+        std::fs::write(non_git.join("plain.txt"), "plain\n").unwrap();
+        let non_git_dst = dir.path().join("non_git_dst");
+        std::fs::create_dir_all(&non_git_dst).unwrap();
+        let ng_res = provider
+            .materialize_base(&non_git, &missing_oid, &non_git_dst)
+            .unwrap();
+        assert!(!ng_res.extracted_via_git);
+        assert!(non_git_dst.join("plain.txt").exists());
+
+        // Unborn HEAD must still fall back cleanly to copy_tree.
+        let unborn = dir.path().join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        let uout = Command::new("git")
+            .current_dir(&unborn)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-q"])
+            .output()
+            .unwrap();
+        assert!(uout.status.success());
+        std::fs::write(unborn.join("draft.txt"), "draft\n").unwrap();
+        let unborn_dst = dir.path().join("unborn_dst");
+        std::fs::create_dir_all(&unborn_dst).unwrap();
+        let res = provider
+            .materialize_base(&unborn, "HEAD", &unborn_dst)
+            .unwrap();
+        assert!(!res.extracted_via_git);
+        assert!(unborn_dst.join("draft.txt").exists());
+    }
+
+    #[test]
     fn issue_304_sweep_stale_tempdirs_and_prefix() {
         let dir = tempfile::tempdir().unwrap();
 
@@ -4222,5 +4316,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn issue_402_scrub_git_env_sets_c_locale_and_safe_directory_rejects_wildcards() {
+        let mut cmd = std::process::Command::new("git");
+        scrub_git_env(&mut cmd, std::iter::empty());
+        let envs: std::collections::HashMap<String, Option<String>> = cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(envs.get("LC_ALL").and_then(|v| v.as_deref()), Some("C"));
+        assert_eq!(envs.get("LANGUAGE").and_then(|v| v.as_deref()), Some("C"));
+        assert_eq!(
+            envs.get("GIT_CONFIG_GLOBAL").and_then(|v| v.as_deref()),
+            Some("/dev/null")
+        );
+        assert_eq!(
+            envs.get("GIT_CONFIG_NOSYSTEM").and_then(|v| v.as_deref()),
+            Some("1")
+        );
+
+        assert_eq!(safe_directory_for_path(Path::new("")), None);
+        assert_eq!(safe_directory_for_path(Path::new("*")), None);
+        let dir = tempfile::tempdir().unwrap();
+        let expected = std::fs::canonicalize(dir.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(safe_directory_for_path(dir.path()), Some(expected));
     }
 }

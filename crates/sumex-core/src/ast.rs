@@ -189,8 +189,11 @@ fn extract_from_tree_with_mode(
                 src: bytes,
                 out: &mut signatures,
                 needs_exact: &mut needs_exact,
+                mode,
+                referenced_imports: HashSet::new(),
             };
             collector.collect_public(root, "", &scope, 0);
+            collector.flush_referenced_imports();
         }
         AstLanguage::Python | AstLanguage::Go | AstLanguage::Java => {
             if let Some(pack) =
@@ -2593,6 +2596,116 @@ mod tests {
     }
 
     #[test]
+    fn ts_imported_types_and_decorators_preserve_sound_ast_early_cutoff() {
+        let filter_v1 = r#"
+            import {
+                ArgumentsHost,
+                BadRequestException,
+                Catch,
+                ExceptionFilter,
+                HttpException,
+            } from '@nestjs/common';
+            import { Response } from 'express';
+            import { ErrorResponse } from '../utils/exception.utils';
+
+            @Catch(HttpException)
+            export class HttpExceptionFilter implements ExceptionFilter {
+                public catch(exception: BadRequestException, host: ArgumentsHost): void {
+                    const ctx = host.switchToHttp();
+                    const res = ctx.getResponse<Response>();
+                    res.status(exception.getStatus()).json(this.format(exception));
+                }
+
+                private format(err: BadRequestException): ErrorResponse {
+                    return { message: err.message };
+                }
+            }
+        "#;
+        let filter_v2_body_and_private_import = r#"
+            import {
+                ArgumentsHost,
+                BadRequestException,
+                Catch,
+                ExceptionFilter,
+                HttpException,
+            } from '@nestjs/common';
+            import { Response } from 'express-alt';
+            import { ErrorResponse } from '../utils/exception-v2.utils';
+
+            @Catch(HttpException)
+            export class HttpExceptionFilter implements ExceptionFilter {
+                public catch(exception: BadRequestException, host: ArgumentsHost): void {
+                    // Internal comment edit and body refactor
+                    const res = host.switchToHttp().getResponse<Response>();
+                    res.status(400).json(this.format(exception));
+                }
+
+                private format(err: BadRequestException): ErrorResponse {
+                    return { message: `wrapped:${err.message}` };
+                }
+            }
+        "#;
+        let h1 = public_api_hash(AstLanguage::TypeScript, filter_v1);
+        assert!(
+            !h1.starts_with("exact:"),
+            "NestJS class using imported types/decorators must stay AST-cuttable, got {h1}"
+        );
+        assert_eq!(
+            h1,
+            public_api_hash(AstLanguage::TypeScript, filter_v2_body_and_private_import)
+        );
+
+        // Changing the referenced `@nestjs/common` import module path MUST invalidate the hash.
+        let filter_v3_import_changed = filter_v1.replace("'@nestjs/common'", "'@nestjs/common-v2'");
+        assert_ne!(
+            h1,
+            public_api_hash(AstLanguage::TypeScript, &filter_v3_import_changed)
+        );
+
+        // Changing the decorator argument or class heritage MUST invalidate the hash.
+        let filter_v4_decorator_changed = filter_v1.replace("@Catch(HttpException)", "@Catch()");
+        assert_ne!(
+            h1,
+            public_api_hash(AstLanguage::TypeScript, &filter_v4_decorator_changed)
+        );
+
+        // Decorator referencing a local (non-imported) binding must fall back to `exact:`.
+        let local_deco = r#"
+            const LOCAL_TAG = 'v1';
+            function Tag(x: string): ClassDecorator { return () => {}; }
+            @Tag(LOCAL_TAG)
+            export class TaggedService {
+                public run(): void {}
+            }
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, local_deco).starts_with("exact:"),
+            "decorator referencing local binding must remain exact"
+        );
+
+        // Declaration merging / shadowing an imported type with a local interface must stay `exact:`.
+        let shadowed = r#"
+            import { Foo } from "./a";
+            interface Foo { extra: number; }
+            export function f(x: Foo): void {}
+        "#;
+        assert!(
+            public_api_hash(AstLanguage::TypeScript, shadowed).starts_with("exact:"),
+            "shadowed/merged local declaration must remain exact"
+        );
+
+        // DisplayHeaderOnly (`extract_public_signatures_for_diff`) must not leak import statements.
+        let diff_sigs = extract_public_signatures_for_diff(AstLanguage::TypeScript, filter_v1)
+            .expect("valid TS must return Some");
+        assert!(
+            !diff_sigs
+                .iter()
+                .any(|s| s.trim_start().starts_with("import ")),
+            "semantic diff signatures must not include imports: {diff_sigs:?}"
+        );
+    }
+
+    #[test]
     fn issue_206_ast_enforces_size_timeout_depth_caps_and_linear_worklist() {
         // 1. Exact parse timeout boundary helper
         let limit = Duration::from_millis(500);
@@ -2881,5 +2994,107 @@ mod tests {
         let h_bt = public_api_hash(AstLanguage::TypeScript, benign_ts_a);
         assert!(!h_bt.starts_with("exact:"), "benign obj.exports got {h_bt}");
         assert_eq!(h_bt, public_api_hash(AstLanguage::TypeScript, benign_ts_b));
+    }
+
+    #[test]
+    fn issue_402_ts_scope_interns_barrel_imports_tracks_typed_defaults_and_caps_overflow() {
+        // 1. Barrel import deduplication preserves sound AST early cutoff.
+        let names = (0..500)
+            .map(|i| format!("sym_{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let barrel_a = format!(
+            "import {{ {names} }} from \"./barrel\";\n// comment a\nexport class C {{ x: sym_0; }}\n"
+        );
+        let barrel_b = format!(
+            "import {{ {names} }} from \"./barrel\";\n// comment b\nexport class C {{ x: sym_0; }}\n"
+        );
+        let barrel_c =
+            format!("import {{ {names} }} from \"./barrel-v2\";\nexport class C {{ x: sym_0; }}\n");
+        let ha = public_api_hash(AstLanguage::TypeScript, &barrel_a);
+        assert!(!ha.starts_with("exact:"), "barrel import should stay AST");
+        assert_eq!(ha, public_api_hash(AstLanguage::TypeScript, &barrel_b));
+        assert_ne!(ha, public_api_hash(AstLanguage::TypeScript, &barrel_c));
+
+        // 2. Typed parameter default referencing an imported constant invalidates when import changes.
+        let def_a = "import { DEFAULT_PORT } from \"./cfg\";\nexport function start(port: number = DEFAULT_PORT): void { const x = 1; }\n";
+        let def_b = "import { DEFAULT_PORT } from \"./cfg\";\nexport function start(port: number = DEFAULT_PORT): void { const x = 2; }\n";
+        let def_c = "import { DEFAULT_PORT } from \"./cfg-v2\";\nexport function start(port: number = DEFAULT_PORT): void { const x = 1; }\n";
+        let h_def_a = public_api_hash(AstLanguage::TypeScript, def_a);
+        assert!(!h_def_a.starts_with("exact:"));
+        assert_eq!(h_def_a, public_api_hash(AstLanguage::TypeScript, def_b));
+        assert_ne!(h_def_a, public_api_hash(AstLanguage::TypeScript, def_c));
+
+        // 3. Import binding cap marks overflow cleanly at exact boundary.
+        let cap_src = "import { a, b, c } from \"./m\";";
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let tree = parser.parse(cap_src, None).unwrap();
+        let scope_ok =
+            TsScope::default().extend_from_block_with_cap(tree.root_node(), cap_src.as_bytes(), 3);
+        let scope_ov =
+            TsScope::default().extend_from_block_with_cap(tree.root_node(), cap_src.as_bytes(), 2);
+        assert!(
+            !public_api_hash(AstLanguage::TypeScript, "export function f(): void {}")
+                .starts_with("exact:")
+        );
+        // Verify exact boundary via helper check.
+        let mut need_ok = false;
+        let mut out_ok = Vec::new();
+        let mut col_ok = TsCollector {
+            src: cap_src.as_bytes(),
+            out: &mut out_ok,
+            needs_exact: &mut need_ok,
+            mode: ExtractMode::HashSound,
+            referenced_imports: HashSet::new(),
+        };
+        col_ok.collect_public(tree.root_node(), "", &scope_ok, 0);
+        let mut need_ov = false;
+        let mut out_ov = Vec::new();
+        let mut col_ov = TsCollector {
+            src: cap_src.as_bytes(),
+            out: &mut out_ov,
+            needs_exact: &mut need_ov,
+            mode: ExtractMode::HashSound,
+            referenced_imports: HashSet::new(),
+        };
+        col_ov.collect_public(tree.root_node(), "", &scope_ov, 0);
+        assert!(!need_ok, "cap=3 should fit 3 bindings without overflow");
+        assert!(need_ov, "cap=2 should overflow on 3 bindings");
+
+        // Duplicate identical import statement for same binding does not consume a second slot,
+        // while a distinct import statement for the same binding is still tracked.
+        let dup_src = "import { A } from \"./a\";\nimport { A } from \"./a\";\n";
+        let dup_tree = parser.parse(dup_src, None).unwrap();
+        let dup_scope = TsScope::default().extend_from_block_with_cap(
+            dup_tree.root_node(),
+            dup_src.as_bytes(),
+            1,
+        );
+        let mut need_dup = false;
+        let mut out_dup = Vec::new();
+        let mut col_dup = TsCollector {
+            src: dup_src.as_bytes(),
+            out: &mut out_dup,
+            needs_exact: &mut need_dup,
+            mode: ExtractMode::HashSound,
+            referenced_imports: HashSet::new(),
+        };
+        col_dup.collect_public(dup_tree.root_node(), "", &dup_scope, 0);
+        assert!(
+            !need_dup,
+            "duplicate identical import should deduplicate within cap=1"
+        );
+
+        let merge_a =
+            "import { A } from \"./a\";\nimport { A } from \"./b\";\nexport class C { x: A; }\n";
+        let merge_b =
+            "import { A } from \"./a\";\nimport { A } from \"./b-v2\";\nexport class C { x: A; }\n";
+        assert_ne!(
+            public_api_hash(AstLanguage::TypeScript, merge_a),
+            public_api_hash(AstLanguage::TypeScript, merge_b)
+        );
     }
 }

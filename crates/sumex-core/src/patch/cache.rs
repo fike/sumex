@@ -2,8 +2,8 @@
 
 use super::PatchError;
 use super::git::{
-    copy_tree, copy_tree_with_filter, extract_git_commit, is_git_repo, resolve_git_commit_oid,
-    validate_base_commit,
+    copy_tree, copy_tree_with_filter, extract_git_commit, is_git_ownership_error, is_git_repo,
+    is_valid_git_oid, resolve_git_commit_oid, validate_base_commit,
 };
 use super::index::WorkspaceFileIndex;
 use std::collections::{HashMap, VecDeque};
@@ -227,48 +227,63 @@ impl WorkspaceProvider for CachedWorkspaceProvider {
             validate_base_commit(base_commit)?;
         }
 
-        if !base_commit.is_empty()
-            && is_git_repo(base_repo)
-            && let Ok(commit_oid) = resolve_git_commit_oid(base_repo, base_commit)
-            && let Ok(canonical_repo) = std::fs::canonicalize(base_repo)
-        {
-            let key = BaseTreeCacheKey {
-                canonical_repo,
-                commit_oid: commit_oid.clone(),
+        if !base_commit.is_empty() && is_git_repo(base_repo) {
+            let commit_oid = match resolve_git_commit_oid(base_repo, base_commit) {
+                Ok(oid) => Some(oid),
+                Err(err) => {
+                    if is_valid_git_oid(base_commit) || is_git_ownership_error(&err) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        repo = %base_repo.display(),
+                        base_commit,
+                        error = %err,
+                        "falling back to copy_tree because symbolic base_commit could not be resolved via git"
+                    );
+                    None
+                }
             };
-            if let Some(cached) = self.get_cached(&key) {
+            if let Some(commit_oid) = commit_oid
+                && let Ok(canonical_repo) = std::fs::canonicalize(base_repo)
+            {
+                let key = BaseTreeCacheKey {
+                    canonical_repo,
+                    commit_oid: commit_oid.clone(),
+                };
+                if let Some(cached) = self.get_cached(&key) {
+                    copy_tree_with_filter(&cached.root, dst, false)?;
+                    return Ok(MaterializedBaseTree {
+                        extracted_via_git: true,
+                        base_index: Some(cached.index.clone()),
+                    });
+                }
+
+                if self.capacity() == 0 {
+                    extract_git_commit(base_repo, &commit_oid, dst)?;
+                    self.record_miss();
+                    return Ok(MaterializedBaseTree {
+                        extracted_via_git: true,
+                        base_index: None,
+                    });
+                }
+
+                let cache_dir = tempfile::Builder::new()
+                    .prefix(BASE_TREE_TEMPDIR_PREFIX)
+                    .tempdir()?;
+                extract_git_commit(base_repo, &commit_oid, cache_dir.path())?;
+                let index = WorkspaceFileIndex::scan(cache_dir.path())?;
+                let entry = Arc::new(CachedBaseTree {
+                    root: cache_dir.path().to_path_buf(),
+                    _dir: cache_dir,
+                    index,
+                });
+                let cached = self.insert_or_get(key, entry);
                 copy_tree_with_filter(&cached.root, dst, false)?;
                 return Ok(MaterializedBaseTree {
                     extracted_via_git: true,
                     base_index: Some(cached.index.clone()),
                 });
             }
-
-            if self.capacity() == 0 {
-                extract_git_commit(base_repo, &commit_oid, dst)?;
-                self.record_miss();
-                return Ok(MaterializedBaseTree {
-                    extracted_via_git: true,
-                    base_index: None,
-                });
-            }
-
-            let cache_dir = tempfile::Builder::new()
-                .prefix(BASE_TREE_TEMPDIR_PREFIX)
-                .tempdir()?;
-            extract_git_commit(base_repo, &commit_oid, cache_dir.path())?;
-            let index = WorkspaceFileIndex::scan(cache_dir.path())?;
-            let entry = Arc::new(CachedBaseTree {
-                root: cache_dir.path().to_path_buf(),
-                _dir: cache_dir,
-                index,
-            });
-            let cached = self.insert_or_get(key, entry);
-            copy_tree_with_filter(&cached.root, dst, false)?;
-            return Ok(MaterializedBaseTree {
-                extracted_via_git: true,
-                base_index: Some(cached.index.clone()),
-            });
         }
 
         copy_tree(base_repo, dst)?;
