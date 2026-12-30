@@ -86,6 +86,8 @@
   --ink-muted-dark: #94a3b8;
   --rule-light: #cbd5e1;
   --rule-dark: #1e293b;
+  --control-border-light: #64748b;
+  --control-border-dark: #64748b;
   --rule-strong-light: #0f172a;
   --rule-strong-dark: #cbd5e1;
   --accent-light: #0369a1;
@@ -112,6 +114,7 @@
   --ink: var(--ink-light);
   --ink-muted: var(--ink-muted-light);
   --rule: var(--rule-light);
+  --control-border: var(--control-border-light);
   --rule-strong: var(--rule-strong-light);
   --accent: var(--accent-light);
   --accent-ink: var(--accent-ink-light);
@@ -129,6 +132,7 @@
     --ink: var(--ink-dark);
     --ink-muted: var(--ink-muted-dark);
     --rule: var(--rule-dark);
+    --control-border: var(--control-border-dark);
     --rule-strong: var(--rule-strong-dark);
     --accent: var(--accent-dark);
     --accent-ink: var(--accent-ink-dark);
@@ -147,6 +151,7 @@
     --ink: light-dark(var(--ink-light), var(--ink-dark));
     --ink-muted: light-dark(var(--ink-muted-light), var(--ink-muted-dark));
     --rule: light-dark(var(--rule-light), var(--rule-dark));
+    --control-border: light-dark(var(--control-border-light), var(--control-border-dark));
     --rule-strong: light-dark(var(--rule-strong-light), var(--rule-strong-dark));
     --accent: light-dark(var(--accent-light), var(--accent-dark));
     --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
@@ -359,7 +364,7 @@ kbd,
   min-block-size: 2.75rem;
   min-inline-size: 2.75rem;
   padding: 0.45rem 0.8rem;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   background: var(--surface);
   color: var(--ink);
   font-family: var(--font-body);
@@ -799,7 +804,7 @@ pre[tabindex]:focus-visible {
   min-inline-size: 2rem;
   min-block-size: 2rem;
   padding: 0.3rem 0.65rem;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-mono);
@@ -1423,7 +1428,7 @@ pre[tabindex]:focus-visible {
   min-inline-size: 2rem;
   min-block-size: 2rem;
   padding: 0.3rem 0.65rem;
-  border: 1px solid var(--rule);
+  border: 1px solid var(--control-border);
   background: var(--bg);
   color: var(--ink);
   font-family: var(--font-mono);
