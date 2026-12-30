@@ -1721,3 +1721,84 @@ async fn perf_c1_l1_cas_mode_variants_reflink_touch_and_lru_quota() {
     );
     assert_eq!(removed, 8);
 }
+
+#[test]
+fn issue_405_l1_cas_eviction_never_unlinks_concurrently_pinned_blob() {
+    let dir = tempfile::tempdir().unwrap();
+    let l1 = Arc::new(L1CasStore::open(dir.path()).unwrap());
+    let blob_a = b"pinned-blob-payload-aaaaaaaaaa";
+    let blob_b = b"evictable-blob-payload-bbbbbbb";
+    let digest_a = sumex_core::cas::sha256_hex(blob_a);
+    let digest_b = sumex_core::cas::sha256_hex(blob_b);
+    l1.put_verified(&digest_a, blob_a).unwrap();
+    l1.put_verified(&digest_b, blob_b).unwrap();
+
+    // Ensure `digest_a` is older so LRU always considers it first.
+    let base_time =
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    std::fs::File::open(l1.object_path(&digest_a).unwrap())
+        .unwrap()
+        .set_modified(base_time)
+        .unwrap();
+    std::fs::File::open(l1.object_path(&digest_b).unwrap())
+        .unwrap()
+        .set_modified(base_time + std::time::Duration::from_secs(100))
+        .unwrap();
+
+    let limit = blob_a.len() as u64;
+    let l1_pin = Arc::clone(&l1);
+    let digest_a_pin = digest_a.clone();
+    let l1_evict = Arc::clone(&l1);
+    let digest_b_evict = digest_b.clone();
+
+    let pin_thread = std::thread::spawn(move || {
+        for _ in 0..100 {
+            let _guard = l1_pin.pin_digests(std::slice::from_ref(&digest_a_pin));
+            if !l1_pin.has(&digest_a_pin).unwrap() {
+                l1_pin.put_verified(&digest_a_pin, blob_a).unwrap();
+                let _ = std::fs::File::open(l1_pin.object_path(&digest_a_pin).unwrap())
+                    .and_then(|f| f.set_modified(base_time));
+            }
+            assert!(
+                l1_pin.has(&digest_a_pin).unwrap(),
+                "pinned digest must never be unlinked while pin guard is held"
+            );
+            std::thread::yield_now();
+            assert!(
+                l1_pin.has(&digest_a_pin).unwrap(),
+                "pinned digest vanished during active pin window"
+            );
+        }
+    });
+
+    let evict_thread = std::thread::spawn(move || {
+        for _ in 0..100 {
+            l1_evict.put_verified(&digest_b_evict, blob_b).unwrap();
+            let _ = l1_evict.evict_lru_to_limit(limit);
+        }
+    });
+
+    pin_thread.join().unwrap();
+    evict_thread.join().unwrap();
+
+    // Deterministic check: while `digest_a` is pinned and oldest, `evict_lru_to_limit`
+    // skips `digest_a` and reclaims unpinned `digest_b`.
+    let _guard = l1.pin_digests(std::slice::from_ref(&digest_a));
+    l1.put_verified(&digest_a, blob_a).unwrap();
+    std::fs::File::open(l1.object_path(&digest_a).unwrap())
+        .unwrap()
+        .set_modified(base_time)
+        .unwrap();
+    l1.put_verified(&digest_b, blob_b).unwrap();
+    std::fs::File::open(l1.object_path(&digest_b).unwrap())
+        .unwrap()
+        .set_modified(base_time + std::time::Duration::from_secs(200))
+        .unwrap();
+    let report = l1.evict_lru_to_limit(limit);
+    assert!(l1.has(&digest_a).unwrap(), "pinned digest_a must remain");
+    assert!(
+        !l1.has(&digest_b).unwrap(),
+        "unpinned digest_b should be evicted to satisfy quota"
+    );
+    assert_eq!(report.entries_removed, 1);
+}

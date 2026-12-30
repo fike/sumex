@@ -612,21 +612,22 @@ impl L1CasStore {
             if current_bytes <= limit {
                 break;
             }
-            let is_pinned = self
-                .pinned_digests
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .contains_key(&group.stem);
-            if is_pinned {
-                continue;
-            }
             let mut removed_canonical = false;
-            for (path, size, is_canonical) in group.paths {
-                if std::fs::remove_file(&path).is_ok() {
-                    current_bytes = current_bytes.saturating_sub(size);
-                    bytes_reclaimed = bytes_reclaimed.saturating_add(size);
-                    if is_canonical {
-                        removed_canonical = true;
+            {
+                let pinned = self
+                    .pinned_digests
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if pinned.contains_key(&group.stem) {
+                    continue;
+                }
+                for (path, size, is_canonical) in group.paths {
+                    if std::fs::remove_file(&path).is_ok() {
+                        current_bytes = current_bytes.saturating_sub(size);
+                        bytes_reclaimed = bytes_reclaimed.saturating_add(size);
+                        if is_canonical {
+                            removed_canonical = true;
+                        }
                     }
                 }
             }
