@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use globset::GlobMatcher;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};

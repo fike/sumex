@@ -115,7 +115,11 @@ fi
 
 cd "$ROOT_DIR"
 if [[ "$HAS_MANIFEST_ARG" -eq 0 && -f "${ROOT_DIR}/fuzz/Cargo.toml" ]]; then
+  FUZZ_DENY_CONFIG="${ROOT_DIR}/deny.toml"
+  if [[ -f "${ROOT_DIR}/fuzz/deny.toml" ]]; then
+    FUZZ_DENY_CONFIG="${ROOT_DIR}/fuzz/deny.toml"
+  fi
   cargo deny "${DENY_GLOBAL_ARGS[@]}" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"
-  exec cargo deny "${DENY_GLOBAL_ARGS[@]}" --manifest-path "${ROOT_DIR}/fuzz/Cargo.toml" --config "${ROOT_DIR}/deny.toml" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"
+  exec cargo deny "${DENY_GLOBAL_ARGS[@]}" --manifest-path "${ROOT_DIR}/fuzz/Cargo.toml" --config "$FUZZ_DENY_CONFIG" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"
 fi
 exec cargo deny "${DENY_GLOBAL_ARGS[@]}" check ${CHECK_FLAGS[@]+"${CHECK_FLAGS[@]}"} "${CHECK_ARGS[@]}"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::boundary::Sha256Digest;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

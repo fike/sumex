@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use aho_corasick::AhoCorasick;
 use regex::{Regex, RegexSet};
 use std::borrow::Cow;
