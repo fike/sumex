@@ -14,6 +14,7 @@ pub(super) struct DiffHunk {
     pub(super) old_raw: String,
     pub(super) new_raw: String,
     pub(super) framed_hunk: bool,
+    pub(super) hunk_context: Option<String>,
     pub(super) added_code: String,
     pub(super) removed_code: String,
     pub(super) added_comments: String,
@@ -52,11 +53,17 @@ impl DiffHunk {
             old_raw: old_text.to_string(),
             new_raw: new_text.to_string(),
             framed_hunk,
+            hunk_context: None,
             added_code: new_masked.code,
             removed_code: old_masked.code,
             added_comments: new_masked.comments,
             removed_comments: old_masked.comments,
         }
+    }
+
+    pub(super) fn with_hunk_context(mut self, hunk_context: Option<String>) -> Self {
+        self.hunk_context = hunk_context;
+        self
     }
 }
 
@@ -66,6 +73,18 @@ pub(super) struct PendingHunk {
     new_lines: Vec<String>,
     has_changes: bool,
     framed: bool,
+    hunk_context: Option<String>,
+}
+
+fn extract_hunk_context(line: &str) -> Option<String> {
+    let after_first = line.strip_prefix("@@")?;
+    let (_, trailing) = after_first.split_once("@@")?;
+    let trimmed = trailing.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 pub(super) struct UnifiedDiffOutput<'a> {
     pub(super) all_touched_paths: &'a mut std::collections::BTreeSet<String>,
@@ -107,13 +126,10 @@ pub(super) fn flush_pending_hunk(
         };
         let old_text = pending.old_lines.join("\n");
         let new_text = pending.new_lines.join("\n");
-        hunks.push(DiffHunk::from_texts(
-            old_path,
-            new_path,
-            &old_text,
-            &new_text,
-            pending.framed,
-        ));
+        hunks.push(
+            DiffHunk::from_texts(old_path, new_path, &old_text, &new_text, pending.framed)
+                .with_hunk_context(pending.hunk_context.take()),
+        );
     }
     *pending = PendingHunk::default();
 }
@@ -186,6 +202,7 @@ pub(super) fn parse_unified_diff(
                 old_rem = o;
                 new_rem = n;
                 pending.framed = true;
+                pending.hunk_context = extract_hunk_context(line);
                 continue;
             } else if let Some(added) = line.strip_prefix('+') {
                 added_lines.push(added.to_string());
@@ -265,6 +282,7 @@ pub(super) fn parse_unified_diff(
             old_rem = o;
             new_rem = n;
             pending.framed = true;
+            pending.hunk_context = extract_hunk_context(line);
             continue;
         }
 

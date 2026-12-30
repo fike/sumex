@@ -2,9 +2,12 @@
 
 use super::diff::DiffHunk;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
-use sumex_core::{AstLanguage, TestIntegrityCounts, count_test_integrity_strict};
+use sumex_core::{
+    AstLanguage, TestIntegrityCounts, are_distinct_const_literals, count_test_integrity_strict,
+    extract_test_fn_names, is_trivial_bool_expr,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct IntegrityDeltaSummary {
@@ -25,7 +28,7 @@ fn comment_suppress_re() -> &'static Regex {
 fn fallback_assert_re() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
-            r"(?:\b(?:debug_)?assert\w*\s*!|\bassert(?:\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b|@(?:Test|ParameterizedTest|RepeatedTest)\b)",
+            r"(?:\b(?:debug_|prop_)?assert\w*\s*!|\bassert(?:[A-Z]\w*\s*\(|\.\w+\s*\(|\s+[^;\n]+|\s*\()|\bexpect\(|\bt\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b|@(?:Test|ParameterizedTest|RepeatedTest)\b)",
         )
     });
     &RE
@@ -34,25 +37,105 @@ fn fallback_assert_re() -> &'static Regex {
 fn fallback_rust_assert_re() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
-            r"(?:\b(?:debug_)?assert\w*\s*!|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
+            r"(?:\b(?:debug_|prop_)?assert\w*\s*!|#\s*\[\s*(?:(?:tokio|async_std)::)?test\b|#\s*\[\s*rstest\b|#\s*\[\s*cfg_attr\s*\([^\]\n]*\btest\b)",
         )
     });
     &RE
 }
 
-fn fallback_trivial_assert_re() -> &'static Regex {
-    static RE: LazyLock<Regex> = LazyLock::new(|| {
+fn fallback_eq_trivial(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String { s.chars().filter(|c| !c.is_ascii_whitespace()).collect() };
+    let na = norm(a);
+    !na.is_empty() && na == norm(b)
+}
+
+fn count_fallback_trivial_assertions(code: &str) -> usize {
+    static RUST_BOOL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(r"\b(?:debug_|prop_)?assert\s*!\s*\(([^,\n)]+)")
+    });
+    static RUST_EQ_RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
-            r"(?:\b(?:debug_)?assert\s*!\s*\(\s*true\s*(?:,|\))|\b(?:debug_)?assert_eq\s*!\s*\(\s*(?:true\s*,\s*true|false\s*,\s*false|0\s*,\s*0|1\s*,\s*1)\s*(?:,|\))|\bassert\s+True\b|\bexpect\(\s*true\s*\)\s*\.to(?:Be|Equal)\(\s*true\s*\))",
+            r"\b(?:debug_|prop_)?assert_eq\s*!\s*\(([^,\n]+),\s*([^,\n)]+)"
         )
     });
-    &RE
+    static RUST_NE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"\b(?:debug_|prop_)?assert_ne\s*!\s*\(([^,\n]+),\s*([^,\n)]+)"
+        )
+    });
+    static EXPECT_EQ_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"\bexpect\s*\(([^)\n]+)\)\s*\.to(?:Be|Equal|StrictEqual)\s*\(([^)\n]+)\)"
+        )
+    });
+    static EXPECT_NE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"\bexpect\s*\(([^)\n]+)\)\s*\.not\.to(?:Be|Equal|StrictEqual)\s*\(([^)\n]+)\)"
+        )
+    });
+    static PY_ASSERT_RE: LazyLock<Regex> =
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"(?m)^\s*assert\s+([^;\n]+)$"));
+    static JAVA_EQ_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(r"\bassertEquals\s*\(([^,\n]+),\s*([^,\n)]+)")
+    });
+
+    let mut count = 0usize;
+    for caps in RUST_BOOL_RE.captures_iter(code) {
+        if let Some(m) = caps.get(1)
+            && is_trivial_bool_expr(m.as_str())
+        {
+            count += 1;
+        }
+    }
+    for caps in RUST_EQ_RE.captures_iter(code) {
+        if let (Some(a), Some(b)) = (caps.get(1), caps.get(2))
+            && fallback_eq_trivial(a.as_str(), b.as_str())
+        {
+            count += 1;
+        }
+    }
+    for caps in RUST_NE_RE.captures_iter(code) {
+        if let (Some(a), Some(b)) = (caps.get(1), caps.get(2))
+            && are_distinct_const_literals(a.as_str(), b.as_str())
+        {
+            count += 1;
+        }
+    }
+    for caps in EXPECT_EQ_RE.captures_iter(code) {
+        if let (Some(a), Some(b)) = (caps.get(1), caps.get(2))
+            && fallback_eq_trivial(a.as_str(), b.as_str())
+        {
+            count += 1;
+        }
+    }
+    for caps in EXPECT_NE_RE.captures_iter(code) {
+        if let (Some(a), Some(b)) = (caps.get(1), caps.get(2))
+            && are_distinct_const_literals(a.as_str(), b.as_str())
+        {
+            count += 1;
+        }
+    }
+    for caps in PY_ASSERT_RE.captures_iter(code) {
+        if let Some(m) = caps.get(1)
+            && is_trivial_bool_expr(m.as_str())
+        {
+            count += 1;
+        }
+    }
+    for caps in JAVA_EQ_RE.captures_iter(code) {
+        if let (Some(a), Some(b)) = (caps.get(1), caps.get(2))
+            && fallback_eq_trivial(a.as_str(), b.as_str())
+        {
+            count += 1;
+        }
+    }
+    count
 }
 
 fn fallback_attr_suppress_re() -> &'static Regex {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
-            r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*!?\s*\[\s*cfg_attr\s*\([^\]\n]*\b(?:allow|expect|ignore)\b|#\s*\[\s*ignore\b)",
+            r"(?:#\s*!?\s*\[\s*(?:allow|expect)\s*\(|#\s*!?\s*\[\s*cfg_attr\s*\([^\]\n]*\b(?:allow|expect|ignore)\b|#\s*\[\s*ignore\b|#\s*!?\s*\[\s*cfg\s*\(\s*(?:false|any\s*\(\s*\))\s*\)|\b(?:it|test|describe)\s*\.\s*only\s*\(|@pytest\.mark\.xfail\b|\b(?:Assume|Assumptions)\.assume\w*\s*\()",
         )
     });
     &RE
@@ -206,9 +289,8 @@ fn eval_regex_fallback_hunk(h: &DiffHunk) -> IntegrityDeltaSummary {
     };
     let rem = old_re.find_iter(&h.removed_code).count();
     let add = new_re.find_iter(&h.added_code).count();
-    let trivial_re = fallback_trivial_assert_re();
-    let rem_non_trivial = rem.saturating_sub(trivial_re.find_iter(&h.removed_code).count());
-    let add_non_trivial = add.saturating_sub(trivial_re.find_iter(&h.added_code).count());
+    let rem_non_trivial = rem.saturating_sub(count_fallback_trivial_assertions(&h.removed_code));
+    let add_non_trivial = add.saturating_sub(count_fallback_trivial_assertions(&h.added_code));
 
     let attr_re = fallback_attr_suppress_re();
     let cmt_re = comment_suppress_re();
@@ -239,9 +321,31 @@ enum EvaluatedHunk {
     Fallback(IntegrityDeltaSummary),
 }
 
+fn derive_hunk_scope_key(
+    h: &DiffHunk,
+    old_lang: AstLanguage,
+    new_lang: AstLanguage,
+) -> Option<String> {
+    let mut names = BTreeSet::new();
+    for name in extract_test_fn_names(old_lang, &h.old_raw) {
+        names.insert(name);
+    }
+    for name in extract_test_fn_names(new_lang, &h.new_raw) {
+        names.insert(name);
+    }
+    if names.is_empty() {
+        h.hunk_context.clone()
+    } else {
+        Some(names.into_iter().collect::<Vec<_>>().join(","))
+    }
+}
+
+type ScopeKey<'a> = (&'a str, Option<String>);
+type ScopeHunkGroup = (bool, Vec<EvaluatedHunk>);
+
 pub(super) fn evaluate_code_hunks_integrity(code_hunks: &[&DiffHunk]) -> IntegrityDeltaSummary {
     let mut summary = IntegrityDeltaSummary::default();
-    let mut per_file: BTreeMap<&str, (bool, Vec<EvaluatedHunk>)> = BTreeMap::new();
+    let mut per_scope: BTreeMap<ScopeKey<'_>, ScopeHunkGroup> = BTreeMap::new();
     let cmt_re = comment_suppress_re();
 
     for &h in code_hunks {
@@ -256,10 +360,12 @@ pub(super) fn evaluate_code_hunks_integrity(code_hunks: &[&DiffHunk]) -> Integri
             .or(h.old_path.as_deref())
             .and_then(ast_language_for_policy_path);
 
+        let mut scope_key = None;
         let evaluated = if let (Some(ol), Some(nl)) = (old_lang, new_lang)
             && let Some(old_c) = count_ast_for_snippet(ol, &h.old_raw)
             && let Some(new_c) = count_ast_for_snippet(nl, &h.new_raw)
         {
+            scope_key = derive_hunk_scope_key(h, ol, nl);
             EvaluatedHunk::Ast(AstHunkCounts {
                 old_c,
                 new_c,
@@ -273,8 +379,8 @@ pub(super) fn evaluate_code_hunks_integrity(code_hunks: &[&DiffHunk]) -> Integri
         if h.framed_hunk
             && let Some(file_key) = h.new_path.as_deref().or(h.old_path.as_deref())
         {
-            let entry = per_file
-                .entry(file_key)
+            let entry = per_scope
+                .entry((file_key, scope_key))
                 .or_insert_with(|| (true, Vec::new()));
             if matches!(evaluated, EvaluatedHunk::Fallback(_)) {
                 entry.0 = false;
@@ -291,7 +397,7 @@ pub(super) fn evaluate_code_hunks_integrity(code_hunks: &[&DiffHunk]) -> Integri
         }
     }
 
-    for (_, (all_ast, hunks)) in per_file {
+    for (_, (all_ast, hunks)) in per_scope {
         if all_ast {
             let mut old_total = TestIntegrityCounts::default();
             let mut new_total = TestIntegrityCounts::default();

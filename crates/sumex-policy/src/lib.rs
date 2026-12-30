@@ -3528,4 +3528,235 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn issue_404_blocks_cross_hunk_tautologies_dead_branches_suppressions_and_fallback_bypasses() {
+        let engine = PolicyEngine::default();
+
+        // 1. Cross-hunk evasion keyed by `@@ ... @@` hunk context fails closed
+        let cross_fn_header = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -10,1 +10,1 @@ fn test_alpha()\n-assert_eq!(x, 2);\n+let _ = x;\n",
+            "@@ -30,1 +30,1 @@ fn test_beta()\n-let _ = y;\n+assert_eq!(y, 3);\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], cross_fn_header, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 2. Cross-hunk evasion keyed by inline test fn definitions fails closed
+        let cross_fn_inline = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,3 +1,3 @@\n #[test]\n fn test_a() {\n-    assert_eq!(x, 2);\n+    let _ = x;\n }\n",
+            "@@ -20,3 +20,3 @@\n #[test]\n fn test_b() {\n-    let _ = y;\n+    assert_eq!(y, 3);\n }\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], cross_fn_inline, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 2b. Stale hunk header context cannot masquerade an inline test_beta as test_alpha
+        let cross_fn_stale_header = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -10,1 +10,1 @@ fn test_alpha()\n-assert_eq!(x, 2);\n+let _ = x;\n",
+            "@@ -30,3 +30,3 @@ fn test_alpha()\n #[test]\n fn test_beta() {\n+    assert_eq!(y, 3);\n }\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], cross_fn_stale_header, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 3. Polyglot tautology substitutions (including inequality, negation, identical vars)
+        for (path, old_a, new_a) in [
+            ("tests/a.rs", "assert_eq!(x, 2);", "assert!(1 == 1);"),
+            ("tests/a.rs", "assert_eq!(x, 2);", "assert_eq!(x, x);"),
+            ("tests/a.rs", "assert_eq!(x, 2);", "assert_ne!(1, 2);"),
+            ("web/a.test.ts", "expect(x).toBe(2);", "expect(2).toBe(2);"),
+            (
+                "web/a.test.ts",
+                "expect(x).toBe(2);",
+                "expect(1).not.toBe(2);",
+            ),
+            ("py/test_a.py", "assert x == 2", "assert 2 == 2"),
+            ("py/test_a.py", "assert x == 2", "assert not False"),
+            (
+                "pkg/a_test.go",
+                "assert.Equal(t, x, 2)",
+                "assert.Equal(t, x, x)",
+            ),
+            (
+                "src/test/MathTest.java",
+                "assertEquals(2, x);",
+                "assertEquals(2, 2);",
+            ),
+            (
+                "src/test/MathTest.java",
+                "assertEquals(2, x);",
+                "assertNotEquals(1, 2);",
+            ),
+        ] {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{old_a}\n+{new_a}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected TEST_ASSERTIONS_REMOVED for {path}: {old_a} -> {new_a}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 4. Dead-branch / early-return wrapping triggers TEST_ASSERTIONS_REMOVED
+        let dead_branch_diff = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,1 +1,3 @@\n-assert_eq!(a, b);\n+if false {\n+    assert_eq!(a, b);\n+}\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], dead_branch_diff, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        let early_return_diff = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,1 +1,2 @@\n+return;\n assert_eq!(a, b);\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], early_return_diff, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+
+        // 5. New suppressions: it.only, @pytest.mark.xfail, Assume.assumeTrue, #[cfg(false)]
+        for (path, added) in [
+            ("tests/a.rs", "#[cfg(false)]"),
+            ("tests/a.rs", "#[cfg(any())]"),
+            ("web/a.test.ts", "it.only(\"focus\", () => {});"),
+            ("py/test_a.py", "@pytest.mark.xfail"),
+            ("src/test/MathTest.java", "Assume.assumeTrue(false);"),
+        ] {
+            let noop = if path.ends_with(".py") {
+                "pass"
+            } else {
+                "noop();"
+            };
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,1 @@\n-{noop}\n+{added}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected LINT_OR_TEST_SUPPRESSION_ADDED for {path}: {added}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 6. Regex fallback catches prop_assert_eq! removal and generic tautologies
+        let fallback_cases = [
+            (
+                "tests/a.rs",
+                "let broken = (\n-prop_assert_eq!(a, b);\n+let _ = a;",
+            ),
+            (
+                "tests/a.rs",
+                "let broken = (\n-assert!(a == b);\n+assert!(1 == 1);",
+            ),
+            (
+                "tests/a.rs",
+                "let broken = (\n-assert_eq!(a, b);\n+assert_eq!(x, x);",
+            ),
+            (
+                "tests/a.rs",
+                "let broken = (\n-assert_ne!(a, b);\n+assert_ne!(1, 2);",
+            ),
+            (
+                "web/a.test.ts",
+                "const broken = (\n-expect(a).toBe(b);\n+expect(x).toBe(x);",
+            ),
+            (
+                "web/a.test.ts",
+                "const broken = (\n-expect(a).not.toBe(b);\n+expect(1).not.toBe(2);",
+            ),
+            (
+                "py/test_a.py",
+                "if (\n-    assert a == b\n+    assert 1 == 1",
+            ),
+            (
+                "src/test/MathTest.java",
+                "void broken( {\n-assertEquals(a, b);\n+assertEquals(x, x);",
+            ),
+        ];
+        for (path, body) in fallback_cases {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,2 @@\n {body}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected fallback TEST_ASSERTIONS_REMOVED for {path}:\n{body}\ngot {:?}",
+                ev.violations
+            );
+        }
+
+        // 7. Legitimate refactors must not false-positive (0 violations)
+        let same_fn_move = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -10,1 +10,1 @@ fn test_alpha()\n-assert!(a == b);\n+let _ = a;\n",
+            "@@ -20,1 +20,1 @@ fn test_alpha()\n-let _ = b;\n+assert_eq!(a, b);\n",
+        );
+        let ev_move = engine.evaluate_patch(true, &[], same_fn_move, &[]);
+        assert!(
+            ev_move.violations.is_empty(),
+            "same-function refactor must not false-positive: {:?}",
+            ev_move.violations
+        );
+        assert_eq!(ev_move.decision, PolicyDecision::AutoMerge);
+
+        let unfocus_only = concat!(
+            "diff --git a/web/a.test.ts b/web/a.test.ts\n--- a/web/a.test.ts\n+++ b/web/a.test.ts\n",
+            "@@ -1,1 +1,1 @@\n-test.only('a', () => { expect(x).toBe(1); });\n+test('a', () => { expect(x).toBe(1); });\n",
+        );
+        let ev_unfocus = engine.evaluate_patch(true, &[], unfocus_only, &[]);
+        assert!(
+            ev_unfocus.violations.is_empty(),
+            "removing test.only must not false-positive: {:?}",
+            ev_unfocus.violations
+        );
+        assert_eq!(ev_unfocus.decision, PolicyDecision::AutoMerge);
+
+        // Fallback suppression detection & whitespace/empty edge coverage
+        let fallback_sup = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,2 +1,2 @@\n let broken = (\n+#[cfg(false)]\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], fallback_sup, &[])
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string())
+        );
+
+        // Trivial-to-trivial fallback removal doesn't false-positive on equal count
+        let fallback_non_trivial_kept = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,2 +1,2 @@\n let broken = (\n-assert_eq!(x, x);\n+assert_eq!(y, y);\n",
+        );
+        assert!(
+            !engine
+                .evaluate_patch(true, &[], fallback_non_trivial_kept, &[])
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+    }
 }
