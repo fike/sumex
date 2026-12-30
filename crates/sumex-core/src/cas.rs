@@ -675,9 +675,16 @@ impl CasStore {
         };
         sqlx::query(
             r#"
-            INSERT OR REPLACE INTO action_cache
+            INSERT INTO action_cache
                 (action_key, exit_code, raw_log_cas_hash, distilled_json, duration_ms, outputs_json, created_at)
             VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(action_key) DO UPDATE SET
+                exit_code = excluded.exit_code,
+                raw_log_cas_hash = excluded.raw_log_cas_hash,
+                distilled_json = excluded.distilled_json,
+                duration_ms = excluded.duration_ms,
+                outputs_json = excluded.outputs_json,
+                created_at = excluded.created_at
             "#,
         )
         .bind(&entry.action_key)
@@ -714,44 +721,30 @@ impl CasStore {
             return Ok(run.attempt_number);
         }
 
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let res = async {
-            let existing_attempt: Option<i64> =
-                sqlx::query_scalar("SELECT attempt_number FROM runs WHERE run_id = ?")
-                    .bind(&run.run_id)
-                    .fetch_optional(&mut *conn)
-                    .await?;
-            let assigned = if let Some(existing) = existing_attempt
-                && existing > 0
-            {
-                existing as u64
-            } else {
-                let prior: i64 = sqlx::query_scalar(
-                    "SELECT MAX(COALESCE(MAX(attempt_number), 0), COUNT(*)) FROM runs WHERE session_id = ? AND state NOT IN ('QUEUED', 'RUNNING') AND run_id != ?",
-                )
-                .bind(sid)
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing_attempt: Option<i64> =
+            sqlx::query_scalar("SELECT attempt_number FROM runs WHERE run_id = ?")
                 .bind(&run.run_id)
-                .fetch_one(&mut *conn)
+                .fetch_optional(&mut *tx)
                 .await?;
-                (prior.max(0) as u64).saturating_add(1)
-            };
-            let now = unix_now_ms() as i64;
-            execute_upsert_run(&mut *conn, run, assigned, now).await?;
-            Ok::<u64, anyhow::Error>(assigned)
-        }
-        .await;
-
-        match res {
-            Ok(assigned) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(assigned)
-            }
-            Err(err) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(err)
-            }
-        }
+        let assigned = if let Some(existing) = existing_attempt
+            && existing > 0
+        {
+            existing as u64
+        } else {
+            let prior: i64 = sqlx::query_scalar(
+                "SELECT MAX(COALESCE(MAX(attempt_number), 0), COUNT(*)) FROM runs WHERE session_id = ? AND state NOT IN ('QUEUED', 'RUNNING') AND run_id != ?",
+            )
+            .bind(sid)
+            .bind(&run.run_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            (prior.max(0) as u64).saturating_add(1)
+        };
+        let now = unix_now_ms() as i64;
+        execute_upsert_run(&mut *tx, run, assigned, now).await?;
+        tx.commit().await?;
+        Ok(assigned)
     }
 
     pub async fn get_run(&self, run_id: &str) -> Result<Option<StoredRun>> {
@@ -873,51 +866,38 @@ impl CasStore {
             return Ok(0);
         }
         let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let res = async {
-            let mut inserted = 0usize;
-            for entry in entries {
-                if !is_valid_mutant_key(&entry.mutant_key)
-                    || !is_cacheable_mutant_outcome(&entry.outcome)
-                    || entry.repo_id.trim().is_empty()
-                {
-                    continue;
-                }
-                let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
-                sqlx::query(
-                    r#"
-                    INSERT OR REPLACE INTO mutant_cache (
-                        mutant_key, repo_id, outcome, package_name, mutated_file,
-                        mutant_name, duration_ms, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    "#,
-                )
-                .bind(&entry.mutant_key)
-                .bind(&entry.repo_id)
-                .bind(&entry.outcome)
-                .bind(&entry.package_name)
-                .bind(&entry.mutated_file)
-                .bind(&entry.mutant_name)
-                .bind(duration_i64)
-                .bind(now_ms)
-                .execute(&mut *conn)
-                .await?;
-                inserted += 1;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let mut inserted = 0usize;
+        for entry in entries {
+            if !is_valid_mutant_key(&entry.mutant_key)
+                || !is_cacheable_mutant_outcome(&entry.outcome)
+                || entry.repo_id.trim().is_empty()
+            {
+                continue;
             }
-            Ok::<usize, anyhow::Error>(inserted)
+            let duration_i64 = i64::try_from(entry.duration_ms).unwrap_or(i64::MAX);
+            sqlx::query(
+                r#"
+                INSERT OR REPLACE INTO mutant_cache (
+                    mutant_key, repo_id, outcome, package_name, mutated_file,
+                    mutant_name, duration_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&entry.mutant_key)
+            .bind(&entry.repo_id)
+            .bind(&entry.outcome)
+            .bind(&entry.package_name)
+            .bind(&entry.mutated_file)
+            .bind(&entry.mutant_name)
+            .bind(duration_i64)
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?;
+            inserted += 1;
         }
-        .await;
-        match res {
-            Ok(inserted) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                Ok(inserted)
-            }
-            Err(err) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                Err(err)
-            }
-        }
+        tx.commit().await?;
+        Ok(inserted)
     }
 
     /// Fetches cached per-mutant outcomes for the requested `keys` in parameterized chunks.
@@ -1569,6 +1549,19 @@ impl CasStore {
         }))
     }
 
+    async fn self_heal_missing_compiler_cache_row(
+        &self,
+        cache_key: &str,
+        cas_hash: &str,
+    ) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM compiler_cache WHERE cache_key = ? AND cas_hash = ?")
+            .bind(cache_key)
+            .bind(cas_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     /// Reads a remote `sccache` entry's metadata and bytes, self-healing orphaned index rows
     /// when the backing CAS blob is missing on disk.
     pub async fn get_compiler_cache_entry(
@@ -1588,9 +1581,7 @@ impl CasStore {
                     )
                 });
                 if is_not_found {
-                    sqlx::query("DELETE FROM compiler_cache WHERE cache_key = ?")
-                        .bind(cache_key)
-                        .execute(&self.pool)
+                    self.self_heal_missing_compiler_cache_row(cache_key, &meta.cas_hash)
                         .await?;
                     return Ok(None);
                 }
@@ -1667,57 +1658,44 @@ impl CasStore {
         let max_age_ms = opts.max_age_secs.saturating_mul(1_000);
         let cutoff_ms = i64::try_from(now_ms.saturating_sub(max_age_ms)).unwrap_or(i64::MAX);
 
-        let mut conn = self.pool.acquire().await?;
-        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-        let gc_delete_res = async {
-            let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let res = sqlx::query("DELETE FROM action_cache WHERE created_at < ?")
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?;
+        let mut removed_cache_entries = res.rows_affected();
+        let removed_compiler_cache =
+            sqlx::query("DELETE FROM compiler_cache WHERE last_accessed_at < ?")
                 .bind(cutoff_ms)
-                .execute(&mut *conn)
-                .await?;
-            let mut removed_cache_entries = res.rows_affected();
-            let removed_compiler_cache =
-                sqlx::query("DELETE FROM compiler_cache WHERE last_accessed_at < ?")
-                    .bind(cutoff_ms)
-                    .execute(&mut *conn)
-                    .await?
-                    .rows_affected();
-            removed_cache_entries = removed_cache_entries.saturating_add(removed_compiler_cache);
-
-            sqlx::query("DELETE FROM mutant_cache WHERE created_at < ?")
-                .bind(cutoff_ms)
-                .execute(&mut *conn)
-                .await?;
-
-            let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
-                let runs_cutoff_ms =
-                    i64::try_from(now_ms.saturating_sub(runs_max_age_secs.saturating_mul(1_000)))
-                        .unwrap_or(i64::MAX);
-                sqlx::query(
-                    "DELETE FROM runs WHERE created_at < ? AND state != 'QUEUED' AND state != 'RUNNING'",
-                )
-                .bind(runs_cutoff_ms)
-                .execute(&mut *conn)
+                .execute(&mut *tx)
                 .await?
-                .rows_affected()
-            } else {
-                0
-            };
-            Ok::<(u64, u64), anyhow::Error>((removed_cache_entries, removed_runs))
-        }
-        .await;
-        let (removed_cache_entries, removed_runs) = match gc_delete_res {
-            Ok(counts) => {
-                sqlx::query("COMMIT").execute(&mut *conn).await?;
-                counts
-            }
-            Err(err) => {
-                let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-                return Err(err);
-            }
-        };
+                .rows_affected();
+        removed_cache_entries = removed_cache_entries.saturating_add(removed_compiler_cache);
 
-        let live_hashes = gc_collect_live_hashes_paged(&mut conn, GC_PAGE_SIZE).await?;
-        drop(conn);
+        sqlx::query("DELETE FROM mutant_cache WHERE created_at < ?")
+            .bind(cutoff_ms)
+            .execute(&mut *tx)
+            .await?;
+
+        let removed_runs = if let Some(runs_max_age_secs) = opts.runs_max_age_secs {
+            let runs_cutoff_ms =
+                i64::try_from(now_ms.saturating_sub(runs_max_age_secs.saturating_mul(1_000)))
+                    .unwrap_or(i64::MAX);
+            sqlx::query(
+                "DELETE FROM runs WHERE created_at < ? AND state != 'QUEUED' AND state != 'RUNNING'",
+            )
+            .bind(runs_cutoff_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        } else {
+            0
+        };
+        tx.commit().await?;
+
+        let mut read_tx = self.pool.begin().await?;
+        let live_hashes = gc_collect_live_hashes_paged(&mut read_tx, GC_PAGE_SIZE).await?;
+        read_tx.commit().await?;
 
         on_snapshot.await;
 
@@ -2054,236 +2032,222 @@ async fn gc_collect_live_hashes_paged(
 }
 
 async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
-    let mut conn = pool.acquire().await?;
-    sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-    let res = async {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at INTEGER NOT NULL
+        );
+        "#,
+    )
+    .execute(&mut *tx)
+    .await?;
+    let applied_rows = sqlx::query("SELECT version FROM schema_migrations")
+        .fetch_all(&mut *tx)
+        .await?;
+    let applied: HashSet<i64> = applied_rows
+        .into_iter()
+        .map(|r| r.get::<i64, _>("version"))
+        .collect();
+    let now = unix_now_ms() as i64;
+
+    if !applied.contains(&1) {
         sqlx::query(
             r#"
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                name TEXT NOT NULL,
-                applied_at INTEGER NOT NULL
+            CREATE TABLE IF NOT EXISTS action_cache (
+                action_key TEXT PRIMARY KEY,
+                exit_code INTEGER NOT NULL,
+                raw_log_cas_hash TEXT NOT NULL,
+                distilled_json TEXT,
+                duration_ms INTEGER NOT NULL,
+                outputs_json TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS runs (
+                run_id TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                base_commit TEXT NOT NULL,
+                virtual_tree_hash TEXT NOT NULL,
+                state TEXT NOT NULL,
+                patch_to_feedback_ms INTEGER NOT NULL,
+                policy_json TEXT NOT NULL,
+                steps_json TEXT NOT NULL,
+                diagnostics_json TEXT NOT NULL,
+                provenance_cas_hash TEXT NOT NULL DEFAULT '',
+                provenance_bundle_cas_hash TEXT NOT NULL DEFAULT '',
+                actor_json TEXT NOT NULL DEFAULT '',
+                actor_id TEXT NOT NULL DEFAULT '',
+                actor_kind TEXT NOT NULL DEFAULT '',
+                model_name TEXT,
+                session_id TEXT,
+                attempt_number INTEGER NOT NULL DEFAULT 0,
+                tokens_saved INTEGER NOT NULL DEFAULT 0,
+                compute_vcpu_ms INTEGER NOT NULL DEFAULT 0,
+                cache_hits_exact INTEGER NOT NULL DEFAULT 0,
+                cache_hits_ast INTEGER NOT NULL DEFAULT 0,
+                cache_misses INTEGER NOT NULL DEFAULT 0,
+                eval_verdicts_json TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL
             );
             "#,
         )
-        .execute(&mut *conn)
+        .execute(&mut *tx)
         .await?;
-        let applied_rows = sqlx::query("SELECT version FROM schema_migrations")
-            .fetch_all(&mut *conn)
+        record_migration(&mut tx, 1, "v1_initial_tables", now).await?;
+    }
+
+    if !applied.contains(&2) {
+        let cols = sqlx::query("PRAGMA table_info(action_cache);")
+            .fetch_all(&mut *tx)
             .await?;
-        let applied: HashSet<i64> = applied_rows
+        if !cols
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "outputs_json")
+        {
+            sqlx::query("ALTER TABLE action_cache ADD COLUMN outputs_json TEXT;")
+                .execute(&mut *tx)
+                .await?;
+        }
+        record_migration(&mut tx, 2, "v2_action_cache_outputs_json", now).await?;
+    }
+
+    if !applied.contains(&3) {
+        let cols = sqlx::query("PRAGMA table_info(runs);")
+            .fetch_all(&mut *tx)
+            .await?;
+        let existing: HashSet<String> = cols
             .into_iter()
-            .map(|r| r.get::<i64, _>("version"))
+            .map(|row| row.get::<String, _>("name"))
             .collect();
-        let now = unix_now_ms() as i64;
-
-        if !applied.contains(&1) {
-            sqlx::query(
-                r#"
-                CREATE TABLE IF NOT EXISTS action_cache (
-                    action_key TEXT PRIMARY KEY,
-                    exit_code INTEGER NOT NULL,
-                    raw_log_cas_hash TEXT NOT NULL,
-                    distilled_json TEXT,
-                    duration_ms INTEGER NOT NULL,
-                    outputs_json TEXT,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS runs (
-                    run_id TEXT PRIMARY KEY,
-                    repo_id TEXT NOT NULL,
-                    base_commit TEXT NOT NULL,
-                    virtual_tree_hash TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    patch_to_feedback_ms INTEGER NOT NULL,
-                    policy_json TEXT NOT NULL,
-                    steps_json TEXT NOT NULL,
-                    diagnostics_json TEXT NOT NULL,
-                    provenance_cas_hash TEXT NOT NULL DEFAULT '',
-                    provenance_bundle_cas_hash TEXT NOT NULL DEFAULT '',
-                    actor_json TEXT NOT NULL DEFAULT '',
-                    actor_id TEXT NOT NULL DEFAULT '',
-                    actor_kind TEXT NOT NULL DEFAULT '',
-                    model_name TEXT,
-                    session_id TEXT,
-                    attempt_number INTEGER NOT NULL DEFAULT 0,
-                    tokens_saved INTEGER NOT NULL DEFAULT 0,
-                    compute_vcpu_ms INTEGER NOT NULL DEFAULT 0,
-                    cache_hits_exact INTEGER NOT NULL DEFAULT 0,
-                    cache_hits_ast INTEGER NOT NULL DEFAULT 0,
-                    cache_misses INTEGER NOT NULL DEFAULT 0,
-                    eval_verdicts_json TEXT NOT NULL DEFAULT '[]',
-                    created_at INTEGER NOT NULL
-                );
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            record_migration(&mut conn, 1, "v1_initial_tables", now).await?;
-        }
-
-        if !applied.contains(&2) {
-            let cols = sqlx::query("PRAGMA table_info(action_cache);")
-                .fetch_all(&mut *conn)
-                .await?;
-            if !cols
-                .iter()
-                .any(|row| row.get::<String, _>("name") == "outputs_json")
-            {
-                sqlx::query("ALTER TABLE action_cache ADD COLUMN outputs_json TEXT;")
-                    .execute(&mut *conn)
-                    .await?;
+        for &(col, alter_sql) in RUNS_MIGRATION_COLUMNS {
+            if !existing.contains(col) {
+                sqlx::query(alter_sql).execute(&mut *tx).await?;
             }
-            record_migration(&mut conn, 2, "v2_action_cache_outputs_json", now).await?;
         }
-
-        if !applied.contains(&3) {
-            let cols = sqlx::query("PRAGMA table_info(runs);")
-                .fetch_all(&mut *conn)
-                .await?;
-            let existing: HashSet<String> = cols
-                .into_iter()
-                .map(|row| row.get::<String, _>("name"))
-                .collect();
-            for &(col, alter_sql) in RUNS_MIGRATION_COLUMNS {
-                if !existing.contains(col) {
-                    sqlx::query(alter_sql).execute(&mut *conn).await?;
-                }
-            }
-            sqlx::query(
-                "CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo_id, created_at);",
-            )
-            .execute(&mut *conn)
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_runs_repo_created ON runs(repo_id, created_at);",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);")
+            .execute(&mut *tx)
             .await?;
-            sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_session_id ON runs(session_id);")
-                .execute(&mut *conn)
-                .await?;
-            sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);")
-                .execute(&mut *conn)
-                .await?;
-            record_migration(&mut conn, 3, "v3_runs_observability_and_indexes", now).await?;
-        }
-
-        if !applied.contains(&4) {
-            sqlx::query(
-                r#"
-                CREATE TABLE IF NOT EXISTS step_queue_entries (
-                    ticket_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL,
-                    repo_id TEXT NOT NULL,
-                    pr_key TEXT NOT NULL,
-                    step_id TEXT NOT NULL,
-                    concurrency_group TEXT NOT NULL,
-                    weight INTEGER NOT NULL DEFAULT 1,
-                    state TEXT NOT NULL,
-                    enqueued_at_unix_ms INTEGER NOT NULL,
-                    started_at_unix_ms INTEGER
-                );
-                CREATE INDEX IF NOT EXISTS idx_step_queue_group_state
-                    ON step_queue_entries(concurrency_group, state, enqueued_at_unix_ms);
-                "#,
-            )
-            .execute(&mut *conn)
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at);")
+            .execute(&mut *tx)
             .await?;
-            record_migration(&mut conn, 4, "v4_step_queue_entries", now).await?;
-        }
-
-        if !applied.contains(&5) {
-            let cols = sqlx::query("PRAGMA table_info(runs);")
-                .fetch_all(&mut *conn)
-                .await?;
-            if !cols
-                .iter()
-                .any(|row| row.get::<String, _>("name") == "provenance_bundle_cas_hash")
-            {
-                sqlx::query(
-                    "ALTER TABLE runs ADD COLUMN provenance_bundle_cas_hash TEXT NOT NULL DEFAULT '';",
-                )
-                .execute(&mut *conn)
-                .await?;
-            }
-            record_migration(&mut conn, 5, "v5_runs_provenance_bundle", now).await?;
-        }
-
-        if !applied.contains(&6) {
-            sqlx::query(
-                "CREATE INDEX IF NOT EXISTS idx_action_cache_created_at ON action_cache(created_at);",
-            )
-            .execute(&mut *conn)
-            .await?;
-            sqlx::query(
-                "CREATE INDEX IF NOT EXISTS idx_runs_state_created ON runs(state, created_at);",
-            )
-            .execute(&mut *conn)
-            .await?;
-            record_migration(&mut conn, 6, "v6_perf_indexes", now).await?;
-        }
-
-        if !applied.contains(&7) {
-            sqlx::query(
-                r#"
-                CREATE TABLE IF NOT EXISTS compiler_cache (
-                    cache_key TEXT PRIMARY KEY,
-                    cas_hash TEXT NOT NULL,
-                    size_bytes INTEGER NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    last_accessed_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_compiler_cache_last_accessed
-                    ON compiler_cache(last_accessed_at);
-                CREATE INDEX IF NOT EXISTS idx_compiler_cache_cas_hash
-                    ON compiler_cache(cas_hash);
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            record_migration(&mut conn, 7, "v7_compiler_cache", now).await?;
-        }
-
-        if !applied.contains(&8) {
-            sqlx::query(
-                r#"
-                CREATE TABLE IF NOT EXISTS mutant_cache (
-                    mutant_key TEXT PRIMARY KEY,
-                    repo_id TEXT NOT NULL,
-                    outcome TEXT NOT NULL,
-                    package_name TEXT NOT NULL,
-                    mutated_file TEXT NOT NULL,
-                    mutant_name TEXT NOT NULL,
-                    duration_ms INTEGER NOT NULL DEFAULT 0,
-                    created_at INTEGER NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_mutant_cache_repo_created
-                    ON mutant_cache(repo_id, created_at DESC);
-                CREATE INDEX IF NOT EXISTS idx_mutant_cache_created_at
-                    ON mutant_cache(created_at);
-                CREATE INDEX IF NOT EXISTS idx_runs_repo_state_created
-                    ON runs(repo_id, state, created_at DESC);
-                "#,
-            )
-            .execute(&mut *conn)
-            .await?;
-            record_migration(&mut conn, 8, "v8_mutant_cache", now).await?;
-        }
-
-        Ok::<(), anyhow::Error>(())
+        record_migration(&mut tx, 3, "v3_runs_observability_and_indexes", now).await?;
     }
-    .await;
 
-    match res {
-        Ok(()) => {
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-            Err(err)
-        }
+    if !applied.contains(&4) {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS step_queue_entries (
+                ticket_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                repo_id TEXT NOT NULL,
+                pr_key TEXT NOT NULL,
+                step_id TEXT NOT NULL,
+                concurrency_group TEXT NOT NULL,
+                weight INTEGER NOT NULL DEFAULT 1,
+                state TEXT NOT NULL,
+                enqueued_at_unix_ms INTEGER NOT NULL,
+                started_at_unix_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_step_queue_group_state
+                ON step_queue_entries(concurrency_group, state, enqueued_at_unix_ms);
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        record_migration(&mut tx, 4, "v4_step_queue_entries", now).await?;
     }
+
+    if !applied.contains(&5) {
+        let cols = sqlx::query("PRAGMA table_info(runs);")
+            .fetch_all(&mut *tx)
+            .await?;
+        if !cols
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "provenance_bundle_cas_hash")
+        {
+            sqlx::query(
+                "ALTER TABLE runs ADD COLUMN provenance_bundle_cas_hash TEXT NOT NULL DEFAULT '';",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        record_migration(&mut tx, 5, "v5_runs_provenance_bundle", now).await?;
+    }
+
+    if !applied.contains(&6) {
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_action_cache_created_at ON action_cache(created_at);",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_runs_state_created ON runs(state, created_at);",
+        )
+        .execute(&mut *tx)
+        .await?;
+        record_migration(&mut tx, 6, "v6_perf_indexes", now).await?;
+    }
+
+    if !applied.contains(&7) {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS compiler_cache (
+                cache_key TEXT PRIMARY KEY,
+                cas_hash TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                last_accessed_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_compiler_cache_last_accessed
+                ON compiler_cache(last_accessed_at);
+            CREATE INDEX IF NOT EXISTS idx_compiler_cache_cas_hash
+                ON compiler_cache(cas_hash);
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        record_migration(&mut tx, 7, "v7_compiler_cache", now).await?;
+    }
+
+    if !applied.contains(&8) {
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS mutant_cache (
+                mutant_key TEXT PRIMARY KEY,
+                repo_id TEXT NOT NULL,
+                outcome TEXT NOT NULL,
+                package_name TEXT NOT NULL,
+                mutated_file TEXT NOT NULL,
+                mutant_name TEXT NOT NULL,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_mutant_cache_repo_created
+                ON mutant_cache(repo_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_mutant_cache_created_at
+                ON mutant_cache(created_at);
+            CREATE INDEX IF NOT EXISTS idx_runs_repo_state_created
+                ON runs(repo_id, state, created_at DESC);
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+        record_migration(&mut tx, 8, "v8_mutant_cache", now).await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
 }
 
 async fn record_migration(
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Sqlite>,
+    conn: &mut sqlx::SqliteConnection,
     version: i64,
     name: &str,
     applied_at: i64,
@@ -2292,7 +2256,7 @@ async fn record_migration(
         .bind(version)
         .bind(name)
         .bind(applied_at)
-        .execute(&mut **conn)
+        .execute(conn)
         .await?;
     Ok(())
 }
@@ -5200,5 +5164,227 @@ mod tests {
         for t in tasks {
             t.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn issue_405_cancelled_begin_immediate_tx_rolls_back_without_write_lock_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = Arc::new(CasStore::open(dir.path()).await.unwrap());
+
+        // Dropping an active `begin_with("BEGIN IMMEDIATE")` transaction must roll back cleanly
+        // so subsequent writes succeed immediately without SQLITE_BUSY or nested-tx errors.
+        {
+            let mut tx = cas.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            sqlx::query(
+                "INSERT INTO mutant_cache (mutant_key, repo_id, outcome, package_name, mutated_file, mutant_name, duration_ms, created_at) \
+                 VALUES (?, 'acme/app', 'caught', 'pkg', 'src/lib.rs', 'dropped_mut', 1, 1)",
+            )
+            .bind(format!("{:064x}", 0xabu64))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+            // Intentionally drop `tx` without commit.
+        }
+
+        let dropped_key = format!("{:064x}", 0xabu64);
+        assert!(
+            cas.get_mutant_outcomes(std::slice::from_ref(&dropped_key))
+                .await
+                .unwrap()
+                .is_empty(),
+            "dropped transaction must have rolled back uncommitted mutant row"
+        );
+
+        let mk_run = |id: &str| StoredRun {
+            run_id: id.into(),
+            repo_id: "acme/app".into(),
+            base_commit: "deadbeef".into(),
+            virtual_tree_hash: format!("sha256:{:064x}", 1u64),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 10,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            actor_json: "{}".into(),
+            actor_id: "dev".into(),
+            actor_kind: "human".into(),
+            model_name: None,
+            session_id: Some("sess-405".into()),
+            attempt_number: 0,
+            tokens_saved: 0,
+            compute_vcpu_ms: 0,
+            cache_hits_exact: 0,
+            cache_hits_ast: 0,
+            cache_misses: 0,
+            eval_verdicts_json: "[]".into(),
+        };
+
+        // Abort/cancel in-flight write futures and verify immediate subsequent writes succeed.
+        for i in 0..10u64 {
+            let cas_a = cas.clone();
+            let run = mk_run(&format!("run-abort-{i}"));
+            let h1 = tokio::spawn(async move { cas_a.upsert_run_with_attempt(&run).await });
+            let cas_b = cas.clone();
+            let h2 = tokio::spawn(async move {
+                cas_b
+                    .put_mutant_outcomes(&[StoredMutantOutcome {
+                        mutant_key: format!("{:064x}", 100 + i),
+                        repo_id: "acme/app".into(),
+                        outcome: "caught".into(),
+                        package_name: "pkg".into(),
+                        mutated_file: "src/lib.rs".into(),
+                        mutant_name: format!("m_{i}"),
+                        duration_ms: i,
+                    }])
+                    .await
+            });
+            tokio::task::yield_now().await;
+            h1.abort();
+            h2.abort();
+            let _ = h1.await;
+            let _ = h2.await;
+        }
+
+        let attempt = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cas.upsert_run_with_attempt(&mk_run("run-final")),
+        )
+        .await
+        .expect("write after aborted transactions must not stall on SQLITE_BUSY")
+        .unwrap();
+        assert!(attempt >= 1);
+
+        let inserted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cas.put_mutant_outcomes(&[StoredMutantOutcome {
+                mutant_key: format!("{:064x}", 999u64),
+                repo_id: "acme/app".into(),
+                outcome: "caught".into(),
+                package_name: "pkg".into(),
+                mutated_file: "src/lib.rs".into(),
+                mutant_name: "final_mut".into(),
+                duration_ms: 5,
+            }]),
+        )
+        .await
+        .expect("mutant insert after aborted transactions must not stall")
+        .unwrap();
+        assert_eq!(inserted, 1);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            cas.gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 0,
+                runs_max_age_secs: None,
+            }),
+        )
+        .await
+        .expect("gc after aborted transactions must not stall")
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_405_compiler_cache_self_heal_preserves_concurrently_overwritten_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let key = "a/b/self-heal-race";
+        let bytes_a = b"artifact-old-a";
+        let bytes_b = b"artifact-new-b";
+
+        let meta_a = cas.put_compiler_cache_entry(key, bytes_a).await.unwrap();
+        let path_a = cas.objects_dir.join(
+            Sha256Digest::parse(&meta_a.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&path_a).unwrap();
+
+        // Simulate concurrent overwrite between `head` and self-heal `DELETE`.
+        let meta_b = cas.put_compiler_cache_entry(key, bytes_b).await.unwrap();
+        assert_ne!(meta_a.cas_hash, meta_b.cas_hash);
+
+        let removed = cas
+            .self_heal_missing_compiler_cache_row(key, &meta_a.cas_hash)
+            .await
+            .unwrap();
+        assert_eq!(removed, 0, "stale hash self-heal must not delete newer row");
+
+        let (fetched, data) = cas
+            .get_compiler_cache_entry(key)
+            .await
+            .unwrap()
+            .expect("overwritten entry must remain intact");
+        assert_eq!(fetched.cas_hash, meta_b.cas_hash);
+        assert_eq!(data, bytes_b);
+
+        // Self-heal for the matching missing hash deletes the stale index row cleanly.
+        let path_b = cas.objects_dir.join(
+            Sha256Digest::parse(&meta_b.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&path_b).unwrap();
+        assert!(cas.get_compiler_cache_entry(key).await.unwrap().is_none());
+        assert!(cas.head_compiler_cache_entry(key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_405_put_action_cache_preserves_rowid_and_gc_read_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let blob1 = cas.put_blob(b"log-one").await.unwrap();
+        let blob2 = cas.put_blob(b"log-two").await.unwrap();
+
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "k1".into(),
+            exit_code: 0,
+            raw_log_cas_hash: blob1.clone(),
+            distilled_json: Some("{\"ok\":true}".into()),
+            duration_ms: 10,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+        let rowid_before: i64 =
+            sqlx::query_scalar("SELECT rowid FROM action_cache WHERE action_key = ?")
+                .bind("k1")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "k1".into(),
+            exit_code: 1,
+            raw_log_cas_hash: blob2.clone(),
+            distilled_json: Some("{\"ok\":false}".into()),
+            duration_ms: 25,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+        let rowid_after: i64 =
+            sqlx::query_scalar("SELECT rowid FROM action_cache WHERE action_key = ?")
+                .bind("k1")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rowid_before, rowid_after,
+            "ON CONFLICT DO UPDATE must preserve rowid for paged GC scans"
+        );
+
+        let updated = cas.get_action_cache("k1").await.unwrap().unwrap();
+        assert_eq!(updated.exit_code, 1);
+        assert_eq!(updated.raw_log_cas_hash, blob2);
+        assert_eq!(updated.duration_ms, 25);
+        assert_eq!(updated.distilled_json.as_deref(), Some("{\"ok\":false}"));
+
+        let stats = cas.gc(3600).await.unwrap();
+        assert_eq!(stats.removed_cache_entries, 0);
+        assert_eq!(cas.get_blob(&blob2).await.unwrap(), b"log-two");
+        assert!(cas.get_blob(&blob1).await.is_err());
     }
 }
