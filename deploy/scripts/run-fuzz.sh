@@ -97,9 +97,6 @@ else
   run_smoke
   PROPTEST_CASES="${SUMEX_PROPTEST_CASES:-512}"
   export PROPTEST_CASES
-  cargo test --locked -p sumex-policy --test proptest_policy
-  cargo test --locked -p sumex-core --test proptest_core
-  cargo test --locked -p sumex-distill --test proptest_distill
-  cargo test --locked -p sumex-server --test proptest_scheduler
+  cargo test --locked --workspace --test 'proptest_*'
   cargo test --locked -p sumex-cli --lib proptest_import_gha
 fi

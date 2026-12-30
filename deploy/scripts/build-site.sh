@@ -6,7 +6,44 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-RAW_OUT="${1:-${ROOT_DIR}/.site-dist}"
+RAW_OUT=""
+
+usage() {
+  cat <<'EOF'
+Usage: build-site.sh [out-dir]
+
+Builds the static landing page (site/) and mdBook documentation portal (/docs/)
+into out-dir (.site-dist/ by default).
+
+Options:
+  -h, --help  Show this help message
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --*)
+      echo "error: unknown option '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+    *)
+      if [[ -n "$RAW_OUT" ]]; then
+        echo "error: unexpected positional argument '$1'" >&2
+        usage >&2
+        exit 1
+      fi
+      RAW_OUT="$1"
+      shift
+      ;;
+  esac
+done
+
+RAW_OUT="${RAW_OUT:-${ROOT_DIR}/.site-dist}"
 if [[ "$RAW_OUT" == /* ]]; then
   OUT_DIR="$RAW_OUT"
 else

@@ -7,37 +7,78 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-MODE="shell"
+RUN_SHELL=0
+RUN_ACTIONS=0
 
-case "${1:-}" in
-  "")
-    ;;
-  --shell)
-    MODE="shell"
-    ;;
-  --actions)
-    MODE="actions"
-    ;;
-  -h|--help)
-    cat <<'EOF'
-Usage: lint-scripts.sh [--shell | --actions]
+usage() {
+  cat <<'EOF'
+Usage: lint-scripts.sh [--shell] [--actions]
 
 Options:
-  --shell    Run shellcheck -x across deploy/scripts/*.sh and py_compile/ruff across deploy/scripts/{,lib/}*.py (default)
+  --shell    Run shellcheck -x across deploy/scripts/*.sh and py_compile/ruff across deploy/scripts/{,lib/}*.py (default when no mode flag is given)
   --actions  Run actionlint explicitly over .github/workflows/*.{yml,yaml}
   -h, --help Show this help message
 EOF
-    exit 0
-    ;;
-  *)
-    echo "error: unknown option '$1'" >&2
-    exit 1
-    ;;
-esac
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --shell)
+      RUN_SHELL=1
+      shift
+      ;;
+    --actions)
+      RUN_ACTIONS=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "error: unknown option '$1'" >&2
+      usage >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ "$RUN_SHELL" -eq 0 && "$RUN_ACTIONS" -eq 0 ]]; then
+  RUN_SHELL=1
+fi
 
 shopt -s nullglob
 
-if [[ "$MODE" == "actions" ]]; then
+if [[ "$RUN_SHELL" -eq 1 ]]; then
+  command -v shellcheck >/dev/null 2>&1 || {
+    echo "error: shellcheck binary not found on PATH" >&2
+    exit 1
+  }
+
+  SCRIPTS=("${ROOT_DIR}"/deploy/scripts/*.sh "${ROOT_DIR}"/deploy/scripts/lib/*.sh)
+  if [[ "${#SCRIPTS[@]}" -eq 0 ]]; then
+    echo "error: no shell scripts found in ${ROOT_DIR}/deploy/scripts" >&2
+    exit 1
+  fi
+
+  shellcheck -x "${SCRIPTS[@]}"
+
+  PY_SCRIPTS=("${ROOT_DIR}"/deploy/scripts/*.py "${ROOT_DIR}"/deploy/scripts/lib/*.py)
+  if [[ "${#PY_SCRIPTS[@]}" -gt 0 ]]; then
+    command -v python3 >/dev/null 2>&1 || {
+      echo "error: python3 binary not found on PATH" >&2
+      exit 1
+    }
+    PYCACHE_TMP="$(mktemp -d)"
+    trap 'rm -rf "$PYCACHE_TMP"' EXIT
+    PYTHONPYCACHEPREFIX="$PYCACHE_TMP" python3 -m py_compile "${PY_SCRIPTS[@]}"
+    if command -v ruff >/dev/null 2>&1; then
+      ruff check "${PY_SCRIPTS[@]}"
+    fi
+  fi
+fi
+
+if [[ "$RUN_ACTIONS" -eq 1 ]]; then
   command -v actionlint >/dev/null 2>&1 || {
     echo "error: actionlint binary not found on PATH" >&2
     exit 1
@@ -47,32 +88,5 @@ if [[ "$MODE" == "actions" ]]; then
     echo "error: no workflow files found in ${ROOT_DIR}/.github/workflows" >&2
     exit 1
   fi
-  exec actionlint "${WORKFLOWS[@]}"
-fi
-
-command -v shellcheck >/dev/null 2>&1 || {
-  echo "error: shellcheck binary not found on PATH" >&2
-  exit 1
-}
-
-SCRIPTS=("${ROOT_DIR}"/deploy/scripts/*.sh "${ROOT_DIR}"/deploy/scripts/lib/*.sh)
-if [[ "${#SCRIPTS[@]}" -eq 0 ]]; then
-  echo "error: no shell scripts found in ${ROOT_DIR}/deploy/scripts" >&2
-  exit 1
-fi
-
-shellcheck -x "${SCRIPTS[@]}"
-
-PY_SCRIPTS=("${ROOT_DIR}"/deploy/scripts/*.py "${ROOT_DIR}"/deploy/scripts/lib/*.py)
-if [[ "${#PY_SCRIPTS[@]}" -gt 0 ]]; then
-  command -v python3 >/dev/null 2>&1 || {
-    echo "error: python3 binary not found on PATH" >&2
-    exit 1
-  }
-  PYCACHE_TMP="$(mktemp -d)"
-  trap 'rm -rf "$PYCACHE_TMP"' EXIT
-  PYTHONPYCACHEPREFIX="$PYCACHE_TMP" python3 -m py_compile "${PY_SCRIPTS[@]}"
-  if command -v ruff >/dev/null 2>&1; then
-    ruff check "${PY_SCRIPTS[@]}"
-  fi
+  actionlint "${WORKFLOWS[@]}"
 fi

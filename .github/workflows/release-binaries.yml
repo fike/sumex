@@ -194,7 +194,7 @@ jobs:
         run: |
           npm test
           if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "NPM_TOKEN secret is not configured; skipping npm publish (SDK tests passed)."
-            exit 0
+            echo "::error::NPM_TOKEN secret is not configured; refusing to skip @sumex/sdk publish on release tag." >&2
+            exit 1
           fi
           npm publish --provenance --access public
