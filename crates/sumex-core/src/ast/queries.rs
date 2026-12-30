@@ -89,6 +89,20 @@ pub const RUST_TEST_INTEGRITY_SCM: &str = r#"
     arguments: (token_tree) @_inner_cfg_args)
   (#eq? @_inner_cfg_attr "cfg_attr")
   (#match? @_inner_cfg_args "(^|[^A-Za-z0-9_])(allow|expect|ignore)([^A-Za-z0-9_]|$)")) @suppression
+
+(attribute_item
+  (attribute
+    (identifier) @_cfg_dead
+    arguments: (token_tree) @_cfg_dead_args)
+  (#eq? @_cfg_dead "cfg")
+  (#match? @_cfg_dead_args "^\\(\\s*(false|any\\(\\s*\\))\\s*\\)$")) @suppression
+
+(inner_attribute_item
+  (attribute
+    (identifier) @_inner_cfg_dead
+    arguments: (token_tree) @_inner_cfg_dead_args)
+  (#eq? @_inner_cfg_dead "cfg")
+  (#match? @_inner_cfg_dead_args "^\\(\\s*(false|any\\(\\s*\\))\\s*\\)$")) @suppression
 "#;
 
 pub const RUST_ENCLOSING_SYMBOL_SCM: &str = r#"
@@ -149,7 +163,7 @@ pub const TYPESCRIPT_TEST_INTEGRITY_SCM: &str = r#"
     object: (identifier) @_skip_obj
     property: (property_identifier) @_skip_prop)
   (#match? @_skip_obj "^(it|test|describe)$")
-  (#match? @_skip_prop "^(skip|todo)$")) @suppression
+  (#match? @_skip_prop "^(skip|todo|only)$")) @suppression
 
 ((comment) @suppression
   (#match? @suppression "(@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable)"))
@@ -223,14 +237,14 @@ pub const PYTHON_TEST_INTEGRITY_SCM: &str = r#"
 
 (decorator
   (_) @_dec
-  (#match? @_dec "(pytest\\.mark\\.skip|unittest\\.skip|skipIf|skipUnless)")) @suppression
+  (#match? @_dec "(pytest\\.mark\\.(skip|xfail)|unittest\\.(skip|expectedFailure)|skipIf|skipUnless)")) @suppression
 
 (call
   function: (attribute
     object: (identifier) @_skip_obj
     attribute: (identifier) @_skip_attr)
   (#eq? @_skip_obj "pytest")
-  (#eq? @_skip_attr "skip")) @suppression
+  (#match? @_skip_attr "^(skip|xfail)$")) @suppression
 
 ((comment) @suppression
   (#match? @suppression "(#\\s*noqa|#\\s*ruff:\\s*noqa|#\\s*type:\\s*ignore|#\\s*pylint:\\s*disable)"))
@@ -331,6 +345,16 @@ pub const JAVA_TEST_INTEGRITY_SCM: &str = r#"
     (annotation name: (_) @_sann)
   ]
   (#match? @_sann "(^|\\.)(Disabled|Ignore|SuppressWarnings)$")) @suppression
+
+(method_invocation
+  object: (identifier) @_assume_obj
+  name: (identifier) @_assume_meth
+  (#match? @_assume_obj "^(Assume|Assumptions)$")
+  (#match? @_assume_meth "^assume")) @suppression
+
+(method_invocation
+  name: (identifier) @_assume_fn
+  (#match? @_assume_fn "^(assumeTrue|assumeFalse|assumeNotNull|assumeNoException|assumeThat)$")) @suppression
 "#;
 
 pub const JAVA_ENCLOSING_SYMBOL_SCM: &str = r#"
