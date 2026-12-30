@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 use std::io::ErrorKind;

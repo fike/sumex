@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::audit::AuditActor;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};

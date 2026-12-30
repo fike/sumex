@@ -59,14 +59,15 @@ Sumex runs a **Two-Plane Hybrid CI/CD Architecture**:
   - `test-doc`: `cargo test --workspace --doc`
   - `test-e2e`: `cargo test --workspace --test '*'`
   - `verify-perf-cache-gate`: `cargo test --locked -p sumex-core --test perf_regression`
-  - `test-mutation-diff-{0..2}` *(pre_pr)* & `test-mutation-diff-full{,-0..-2}` *(on_demand `/test`)*: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (auto-uses `cargo-nextest` + `lld`, `--coverage .sumex-coverage/lcov.info`, and `SUMEX_DIFF_FILE`, paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
+  - `test-mutation-diff`, `test-mutation-diff-1`, `test-mutation-diff-2` *(pre_pr)* & `test-mutation-diff-full{,-0..-2}` *(on_demand `/test`)*: `./deploy/scripts/run-mutants-diff.sh --allow-no-git` (auto-uses `cargo-nextest` + `lld`, `--coverage .sumex-coverage/lcov.info`, and `SUMEX_DIFF_FILE`, paired with `verify-mutants-diff`: `./deploy/scripts/test-mutants-diff.sh`)
+  - `check-wasm-grammars`: `cargo test --locked -p sumex-core --features wasm-grammars --lib` (verifies the optional WASM grammar cache feature)
   - **Nightly `scheduled` mutation sweeps (`0 3 * * *` UTC, `cache_policy: "read_write"`):** `test-mutation-diff-crate` (`sumex-diff`), `test-mutation-dsl` (`sumex-dsl`), `test-mutation` / `test-mutation-policy-{1,2}` (`sumex-policy` shards `0/3..2/3`), `test-mutation-core-{0..5}` (`sumex-core` shards `0/6..5/6`, `--cargo-test-arg=--lib`), `test-mutation-runner-{env,sandbox,seed}`, `test-mutation-distill-{core,parsers}`, and `test-mutation-server-engine` (0 surviving mutants via `./deploy/scripts/run-mutants.sh`)
   - `test-coverage`: `./deploy/scripts/run-coverage.sh --lcov-out .sumex-coverage/lcov.info` (`cargo llvm-cov --workspace --summary-only --fail-under-lines 80`)
-  - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys)
+  - `sast-uirapia`: `uirapia scan .` (`0` findings `>= high`, zero hardcoded secrets/keys; refresh the offline advisory catalog via `uirapia advisories sync .` when online or building worker images)
   - `verify-site`: `./deploy/scripts/test-site-build.sh` (static site bundle, asset hashes, relative links, HTML/JS safety, and idempotent `gh-pages` dry-run)
   - `verify-agents`: `./deploy/scripts/test-sync-agents.sh` (validates `AGENTS.md` size budgets, `SKILL.md` / subagent `Apache-2.0` metadata, and zero drift across multi-agent adapters)
-  - `verify-versions`: `./deploy/scripts/verify-versions.sh` (checks version parity across `Cargo.toml`, `sdks/typescript/package.json`, `deploy/helm/sumex/Chart.yaml`, `CHANGELOG.md`, `site/`, and `run-mutants*.sh`)
-  - `verify-install` / `verify-cross-build`: `./deploy/scripts/test-install.sh` and `./deploy/scripts/test-cross-build.sh` (`cross-build.sh`)
+  - `verify-versions`: `./deploy/scripts/verify-versions.sh` (checks version parity across `Cargo.toml`, `sdks/typescript/package.json`, `deploy/helm/sumex/Chart.yaml`, `CHANGELOG.md`, `site/`, `run-mutants*.sh`, and `SKILL.md`)
+  - `verify-install` / `verify-install-full` / `verify-cross-build`: `./deploy/scripts/test-install.sh --fast` (`pre_pr`), full `./deploy/scripts/test-install.sh` (`post_merge`), and `./deploy/scripts/test-cross-build.sh` (`cross-build.sh`)
   - `verify-scorecard-compare` / `verify-helm-sdk` / `verify-infra-policies` / `verify-docker-compose-static` / `lint-shell` / `lint-actions`: release-gate verification scripts (`run-scorecard.sh`, Helm/SDK, Conftest/Uirapia/Hadolint, Compose static checks, ShellCheck & actionlint)
   - `audit-rustsec` / `deny-rust`: `./deploy/scripts/audit-rustsec.sh` and `./deploy/scripts/check-cargo-deny.sh` ([`deny.toml`](./deny.toml))
   - `fuzz-smoke` / `fuzz-scheduled`: `./deploy/scripts/run-fuzz.sh --smoke` (`pre_pr`) and `--scheduled`

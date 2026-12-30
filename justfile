@@ -26,9 +26,17 @@ lint: fmt-check clippy
 test-unit:
     cargo test --workspace --lib --bins
 
+# Run workspace doc tests.
+test-doc:
+    cargo test --workspace --doc --locked
+
 # Run workspace integration and E2E tests.
 test-e2e:
     cargo test --workspace --tests
+
+# Run cache and AST early-cutoff performance regression gate.
+verify-perf-cache-gate:
+    cargo test --locked -p sumex-core --test perf_regression
 
 # Run full workspace unit, binary, and integration test suites.
 test: test-unit test-e2e
@@ -44,6 +52,10 @@ mutants-core shard="0":
 # Run incremental mutation testing over the current diff.
 mutants-diff:
     ./deploy/scripts/run-mutants-diff.sh
+
+# Run offline regression tests for run-mutants-diff.sh.
+verify-mutants-diff:
+    ./deploy/scripts/test-mutants-diff.sh
 
 # Enforce >= 80% workspace line coverage.
 cov:
@@ -96,13 +108,30 @@ verify-versions:
     ./deploy/scripts/verify-versions.sh
     ./deploy/scripts/test-verify-versions.sh
 
+# Verify documentation parity against live sources and tests.
+verify-docs-parity:
+    ./deploy/scripts/verify-docs-parity.sh
+    ./deploy/scripts/test-verify-docs-parity.sh
+
+# Verify documentation scannability density (advisory style check).
+verify-docs-style:
+    ./deploy/scripts/verify-docs-parity.sh --mode style
+
 # Run reproducible release packaging and Cosign installer verification tests.
 test-install:
     ./deploy/scripts/test-install.sh
+
+# Run fast mock-archive installer verification checks (no cargo --release build).
+test-install-fast:
+    ./deploy/scripts/test-install.sh --fast
+
+# Verify Docker Compose configuration statically.
+verify-docker-compose-static:
+    ./deploy/scripts/test-docker-compose.sh --static-only
 
 # Verify @sumex/sdk packaging and Helm deployment profiles.
 test-helm-sdk:
     ./deploy/scripts/test-helm-sdk.sh
 
 # Run standard pre-PR gate bundle (mirrors AGENTS.md fast/local checks).
-pre-pr: lint test test-sync-agents lint-scripts lint-actions verify-versions test-helm-sdk infra-policies site-test security scorecard
+pre-pr: lint test test-sync-agents lint-scripts lint-actions verify-versions verify-docs-parity verify-docs-style verify-docker-compose-static test-helm-sdk infra-policies site-test security scorecard

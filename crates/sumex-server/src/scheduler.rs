@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use crate::engine::{PatchSubmission, SumexEngine};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};

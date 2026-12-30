@@ -31,6 +31,21 @@ use tokio::net::TcpListener;
 use tonic::transport::{Endpoint, Server};
 use tonic::{Request, Response, Status};
 
+async fn bind_loopback_pair() -> (TcpListener, TcpListener, u16) {
+    for _ in 0..32 {
+        let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = primary.local_addr().unwrap().port();
+        match TcpListener::bind(std::net::SocketAddr::from(([127, 0, 0, 2], port))).await {
+            Ok(secondary) => return (primary, secondary, port),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(err) => panic!("failed to bind 127.0.0.2:{port}: {err}"),
+        }
+    }
+    panic!(
+        "failed to allocate matching ephemeral port on 127.0.0.1 and 127.0.0.2 after 32 attempts"
+    );
+}
+
 fn mk_step(id: &str, cmd: Vec<&str>) -> StepSpec {
     StepSpec {
         id: id.into(),
@@ -5472,7 +5487,6 @@ async fn wave_b4_registry_preserves_pressure_respects_active_slots_suppresses_he
 async fn wave_c3_pool_b_lease_channel_ceiling_and_slot_pacing() {
     use crate::cluster::tests::mk_test_step;
     use axum::http::StatusCode;
-    use std::net::SocketAddr;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Notify;
 
@@ -5843,11 +5857,7 @@ async fn wave_c3_pool_b_lease_channel_ceiling_and_slot_pacing() {
     wd_srv.abort();
 
     // (e) Queue wakeups on release_run_lease, failed-claim eviction, and shutdown.
-    let we1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let we_port = we1_listener.local_addr().unwrap().port();
-    let we2_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], we_port)))
-        .await
-        .unwrap();
+    let (we1_listener, we2_listener, we_port) = bind_loopback_pair().await;
     let entered_e = Arc::new(Notify::new());
     let gate_e = Arc::new(Notify::new());
     let step_log_e = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6050,7 +6060,6 @@ async fn wave_c3_pool_b_lease_channel_ceiling_and_slot_pacing() {
 #[tokio::test]
 async fn issue_274_pool_b_intra_run_parallelism_fairness_eviction_and_multi_slot() {
     use crate::cluster::tests::mk_test_step;
-    use std::net::SocketAddr;
     use tokio::sync::Notify;
 
     let dir = tempfile::tempdir().unwrap();
@@ -6438,11 +6447,7 @@ async fn issue_274_pool_b_intra_run_parallelism_fairness_eviction_and_multi_slot
         )
     };
     let spawn_pair_workers = |max_slots: u32| async move {
-        let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = l1.local_addr().unwrap().port();
-        let l2 = TcpListener::bind(SocketAddr::from(([127, 0, 0, 2], port)))
-            .await
-            .unwrap();
+        let (l1, l2, port) = bind_loopback_pair().await;
         let in_flight = Arc::new(AtomicUsize::new(0));
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let barrier = Arc::new(tokio::sync::Barrier::new(2));

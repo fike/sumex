@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 #![forbid(unsafe_code)]
 
 use oxc_allocator::Allocator;
@@ -1266,6 +1268,37 @@ mod tests {
             test_unit.inputs.iter().any(|p| p == ".sumex/pipeline.ts"),
             "test-unit must include '.sumex/pipeline.ts' in inputs"
         );
+        assert!(
+            !test_unit.flakiness.retry_on_fail,
+            "test-unit must not silently mask flakes with retry_on_fail"
+        );
+        let wasm_grammars = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "check-wasm-grammars")
+            .expect("expected step 'check-wasm-grammars' in repo .sumex/pipeline.ts");
+        assert_eq!(wasm_grammars.stage, sumex_core::Stage::PrePr);
+        assert_eq!(wasm_grammars.depends_on, vec!["check".to_string()]);
+        assert!(
+            wasm_grammars.command.iter().any(|a| a == "wasm-grammars"),
+            "check-wasm-grammars must enable the wasm-grammars feature"
+        );
+        let verify_install = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "verify-install")
+            .expect("expected step 'verify-install' in repo .sumex/pipeline.ts");
+        assert_eq!(verify_install.stage, sumex_core::Stage::PrePr);
+        assert!(
+            verify_install.command.iter().any(|a| a == "--fast"),
+            "verify-install must use --fast on pre_pr"
+        );
+        let verify_install_full = dag
+            .steps
+            .iter()
+            .find(|s| s.id == "verify-install-full")
+            .expect("expected step 'verify-install-full' in repo .sumex/pipeline.ts");
+        assert_eq!(verify_install_full.stage, sumex_core::Stage::PostMerge);
         let dsl_mutants = dag
             .steps
             .iter()
@@ -1448,42 +1481,30 @@ mod tests {
                 "test-mutation-diff-full-2".to_string(),
             ]
         );
-        for (sweep_id, expected_dep) in [
-            ("test-mutation-diff-crate", "test-unit"),
-            ("test-mutation", "test-mutation-diff-crate"),
-            ("test-mutation-core-0", "test-mutation"),
-            ("test-mutation-core-3", "test-mutation-core-0"),
-            ("test-mutation-runner-sandbox", "test-mutation-core-3"),
-            ("test-mutation-runner-seed", "test-mutation-runner-sandbox"),
-            ("test-mutation-runner-exec", "test-mutation-runner-seed"),
-            ("test-mutation-server-github-0", "test-mutation-runner-exec"),
-            ("test-mutation-dsl", "test-unit"),
-            ("test-mutation-runner-env", "test-mutation-dsl"),
-            ("test-mutation-policy-1", "test-mutation-runner-env"),
-            ("test-mutation-core-1", "test-mutation-policy-1"),
-            ("test-mutation-core-4", "test-mutation-core-1"),
-            ("test-mutation-distill-parsers", "test-mutation-core-4"),
-            (
-                "test-mutation-distill-sarif",
-                "test-mutation-distill-parsers",
-            ),
-            (
-                "test-mutation-server-github-1",
-                "test-mutation-distill-sarif",
-            ),
-            ("test-mutation-distill-core", "test-unit"),
-            ("test-mutation-policy-2", "test-mutation-distill-core"),
-            ("test-mutation-core-2", "test-mutation-policy-2"),
-            ("test-mutation-core-5", "test-mutation-core-2"),
-            ("test-mutation-server-engine", "test-mutation-core-5"),
-            (
-                "test-mutation-server-cluster",
-                "test-mutation-server-engine",
-            ),
-            (
-                "test-mutation-server-github-2",
-                "test-mutation-server-cluster",
-            ),
+        for sweep_id in [
+            "test-mutation-diff-crate",
+            "test-mutation",
+            "test-mutation-core-0",
+            "test-mutation-core-3",
+            "test-mutation-runner-sandbox",
+            "test-mutation-runner-seed",
+            "test-mutation-runner-exec",
+            "test-mutation-server-github-0",
+            "test-mutation-dsl",
+            "test-mutation-runner-env",
+            "test-mutation-policy-1",
+            "test-mutation-core-1",
+            "test-mutation-core-4",
+            "test-mutation-distill-parsers",
+            "test-mutation-distill-sarif",
+            "test-mutation-server-github-1",
+            "test-mutation-distill-core",
+            "test-mutation-policy-2",
+            "test-mutation-core-2",
+            "test-mutation-core-5",
+            "test-mutation-server-engine",
+            "test-mutation-server-cluster",
+            "test-mutation-server-github-2",
         ] {
             let sweep_step = dag
                 .steps
@@ -1501,9 +1522,14 @@ mod tests {
             assert_eq!(sweep_step.cache_policy, sumex_core::CachePolicy::ReadWrite);
             assert_eq!(sweep_step.isolation, sumex_core::IsolationTier::Warm);
             assert_eq!(
+                sweep_step.concurrency_group.as_deref(),
+                Some("mutation"),
+                "step '{sweep_id}' must share the mutation concurrency_group"
+            );
+            assert_eq!(
                 sweep_step.depends_on,
-                vec![expected_dep.to_string()],
-                "step '{sweep_id}' must stay chained in its non-overlapping mutation lane"
+                vec!["test-unit".to_string()],
+                "step '{sweep_id}' must depend directly on test-unit for dynamic ready-queue scheduling"
             );
         }
         for (step_id, expected_files, expected_shard) in [
