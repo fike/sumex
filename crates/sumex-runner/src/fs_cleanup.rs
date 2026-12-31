@@ -91,7 +91,7 @@ pub fn remove_tempdir_writable(dir: tempfile::TempDir) {
 }
 
 #[cfg(unix)]
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: `geteuid` takes no arguments and cannot fail.
     unsafe { libc::geteuid() }
 }
@@ -247,6 +247,11 @@ fn read_owner_pid_marker(dir: &Path) -> Option<OwnerPidMarker> {
     }
     let raw = std::fs::read_to_string(path).ok()?;
     parse_owner_marker(&raw)
+}
+
+/// Returns `true` when `dir` carries a `.sumex-owner-pid` marker whose owning process is alive.
+pub(crate) fn is_dir_owner_marker_alive(dir: &Path) -> bool {
+    read_owner_pid_marker(dir).is_some_and(|marker| is_owner_marker_alive(&marker))
 }
 
 fn format_tracked_child_record(rec: &TrackedChildRecord) -> String {

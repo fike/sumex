@@ -649,12 +649,8 @@ async fn start_single_service(
                     allowed_branch_hook_origins,
                 )
                 .await?;
-                if let Some(pw) = handle
-                    .database_url
-                    .as_deref()
-                    .and_then(branch_hook::extract_url_password)
-                {
-                    redaction_values.push(pw);
+                if let Some(uri) = handle.database_url.as_deref() {
+                    redaction_values.extend(branch_hook::extract_url_password_redactions(uri));
                 }
                 branch_handle = Some(handle);
             }

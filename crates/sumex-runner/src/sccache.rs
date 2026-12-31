@@ -4,15 +4,19 @@
 //! untrusted / `HIGH`-risk runs and per-step isolated Unix domain sockets.
 
 use super::StepDispatchContext;
-use super::sandbox::PreparedStepSandbox;
 use super::sandbox::landlock::is_safe_landlock_derived_path;
+use super::sandbox::{KernelIsolationMode, KernelSandboxConfig, PreparedStepSandbox};
+use crate::RunnerError;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use sumex_core::{IsolationTier, Stage, StepSpec};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
+use tokio::sync::{Semaphore, watch};
 use tracing::{debug, warn};
 
 const SCCACHE_IDLE_TIMEOUT_SECS: &str = "0";
@@ -21,6 +25,12 @@ const SCCACHE_START_POLL: Duration = Duration::from_millis(10);
 const SCCACHE_STATS_TIMEOUT: Duration = Duration::from_secs(2);
 const SCCACHE_STOP_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+const MAX_WEBDAV_PROXY_HEAD_BYTES: usize = 64 * 1024;
+const MAX_WEBDAV_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_WEBDAV_PROXY_CONCURRENT_CONNECTIONS: usize = 64;
+const WEBDAV_PROXY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WEBDAV_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const WEBDAV_PROXY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Remote WebDAV storage backend configuration for `sccache`.
 /// `Debug` redacts `bearer_token` so credentials never leak into logs.
@@ -238,17 +248,505 @@ pub fn parse_sccache_stats_json(raw: &[u8]) -> Option<SccacheStats> {
     Some(SccacheStats { hits, misses })
 }
 
-fn resolve_local_cache_dir(cfg: &SccacheConfig, read_only: bool) -> Option<PathBuf> {
-    let cache_dir = cfg.cache_dir.as_ref()?;
-    if !is_safe_landlock_derived_path(cache_dir) {
+/// Derives a repo-scoped `SCCACHE_WEBDAV_KEY_PREFIX` bounded to `MAX_SCCACHE_KEY_PREFIX_BYTES`.
+pub(crate) fn derive_scoped_sccache_key_prefix(
+    base_prefix: Option<&str>,
+    repo_id: &str,
+) -> Result<Option<String>, String> {
+    let base = match base_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => Some(validate_sccache_key_prefix(p)?),
+        None => None,
+    };
+    let trimmed_repo = repo_id.trim();
+    if trimmed_repo.is_empty() {
+        return Ok(base);
+    }
+    let scope = crate::cargo_slots::derive_repo_scope_for_id(trimmed_repo);
+    let combined = match base {
+        Some(p) => format!("{p}/{scope}"),
+        None => scope,
+    };
+    validate_sccache_key_prefix(&combined).map(Some)
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_proxy_nonce_hex() -> Result<String, RunnerError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|err| {
+        RunnerError::Sandbox(format!(
+            "CSPRNG failed generating sccache proxy nonce: {err}"
+        ))
+    })?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn is_valid_proxy_rel_path(rest: &str, allow_empty: bool) -> bool {
+    if rest.is_empty() {
+        return allow_empty;
+    }
+    if rest.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+        return false;
+    }
+    sumex_core::is_valid_compiler_cache_key(rest)
+}
+
+struct WebDavProxyState {
+    client: reqwest::Client,
+    upstream_endpoint: String,
+    bearer_token: Option<String>,
+    scoped_key_prefix: Option<String>,
+    session_nonce: String,
+    read_only: bool,
+}
+
+/// Host-side loopback HTTP/1.1 WebDAV proxy so `SCCACHE_WEBDAV_TOKEN` never enters the
+/// `sccache` daemon process environment, `read_only` is enforced server-side, and keys are
+/// automatically isolated per `repo_id` trust domain.
+pub(crate) struct SccacheWebDavProxy {
+    port: u16,
+    session_nonce: String,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl SccacheWebDavProxy {
+    pub(crate) async fn start(
+        remote: &SccacheRemoteConfig,
+        read_only: bool,
+        repo_id: &str,
+    ) -> Result<Self, String> {
+        let upstream_endpoint = validate_sccache_remote_endpoint(&remote.endpoint)?;
+        let scoped_key_prefix =
+            derive_scoped_sccache_key_prefix(remote.key_prefix.as_deref(), repo_id)?;
+        let bearer_token = match remote.bearer_token.as_deref() {
+            Some(tok) if !is_valid_sccache_bearer_token(tok) => {
+                return Err("rejected invalid remote sccache bearer token".to_string());
+            }
+            Some(tok) => Some(tok.to_string()),
+            None => None,
+        };
+        let session_nonce = generate_proxy_nonce_hex().map_err(|e| e.to_string())?;
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(WEBDAV_PROXY_CONNECT_TIMEOUT)
+            .timeout(WEBDAV_PROXY_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|e| format!("failed building sccache WebDAV proxy client: {e}"))?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("failed binding sccache WebDAV proxy: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("failed reading sccache WebDAV proxy port: {e}"))?
+            .port();
+        let state = Arc::new(WebDavProxyState {
+            client,
+            upstream_endpoint,
+            bearer_token,
+            scoped_key_prefix,
+            session_nonce: session_nonce.clone(),
+            read_only,
+        });
+        let sem = Arc::new(Semaphore::new(MAX_WEBDAV_PROXY_CONCURRENT_CONNECTIONS));
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            handle_webdav_proxy_connection(stream, st).await;
+                        });
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            session_nonce,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+
+    pub(crate) fn local_endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}/{}", self.port, self.session_nonce)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+}
+
+impl Drop for SccacheWebDavProxy {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+async fn write_proxy_simple_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    body: &[u8],
+) {
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    if !body.is_empty() {
+        let _ = stream.write_all(body).await;
+    }
+    let _ = stream.flush().await;
+}
+
+async fn read_chunked_body_capped(
+    stream: &mut TcpStream,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, &'static str> {
+    let mut out = Vec::new();
+    let mut scratch = [0u8; 8192];
+    let mut cursor = 0usize;
+    loop {
+        let line_end = loop {
+            if let Some(pos) = buf
+                .get(cursor..)
+                .and_then(|s| s.windows(2).position(|w| w == b"\r\n"))
+            {
+                break cursor + pos;
+            }
+            if buf.len().saturating_sub(cursor) > 128 {
+                return Err("chunk header too large");
+            }
+            let n = tokio::time::timeout(WEBDAV_PROXY_READ_TIMEOUT, stream.read(&mut scratch))
+                .await
+                .map_err(|_| "chunk timeout")?
+                .map_err(|_| "chunk read error")?;
+            if n == 0 {
+                return Err("unexpected EOF reading chunk size");
+            }
+            if let Some(slice) = scratch.get(..n) {
+                buf.extend_from_slice(slice);
+            }
+        };
+        let size_line = std::str::from_utf8(buf.get(cursor..line_end).unwrap_or(&[]))
+            .map_err(|_| "invalid chunk size")?;
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len =
+            usize::from_str_radix(hex_size, 16).map_err(|_| "invalid hex chunk size")?;
+        cursor = line_end + 2;
+        if chunk_len == 0 {
+            return Ok(out);
+        }
+        if out.len().saturating_add(chunk_len) > max_bytes {
+            return Err("body too large");
+        }
+        let needed = cursor.saturating_add(chunk_len).saturating_add(2);
+        while buf.len() < needed {
+            let n = tokio::time::timeout(WEBDAV_PROXY_READ_TIMEOUT, stream.read(&mut scratch))
+                .await
+                .map_err(|_| "chunk timeout")?
+                .map_err(|_| "chunk read error")?;
+            if n == 0 {
+                return Err("unexpected EOF reading chunk payload");
+            }
+            if let Some(slice) = scratch.get(..n) {
+                buf.extend_from_slice(slice);
+            }
+        }
+        if let Some(data) = buf.get(cursor..cursor + chunk_len) {
+            out.extend_from_slice(data);
+        }
+        cursor += chunk_len + 2;
+        if cursor > 65_536 {
+            buf.drain(..cursor);
+            cursor = 0;
+        }
+    }
+}
+
+async fn handle_webdav_proxy_connection(mut stream: TcpStream, state: Arc<WebDavProxyState>) {
+    let mut raw = Vec::with_capacity(4096);
+    let mut scratch = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() >= MAX_WEBDAV_PROXY_HEAD_BYTES {
+            write_proxy_simple_response(&mut stream, 431, "Header Too Large", b"").await;
+            return;
+        }
+        let Ok(Ok(n)) =
+            tokio::time::timeout(WEBDAV_PROXY_READ_TIMEOUT, stream.read(&mut scratch)).await
+        else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if let Some(slice) = scratch.get(..n) {
+            raw.extend_from_slice(slice);
+        }
+    };
+    let head_bytes = raw.get(..header_end).unwrap_or(&[]);
+    let Ok(head_text) = std::str::from_utf8(head_bytes) else {
+        write_proxy_simple_response(&mut stream, 400, "Bad Request", b"").await;
+        return;
+    };
+    let mut lines = head_text.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        write_proxy_simple_response(&mut stream, 400, "Bad Request", b"").await;
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let (Some(method_raw), Some(target_raw), Some(_version)) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        write_proxy_simple_response(&mut stream, 400, "Bad Request", b"").await;
+        return;
+    };
+    let method = method_raw.to_ascii_uppercase();
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+    let mut req_content_type: Option<String> = None;
+    let mut req_depth: Option<String> = None;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let k_lower = k.trim().to_ascii_lowercase();
+            let v_trim = v.trim();
+            match k_lower.as_str() {
+                "content-length" => {
+                    let Ok(n) = v_trim.parse::<usize>() else {
+                        write_proxy_simple_response(&mut stream, 400, "Bad Request", b"").await;
+                        return;
+                    };
+                    if n > MAX_WEBDAV_PROXY_BODY_BYTES {
+                        write_proxy_simple_response(&mut stream, 413, "Payload Too Large", b"")
+                            .await;
+                        return;
+                    }
+                    content_length = Some(n);
+                }
+                "transfer-encoding" if v_trim.to_ascii_lowercase().contains("chunked") => {
+                    is_chunked = true;
+                }
+                "content-type" => req_content_type = Some(v_trim.to_string()),
+                "depth" => req_depth = Some(v_trim.to_string()),
+                _ => {}
+            }
+        }
+    }
+
+    let path_only = target_raw
+        .split_once('?')
+        .map_or(target_raw, |(p, _)| p)
+        .trim_start_matches('/');
+    let (nonce, rel_path) = match path_only.split_once('/') {
+        Some((n, r)) => (n, r.trim_end_matches('/')),
+        None => (path_only, ""),
+    };
+    if !ct_eq(nonce.as_bytes(), state.session_nonce.as_bytes()) {
+        write_proxy_simple_response(&mut stream, 403, "Forbidden", b"invalid session").await;
+        return;
+    }
+    let is_write_method = matches!(
+        method.as_str(),
+        "PUT" | "MKCOL" | "DELETE" | "MOVE" | "COPY" | "PROPPATCH" | "LOCK" | "UNLOCK"
+    );
+    if state.read_only && is_write_method {
+        write_proxy_simple_response(&mut stream, 403, "Forbidden", b"read-only cache").await;
+        return;
+    }
+    let allow_empty_rel = matches!(method.as_str(), "PROPFIND" | "MKCOL");
+    if !is_valid_proxy_rel_path(rel_path, allow_empty_rel) {
+        write_proxy_simple_response(&mut stream, 400, "Bad Request", b"invalid cache path").await;
+        return;
+    }
+    let Ok(req_method) = reqwest::Method::from_bytes(method.as_bytes()) else {
+        write_proxy_simple_response(&mut stream, 405, "Method Not Allowed", b"").await;
+        return;
+    };
+    if !matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "PROPFIND" | "PUT" | "MKCOL"
+    ) {
+        write_proxy_simple_response(&mut stream, 405, "Method Not Allowed", b"").await;
+        return;
+    }
+
+    let rel_path = rel_path.to_string();
+    let mut body_buf = raw.split_off((header_end + 4).min(raw.len()));
+    let body = if is_chunked {
+        match read_chunked_body_capped(&mut stream, &mut body_buf, MAX_WEBDAV_PROXY_BODY_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            Err("body too large") => {
+                write_proxy_simple_response(&mut stream, 413, "Payload Too Large", b"").await;
+                return;
+            }
+            Err(_) => {
+                write_proxy_simple_response(&mut stream, 400, "Bad Request", b"").await;
+                return;
+            }
+        }
+    } else if let Some(expected_len) = content_length {
+        while body_buf.len() < expected_len {
+            let Ok(Ok(n)) =
+                tokio::time::timeout(WEBDAV_PROXY_READ_TIMEOUT, stream.read(&mut scratch)).await
+            else {
+                return;
+            };
+            if n == 0 {
+                write_proxy_simple_response(&mut stream, 400, "Bad Request", b"").await;
+                return;
+            }
+            let take = n.min(expected_len.saturating_sub(body_buf.len()));
+            if let Some(slice) = scratch.get(..take) {
+                body_buf.extend_from_slice(slice);
+            }
+        }
+        body_buf.truncate(expected_len);
+        body_buf
+    } else {
+        Vec::new()
+    };
+
+    let mut upstream_url = state.upstream_endpoint.trim_end_matches('/').to_string();
+    if let Some(ref prefix) = state.scoped_key_prefix {
+        upstream_url.push('/');
+        upstream_url.push_str(prefix);
+    }
+    if !rel_path.is_empty() {
+        upstream_url.push('/');
+        upstream_url.push_str(&rel_path);
+    }
+
+    let mut req = state.client.request(req_method, &upstream_url);
+    if let Some(ref tok) = state.bearer_token {
+        req = req.bearer_auth(tok);
+    }
+    if let Some(ct) = req_content_type {
+        req = req.header("Content-Type", ct);
+    }
+    if let Some(depth) = req_depth {
+        req = req.header("Depth", depth);
+    }
+    if !body.is_empty() {
+        req = req.body(body);
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(_) => {
+            write_proxy_simple_response(&mut stream, 502, "Bad Gateway", b"").await;
+            return;
+        }
+    };
+    let status = resp.status();
+    let resp_ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let resp_cl = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let mut resp_body = Vec::new();
+    if method != "HEAD" {
+        if let Some(cl) = resp_cl.as_deref().and_then(|s| s.parse::<usize>().ok())
+            && cl > MAX_WEBDAV_PROXY_BODY_BYTES
+        {
+            write_proxy_simple_response(&mut stream, 502, "Bad Gateway", b"").await;
+            return;
+        }
+        let Ok(bytes) = resp.bytes().await else {
+            write_proxy_simple_response(&mut stream, 502, "Bad Gateway", b"").await;
+            return;
+        };
+        if bytes.len() > MAX_WEBDAV_PROXY_BODY_BYTES {
+            write_proxy_simple_response(&mut stream, 502, "Bad Gateway", b"").await;
+            return;
+        }
+        resp_body = bytes.to_vec();
+    }
+    let mut head_out = format!(
+        "HTTP/1.1 {} {}\r\nConnection: close\r\n",
+        status.as_u16(),
+        status.canonical_reason().unwrap_or("OK")
+    );
+    if let Some(ct) = resp_ct {
+        head_out.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(etag) = resp_etag {
+        head_out.push_str(&format!("ETag: {etag}\r\n"));
+    }
+    if method == "HEAD" {
+        if let Some(cl) = resp_cl {
+            head_out.push_str(&format!("Content-Length: {cl}\r\n"));
+        }
+    } else {
+        head_out.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+    }
+    head_out.push_str("\r\n");
+    let _ = stream.write_all(head_out.as_bytes()).await;
+    if !resp_body.is_empty() {
+        let _ = stream.write_all(&resp_body).await;
+    }
+    let _ = stream.flush().await;
+}
+
+fn resolve_local_cache_dir(cfg: &SccacheConfig, read_only: bool, repo_id: &str) -> Option<PathBuf> {
+    let base_cache_dir = cfg.cache_dir.as_ref()?;
+    if !is_safe_landlock_derived_path(base_cache_dir) {
         warn!(
-            cache_dir = %cache_dir.display(),
+            cache_dir = %base_cache_dir.display(),
             "rejected unsafe sccache cache directory"
         );
         return None;
     }
+    let trimmed_repo = repo_id.trim();
+    let cache_dir = if trimmed_repo.is_empty() {
+        base_cache_dir.clone()
+    } else {
+        base_cache_dir.join(crate::cargo_slots::derive_repo_scope_for_id(trimmed_repo))
+    };
     if !read_only {
-        if let Err(err) = std::fs::create_dir_all(cache_dir) {
+        if let Err(err) = std::fs::create_dir_all(&cache_dir) {
             warn!(
                 cache_dir = %cache_dir.display(),
                 error = %err,
@@ -263,7 +761,7 @@ fn resolve_local_cache_dir(cfg: &SccacheConfig, read_only: bool) -> Option<PathB
         );
         return None;
     }
-    let canon_dir = std::fs::canonicalize(cache_dir).ok()?;
+    let canon_dir = std::fs::canonicalize(&cache_dir).ok()?;
     if !is_safe_landlock_derived_path(&canon_dir) {
         warn!(
             cache_dir = %canon_dir.display(),
@@ -274,6 +772,7 @@ fn resolve_local_cache_dir(cfg: &SccacheConfig, read_only: bool) -> Option<PathB
     Some(canon_dir)
 }
 
+#[cfg(test)]
 fn populate_sccache_backend_env(
     cfg: &SccacheConfig,
     read_only: bool,
@@ -305,16 +804,9 @@ fn populate_sccache_backend_env(
                 }
             }
         }
-        if let Some(ref token) = remote.bearer_token {
-            if !is_valid_sccache_bearer_token(token) {
-                warn!("rejected invalid remote sccache bearer token");
-                return None;
-            }
-            target_env.insert("SCCACHE_WEBDAV_TOKEN".to_string(), token.clone());
-        }
         return Some(false);
     }
-    let canon_dir = resolve_local_cache_dir(cfg, read_only)?;
+    let canon_dir = resolve_local_cache_dir(cfg, read_only, "")?;
     target_env.insert(
         "SCCACHE_DIR".to_string(),
         canon_dir.to_string_lossy().into_owned(),
@@ -327,6 +819,48 @@ fn populate_sccache_backend_env(
         );
     }
     Some(true)
+}
+
+async fn populate_sccache_backend_env_async(
+    cfg: &SccacheConfig,
+    read_only: bool,
+    repo_id: &str,
+    target_env: &mut BTreeMap<String, String>,
+) -> Option<(bool, Option<SccacheWebDavProxy>)> {
+    let rw_mode = if read_only { "READ_ONLY" } else { "READ_WRITE" };
+    if let Some(ref remote) = cfg.remote {
+        let proxy = match SccacheWebDavProxy::start(remote, read_only, repo_id).await {
+            Ok(p) => p,
+            Err(err) => {
+                warn!(error = %err, "rejected remote sccache proxy configuration");
+                return None;
+            }
+        };
+        target_env.insert(
+            "SCCACHE_WEBDAV_ENDPOINT".to_string(),
+            proxy.local_endpoint(),
+        );
+        target_env.insert("SCCACHE_WEBDAV_RW_MODE".to_string(), rw_mode.to_string());
+        target_env.insert(
+            "SCCACHE_WEBDAV_DISABLE_CREATE_DIR".to_string(),
+            "true".to_string(),
+        );
+        // Never expose SCCACHE_WEBDAV_TOKEN or raw key prefix to the sccache daemon.
+        return Some((false, Some(proxy)));
+    }
+    let canon_dir = resolve_local_cache_dir(cfg, read_only, repo_id)?;
+    target_env.insert(
+        "SCCACHE_DIR".to_string(),
+        canon_dir.to_string_lossy().into_owned(),
+    );
+    target_env.insert("SCCACHE_LOCAL_RW_MODE".to_string(), rw_mode.to_string());
+    if !read_only && is_valid_sccache_max_size(&cfg.max_size) {
+        target_env.insert(
+            "SCCACHE_CACHE_SIZE".to_string(),
+            cfg.max_size.trim().to_string(),
+        );
+    }
+    Some((true, None))
 }
 
 fn allocate_sccache_socket_dir(prefix: &str) -> Option<(tempfile::TempDir, PathBuf)> {
@@ -358,6 +892,7 @@ pub(crate) enum SccacheRuntimeMode {
         daemon_env: BTreeMap<String, String>,
         apply_step_sandbox: bool,
         _sock_dir: tempfile::TempDir,
+        proxy: Option<SccacheWebDavProxy>,
     },
     Persistent {
         pool: Arc<SccacheDaemonPool>,
@@ -373,6 +908,7 @@ struct PersistentSccacheDaemon {
     #[cfg(unix)]
     pg_guard: super::process::ProcessGroupGuard,
     _tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
+    _proxy: Option<SccacheWebDavProxy>,
     child: Child,
     last_reported: SccacheStats,
 }
@@ -487,7 +1023,8 @@ impl SccacheDaemonPool {
             SCCACHE_IDLE_TIMEOUT_SECS.to_string(),
         );
         daemon_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
-        let _is_local = populate_sccache_backend_env(cfg, read_only, &mut daemon_env)?;
+        let (_is_local, proxy) =
+            populate_sccache_backend_env_async(cfg, read_only, "", &mut daemon_env).await?;
 
         let started = spawn_sccache_daemon(bin_path, &sock_path, &daemon_env, None).await?;
         *guard = Some(PersistentSccacheDaemon {
@@ -498,6 +1035,7 @@ impl SccacheDaemonPool {
             #[cfg(unix)]
             pg_guard: started.pg_guard,
             _tracked_child: started.tracked_child,
+            _proxy: proxy,
             child: started.child,
             last_reported: SccacheStats::default(),
         });
@@ -536,22 +1074,25 @@ impl SccacheDaemonPool {
 }
 
 /// Injects trusted runner-owned `RUSTC_WRAPPER` / `SCCACHE_*` environment variables (never
-/// injecting `SCCACHE_WEBDAV_TOKEN` into step env) and returns the prepared runtime session.
+/// injecting `SCCACHE_WEBDAV_TOKEN` into step or daemon env) and returns the prepared session.
 pub(crate) async fn prepare_sccache_session(
     cfg: Option<&SccacheConfig>,
     pool: &Arc<SccacheDaemonPool>,
+    sandbox_config: &KernelSandboxConfig,
     step: &StepSpec,
     ctx: &StepDispatchContext,
     scoped_env: &mut BTreeMap<String, String>,
-) -> Option<PreparedSccacheSession> {
-    let cfg = cfg?;
+) -> Result<Option<PreparedSccacheSession>, RunnerError> {
+    let Some(cfg) = cfg else {
+        return Ok(None);
+    };
     let path_env = std::env::var("PATH").ok();
     let Some(bin_path) = resolve_sccache_binary(&cfg.binary, path_env.as_deref()) else {
         debug!(
             binary = %cfg.binary.display(),
             "sccache binary not found; proceeding without compiler cache wrapper"
         );
-        return None;
+        return Ok(None);
     };
     let read_only = resolve_sccache_read_only(cfg, step, ctx);
     let mut redaction_secrets = Vec::new();
@@ -564,8 +1105,44 @@ pub(crate) async fn prepare_sccache_session(
         redaction_secrets.push(token.clone());
     }
 
-    if cfg.persistent_daemon {
-        let (daemon_bin, sock_path) = pool.ensure_started(&bin_path, cfg, read_only).await?;
+    let mut use_persistent = cfg.persistent_daemon;
+    if use_persistent && sandbox_config.is_enabled() {
+        if sandbox_config.mode == KernelIsolationMode::Strict {
+            return Err(RunnerError::Sandbox(format!(
+                "step '{}' cannot use unsandboxed persistent sccache daemon under strict kernel isolation",
+                step.id
+            )));
+        }
+        warn!(
+            step = %step.id,
+            "downgrading persistent sccache daemon to sandboxed per-step mode while kernel isolation is active"
+        );
+        use_persistent = false;
+    }
+
+    if !use_persistent
+        && cfg.remote.is_some()
+        && sandbox_config.is_enabled()
+        && sandbox_config.isolate_network
+    {
+        if sandbox_config.mode == KernelIsolationMode::Strict {
+            return Err(RunnerError::Sandbox(format!(
+                "step '{}' cannot combine remote sccache WebDAV proxy with strict isolate_network",
+                step.id
+            )));
+        }
+        warn!(
+            step = %step.id,
+            "skipping remote sccache because isolate_network prevents reaching host loopback proxy"
+        );
+        return Ok(None);
+    }
+
+    if use_persistent {
+        let Some((daemon_bin, sock_path)) = pool.ensure_started(&bin_path, cfg, read_only).await
+        else {
+            return Ok(None);
+        };
         scoped_env.insert(
             "RUSTC_WRAPPER".to_string(),
             daemon_bin.to_string_lossy().into_owned(),
@@ -576,18 +1153,24 @@ pub(crate) async fn prepare_sccache_session(
             sock_path.to_string_lossy().into_owned(),
         );
         scoped_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
-        return Some(PreparedSccacheSession {
+        return Ok(Some(PreparedSccacheSession {
             mode: SccacheRuntimeMode::Persistent {
                 pool: Arc::clone(pool),
                 read_only,
             },
             redaction_secrets,
-        });
+        }));
     }
 
     let mut daemon_env = BTreeMap::new();
-    let apply_step_sandbox = populate_sccache_backend_env(cfg, read_only, &mut daemon_env)?;
-    let (sock_dir, sock_path) = allocate_sccache_socket_dir("sxsc-")?;
+    let Some((is_local, proxy)) =
+        populate_sccache_backend_env_async(cfg, read_only, &ctx.repo_id, &mut daemon_env).await
+    else {
+        return Ok(None);
+    };
+    let Some((sock_dir, sock_path)) = allocate_sccache_socket_dir("sxsc-") else {
+        return Ok(None);
+    };
 
     scoped_env.insert(
         "RUSTC_WRAPPER".to_string(),
@@ -604,7 +1187,7 @@ pub(crate) async fn prepare_sccache_session(
     );
     scoped_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
 
-    if apply_step_sandbox {
+    if is_local {
         // Local-disk per-step mode keeps SCCACHE_DIR/RW_MODE in scoped_env so Landlock confines
         // the step's foreground sccache server strictly to READ_ONLY or READ_WRITE cache access.
         for (k, v) in &daemon_env {
@@ -630,14 +1213,15 @@ pub(crate) async fn prepare_sccache_session(
     );
     daemon_env.insert("SCCACHE_NO_DAEMON".to_string(), "1".to_string());
 
-    Some(PreparedSccacheSession {
+    Ok(Some(PreparedSccacheSession {
         mode: SccacheRuntimeMode::PerStep {
             daemon_env,
-            apply_step_sandbox,
+            apply_step_sandbox: sandbox_config.is_enabled(),
             _sock_dir: sock_dir,
+            proxy,
         },
         redaction_secrets,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -798,8 +1382,8 @@ async fn fetch_sccache_stats(
     }
 }
 
-/// Per-step foreground `sccache` server spawned inside the step's kernel sandbox (for local disk)
-/// or outside the step's network sandbox (for remote WebDAV so credentials stay out of step env).
+/// Per-step foreground `sccache` server spawned inside the step's kernel sandbox (for both
+/// local disk and remote WebDAV routed through the host-side [`SccacheWebDavProxy`]).
 pub(crate) struct SccacheServerGuard {
     bin: PathBuf,
     sock_path: PathBuf,
@@ -807,6 +1391,8 @@ pub(crate) struct SccacheServerGuard {
     #[cfg(unix)]
     pg_guard: super::process::ProcessGroupGuard,
     _tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
+    _proxy: Option<SccacheWebDavProxy>,
+    daemon_sandbox: Option<Arc<PreparedStepSandbox>>,
     child: Child,
 }
 
@@ -814,6 +1400,7 @@ impl SccacheServerGuard {
     pub(crate) async fn maybe_start_with_env(
         daemon_env: &BTreeMap<String, String>,
         sandbox: Option<&Arc<PreparedStepSandbox>>,
+        proxy: Option<SccacheWebDavProxy>,
     ) -> Option<Self> {
         let bin = PathBuf::from(daemon_env.get("RUSTC_WRAPPER")?);
         let sock_path = PathBuf::from(daemon_env.get("SCCACHE_SERVER_UDS")?);
@@ -826,6 +1413,8 @@ impl SccacheServerGuard {
             #[cfg(unix)]
             pg_guard: started.pg_guard,
             _tracked_child: started.tracked_child,
+            _proxy: proxy,
+            daemon_sandbox: sandbox.cloned(),
             child: started.child,
         })
     }
@@ -861,6 +1450,10 @@ impl SccacheServerGuard {
         self.pg_guard.kill_now();
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
+        drop(self._proxy);
+        if let Some(dsb) = self.daemon_sandbox {
+            let _ = dsb.cleanup().await;
+        }
         stats
     }
 }
@@ -1156,7 +1749,10 @@ exit 0
         );
         assert_eq!(out_rw.compiler_cache_hits, 9);
         assert_eq!(out_rw.compiler_cache_misses, 3);
-        assert!(cache_dir.join("probe-READ_WRITE.txt").exists());
+        let repo_scope = crate::cargo_slots::derive_repo_scope_for_id("fike/sumex");
+        let scoped_cache_dir = cache_dir.join(&repo_scope);
+        assert!(scoped_cache_dir.join("probe-READ_WRITE.txt").exists());
+        assert!(!cache_dir.join("probe-READ_WRITE.txt").exists());
 
         // 2. Untrusted HIGH-risk run via OverlayIsolatedRunner (with Landlock) enforces READ_ONLY.
         let ro_step = mk_step(
@@ -1191,7 +1787,7 @@ exit 0
             .is_some_and(|r| r.landlock.is_enforced())
         {
             assert!(
-                !cache_dir.join("probe-READ_ONLY.txt").exists(),
+                !scoped_cache_dir.join("probe-READ_ONLY.txt").exists(),
                 "Landlock must block writes to SCCACHE_DIR in READ_ONLY mode"
             );
         }
@@ -1563,9 +2159,20 @@ exit 0
         assert!(stdout_ps.contains("[REDACTED_BY_SUMEX]"));
         assert!(!stdout_ps.contains(&token));
         let rw_log_ps = std::fs::read_to_string(state_dir.join("started-READ_WRITE.log")).unwrap();
-        assert!(rw_log_ps.contains(&format!(
-            "|http://127.0.0.1:8080/cache/sccache|{token}|rust/v1|true"
-        )));
+        // Issue #403: remote WebDAV goes through the loopback host proxy; SCCACHE_WEBDAV_TOKEN
+        // and raw key prefix must never enter the sccache daemon environment.
+        assert!(
+            rw_log_ps.contains("|http://127.0.0.1:"),
+            "expected loopback proxy endpoint in daemon log, got: {rw_log_ps}"
+        );
+        assert!(
+            rw_log_ps.contains("||true"),
+            "expected empty token and key prefix with disable_create_dir=true, got: {rw_log_ps}"
+        );
+        assert!(
+            !rw_log_ps.contains(&token),
+            "SCCACHE_WEBDAV_TOKEN must never enter sccache daemon env"
+        );
 
         // Reset log before testing persistent daemon pool.
         std::fs::remove_file(state_dir.join("started-READ_WRITE.log")).unwrap();
@@ -1761,6 +2368,7 @@ exit 0
             path_env: None,
             pg_guard,
             _tracked_child: None,
+            _proxy: None,
             child: live_child,
             last_reported: SccacheStats::default(),
         };
@@ -1866,5 +2474,260 @@ exit 0
         .unwrap();
         assert!(status.success(), "mock exited with {status}");
         assert!(t0.elapsed() >= Duration::from_millis(900));
+    }
+
+    #[tokio::test]
+    async fn issue_403_webdav_proxy_enforces_nonce_read_only_repo_prefix_and_sandbox_policies() {
+        let token = format!("cc_{}", "t".repeat(24));
+        let expected_auth = format!("Bearer {token}");
+        let expected_scope = crate::cargo_slots::derive_repo_scope_for_id("org/repo");
+
+        // 1. Minimal mock upstream HTTP/1.1 WebDAV server recording method, path, auth, and body.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = listener.local_addr().unwrap().port();
+        let recorded = Arc::new(tokio::sync::Mutex::new(Vec::<(
+            String,
+            String,
+            Option<String>,
+            Vec<u8>,
+        )>::new()));
+        let rec_srv = Arc::clone(&recorded);
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&rec_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let head_end = loop {
+                        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break p;
+                        }
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    };
+                    let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap();
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap().to_string();
+                    let path = parts.next().unwrap().to_string();
+                    let mut auth = None;
+                    let mut cl = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                auth = Some(v.trim().to_string());
+                            } else if k.eq_ignore_ascii_case("content-length") {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = buf.split_off(head_end + 4);
+                    while body.len() < cl {
+                        let n = s.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&tmp[..n]);
+                    }
+                    body.truncate(cl);
+                    rec.lock().await.push((method, path, auth, body));
+                    let resp_body = b"cached-ok";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = s.write_all(hdr.as_bytes()).await;
+                    let _ = s.write_all(resp_body).await;
+                    let _ = s.flush().await;
+                });
+            }
+        });
+
+        let remote = SccacheRemoteConfig {
+            endpoint: format!("http://127.0.0.1:{upstream_port}/cache/sccache"),
+            bearer_token: Some(token.clone()),
+            key_prefix: Some("rust/v1".into()),
+        };
+
+        // 2. Read-write proxy injects bearer token + repo-scoped prefix, blocks bad nonce and "..".
+        let rw_proxy = SccacheWebDavProxy::start(&remote, false, "org/repo")
+            .await
+            .unwrap();
+        let rw_base = rw_proxy.local_endpoint();
+        let client = reqwest::Client::new();
+
+        let bad_nonce_resp = client
+            .get(format!(
+                "http://127.0.0.1:{}/wrongnonce/ab/obj",
+                rw_proxy.port()
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_nonce_resp.status().as_u16(), 403);
+
+        // Send raw wire request so reqwest's client-side URL normalizer does not collapse `..`.
+        let mut raw_stream = TcpStream::connect(("127.0.0.1", rw_proxy.port()))
+            .await
+            .unwrap();
+        let raw_req = format!(
+            "GET /{}/ab/../secret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            rw_proxy.session_nonce
+        );
+        raw_stream.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        raw_stream.read_to_end(&mut raw_resp).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&raw_resp).starts_with("HTTP/1.1 400 "),
+            "expected 400 on raw path traversal, got: {}",
+            String::from_utf8_lossy(&raw_resp)
+        );
+
+        let put_resp = client
+            .put(format!("{rw_base}/ab/obj1"))
+            .body("payload-1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status().as_u16(), 200);
+
+        let get_resp = client
+            .get(format!("{rw_base}/ab/obj1"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status().as_u16(), 200);
+        assert_eq!(get_resp.text().await.unwrap(), "cached-ok");
+
+        {
+            let seen = recorded.lock().await;
+            assert_eq!(seen.len(), 2);
+            assert_eq!(seen[0].0, "PUT");
+            assert_eq!(
+                seen[0].1,
+                format!("/cache/sccache/rust/v1/{expected_scope}/ab/obj1")
+            );
+            assert_eq!(seen[0].2.as_deref(), Some(expected_auth.as_str()));
+            assert_eq!(seen[0].3, b"payload-1");
+            assert_eq!(seen[1].0, "GET");
+            assert_eq!(seen[1].2.as_deref(), Some(expected_auth.as_str()));
+        }
+        drop(rw_proxy);
+
+        // 3. Read-only proxy blocks PUT/MKCOL with 403 without hitting upstream.
+        let ro_proxy = SccacheWebDavProxy::start(&remote, true, "org/repo")
+            .await
+            .unwrap();
+        let ro_base = ro_proxy.local_endpoint();
+        let ro_put = client
+            .put(format!("{ro_base}/ab/obj2"))
+            .body("nope")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_put.status().as_u16(), 403);
+        let ro_mkcol = client
+            .request(reqwest::Method::from_bytes(b"MKCOL").unwrap(), ro_base)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ro_mkcol.status().as_u16(), 403);
+        assert_eq!(recorded.lock().await.len(), 2);
+        drop(ro_proxy);
+
+        // 4. Sandbox policy guards: strict persistent_daemon and strict remote+isolate_network fail closed.
+        let fake_dir = tempfile::tempdir().unwrap();
+        let fake_bin = fake_dir.path().join("fake-sccache");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+        let pool = Arc::new(SccacheDaemonPool::default());
+        let step = mk_step("sb-check", vec!["true"]);
+        let ctx = StepDispatchContext {
+            repo_id: "org/repo".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let persistent_cfg = SccacheConfig {
+            binary: fake_bin.clone(),
+            cache_dir: None,
+            max_size: "1G".into(),
+            force_read_only: false,
+            remote: Some(remote.clone()),
+            persistent_daemon: true,
+        };
+        let mut scoped_env = BTreeMap::new();
+        let err_p = prepare_sccache_session(
+            Some(&persistent_cfg),
+            &pool,
+            &KernelSandboxConfig::strict(),
+            &step,
+            &ctx,
+            &mut scoped_env,
+        )
+        .await;
+        assert!(matches!(err_p, Err(RunnerError::Sandbox(_))));
+
+        let mut iso_net_strict = KernelSandboxConfig::strict();
+        iso_net_strict.isolate_network = true;
+        let per_step_remote = SccacheConfig {
+            persistent_daemon: false,
+            ..persistent_cfg.clone()
+        };
+        let err_n = prepare_sccache_session(
+            Some(&per_step_remote),
+            &pool,
+            &iso_net_strict,
+            &step,
+            &ctx,
+            &mut scoped_env,
+        )
+        .await;
+        assert!(matches!(err_n, Err(RunnerError::Sandbox(_))));
+
+        let mut iso_net_best = KernelSandboxConfig::best_effort();
+        iso_net_best.isolate_network = true;
+        assert!(
+            prepare_sccache_session(
+                Some(&per_step_remote),
+                &pool,
+                &iso_net_best,
+                &step,
+                &ctx,
+                &mut scoped_env,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // Best-effort persistent_daemon downgrades cleanly to sandboxed PerStep.
+        let downgraded = prepare_sccache_session(
+            Some(&persistent_cfg),
+            &pool,
+            &KernelSandboxConfig::best_effort(),
+            &step,
+            &ctx,
+            &mut scoped_env,
+        )
+        .await
+        .unwrap()
+        .expect("should downgrade to PerStep");
+        assert!(matches!(
+            downgraded.mode,
+            SccacheRuntimeMode::PerStep {
+                apply_step_sandbox: true,
+                proxy: Some(_),
+                ..
+            }
+        ));
+
+        srv_task.abort();
     }
 }

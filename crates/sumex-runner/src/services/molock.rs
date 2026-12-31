@@ -21,6 +21,8 @@ pub(crate) fn exceeds_http_cap(current_len: usize, incoming_len: usize) -> bool 
 }
 /// Maximum injected fault delay supported by a mock route (`30s`).
 pub const MAX_MOLOCK_DELAY_MS: u64 = 30_000;
+/// Maximum concurrent accepted TCP connections allowed by [`EmbeddedMolockServer`].
+pub const MAX_MOLOCK_CONCURRENT_CONNECTIONS: usize = 64;
 /// Lowercase header name carrying the per-step `molock` isolation token.
 pub const MOLOCK_SESSION_HEADER: &str = "x-molock-session";
 
@@ -463,10 +465,20 @@ pub struct EmbeddedMolockServer {
 }
 
 impl EmbeddedMolockServer {
-    /// Starts an embedded `molock` server bound to `127.0.0.1:0`.
+    /// Starts an embedded `molock` server bound to `127.0.0.1:0` with the default concurrency cap.
     pub async fn start(
         config: MolockConfig,
         session_token: Option<String>,
+    ) -> Result<Self, RunnerError> {
+        Self::start_with_max_connections(config, session_token, MAX_MOLOCK_CONCURRENT_CONNECTIONS)
+            .await
+    }
+
+    /// Starts an embedded `molock` server bound to `127.0.0.1:0` capping concurrent connections.
+    pub(crate) async fn start_with_max_connections(
+        config: MolockConfig,
+        session_token: Option<String>,
+        max_connections: usize,
     ) -> Result<Self, RunnerError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
             RunnerError::ServiceFailed(format!("failed to bind molock server: {e}"))
@@ -478,6 +490,7 @@ impl EmbeddedMolockServer {
         let route_count = config.routes.len();
         let routes = Arc::new(config.routes);
         let counts = Arc::new(Mutex::new(vec![0usize; route_count]));
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(max_connections.max(1)));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         #[cfg(test)]
         let graceful_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -504,10 +517,15 @@ impl EmbeddedMolockServer {
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
+                        let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                            drop(stream);
+                            continue;
+                        };
                         let r = Arc::clone(&routes);
                         let c = Arc::clone(&counts);
                         let s = session_for_loop.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             handle_connection(stream, r, c, s).await;
                         });
                     }
@@ -869,5 +887,55 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(closed, "embedded molock listener leaked after drop");
+    }
+
+    #[tokio::test]
+    async fn issue_403_embedded_molock_caps_concurrent_connections() {
+        let cfg = MolockConfig {
+            routes: vec![MolockRoute {
+                method: "GET".into(),
+                path: "/slow".into(),
+                status: 200,
+                body: "ok".into(),
+                content_type: "text/plain".into(),
+                headers: BTreeMap::new(),
+                delay_ms: 400,
+                fault: None,
+                sse_events: vec![],
+                expect_calls: None,
+            }],
+        };
+        let srv = EmbeddedMolockServer::start_with_max_connections(cfg, None, 2)
+            .await
+            .unwrap();
+        let port = srv.port();
+
+        let h1 = tokio::spawn(async move {
+            http_get_loopback(port, "/slow", None, Duration::from_secs(2)).await
+        });
+        let h2 = tokio::spawn(async move {
+            http_get_loopback(port, "/slow", None, Duration::from_secs(2)).await
+        });
+        // Give the two slow requests time to acquire both permits.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        // A 3rd concurrent request must be dropped immediately without blocking.
+        let overflow_res = http_get_loopback(port, "/slow", None, Duration::from_millis(300)).await;
+        assert!(
+            overflow_res.is_err(),
+            "expected 3rd concurrent connection to be rejected while saturated, got {overflow_res:?}"
+        );
+
+        assert_eq!(h1.await.unwrap().unwrap().status, 200);
+        assert_eq!(h2.await.unwrap().unwrap().status, 200);
+
+        // Once permits are released, subsequent requests succeed cleanly.
+        assert_eq!(
+            http_get_loopback(port, "/slow", None, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        srv.shutdown().await;
     }
 }

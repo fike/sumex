@@ -165,6 +165,7 @@ pub fn extract_maven_repo_local(maven_opts: &str) -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LandlockPolicyPaths {
     pub rw_paths: Vec<PathBuf>,
+    pub rw_file_paths: Vec<PathBuf>,
     pub ro_paths: Vec<PathBuf>,
 }
 
@@ -217,6 +218,7 @@ pub fn build_landlock_policy_paths(
     extra_rw: &[PathBuf],
 ) -> LandlockPolicyPaths {
     let mut rw_paths = Vec::new();
+    let mut rw_file_paths = Vec::new();
     let mut ro_paths = Vec::new();
 
     push_unique_path(&mut rw_paths, workspace_root.to_path_buf());
@@ -247,9 +249,23 @@ pub fn build_landlock_policy_paths(
     if let Some(sock_path) = step_env
         .get("SCCACHE_SERVER_UDS")
         .filter(|v| !v.trim().is_empty())
-        && let Some(parent) = Path::new(sock_path).parent()
     {
-        push_safe_derived_path(&mut rw_paths, parent.to_path_buf());
+        let sock = Path::new(sock_path);
+        #[cfg(unix)]
+        let is_existing_socket = {
+            use std::os::unix::fs::FileTypeExt;
+            std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket())
+        };
+        #[cfg(not(unix))]
+        let is_existing_socket = false;
+        if is_existing_socket {
+            // Restrict untrusted steps strictly to the existing Unix socket file so they cannot
+            // unlink/replace `s.sock` or use the parent directory as a covert channel.
+            push_safe_derived_path(&mut rw_file_paths, sock.to_path_buf());
+        } else if let Some(parent) = sock.parent() {
+            // Daemon sandbox runs before `s.sock` is bound, so the daemon gets parent RW to bind.
+            push_safe_derived_path(&mut rw_paths, parent.to_path_buf());
+        }
     }
     if let Some(maven_opts) = step_env.get("MAVEN_OPTS")
         && let Some(repo_local) = extract_maven_repo_local(maven_opts)
@@ -360,7 +376,11 @@ pub fn build_landlock_policy_paths(
         push_unique_path(&mut ro_paths, p.clone());
     }
 
-    LandlockPolicyPaths { rw_paths, ro_paths }
+    LandlockPolicyPaths {
+        rw_paths,
+        rw_file_paths,
+        ro_paths,
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -572,6 +592,19 @@ impl PreparedLandlock {
                     cpath,
                     dir_access: rw_dir,
                     file_access: rw_file,
+                });
+            }
+        }
+
+        let sock_rw_file = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        for p in &paths.rw_file_paths {
+            // SAFETY: `fd` is valid and owned by `probe_ruleset_fd`; grants file-only RW without
+            // directory mutation rights (used for existing `sccache` Unix domain sockets).
+            if let Some(cpath) = unsafe { syscall_add_path_rule(fd, p, 0, sock_rw_file) }? {
+                rules.push(PreparedLandlockRule {
+                    cpath,
+                    dir_access: 0,
+                    file_access: sock_rw_file,
                 });
             }
         }
@@ -1068,6 +1101,21 @@ mod tests {
         assert!(p_sc_def.ro_paths.contains(&sccache_dir));
         assert!(!p_sc_def.rw_paths.contains(&sccache_dir));
         assert!(p_sc_def.rw_paths.contains(&sccache_sock_dir));
+
+        // Issue #403: once `s.sock` exists as a Unix socket, grant file-only RW on `s.sock`
+        // rather than RW on its parent directory.
+        #[cfg(unix)]
+        {
+            let _sock_listener = std::os::unix::net::UnixListener::bind(&sock_file).unwrap();
+            let p_sc_bound = build_landlock_policy_paths(&ws, None, &sc_default, &[], &[]);
+            assert!(!p_sc_bound.rw_paths.contains(&sccache_sock_dir));
+            assert!(p_sc_bound.rw_file_paths.contains(&sock_file));
+            #[cfg(target_os = "linux")]
+            {
+                let built_sock = PreparedLandlock::build(&p_sc_bound).unwrap();
+                assert!(built_sock.abi() >= 1);
+            }
+        }
 
         sc_default.insert("SCCACHE_LOCAL_RW_MODE".into(), "READ_ONLY".into());
         let p_sc_ro = build_landlock_policy_paths(&ws, None, &sc_default, &[], &[]);

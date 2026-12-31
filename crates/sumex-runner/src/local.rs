@@ -400,11 +400,12 @@ impl SandboxRunner for EnvLocalRunner {
         let sccache_session = prepare_sccache_session(
             self.sccache.as_ref(),
             &self.sccache_pool,
+            &self.sandbox,
             step,
             ctx,
             &mut scoped_env,
         )
-        .await;
+        .await?;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
@@ -689,11 +690,12 @@ impl SandboxRunner for EnvOverlayRunner {
             let sccache_session = prepare_sccache_session(
                 self.sccache.as_ref(),
                 &self.sccache_pool,
+                &self.sandbox,
                 step,
                 ctx,
                 &mut scoped_env,
             )
-            .await;
+            .await?;
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
             let (mut out, report) = execute_in_dir_with_env_and_sandbox(

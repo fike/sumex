@@ -634,7 +634,8 @@ fn maybe_stage_ephemeral_cargo_home(
     let orig = resolve_orig_cargo_home(effective_extra_env.as_ref(), lookup)?;
     let eph = super::cache_layout::stage_ephemeral_cargo_home_with_advisory_dbs(&orig)?;
     let sb = effective_sandbox.to_mut();
-    sb.extra_ro_paths.push(eph.orig_cargo_home_ro.clone());
+    sb.extra_ro_paths
+        .extend(eph.orig_cargo_home_ro_paths.iter().cloned());
     sb.extra_rw_paths.push(eph.advisory_dbs_rw.clone());
     effective_extra_env.to_mut().insert(
         "CARGO_HOME".to_string(),
@@ -690,23 +691,22 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     } else {
         None
     };
+    let _step_tmp_guard = step_tmp;
+    let step_tmp_path = _step_tmp_guard.as_ref().map(tempfile::TempDir::path);
     let services_guard = StepServicesGuard::start_all_with_options(
         workspace_root,
         step,
         effective_sandbox.as_ref(),
-        step_tmp.as_ref().map(tempfile::TempDir::path),
+        step_tmp_path,
         resolved_allowed_origins,
     )
     .await?;
 
     let mut effective_extra_env: Cow<'_, BTreeMap<String, String>> =
-        if step_tmp.is_some() || !services_guard.env().is_empty() {
+        if _step_tmp_guard.is_some() || !services_guard.env().is_empty() {
             let mut cloned = extra_env.clone();
-            if let Some(ref t) = step_tmp {
-                cloned.insert(
-                    "TMPDIR".to_string(),
-                    t.path().to_string_lossy().into_owned(),
-                );
+            if let Some(t) = step_tmp_path {
+                cloned.insert("TMPDIR".to_string(), t.to_string_lossy().into_owned());
             }
             for (k, v) in services_guard.env() {
                 cloned.insert(k.clone(), v.clone());
@@ -721,25 +721,11 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             std::env::var(k).ok()
         });
 
-    let trusted_env =
+    let mut trusted_env =
         build_trusted_runner_env(effective_extra_env.as_ref(), |k| std::env::var(k).ok());
     let mut step_env = build_step_env(step, effective_extra_env.as_ref(), |k| {
         std::env::var(k).ok()
     });
-    let sandbox = match PreparedStepSandbox::prepare(
-        effective_sandbox.as_ref(),
-        workspace_root,
-        step_tmp,
-        &trusted_env,
-        &step.resources,
-        &step.id,
-    ) {
-        Ok(s) => Arc::new(s),
-        Err(err) => {
-            services_guard.shutdown().await;
-            return Err(err);
-        }
-    };
     let mut redaction_secrets = services_guard.redaction_values().to_vec();
     let (sccache_guard, sccache_persistent) = match sccache_session {
         Some(session) => {
@@ -749,13 +735,42 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
                     daemon_env,
                     apply_step_sandbox,
                     _sock_dir,
+                    proxy,
                 } => {
-                    let sb = apply_step_sandbox.then_some(&sandbox);
-                    let guard =
-                        super::sccache::SccacheServerGuard::maybe_start_with_env(&daemon_env, sb)
-                            .await;
+                    // Prepare the daemon sandbox BEFORE `s.sock` exists so the daemon receives RW
+                    // on `sock_dir` to bind `s.sock`, and start `sccache` inside that sandbox.
+                    // The step sandbox is built right afterward, once `s.sock` exists, so Landlock
+                    // grants the untrusted step file-only RW on `s.sock` rather than `sock_dir`.
+                    let daemon_sandbox = if apply_step_sandbox {
+                        match PreparedStepSandbox::prepare_with_tmp_path(
+                            effective_sandbox.as_ref(),
+                            workspace_root,
+                            step_tmp_path,
+                            &trusted_env,
+                            &step.resources,
+                            &format!("{}:sccache", step.id),
+                        ) {
+                            Ok(s) => Some(Arc::new(s)),
+                            Err(err) => {
+                                services_guard.shutdown().await;
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let guard = super::sccache::SccacheServerGuard::maybe_start_with_env(
+                        &daemon_env,
+                        daemon_sandbox.as_ref(),
+                        proxy,
+                    )
+                    .await;
                     if guard.is_none() {
                         super::sccache::strip_sccache_env(&mut step_env);
+                        trusted_env.remove("SCCACHE_SERVER_UDS");
+                        if let Some(dsb) = daemon_sandbox {
+                            let _ = dsb.cleanup().await;
+                        }
                     }
                     (guard.map(|g| (g, _sock_dir)), None)
                 }
@@ -765,6 +780,23 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             }
         }
         None => (None, None),
+    };
+    let sandbox = match PreparedStepSandbox::prepare_with_tmp_path(
+        effective_sandbox.as_ref(),
+        workspace_root,
+        step_tmp_path,
+        &trusted_env,
+        &step.resources,
+        &step.id,
+    ) {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            if let Some((guard, _sock_dir)) = sccache_guard {
+                let _ = guard.collect_stats_and_stop(false).await;
+            }
+            services_guard.shutdown().await;
+            return Err(err);
+        }
     };
     let report = sandbox.report.clone();
 
@@ -1119,7 +1151,11 @@ mod tests {
         let mut env_on = Cow::Owned(cargo_env);
         let eph = maybe_stage_ephemeral_cargo_home(&mut sb_on, &mut env_on, |_| None)
             .expect("should stage ephemeral CARGO_HOME");
-        assert!(sb_on.extra_ro_paths.contains(&eph.orig_cargo_home_ro));
+        assert!(
+            eph.orig_cargo_home_ro_paths
+                .iter()
+                .all(|p| sb_on.extra_ro_paths.contains(p))
+        );
         assert!(sb_on.extra_rw_paths.contains(&eph.advisory_dbs_rw));
         assert_eq!(
             env_on.get("CARGO_HOME").map(String::as_str),

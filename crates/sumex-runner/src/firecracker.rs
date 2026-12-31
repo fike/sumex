@@ -148,11 +148,11 @@ impl FirecrackerRunner {
         hex::encode(hasher.finalize())
     }
 
-    fn api_sock_path(&self, prefix: &str, slot_id: usize) -> PathBuf {
-        self.socket_dir.path().join(format!(
+    fn api_sock_path(&self, prefix: &str, slot_id: usize) -> Result<PathBuf, RunnerError> {
+        Ok(self.socket_dir.path().join(format!(
             "{prefix}-{slot_id}-{}.sock",
-            generate_short_nonce_hex()
-        ))
+            generate_short_nonce_hex()?
+        )))
     }
 
     /// Pre-warms slot 0 at startup (additional slots warm lazily on first concurrent use).
@@ -186,7 +186,7 @@ impl FirecrackerRunner {
 
         let _ = std::fs::remove_file(&vsock_marker);
 
-        let nonce = generate_short_nonce_hex();
+        let nonce = generate_short_nonce_hex()?;
         let state_tmp = state_path.with_file_name(format!("vmstate.snap.{nonce}.tmp"));
         let mem_tmp = mem_path.with_file_name(format!("mem.snap.{nonce}.tmp"));
         let marker_tmp = vsock_marker.with_file_name(format!("vsock.path.{nonce}.tmp"));
@@ -196,7 +196,7 @@ impl FirecrackerRunner {
             marker_tmp.clone(),
         ]);
 
-        let api_sock = self.api_sock_path("init", slot_id);
+        let api_sock = self.api_sock_path("init", slot_id)?;
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
 
@@ -351,13 +351,13 @@ impl SandboxRunner for FirecrackerRunner {
         let slot_id = guard.slot_id;
         self.ensure_slot_snapshot(slot_id).await?;
 
-        let api_sock = self.api_sock_path("run", slot_id);
+        let api_sock = self.api_sock_path("run", slot_id)?;
         let vsock_path = self.snap_vsock_path(slot_id);
         let _ = std::fs::remove_file(&api_sock);
         let _ = std::fs::remove_file(&vsock_path);
 
         let tar_b64 = pack_workspace_base64(workspace_root)?;
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random()?;
         let script = build_guest_script_with_uid(
             &tar_b64,
             step,
@@ -501,7 +501,7 @@ mod tests {
             "'cargo' 'test' 'it'\\''s'"
         );
 
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
         let raw = format!(
             "noise\n{}\nhello out\n{}\nwarn err\n{}42\n",
             markers.out_start, markers.err_start, markers.exit_prefix
@@ -556,7 +556,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vsock = dir.path().join("vsock.sock");
         let listener = UnixListener::bind(&vsock).unwrap();
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
         let payload = format!(
             "{}\nhi\n{}\n\n{}0\n",
             markers.out_start, markers.err_start, markers.exit_prefix
@@ -637,7 +637,7 @@ mod tests {
             services: vec![],
             schedule: None,
         };
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
         let script = build_guest_script("", &step, &markers).unwrap();
         assert!(script.contains("umask 077"));
         assert!(script.contains("chmod 0600 /tmp/_step.sh"));
@@ -685,7 +685,7 @@ mod tests {
             ..Default::default()
         };
         let runner = FirecrackerRunner::new(cfg);
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
 
         for bad_wd in ["/etc", "../..", "a\\..\\b", "sub\0dir", "-P", "./-L"] {
             let step = StepSpec {
@@ -767,8 +767,8 @@ mod tests {
     async fn nonce_framing_blocks_exit_code_spoofing_and_early_termination() {
         use tokio::net::UnixListener;
 
-        let m1 = FramingMarkers::random();
-        let m2 = FramingMarkers::random();
+        let m1 = FramingMarkers::try_random().unwrap();
+        let m2 = FramingMarkers::try_random().unwrap();
         assert_ne!(m1.out_start, m2.out_start);
         assert_ne!(m1.exit_prefix, m2.exit_prefix);
 
@@ -1283,7 +1283,7 @@ mod tests {
             services: vec![],
             schedule: None,
         };
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
         let script_no_outs = build_guest_script("", &step, &markers).unwrap();
         assert!(!script_no_outs.contains(&markers.outputs_start));
 
@@ -1393,7 +1393,7 @@ mod tests {
 
     #[tokio::test]
     async fn issue_73_firecracker_guest_script_supports_multi_command_and_sanitized_static_env() {
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
         let mut step = StepSpec {
             id: "fc-multi".into(),
             name: None,
@@ -1634,7 +1634,7 @@ mod tests {
 
     #[test]
     fn issue_203_guest_script_isolates_subshell_env_uid_and_nul_safe_outputs() {
-        let markers = FramingMarkers::random();
+        let markers = FramingMarkers::try_random().unwrap();
         let mut step = StepSpec {
             id: "fc-hardened".into(),
             name: None,
@@ -1798,26 +1798,48 @@ mod tests {
         let old_time = std::time::SystemTime::now() - Duration::from_secs(600);
 
         let stale_sock = dir.path().join("sfx-old");
+        let live_owned_sock = dir.path().join("sfx-live");
         let fresh_sock = dir.path().join("sfx-fresh");
         let unrelated = dir.path().join("keep-dir");
         let real_target = dir.path().join("real-target");
         std::fs::create_dir_all(&stale_sock).unwrap();
+        std::fs::create_dir_all(&live_owned_sock).unwrap();
         std::fs::create_dir_all(&fresh_sock).unwrap();
         std::fs::create_dir_all(&unrelated).unwrap();
         std::fs::create_dir_all(&real_target).unwrap();
+        crate::fs_cleanup::write_owner_pid_marker(&live_owned_sock);
         let sock_link = dir.path().join("sfx-link");
         std::os::unix::fs::symlink(&real_target, &sock_link).unwrap();
         filetime_set_modified_dir(&stale_sock, old_time);
+        filetime_set_modified_dir(&live_owned_sock, old_time);
 
         assert_eq!(
             sweep_stale_socket_dirs_in(dir.path(), Duration::from_secs(60)),
             1
         );
         assert!(!stale_sock.exists());
+        assert!(live_owned_sock.exists());
         assert!(fresh_sock.exists());
         assert!(unrelated.exists());
         assert!(sock_link.symlink_metadata().is_ok());
         assert!(real_target.exists());
+
+        // VmSocketDir creates a private 0700 parent directory and marks ownership.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sd = guards::VmSocketDir::new();
+            let parent = sd.path().parent().unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(parent)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+            assert!(crate::fs_cleanup::is_dir_owner_marker_alive(sd.path()));
+            assert!(sd.path().join("vsock.sock_65535").as_os_str().len() < 100);
+        }
 
         let snap_root = dir.path().join("snaps");
         let slot0 = snap_root.join("slot_0");

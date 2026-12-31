@@ -10,21 +10,71 @@ pub(super) enum VmSocketDir {
     Manual(PathBuf),
 }
 
+pub(super) fn default_private_socket_parent() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let euid = crate::fs_cleanup::current_euid();
+        let dir = PathBuf::from(format!("/tmp/sfx-{euid}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if !meta.file_type().is_dir() || meta.uid() != euid {
+                return None;
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            return Some(dir);
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => Some(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                (meta.file_type().is_dir() && meta.uid() == euid).then_some(dir)
+            }
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
 impl VmSocketDir {
     pub(super) fn new() -> Self {
+        if let Some(private_parent) = default_private_socket_parent()
+            && let Ok(td) = tempfile::Builder::new()
+                .prefix("d-")
+                .tempdir_in(&private_parent)
+        {
+            crate::fs_cleanup::write_owner_pid_marker(td.path());
+            return Self::Temp(td);
+        }
         let preferred_parent = Path::new("/tmp");
         if preferred_parent.is_dir()
             && let Ok(td) = tempfile::Builder::new()
                 .prefix("sfx-")
                 .tempdir_in(preferred_parent)
         {
+            crate::fs_cleanup::write_owner_pid_marker(td.path());
             return Self::Temp(td);
         }
         if let Ok(td) = tempfile::Builder::new().prefix("sfx-").tempdir() {
+            crate::fs_cleanup::write_owner_pid_marker(td.path());
             return Self::Temp(td);
         }
-        let fallback = std::env::temp_dir().join(format!("sfx-{}", generate_short_nonce_hex()));
+        let nonce = generate_short_nonce_hex().unwrap_or_else(|_| std::process::id().to_string());
+        let fallback = default_private_socket_parent()
+            .unwrap_or_else(std::env::temp_dir)
+            .join(format!("sfx-{nonce}"));
         let _ = std::fs::create_dir_all(&fallback);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
+        }
+        crate::fs_cleanup::write_owner_pid_marker(&fallback);
         Self::Manual(fallback)
     }
 
@@ -136,15 +186,29 @@ impl Drop for TempFilesCleanupGuard {
         }
     }
 }
-/// Removes orphaned `sfx-*` socket directories under `base_dir` older than `min_age` (never follows symlinks).
+/// Removes orphaned `sfx-*` (or `d-*` under private `/tmp/sfx-<euid>`) socket directories under
+/// `base_dir` owned by the current UID and older than `min_age` (never follows symlinks or
+/// deletes directories with a live `.sumex-owner-pid` marker).
 pub fn sweep_stale_socket_dirs_in(base_dir: &Path, min_age: Duration) -> usize {
+    sweep_stale_socket_dirs_in_with_prefixes(base_dir, min_age, &["sfx-"])
+}
+
+fn sweep_stale_socket_dirs_in_with_prefixes(
+    base_dir: &Path,
+    min_age: Duration,
+    prefixes: &[&str],
+) -> usize {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
     let Ok(entries) = std::fs::read_dir(base_dir) else {
         return 0;
     };
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !name.to_string_lossy().starts_with("sfx-") {
+        let name_str = name.to_string_lossy();
+        if !prefixes.iter().any(|p| name_str.starts_with(p)) {
             continue;
         }
         let path = entry.path();
@@ -152,6 +216,13 @@ pub fn sweep_stale_socket_dirs_in(base_dir: &Path, min_age: Duration) -> usize {
             continue;
         };
         if !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.uid() != crate::fs_cleanup::current_euid() {
+            continue;
+        }
+        if crate::fs_cleanup::is_dir_owner_marker_alive(&path) {
             continue;
         }
         let is_old = meta
@@ -166,9 +237,18 @@ pub fn sweep_stale_socket_dirs_in(base_dir: &Path, min_age: Duration) -> usize {
     removed
 }
 
-/// Removes orphaned `sfx-*` socket directories from `/tmp` (and `std::env::temp_dir()` when distinct).
+/// Removes orphaned Firecracker socket directories from private `/tmp/sfx-<euid>` and legacy
+/// `/tmp` (and `std::env::temp_dir()` when distinct), strictly scoped to the current UID.
 pub fn sweep_stale_socket_dirs(min_age: Duration) -> usize {
-    let mut removed = sweep_stale_socket_dirs_in(Path::new("/tmp"), min_age);
+    let mut removed = 0usize;
+    if let Some(private_parent) = default_private_socket_parent() {
+        removed = removed.saturating_add(sweep_stale_socket_dirs_in_with_prefixes(
+            &private_parent,
+            min_age,
+            &["d-", "sfx-"],
+        ));
+    }
+    removed = removed.saturating_add(sweep_stale_socket_dirs_in(Path::new("/tmp"), min_age));
     let tmp = std::env::temp_dir();
     if tmp != Path::new("/tmp") {
         removed = removed.saturating_add(sweep_stale_socket_dirs_in(&tmp, min_age));
