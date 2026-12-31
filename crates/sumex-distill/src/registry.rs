@@ -250,12 +250,42 @@ impl DiagnosticParser for JunitParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
-        if let Some(diagnostics) = parse_junit_xml(input.stdout, input.workspace_root)
-            .or_else(|| parse_junit_xml(input.stderr, input.workspace_root))
-        {
+        if let Some(diagnostics) = parse_junit_xml(input.stdout, input.workspace_root) {
+            if !diagnostics.is_empty() {
+                return ParseOutcome {
+                    diagnostics,
+                    suppress_tail_fallback: true,
+                };
+            }
+            if !input.stderr.trim().is_empty() {
+                if let Some(stderr_xml) = parse_junit_xml(input.stderr, input.workspace_root)
+                    && !stderr_xml.is_empty()
+                {
+                    return ParseOutcome {
+                        diagnostics: stderr_xml,
+                        suppress_tail_fallback: true,
+                    };
+                }
+                return ParseOutcome {
+                    diagnostics: parse_maven_gradle_javac_text(input.stderr, input.workspace_root),
+                    suppress_tail_fallback: false,
+                };
+            }
             return ParseOutcome {
-                diagnostics,
+                diagnostics: vec![],
                 suppress_tail_fallback: true,
+            };
+        }
+        if let Some(diagnostics) = parse_junit_xml(input.stderr, input.workspace_root) {
+            if !diagnostics.is_empty() || input.stdout.trim().is_empty() {
+                return ParseOutcome {
+                    diagnostics,
+                    suppress_tail_fallback: true,
+                };
+            }
+            return ParseOutcome {
+                diagnostics: parse_maven_gradle_javac_text(input.stdout, input.workspace_root),
+                suppress_tail_fallback: false,
             };
         }
         ParseOutcome {

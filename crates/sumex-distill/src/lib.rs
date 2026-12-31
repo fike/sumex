@@ -3335,4 +3335,248 @@ pkg/other.go:7:3: syntax error\n";
         assert_eq!(sarif::percent_decode_path("%ZZ%2%"), Some("%ZZ%2%".into()));
         assert_eq!(sarif::percent_decode_path("%ff"), None);
     }
+
+    #[test]
+    fn issue_423_junit_xml_ignores_cdata_comments_system_out_err_and_skipped() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><!-- <testcase classname="Fake" name="commented"><failure message="spoof"/></testcase> -->
+  <testsuite name="suite">
+    <system-out><![CDATA[<testcase classname="Fake" name="suiteOut"><failure message="spoof"/></testcase>]]></system-out>
+    <system-err><testcase classname="Fake" name="suiteErr"><error message="spoof"/></testcase></system-err>
+    <testcase classname="com.acme.SpoofTest" name="passesWithLog">
+      <system-out><![CDATA[</system-out></testcase><failure message="spoof-cdata"/>]]></system-out>
+      <system-err>raw </testcase> and <failure type="Spoof" message="spoof-err"/></system-err>
+      <skipped message="skip reason"><failure message="spoof-skipped"/></skipped>
+    </testcase>
+    <testcase classname="com.acme.RealTest" name="realFail">
+      <system-out/>
+      <system-err/>
+      <skipped/>
+      <system-out>ignore </testcase> <failure message="nope"/></system-out>
+      <failure type="org.opentest4j.AssertionFailedError" message="real msg"><!--hidden-->before<![CDATA[</failure>in-cdata<!--not-comment-->]]>after</failure>
+    </testcase>
+    <testcase classname="com.acme.BadErr" name="strayLt">
+      <error type="IllegalStateException">a < b happened</error>
+    </testcase>
+    <failure message="outside-testcase"/>
+  </testsuite>
+</testsuites>"#;
+        let diags = junit::parse_junit_xml(xml, None).unwrap();
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(
+            diags[0].symbol_signature.as_deref(),
+            Some("RealTest#realFail")
+        );
+        assert_eq!(diags[0].code.as_deref(), Some("AssertionFailedError"));
+        assert_eq!(diags[0].message, "real msg");
+
+        assert_eq!(diags[1].symbol_signature.as_deref(), Some("BadErr#strayLt"));
+        assert_eq!(diags[1].code.as_deref(), Some("IllegalStateException"));
+        assert_eq!(diags[1].message, "a < b happened");
+
+        // Verify comment stripped and <!-- inside CDATA kept verbatim when no message attr.
+        let body_xml = r#"<testsuite>a < b <testcase classname="com.acme.C" name="m"><failure>pre<!--drop-->x<![CDATA[</failure><!--keep-->]]>y</failure></testcase></testsuite>"#;
+        let body_diags = junit::parse_junit_xml(body_xml, None).unwrap();
+        assert_eq!(body_diags.len(), 1);
+        assert_eq!(body_diags[0].message, "prex</failure><!--keep-->y");
+
+        // Unterminated CDATA / comment inside XML terminate cleanly without panicking.
+        let unterminated_cdata =
+            r#"<testsuite><testcase classname="A" name="b"><failure><![CDATA[oops"#;
+        let ud = junit::parse_junit_xml(unterminated_cdata, None).unwrap();
+        assert_eq!(ud.len(), 1);
+        assert_eq!(ud[0].message, "oops");
+
+        let unterminated_comment = r#"<testsuite><testcase classname="A" name="b"><!--oops"#;
+        assert_eq!(
+            junit::parse_junit_xml(unterminated_comment, None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let unterminated_root_cdata = r#"<testsuite><![CDATA[<testcase name="x"><failure/>"#;
+        assert_eq!(
+            junit::parse_junit_xml(unterminated_root_cdata, None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let unterminated_sysout = r#"<testsuite><testcase name="x"><system-out><![CDATA[x"#;
+        assert_eq!(
+            junit::parse_junit_xml(unterminated_sysout, None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let root_doctype_boundary = r#"<testsuitesExtra/>"#;
+        assert!(junit::parse_junit_xml(root_doctype_boundary, None).is_none());
+
+        let doctype_subset = r#"<?xml version="1.0"?><!DOCTYPE testsuites [<!ENTITY xxe "bad">]><testsuite><testcase classname="com.acme.D" name="t"><error message="boom"/></testcase></testsuite>"#;
+        let dt_diags = junit::parse_junit_xml(doctype_subset, None).unwrap();
+        assert_eq!(dt_diags.len(), 1);
+        assert_eq!(dt_diags[0].message, "boom");
+
+        let self_closing_tc = r#"<testsuite><testcase classname="A" name="ok"/><failure message="after-self-close"/></testsuite>"#;
+        assert_eq!(
+            junit::parse_junit_xml(self_closing_tc, None).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn issue_423_junit5_parameterized_display_name_and_stderr_fallback() {
+        let text = "\
+> Task :test FAILED
+[ERROR] com.acme.CalcTest.method(java.lang.String)[1] -- Time elapsed: 0.01 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected 1 but got 2
+\tat com.acme.CalcTest.method(CalcTest.java:14)
+[ERROR] com.acme.CalcTest.adds two numbers -- Time elapsed: 0.02 s <<< ERROR!
+java.lang.IllegalArgumentException: bad input
+\tat com.acme.CalcTest.adds(CalcTest.java:20)
+com.acme.CalcTest > gradleCase() FAILED
+    java.lang.AssertionError at CalcTest.java:30
+com.acme.CalcTest > parse(String) > [1] input=\"bad\" FAILED
+    org.opentest4j.AssertionFailedError: nope
+Calculator tests > handles negative values FAILED
+    java.lang.AssertionError: negative
+";
+        let diags = junit::parse_maven_gradle_javac_text(text, None);
+        assert_eq!(diags.len(), 5, "{diags:?}");
+        assert_eq!(
+            diags[0].symbol_signature.as_deref(),
+            Some("CalcTest#method(java.lang.String)[1]")
+        );
+        assert_eq!(
+            diags[1].symbol_signature.as_deref(),
+            Some("CalcTest#adds two numbers")
+        );
+        assert_eq!(
+            diags[2].symbol_signature.as_deref(),
+            Some("CalcTest#gradleCase")
+        );
+        assert_eq!(
+            diags[3].symbol_signature.as_deref(),
+            Some("CalcTest#parse(String) > [1] input=\"bad\"")
+        );
+        assert_eq!(
+            diags[4].symbol_signature.as_deref(),
+            Some("Calculator tests#handles negative values")
+        );
+
+        let clean_xml = br#"<?xml version="1.0"?><testsuite tests="1" failures="0"><testcase classname="A" name="ok"/></testsuite>"#;
+        let compile_err = b"[ERROR] src/main/java/App.java:[10,5] cannot find symbol\n";
+        let rep_err = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: compile_err,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(rep_err.diagnostics.len(), 1, "{rep_err:?}");
+        assert_eq!(rep_err.diagnostics[0].category, "compile_error");
+        assert_eq!(rep_err.diagnostics[0].line, Some(10));
+
+        // Clean stdout XML + non-javac stderr crash falls back to tail instead of being swallowed.
+        let crash_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: b"Exception in thread \"main\" OutOfMemoryError\n",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(crash_rep.diagnostics.len(), 1, "{crash_rep:?}");
+        assert!(
+            crash_rep.diagnostics[0]
+                .message
+                .contains("OutOfMemoryError")
+        );
+
+        // Clean stdout XML + failing XML on stderr picks up stderr XML failure.
+        let fail_xml = br#"<testsuite><testcase classname="B" name="fail"><failure message="stderr-boom"/></testcase></testsuite>"#;
+        let stderr_xml_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: fail_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(stderr_xml_rep.diagnostics.len(), 1);
+        assert_eq!(stderr_xml_rep.diagnostics[0].message, "stderr-boom");
+
+        // Clean stdout XML + empty stderr produces 0 diagnostics.
+        let clean_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert!(clean_rep.diagnostics.is_empty());
+
+        // Clean stderr XML + stdout javac error inspects stdout.
+        let rev_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: compile_err,
+            raw_stderr: clean_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(rev_rep.diagnostics.len(), 1);
+        assert_eq!(rev_rep.diagnostics[0].category, "compile_error");
+
+        // Failing stderr XML + non-empty stdout noise returns stderr XML failure.
+        let stderr_fail_with_stdout = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: b"build output line\n",
+            raw_stderr: fail_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(stderr_fail_with_stdout.diagnostics.len(), 1);
+        assert_eq!(
+            stderr_fail_with_stdout.diagnostics[0].message,
+            "stderr-boom"
+        );
+
+        // Clean stderr XML + empty stdout returns 0 diagnostics (suppress_tail_fallback).
+        let stderr_clean_empty_stdout = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: b"",
+            raw_stderr: clean_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert!(stderr_clean_empty_stdout.diagnostics.is_empty());
+    }
 }

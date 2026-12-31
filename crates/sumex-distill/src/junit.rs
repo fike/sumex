@@ -82,18 +82,40 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
 fn extract_xml_text_and_cdata(raw: &str) -> String {
     let mut out = String::new();
     let mut rest = raw;
-    while let Some((before, after_open)) = rest.split_once("<![CDATA[") {
-        out.push_str(&decode_xml_entities(before));
-        if let Some((cdata, after_close)) = after_open.split_once("]]>") {
-            out.push_str(cdata);
-            rest = after_close;
-        } else {
-            out.push_str(after_open);
+    loop {
+        let next_kind = match (rest.find("<![CDATA["), rest.find("<!--")) {
+            (Some(c), Some(m)) => match c.cmp(&m) {
+                std::cmp::Ordering::Less => Some((true, c)),
+                _ => Some((false, m)),
+            },
+            (Some(c), None) => Some((true, c)),
+            (None, Some(m)) => Some((false, m)),
+            (None, None) => None,
+        };
+        let Some((is_cdata, idx)) = next_kind else {
+            out.push_str(&decode_xml_entities(rest));
             return out;
+        };
+        out.push_str(&decode_xml_entities(rest.get(..idx).unwrap_or_default()));
+        let after_marker = rest.get(idx..).unwrap_or_default();
+        if is_cdata {
+            let after_open = after_marker.strip_prefix("<![CDATA[").unwrap_or_default();
+            if let Some((cdata, after_close)) = after_open.split_once("]]>") {
+                out.push_str(cdata);
+                rest = after_close;
+            } else {
+                out.push_str(after_open);
+                return out;
+            }
+        } else {
+            let after_open = after_marker.strip_prefix("<!--").unwrap_or_default();
+            if let Some((_, after_close)) = after_open.split_once("-->") {
+                rest = after_close;
+            } else {
+                return out;
+            }
         }
     }
-    out.push_str(&decode_xml_entities(rest));
-    out
 }
 
 fn short_java_type(raw: &str) -> String {
@@ -258,6 +280,51 @@ fn split_xml_open_tag(s: &str) -> Option<(&str, &str)> {
     None
 }
 
+fn skip_xml_bang_decl(rest: &str) -> Option<&str> {
+    if let Some(after_dt) = rest.strip_prefix("DOCTYPE")
+        && is_xml_tag_boundary(after_dt)
+    {
+        let (before_gt, after_gt) = after_dt.split_once('>')?;
+        if before_gt.contains('[') {
+            return after_dt.split_once("]>").map(|(_, a)| a);
+        }
+        return Some(after_gt);
+    }
+    rest.split_once('>').map(|(_, a)| a)
+}
+
+fn scan_until_close_tag<'a>(s: &'a str, tag_name: &str) -> (&'a str, &'a str) {
+    let mut rest = s;
+    while let Some(lt_pos) = rest.find('<') {
+        let Some(at_lt) = rest.get(lt_pos..) else {
+            break;
+        };
+        if let Some(after_cdata) = at_lt.strip_prefix("<![CDATA[") {
+            let Some((_, after)) = after_cdata.split_once("]]>") else {
+                return (s, "");
+            };
+            rest = after;
+            continue;
+        }
+        if let Some(after_comment) = at_lt.strip_prefix("<!--") {
+            let Some((_, after)) = after_comment.split_once("-->") else {
+                return (s, "");
+            };
+            rest = after;
+            continue;
+        }
+        if let Some(after_slash) = at_lt.strip_prefix("</")
+            && let Some(after_name) = after_slash.strip_prefix(tag_name)
+            && let Some(after_gt) = after_name.trim_start().strip_prefix('>')
+        {
+            let consumed = s.len().saturating_sub(at_lt.len());
+            return (s.get(..consumed).unwrap_or_default(), after_gt);
+        }
+        rest = at_lt.get(1..).unwrap_or_default();
+    }
+    (s, "")
+}
+
 fn parse_junit_xml_tags(
     xml: &str,
     workspace_root: Option<&Path>,
@@ -272,92 +339,138 @@ fn parse_junit_xml_tags(
         } else if let Some(rest) = trimmed.strip_prefix("<!--") {
             let (_, after) = rest.split_once("-->")?;
             cursor = after;
-        } else if let Some(rest) = trimmed.strip_prefix("<!DOCTYPE") {
-            // Skip optional internal subset `[...]` without ever expanding entities.
-            if let Some((before_gt, after_gt)) = rest.split_once('>') {
-                if before_gt.contains('[') {
-                    let (_, after_subset) = rest.split_once("]>")?;
-                    cursor = after_subset;
-                } else {
-                    cursor = after_gt;
-                }
-            } else {
-                return None;
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("<!ENTITY") {
-            let (_, after) = rest.split_once('>')?;
-            cursor = after;
+        } else if let Some(rest) = trimmed.strip_prefix("<!") {
+            cursor = skip_xml_bang_decl(rest)?;
         } else {
             cursor = trimmed;
             break;
         }
     }
 
-    if !(cursor.starts_with("<testsuites") || cursor.starts_with("<testsuite")) {
+    let valid_root = cursor
+        .strip_prefix("<testsuites")
+        .is_some_and(is_xml_tag_boundary)
+        || cursor
+            .strip_prefix("<testsuite")
+            .is_some_and(is_xml_tag_boundary);
+    if !valid_root {
         return None;
     }
 
     let mut diags = Vec::new();
-    let mut rest = cursor;
-    while let Some((_, after_tc)) = rest.split_once("<testcase") {
-        if !is_xml_tag_boundary(after_tc) {
-            rest = after_tc;
-            continue;
-        }
-        let Some((attrs, after_open)) = split_xml_open_tag(after_tc) else {
+    let mut current_testcase: Option<(String, String)> = None;
+    while let Some(lt_pos) = cursor.find('<') {
+        let Some(at_lt) = cursor.get(lt_pos..) else {
             break;
         };
-        if attrs.trim_end().ends_with('/') {
-            rest = after_open;
+        if let Some(after_cdata) = at_lt.strip_prefix("<![CDATA[") {
+            let Some((_, after)) = after_cdata.split_once("]]>") else {
+                break;
+            };
+            cursor = after;
             continue;
         }
-        let classname = extract_xml_attr(attrs, "classname").unwrap_or_default();
-        let test_name = extract_xml_attr(attrs, "name").unwrap_or_default();
-        let (tc_body, after_tc_close) = after_open
-            .split_once("</testcase>")
-            .unwrap_or((after_open, ""));
-        for tag in ["failure", "error"] {
-            let open_pat = format!("<{tag}");
-            let close_pat = format!("</{tag}>");
-            let mut inner = tc_body;
-            while let Some((_, after_tag)) = inner.split_once(&open_pat) {
-                if !is_xml_tag_boundary(after_tag) {
-                    inner = after_tag;
-                    continue;
-                }
-                let Some((f_attrs, f_after)) = split_xml_open_tag(after_tag) else {
-                    break;
-                };
-                let f_type = extract_xml_attr(f_attrs, "type");
-                let f_msg = extract_xml_attr(f_attrs, "message");
-                if f_attrs.trim_end().ends_with('/') {
-                    push_junit_failure(
-                        &classname,
-                        &test_name,
-                        f_type,
-                        f_msg,
-                        "",
-                        workspace_root,
-                        &mut diags,
-                    );
-                    inner = f_after;
+        if let Some(after_comment) = at_lt.strip_prefix("<!--") {
+            let Some((_, after)) = after_comment.split_once("-->") else {
+                break;
+            };
+            cursor = after;
+            continue;
+        }
+        if let Some(after_pi) = at_lt.strip_prefix("<?") {
+            let Some((_, after)) = after_pi.split_once("?>") else {
+                break;
+            };
+            cursor = after;
+            continue;
+        }
+        if let Some(after_bang) = at_lt.strip_prefix("<!") {
+            let Some(after) = skip_xml_bang_decl(after_bang) else {
+                break;
+            };
+            cursor = after;
+            continue;
+        }
+        if let Some(after_slash) = at_lt.strip_prefix("</") {
+            let Some((raw_close, after)) = after_slash.split_once('>') else {
+                break;
+            };
+            if raw_close.trim() == "testcase" {
+                current_testcase = None;
+            }
+            cursor = after;
+            continue;
+        }
+        let after_lt = at_lt.get(1..).unwrap_or_default();
+        let name_len = after_lt
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.'))
+            .count();
+        let tag_name = after_lt.get(..name_len).unwrap_or_default();
+        let after_name = after_lt.get(name_len..).unwrap_or_default();
+        if name_len == 0 || !is_xml_tag_boundary(after_name) {
+            cursor = after_lt;
+            continue;
+        }
+        let Some((attrs, after_open)) = split_xml_open_tag(after_name) else {
+            break;
+        };
+        let self_closing = attrs.trim_end().ends_with('/');
+        match tag_name {
+            "system-out" | "system-err" | "skipped" => {
+                cursor = if self_closing {
+                    after_open
                 } else {
-                    let (f_body, after_close) =
-                        f_after.split_once(&close_pat).unwrap_or((f_after, ""));
-                    push_junit_failure(
-                        &classname,
-                        &test_name,
-                        f_type,
-                        f_msg,
-                        f_body,
-                        workspace_root,
-                        &mut diags,
-                    );
-                    inner = after_close;
+                    scan_until_close_tag(after_open, tag_name).1
+                };
+            }
+            "testcase" => {
+                if self_closing {
+                    current_testcase = None;
+                } else {
+                    current_testcase = Some((
+                        extract_xml_attr(attrs, "classname").unwrap_or_default(),
+                        extract_xml_attr(attrs, "name").unwrap_or_default(),
+                    ));
+                }
+                cursor = after_open;
+            }
+            "failure" | "error" => {
+                if let Some((classname, test_name)) = current_testcase.as_ref() {
+                    let f_type = extract_xml_attr(attrs, "type");
+                    let f_msg = extract_xml_attr(attrs, "message");
+                    if self_closing {
+                        push_junit_failure(
+                            classname,
+                            test_name,
+                            f_type,
+                            f_msg,
+                            "",
+                            workspace_root,
+                            &mut diags,
+                        );
+                        cursor = after_open;
+                    } else {
+                        let (f_body, after_close) = scan_until_close_tag(after_open, tag_name);
+                        push_junit_failure(
+                            classname,
+                            test_name,
+                            f_type,
+                            f_msg,
+                            f_body,
+                            workspace_root,
+                            &mut diags,
+                        );
+                        cursor = after_close;
+                    }
+                } else {
+                    cursor = after_open;
                 }
             }
+            _ => {
+                cursor = after_open;
+            }
         }
-        rest = after_tc_close;
     }
 
     Some(diags)
@@ -389,7 +502,7 @@ pub(super) fn parse_maven_gradle_javac_text(
     });
     static SUREFIRE_3_RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
-            r"^\[ERROR\]\s+([A-Za-z0-9_.$]+)\.([A-Za-z0-9_$]+)\s+--\s+Time elapsed:.*<<<\s*(?:FAILURE|ERROR)!"
+            r"^\[ERROR\]\s+([A-Za-z0-9_.$]+)\.(.+?)\s+--\s+Time elapsed:.*<<<\s*(?:FAILURE|ERROR)!"
         )
     });
     static SUREFIRE_2_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -398,9 +511,7 @@ pub(super) fn parse_maven_gradle_javac_text(
         )
     });
     static GRADLE_FAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
-        sumex_diff::compile_static_regex!(
-            r"^([A-Za-z0-9_.$]+)\s+>\s+([A-Za-z0-9_$]+)\(\)\s+FAILED$"
-        )
+        sumex_diff::compile_static_regex!(r"^([^>\s][^>]*?)\s+>\s+(.+?)\s+FAILED$")
     });
 
     let mut lines = text.lines().peekable();
@@ -470,9 +581,11 @@ pub(super) fn parse_maven_gradle_javac_text(
                     .map(|c| (c[2].to_string(), c[1].to_string()))
             })
             .or_else(|| {
-                GRADLE_FAIL_RE
-                    .captures(trimmed)
-                    .map(|c| (c[1].to_string(), c[2].to_string()))
+                GRADLE_FAIL_RE.captures(trimmed).map(|c| {
+                    let raw_method = c[2].trim();
+                    let method = raw_method.strip_suffix("()").unwrap_or(raw_method);
+                    (c[1].trim().to_string(), method.to_string())
+                })
             });
 
         if let Some((cls, method)) = failure_header {
