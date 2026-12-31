@@ -415,7 +415,11 @@ fn build_sidecar_env(
 
 enum RunningBackend {
     EmbeddedMolock(EmbeddedMolockServer),
-    Subprocess { child: Child, pgid: Option<u32> },
+    Subprocess {
+        child: Child,
+        pgid: Option<u32>,
+        _tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
+    },
     ExternalOnly,
 }
 
@@ -432,7 +436,11 @@ impl RunningService {
     async fn shutdown(mut self) {
         match std::mem::replace(&mut self.backend, RunningBackend::ExternalOnly) {
             RunningBackend::EmbeddedMolock(srv) => srv.shutdown().await,
-            RunningBackend::Subprocess { mut child, pgid } => {
+            RunningBackend::Subprocess {
+                mut child,
+                pgid,
+                _tracked_child,
+            } => {
                 #[cfg(unix)]
                 if let Some(id) = pgid {
                     kill_process_group(id);
@@ -441,13 +449,16 @@ impl RunningService {
                 let _ = pgid;
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                drop(_tracked_child);
             }
             RunningBackend::ExternalOnly => {}
         }
         if let Some(handle) = self.branch_handle.take() {
             let _ = branch_hook::teardown_neon_branch(&handle).await;
         }
-        drop(self.snapshot_tmpdir.take());
+        if let Some(td) = self.snapshot_tmpdir.take() {
+            crate::remove_tempdir_writable(td);
+        }
     }
 }
 
@@ -475,7 +486,9 @@ impl Drop for RunningService {
                 }
             }
         }
-        drop(self.snapshot_tmpdir.take());
+        if let Some(td) = self.snapshot_tmpdir.take() {
+            crate::remove_tempdir_writable(td);
+        }
     }
 }
 
@@ -608,6 +621,7 @@ async fn start_single_service(
                 .map_err(|e| {
                     RunnerError::ServiceFailed(format!("failed to create snapshot tempdir: {e}"))
                 })?;
+            crate::fs_cleanup::write_owner_pid_marker(tmp.path());
             clone_snapshot_dir(&src_dir, tmp.path())?;
             Some(tmp)
         }
@@ -818,6 +832,8 @@ async fn start_single_service(
         }
     };
     let pgid = child.id();
+    let tracked_child =
+        pgid.and_then(|pid| crate::fs_cleanup::TrackedChildGuard::register("svc", pid, true));
 
     if let Err(err) = wait_for_service_readiness(
         svc,
@@ -834,6 +850,7 @@ async fn start_single_service(
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
+        drop(tracked_child);
         if let Some(handle) = branch_handle {
             let _ = branch_hook::teardown_neon_branch(&handle).await;
         }
@@ -851,7 +868,11 @@ async fn start_single_service(
         RunningService {
             name: svc.name.clone(),
             verify_requests: false,
-            backend: RunningBackend::Subprocess { child, pgid },
+            backend: RunningBackend::Subprocess {
+                child,
+                pgid,
+                _tracked_child: tracked_child,
+            },
             branch_handle,
             snapshot_tmpdir,
             _sandbox: sidecar_sandbox,

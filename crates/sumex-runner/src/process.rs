@@ -577,11 +577,11 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         allowed_branch_hook_origins
     };
     let step_tmp = if should_create_private_tmpdir(effective_sandbox.as_ref(), extra_env) {
-        Some(
-            tempfile::Builder::new()
-                .prefix("sumex-sandbox-tmp-")
-                .tempdir()?,
-        )
+        let td = tempfile::Builder::new()
+            .prefix("sumex-sandbox-tmp-")
+            .tempdir()?;
+        crate::fs_cleanup::write_owner_pid_marker(td.path());
+        Some(td)
     } else {
         None
     };

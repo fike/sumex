@@ -275,7 +275,7 @@ fn owner_writable_mode(mode: u32, is_dir: bool) -> Option<u32> {
     (mode & extra != extra).then_some(mode | extra)
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 fn ensure_owner_writable(path: &Path, is_dir: bool) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::symlink_metadata(path)?;
@@ -335,7 +335,7 @@ pub fn seeded_marker_path_for_slot(slot_dir: &Path) -> Option<PathBuf> {
     Some(parent.join(format!(".{}.sumex-seeded", name.to_string_lossy())))
 }
 
-#[cfg(not(unix))]
+#[cfg(all(not(unix), test))]
 fn ensure_owner_writable(_path: &Path, _is_dir: bool) -> std::io::Result<()> {
     Ok(())
 }
@@ -752,28 +752,6 @@ pub(super) fn stage_seed_into_slot(
 }
 
 #[cfg(unix)]
-fn ensure_tree_owner_writable(dir: &Path) {
-    let _ = ensure_owner_writable(dir, true);
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(Result::ok) {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        if meta.is_dir() {
-            ensure_tree_owner_writable(&path);
-        } else if meta.is_file() {
-            let _ = ensure_owner_writable(&path, false);
-        }
-    }
-}
-
-#[cfg(unix)]
 fn prune_old_seed_generations(gens_dir: &Path, toolchain_fingerprint: &str, keep_name: &str) {
     let prefix = format!("{toolchain_fingerprint}-");
     let Ok(entries) = std::fs::read_dir(gens_dir) else {
@@ -794,8 +772,7 @@ fn prune_old_seed_generations(gens_dir: &Path, toolchain_fingerprint: &str, keep
     let to_remove = gens.len().saturating_sub(RETAINED_SEED_GENERATIONS);
     for name in gens.into_iter().filter(|n| n != keep_name).take(to_remove) {
         let old_dir = gens_dir.join(name);
-        ensure_tree_owner_writable(&old_dir);
-        let _ = std::fs::remove_dir_all(&old_dir);
+        let _ = crate::remove_dir_all_writable(&old_dir);
     }
 }
 
@@ -934,9 +911,7 @@ fn reap_stale_staging_dirs(gens_dir: &Path, max_age: std::time::Duration) {
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|age| age >= max_age);
         if stale {
-            #[cfg(unix)]
-            ensure_tree_owner_writable(&path);
-            let _ = std::fs::remove_dir_all(&path);
+            let _ = crate::remove_dir_all_writable(&path);
         }
     }
 }
@@ -1234,7 +1209,7 @@ pub(super) fn publish_cargo_target_seed_with_options_and_cancel(
         let gen_dir = gens_dir.join(&gen_name);
         let staged_path = staging_dir.keep();
         if let Err(err) = std::fs::rename(&staged_path, &gen_dir) {
-            let _ = std::fs::remove_dir_all(&staged_path);
+            let _ = crate::remove_dir_all_writable(&staged_path);
             let _ = lock_file.unlock();
             return Err(err);
         }
@@ -1245,8 +1220,7 @@ pub(super) fn publish_cargo_target_seed_with_options_and_cancel(
         ));
         let rel_target = Path::new(SEED_GENERATIONS_DIR).join(&gen_name);
         if let Err(err) = std::os::unix::fs::symlink(&rel_target, &tmp_link) {
-            ensure_tree_owner_writable(&gen_dir);
-            let _ = std::fs::remove_dir_all(&gen_dir);
+            let _ = crate::remove_dir_all_writable(&gen_dir);
             let _ = lock_file.unlock();
             return Err(err);
         }
@@ -1270,8 +1244,7 @@ pub(super) fn publish_cargo_target_seed_with_options_and_cancel(
                 let _ = std::fs::rename(&backup_path, &final_link);
             }
             let _ = std::fs::remove_file(&tmp_link);
-            ensure_tree_owner_writable(&gen_dir);
-            let _ = std::fs::remove_dir_all(&gen_dir);
+            let _ = crate::remove_dir_all_writable(&gen_dir);
             let _ = lock_file.unlock();
             return Err(err);
         }
@@ -1304,11 +1277,11 @@ pub(super) fn publish_cargo_target_seed_with_options_and_cancel(
             if had_existing {
                 let _ = std::fs::rename(&backup_dir, &final_dir);
             }
-            let _ = std::fs::remove_dir_all(&staged_path);
+            let _ = crate::remove_dir_all_writable(&staged_path);
             return Err(err);
         }
         if had_existing {
-            let _ = std::fs::remove_dir_all(&backup_dir);
+            let _ = crate::remove_dir_all_writable(&backup_dir);
         }
         Ok(Some(final_dir))
     }

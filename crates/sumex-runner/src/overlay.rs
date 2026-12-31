@@ -74,10 +74,10 @@ fn build_overlay_mount_opts(lower: &Path, upper: &Path, work: &Path) -> std::io:
 
 fn reset_overlay_work_dirs(upper: &Path, work: &Path) -> std::io::Result<()> {
     if work.exists() {
-        std::fs::remove_dir_all(work)?;
+        crate::remove_dir_all_writable(work)?;
     }
     if upper.exists() {
-        std::fs::remove_dir_all(upper)?;
+        crate::remove_dir_all_writable(upper)?;
     }
     std::fs::create_dir_all(upper)?;
     std::fs::create_dir_all(work)?;
@@ -107,9 +107,12 @@ impl OverlayMount {
         let canon_lower = std::fs::canonicalize(lower_dir)?;
 
         let work_root = match work_parent {
-            Some(parent) => TempDir::new_in(parent)?,
-            None => TempDir::new()?,
+            Some(parent) => tempfile::Builder::new()
+                .prefix("sumex-ovl-")
+                .tempdir_in(parent)?,
+            None => tempfile::Builder::new().prefix("sumex-ovl-").tempdir()?,
         };
+        crate::fs_cleanup::write_owner_pid_marker(work_root.path());
         let upper = work_root.path().join("upper");
         let work = work_root.path().join("work");
         let merged = work_root.path().join("merged");
@@ -169,7 +172,8 @@ impl OverlayMount {
     pub fn copy_fallback(lower_dir: &Path) -> std::io::Result<Self> {
         ensure_lower_dir_exists(lower_dir)?;
         let canon_root = std::fs::canonicalize(lower_dir)?;
-        let work_root = TempDir::new()?;
+        let work_root = tempfile::Builder::new().prefix("sumex-ovl-").tempdir()?;
+        crate::fs_cleanup::write_owner_pid_marker(work_root.path());
         let merged = work_root.path().join("merged");
         std::fs::create_dir_all(&merged)?;
         copy_dir_filtered(&canon_root, &canon_root, &merged, 0)?;
@@ -373,6 +377,15 @@ fn unmount_overlay_with(
     }
 }
 
+pub(crate) fn unmount_overlay_path(backend: OverlayBackend, merged_dir: &Path) -> bool {
+    unmount_overlay_with(
+        backend,
+        merged_dir,
+        || std::thread::sleep(Duration::from_millis(15)),
+        run_unmount_command,
+    )
+}
+
 fn cleanup_overlay_parts(
     backend: OverlayBackend,
     merged_dir: &Path,
@@ -382,7 +395,9 @@ fn cleanup_overlay_parts(
 ) -> bool {
     let unmounted = unmount_overlay_with(backend, merged_dir, on_retry, run_cmd);
     if unmounted {
-        drop(work_root);
+        if let Some(work_root) = work_root {
+            crate::remove_tempdir_writable(work_root);
+        }
     } else if let Some(work_root) = work_root {
         let kept = work_root.keep();
         warn!(

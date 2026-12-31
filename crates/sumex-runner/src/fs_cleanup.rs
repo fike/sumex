@@ -1,0 +1,1176 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Read-only-safe directory removal and PID-reuse-safe orphan process/mount reaping.
+
+use std::collections::HashSet;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+const MAX_CHMOD_DEPTH: usize = 128;
+const OWNER_PID_MARKER_FILE: &str = ".sumex-owner-pid";
+const TRACKED_CHILD_DIR_PREFIX: &str = "sumex-pids-";
+const STALE_TEMP_PREFIXES: &[&str] = &[
+    "sumex-ovl-",
+    "sumex-sandbox-tmp-",
+    "sumex-svc-snap-",
+    "sumex-cargo-home-",
+    "sxsc-",
+];
+
+static TRACKED_CHILD_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Summary counts returned by [`sweep_stale_runner_artifacts`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StaleArtifactSweepReport {
+    pub reaped_processes: usize,
+    pub unmounted_overlays: usize,
+    pub removed_temp_dirs: usize,
+    pub removed_socket_dirs: usize,
+}
+
+impl StaleArtifactSweepReport {
+    /// Returns `true` when at least one orphaned process, mount, temp dir, or socket dir was reaped.
+    pub fn any_reaped(&self) -> bool {
+        self.reaped_processes > 0
+            || self.unmounted_overlays > 0
+            || self.removed_temp_dirs > 0
+            || self.removed_socket_dirs > 0
+    }
+}
+
+/// Owner process identity recorded inside runner-owned temp directories to guard against PID reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerPidMarker {
+    pub owner_pid: u32,
+    pub owner_starttime: Option<u64>,
+}
+
+/// Tracked child-process identity stored in a per-UID `0700` directory so orphans left by `SIGKILL`
+/// can be reaped safely without killing reused PIDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrackedChildRecord {
+    pub owner_pid: u32,
+    pub owner_starttime: Option<u64>,
+    pub child_pid: u32,
+    pub child_starttime: Option<u64>,
+    pub is_pgid: bool,
+}
+
+/// Removes a directory tree, restoring owner write permissions on `PermissionDenied` (for example
+/// read-only `go-mod` caches `0444`/`0555` or read-only Cargo seeds) without following symlinks.
+pub fn remove_dir_all_writable(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {}
+        Err(e) => return Err(e),
+    }
+
+    #[cfg(unix)]
+    restore_owner_write_bits(path, 0);
+
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Drops a [`tempfile::TempDir`] via [`remove_dir_all_writable`] so read-only trees do not leak.
+pub fn remove_tempdir_writable(dir: tempfile::TempDir) {
+    let path = dir.keep();
+    if let Err(err) = remove_dir_all_writable(&path) {
+        tracing::debug!(
+            path = %path.display(),
+            error = %err,
+            "failed removing temporary directory"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid` takes no arguments and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(unix)]
+fn restore_owner_write_bits(path: &Path, depth: usize) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    if depth > MAX_CHMOD_DEPTH {
+        return;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return;
+    }
+    let euid = current_euid();
+    if meta.uid() != euid {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if ft.is_dir() {
+        if (mode & 0o700) != 0o700 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700));
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            restore_owner_write_bits(&entry.path(), depth + 1);
+        }
+    } else if ft.is_file() && (mode & 0o200) == 0 {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o200));
+    }
+}
+
+/// Parses the process state character (field 3) from a Linux `/proc/<pid>/stat` line.
+pub fn parse_proc_stat_state(stat: &str) -> Option<char> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().next()?.chars().next()
+}
+
+/// Parses the process `starttime` clock ticks (field 22) from a Linux `/proc/<pid>/stat` line.
+pub fn parse_proc_stat_starttime(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    rest.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn read_proc_stat_for_pid(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Reads the current process's `/proc/<pid>/stat` `starttime` on Linux (`None` elsewhere).
+pub fn proc_starttime_for_pid(pid: u32) -> Option<u64> {
+    let stat = read_proc_stat_for_pid(pid)?;
+    parse_proc_stat_starttime(&stat)
+}
+
+#[cfg(unix)]
+fn is_pid_alive_with_starttime(pid: u32, expected_starttime: Option<u64>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let Some(stat) = read_proc_stat_for_pid(pid) else {
+            return false;
+        };
+        if parse_proc_stat_state(&stat) == Some('Z') {
+            return false;
+        }
+        if let Some(expected) = expected_starttime {
+            return parse_proc_stat_starttime(&stat) == Some(expected);
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = expected_starttime;
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 only checks process existence without delivering a signal.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+}
+
+#[cfg(not(unix))]
+fn is_pid_alive_with_starttime(_pid: u32, _expected_starttime: Option<u64>) -> bool {
+    false
+}
+
+/// Returns `true` when the owning process recorded in `marker` is still running.
+pub fn is_owner_marker_alive(marker: &OwnerPidMarker) -> bool {
+    is_pid_alive_with_starttime(marker.owner_pid, marker.owner_starttime)
+}
+
+fn format_owner_marker(marker: &OwnerPidMarker) -> String {
+    match marker.owner_starttime {
+        Some(st) => format!("owner_pid={}\nowner_starttime={st}\n", marker.owner_pid),
+        None => format!("owner_pid={}\n", marker.owner_pid),
+    }
+}
+
+fn parse_owner_marker(raw: &str) -> Option<OwnerPidMarker> {
+    let mut owner_pid = None;
+    let mut owner_starttime = None;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "owner_pid" => owner_pid = v.trim().parse::<u32>().ok().filter(|&p| p > 0),
+            "owner_starttime" => owner_starttime = v.trim().parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some(OwnerPidMarker {
+        owner_pid: owner_pid?,
+        owner_starttime,
+    })
+}
+
+/// Writes `.sumex-owner-pid` inside `dir` with the current process PID and Linux `starttime`.
+pub fn write_owner_pid_marker(dir: &Path) {
+    let marker = OwnerPidMarker {
+        owner_pid: std::process::id(),
+        owner_starttime: proc_starttime_for_pid(std::process::id()),
+    };
+    let path = dir.join(OWNER_PID_MARKER_FILE);
+    let _ = std::fs::write(path, format_owner_marker(&marker));
+}
+
+fn read_owner_pid_marker(dir: &Path) -> Option<OwnerPidMarker> {
+    let path = dir.join(OWNER_PID_MARKER_FILE);
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    parse_owner_marker(&raw)
+}
+
+fn format_tracked_child_record(rec: &TrackedChildRecord) -> String {
+    let mut out = format!(
+        "owner_pid={}\nchild_pid={}\nis_pgid={}\n",
+        rec.owner_pid,
+        rec.child_pid,
+        if rec.is_pgid { "1" } else { "0" }
+    );
+    if let Some(st) = rec.owner_starttime {
+        out.push_str(&format!("owner_starttime={st}\n"));
+    }
+    if let Some(st) = rec.child_starttime {
+        out.push_str(&format!("child_starttime={st}\n"));
+    }
+    out
+}
+
+fn parse_tracked_child_record(raw: &str) -> Option<TrackedChildRecord> {
+    let mut owner_pid = None;
+    let mut owner_starttime = None;
+    let mut child_pid = None;
+    let mut child_starttime = None;
+    let mut is_pgid = false;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim() {
+            "owner_pid" => owner_pid = v.parse::<u32>().ok().filter(|&p| p > 0),
+            "owner_starttime" => owner_starttime = v.parse::<u64>().ok(),
+            "child_pid" => child_pid = v.parse::<u32>().ok().filter(|&p| p > 0),
+            "child_starttime" => child_starttime = v.parse::<u64>().ok(),
+            "is_pgid" => is_pgid = v == "1" || v.eq_ignore_ascii_case("true"),
+            _ => {}
+        }
+    }
+    Some(TrackedChildRecord {
+        owner_pid: owner_pid?,
+        owner_starttime,
+        child_pid: child_pid?,
+        child_starttime,
+        is_pgid,
+    })
+}
+
+fn default_pid_tracking_dir() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+        let euid = current_euid();
+        let dir = PathBuf::from(format!("/tmp/{TRACKED_CHILD_DIR_PREFIX}{euid}"));
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if !meta.file_type().is_dir() || meta.uid() != euid {
+                return None;
+            }
+            if (meta.permissions().mode() & 0o077) != 0 {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+            return Some(dir);
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => Some(dir),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                (meta.file_type().is_dir() && meta.uid() == euid).then_some(dir)
+            }
+            Err(_) => None,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn sanitize_tracking_kind(kind: &str) -> String {
+    let mut out = String::with_capacity(kind.len().min(24));
+    for ch in kind.chars() {
+        if out.len() >= 24 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        }
+    }
+    if out.is_empty() {
+        "child".to_string()
+    } else {
+        out
+    }
+}
+
+/// RAII marker file recording a spawned child process (or process group) so a startup/periodic
+/// reaper can terminate it if this process is killed with `SIGKILL`.
+pub struct TrackedChildGuard {
+    marker_path: Option<PathBuf>,
+}
+
+impl TrackedChildGuard {
+    /// Registers `child_pid` under the private per-UID tracking directory.
+    pub fn register(kind: &str, child_pid: u32, is_pgid: bool) -> Option<Self> {
+        let dir = default_pid_tracking_dir()?;
+        Self::register_in(&dir, kind, child_pid, is_pgid)
+    }
+
+    /// Registers `child_pid` inside an explicit directory (primarily for tests).
+    pub fn register_in(dir: &Path, kind: &str, child_pid: u32, is_pgid: bool) -> Option<Self> {
+        if child_pid <= 1 {
+            return None;
+        }
+        let owner_pid = std::process::id();
+        let rec = TrackedChildRecord {
+            owner_pid,
+            owner_starttime: proc_starttime_for_pid(owner_pid),
+            child_pid,
+            child_starttime: proc_starttime_for_pid(child_pid),
+            is_pgid,
+        };
+        let seq = TRACKED_CHILD_SEQ.fetch_add(1, Ordering::Relaxed);
+        let safe_kind = sanitize_tracking_kind(kind);
+        let marker_path = dir.join(format!("{safe_kind}-{owner_pid}-{child_pid}-{seq}.pid"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write as _;
+        let mut file = opts.open(&marker_path).ok()?;
+        if file
+            .write_all(format_tracked_child_record(&rec).as_bytes())
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&marker_path);
+            return None;
+        }
+        Some(Self {
+            marker_path: Some(marker_path),
+        })
+    }
+
+    /// Explicitly removes the tracking marker (for example after the child has been waited on).
+    pub fn clear(mut self) {
+        if let Some(path) = self.marker_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TrackedChildGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.marker_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn process_owned_by_current_euid(pid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::metadata(format!("/proc/{pid}"))
+            .map(|m| m.uid() == current_euid())
+            .unwrap_or(false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        true
+    }
+}
+
+#[cfg(unix)]
+fn send_signal_to_tracked_child(rec: &TrackedChildRecord, sig: libc::c_int) {
+    let Ok(raw_pid) = libc::pid_t::try_from(rec.child_pid) else {
+        return;
+    };
+    if raw_pid <= 1 {
+        return;
+    }
+    let target = if rec.is_pgid { -raw_pid } else { raw_pid };
+    // SAFETY: `target` is verified > 1 (or < -1 for process group) and matched owner UID + starttime.
+    let rc = unsafe { libc::kill(target, sig) };
+    if rc != 0 && rec.is_pgid {
+        // Fallback to direct PID if the child is no longer a process-group leader.
+        // SAFETY: `raw_pid` is verified > 1 and matched current effective UID and starttime.
+        unsafe {
+            let _ = libc::kill(raw_pid, sig);
+        }
+    }
+}
+
+/// Reaps orphaned children tracked in `pid_dir` whose owning process has exited.
+pub fn sweep_stale_tracked_children_in(pid_dir: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(dir_meta) = std::fs::symlink_metadata(pid_dir) else {
+            return 0;
+        };
+        if !dir_meta.file_type().is_dir() || dir_meta.uid() != current_euid() {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(pid_dir) else {
+            return 0;
+        };
+        let mut reaped = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().ends_with(".pid") {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.uid() != current_euid() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Some(rec) = parse_tracked_child_record(&raw) else {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            };
+            if is_pid_alive_with_starttime(rec.owner_pid, rec.owner_starttime) {
+                continue;
+            }
+            let child_matches = is_pid_alive_with_starttime(rec.child_pid, rec.child_starttime)
+                && process_owned_by_current_euid(rec.child_pid);
+            if child_matches {
+                send_signal_to_tracked_child(&rec, libc::SIGTERM);
+                let deadline = std::time::Instant::now() + Duration::from_millis(150);
+                while std::time::Instant::now() < deadline {
+                    if !is_pid_alive_with_starttime(rec.child_pid, rec.child_starttime) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if is_pid_alive_with_starttime(rec.child_pid, rec.child_starttime)
+                    && process_owned_by_current_euid(rec.child_pid)
+                {
+                    send_signal_to_tracked_child(&rec, libc::SIGKILL);
+                }
+                reaped = reaped.saturating_add(1);
+            }
+            let _ = std::fs::remove_file(&path);
+        }
+        reaped
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid_dir;
+        0
+    }
+}
+
+/// Reaps orphaned children tracked in the default per-UID tracking directory.
+pub fn sweep_stale_tracked_children() -> usize {
+    let Some(dir) = default_pid_tracking_dir() else {
+        return 0;
+    };
+    sweep_stale_tracked_children_in(&dir)
+}
+
+fn unescape_mountinfo_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+}
+
+/// Candidate overlay mount parsed from `/proc/self/mountinfo`: `(work_root, merged_dir, is_legacy_tmp)`.
+pub fn parse_proc_mountinfo_sumex_overlays(mountinfo: &str) -> Vec<(PathBuf, PathBuf, bool)> {
+    let mut out = Vec::new();
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let Some(fstype) = right.split_whitespace().next() else {
+            continue;
+        };
+        if fstype != "fuse.fuse-overlayfs" && fstype != "overlay" {
+            continue;
+        }
+        let Some(raw_mp) = left.split_whitespace().nth(4) else {
+            continue;
+        };
+        let mp = PathBuf::from(unescape_mountinfo_path(raw_mp));
+        if mp.file_name().and_then(|n| n.to_str()) != Some("merged") {
+            continue;
+        }
+        let Some(work_root) = mp.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        let Some(root_name) = work_root.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if root_name.starts_with("sumex-ovl-") {
+            out.push((work_root, mp, false));
+        } else if root_name.starts_with(".tmp") && work_root.parent() == Some(Path::new("/tmp")) {
+            out.push((work_root, mp, true));
+        }
+    }
+    out
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn is_stale_dir_for_reap(work_root: &Path, min_age: Duration) -> bool {
+    if let Some(marker) = read_owner_pid_marker(work_root) {
+        return !is_owner_marker_alive(&marker);
+    }
+    std::fs::symlink_metadata(work_root)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age >= min_age)
+}
+
+/// Unmounts and removes stale Sumex overlay mounts listed in `mountinfo`, skipping live owners
+/// and mounts not owned by the current effective UID.
+pub fn sweep_stale_overlay_mounts_with(
+    mountinfo: &str,
+    min_age: Duration,
+    mut unmount_fn: impl FnMut(&Path) -> bool,
+) -> usize {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let mut unmounted = 0usize;
+    for (work_root, merged_dir, is_legacy_tmp) in parse_proc_mountinfo_sumex_overlays(mountinfo) {
+        let Ok(meta) = std::fs::symlink_metadata(&work_root) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.uid() != current_euid() {
+            continue;
+        }
+        if is_legacy_tmp
+            && (!is_real_dir(&work_root.join("upper")) || !is_real_dir(&work_root.join("work")))
+        {
+            continue;
+        }
+        if !is_stale_dir_for_reap(&work_root, min_age) {
+            continue;
+        }
+        if unmount_fn(&merged_dir) {
+            let _ = remove_dir_all_writable(&work_root);
+            unmounted = unmounted.saturating_add(1);
+        }
+    }
+    unmounted
+}
+
+fn read_current_mountinfo() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        String::new()
+    }
+}
+
+/// Unmounts and removes orphaned `sumex-ovl-*` (and legacy `/tmp/.tmp*` overlay) mounts owned by
+/// the current UID.
+pub fn sweep_stale_overlay_mounts(min_age: Duration) -> usize {
+    let mountinfo = read_current_mountinfo();
+    if mountinfo.is_empty() {
+        return 0;
+    }
+    sweep_stale_overlay_mounts_with(&mountinfo, min_age, |merged_dir| {
+        crate::overlay::unmount_overlay_path(crate::OverlayBackend::FuseOverlayfs, merged_dir)
+    })
+}
+
+fn has_stale_temp_prefix(name: &str) -> bool {
+    STALE_TEMP_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+fn is_active_env_dir_with(
+    dir: &Path,
+    active_tmpdir: Option<&std::ffi::OsStr>,
+    active_sccache_uds: Option<&std::ffi::OsStr>,
+) -> bool {
+    if active_tmpdir
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| Path::new(v) == dir)
+    {
+        return true;
+    }
+    if active_sccache_uds
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| Path::new(v).starts_with(dir))
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_live_socket_connect_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::WouldBlock | ErrorKind::PermissionDenied | ErrorKind::TimedOut
+    )
+}
+
+fn is_live_sccache_socket_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        let sock = dir.join("s.sock");
+        let Ok(meta) = std::fs::symlink_metadata(&sock) else {
+            return false;
+        };
+        if !meta.file_type().is_socket() {
+            return false;
+        }
+        match std::os::unix::net::UnixStream::connect(&sock) {
+            Ok(_) => true,
+            Err(err) => is_live_socket_connect_error(err.kind()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn sweep_stale_temp_dirs_with_env(
+    base_dir: &Path,
+    min_age: Duration,
+    mounted_work_roots: &HashSet<PathBuf>,
+    active_tmpdir: Option<&std::ffi::OsStr>,
+    active_sccache_uds: Option<&std::ffi::OsStr>,
+) -> usize {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+
+    let Ok(entries) = std::fs::read_dir(base_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if !has_stale_temp_prefix(&name_str) {
+            continue;
+        }
+        let path = entry.path();
+        if mounted_work_roots.contains(&path)
+            || is_active_env_dir_with(&path, active_tmpdir, active_sccache_uds)
+        {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.file_type().is_dir() {
+            continue;
+        }
+        #[cfg(unix)]
+        if meta.uid() != current_euid() {
+            continue;
+        }
+        if name_str.starts_with("sxsc-") && is_live_sccache_socket_dir(&path) {
+            continue;
+        }
+        if !is_stale_dir_for_reap(&path, min_age) {
+            continue;
+        }
+        if remove_dir_all_writable(&path).is_ok() {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
+
+/// Removes stale Sumex temporary directories under `base_dir` owned by the current UID, skipping
+/// directories whose owner process is alive, whose `merged` subdirectory is still mounted, that
+/// match active `TMPDIR`/`SCCACHE_SERVER_UDS` env vars, or that host a live `sccache` socket.
+pub fn sweep_stale_temp_dirs_in(
+    base_dir: &Path,
+    min_age: Duration,
+    mounted_work_roots: &HashSet<PathBuf>,
+) -> usize {
+    sweep_stale_temp_dirs_with_env(
+        base_dir,
+        min_age,
+        mounted_work_roots,
+        std::env::var_os("TMPDIR").as_deref(),
+        std::env::var_os("SCCACHE_SERVER_UDS").as_deref(),
+    )
+}
+
+/// Reaps orphaned tracked processes, stale `fuse-overlayfs` mounts, stale Sumex temp directories,
+/// and stale Firecracker socket directories owned by the current UID.
+pub fn sweep_stale_runner_artifacts(min_age: Duration) -> StaleArtifactSweepReport {
+    let reaped_processes = sweep_stale_tracked_children();
+    let unmounted_overlays = sweep_stale_overlay_mounts(min_age);
+
+    let mountinfo_after = read_current_mountinfo();
+    let mounted_work_roots: HashSet<PathBuf> =
+        parse_proc_mountinfo_sumex_overlays(&mountinfo_after)
+            .into_iter()
+            .map(|(root, _, _)| root)
+            .collect();
+
+    let mut removed_temp_dirs =
+        sweep_stale_temp_dirs_in(Path::new("/tmp"), min_age, &mounted_work_roots);
+    let env_tmp = std::env::temp_dir();
+    if env_tmp != Path::new("/tmp") {
+        removed_temp_dirs = removed_temp_dirs.saturating_add(sweep_stale_temp_dirs_in(
+            &env_tmp,
+            min_age,
+            &mounted_work_roots,
+        ));
+    }
+    let removed_socket_dirs = crate::firecracker::sweep_stale_socket_dirs(min_age);
+
+    StaleArtifactSweepReport {
+        reaped_processes,
+        unmounted_overlays,
+        removed_temp_dirs,
+        removed_socket_dirs,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn issue_419_remove_dir_all_writable_cleans_readonly_tree_without_touching_symlink_targets() {
+        let outside = tempfile::tempdir().unwrap();
+        let target_file = outside.path().join("outside-ro.txt");
+        std::fs::write(&target_file, b"keep-me").unwrap();
+        std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let ro_root = root.path().join("go-mod");
+        let nested = ro_root.join("pkg/mod/example.com@v1.0.0");
+        std::fs::create_dir_all(&nested).unwrap();
+        let ro_file = nested.join("go.mod");
+        std::fs::write(&ro_file, b"module example.com\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target_file, nested.join("ext-link")).unwrap();
+
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555)).unwrap();
+        std::fs::set_permissions(
+            ro_root.join("pkg/mod"),
+            std::fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        std::fs::set_permissions(ro_root.join("pkg"), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        std::fs::set_permissions(&ro_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        remove_dir_all_writable(&ro_root).unwrap();
+        assert!(!ro_root.exists());
+        assert!(target_file.exists());
+        assert_eq!(
+            std::fs::metadata(&target_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o444,
+            "symlink target outside tree must not be chmod'd"
+        );
+        // Restore write permission on outside test fixture so TempDir drops cleanly.
+        std::fs::set_permissions(&target_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Missing path succeeds idempotently.
+        remove_dir_all_writable(&ro_root).unwrap();
+
+        // remove_tempdir_writable handles read-only TempDir contents.
+        let td = tempfile::Builder::new()
+            .prefix("sumex-ro-td-")
+            .tempdir()
+            .unwrap();
+        let td_path = td.path().to_path_buf();
+        let inner = td_path.join("ro");
+        std::fs::create_dir_all(&inner).unwrap();
+        let inner_file = inner.join("f");
+        std::fs::write(&inner_file, b"x").unwrap();
+        std::fs::set_permissions(&inner_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o555)).unwrap();
+        remove_tempdir_writable(td);
+        assert!(!td_path.exists());
+    }
+
+    #[test]
+    fn issue_419_parses_proc_stat_with_parens_and_mountinfo_escapes() {
+        let stat_sleep = "4242 (my (odd) comm) S 1 4242 4242 0 -1 4194304 10 0 0 0 1 2 0 0 20 0 1 0 987654 12345 100";
+        assert_eq!(parse_proc_stat_state(stat_sleep), Some('S'));
+        assert_eq!(parse_proc_stat_starttime(stat_sleep), Some(987654));
+
+        let stat_zombie =
+            "4243 (gone) Z 1 4243 4243 0 -1 4194304 10 0 0 0 0 0 0 0 20 0 1 0 111 0 0";
+        assert_eq!(parse_proc_stat_state(stat_zombie), Some('Z'));
+        assert_eq!(parse_proc_stat_starttime(stat_zombie), Some(111));
+
+        let mountinfo = "\
+101 25 0:50 / /tmp/sumex-ovl-abc/merged rw,nosuid - fuse.fuse-overlayfs fuse-overlayfs rw
+102 25 0:51 / /tmp/.tmpXYZ/merged rw,nosuid - fuse.fuse-overlayfs fuse-overlayfs rw
+103 25 0:52 / /tmp/sumex-ovl-space\\040dir/merged rw - overlay overlay rw
+104 25 0:53 / /tmp/other-dir/merged rw - fuse.fuse-overlayfs fuse-overlayfs rw
+105 25 0:54 / /tmp/sumex-ovl-not-merged/data rw - fuse.fuse-overlayfs fuse-overlayfs rw
+106 25 0:55 / /tmp/sumex-ovl-ext4/merged rw - ext4 /dev/sda1 rw
+";
+        let parsed = parse_proc_mountinfo_sumex_overlays(mountinfo);
+        assert_eq!(
+            parsed,
+            vec![
+                (
+                    PathBuf::from("/tmp/sumex-ovl-abc"),
+                    PathBuf::from("/tmp/sumex-ovl-abc/merged"),
+                    false,
+                ),
+                (
+                    PathBuf::from("/tmp/.tmpXYZ"),
+                    PathBuf::from("/tmp/.tmpXYZ/merged"),
+                    true,
+                ),
+                (
+                    PathBuf::from("/tmp/sumex-ovl-space dir"),
+                    PathBuf::from("/tmp/sumex-ovl-space dir/merged"),
+                    false,
+                ),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_419_sweep_stale_overlay_mounts_and_temp_dirs_respect_live_owners() {
+        let base = tempfile::tempdir().unwrap();
+
+        // 1. Live owner overlay dir must be skipped by both overlay reaper and temp dir reaper.
+        let live_ovl = base.path().join("sumex-ovl-live");
+        std::fs::create_dir_all(live_ovl.join("merged")).unwrap();
+        write_owner_pid_marker(&live_ovl);
+
+        // 2. Dead owner overlay dir must be reaped immediately even when min_age is huge.
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = exited.id();
+        let _ = exited.wait().unwrap();
+        let dead_ovl = base.path().join("sumex-ovl-dead");
+        std::fs::create_dir_all(dead_ovl.join("merged")).unwrap();
+        std::fs::write(
+            dead_ovl.join(OWNER_PID_MARKER_FILE),
+            format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+        )
+        .unwrap();
+
+        // 3. Unmounted dir with dead owner containing read-only file is removed; mounted one is kept.
+        let dead_ro = base.path().join("sumex-sandbox-tmp-ro");
+        std::fs::create_dir_all(dead_ro.join("sub")).unwrap();
+        let ro_f = dead_ro.join("sub/ro");
+        std::fs::write(&ro_f, b"ro").unwrap();
+        std::fs::set_permissions(&ro_f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(dead_ro.join("sub"), std::fs::Permissions::from_mode(0o555))
+            .unwrap();
+        std::fs::write(
+            dead_ro.join(OWNER_PID_MARKER_FILE),
+            format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+        )
+        .unwrap();
+
+        let still_mounted = base.path().join("sumex-ovl-mounted");
+        std::fs::create_dir_all(still_mounted.join("merged")).unwrap();
+        std::fs::write(
+            still_mounted.join(OWNER_PID_MARKER_FILE),
+            format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+        )
+        .unwrap();
+
+        let mountinfo = format!(
+            "1 2 0:1 / {} rw - fuse.fuse-overlayfs fuse-overlayfs rw\n\
+             2 2 0:2 / {} rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+            live_ovl.join("merged").display(),
+            dead_ovl.join("merged").display(),
+        );
+        let mut unmounted_targets = Vec::new();
+        let count =
+            sweep_stale_overlay_mounts_with(&mountinfo, Duration::from_secs(3600), |merged| {
+                unmounted_targets.push(merged.to_path_buf());
+                true
+            });
+        assert_eq!(count, 1);
+        assert_eq!(unmounted_targets, vec![dead_ovl.join("merged")]);
+        assert!(live_ovl.exists());
+        assert!(!dead_ovl.exists());
+
+        // If unmount fails, work_root must be preserved.
+        let fail_ovl = base.path().join("sumex-ovl-fail");
+        std::fs::create_dir_all(fail_ovl.join("merged")).unwrap();
+        std::fs::write(
+            fail_ovl.join(OWNER_PID_MARKER_FILE),
+            format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+        )
+        .unwrap();
+        let fail_mi = format!(
+            "3 2 0:3 / {} rw - fuse.fuse-overlayfs fuse-overlayfs rw\n",
+            fail_ovl.join("merged").display(),
+        );
+        assert_eq!(
+            sweep_stale_overlay_mounts_with(&fail_mi, Duration::from_secs(0), |_| false),
+            0
+        );
+        assert!(fail_ovl.exists());
+
+        let mut mounted_set = HashSet::new();
+        mounted_set.insert(still_mounted.clone());
+        let swept = sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(3600), &mounted_set);
+        assert_eq!(swept, 2); // dead_ro + fail_ovl (not in mounted_set)
+        assert!(!dead_ro.exists());
+        assert!(live_ovl.exists());
+        assert!(still_mounted.exists());
+
+        // 4. Unmarked legacy `sxsc-*` dir with a live listening UDS socket MUST NOT be deleted;
+        //    once the listener closes, it becomes eligible for sweeping.
+        let sxsc_live = base.path().join("sxsc-live");
+        std::fs::create_dir_all(&sxsc_live).unwrap();
+        let sock_path = sxsc_live.join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        std::fs::File::open(&sxsc_live)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        assert!(is_live_sccache_socket_dir(&sxsc_live));
+        assert_eq!(
+            sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(0), &mounted_set),
+            0
+        );
+        assert!(sxsc_live.exists());
+        drop(listener);
+        // Under parallel `cargo test`, sibling tests calling `fork()` can hold a brief
+        // inherited reference to `listener`'s `SOCK_CLOEXEC` fd until `execve()` completes.
+        let close_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_live_sccache_socket_dir(&sxsc_live) && std::time::Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_live_sccache_socket_dir(&sxsc_live));
+        assert_eq!(
+            sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(0), &mounted_set),
+            1
+        );
+        assert!(!sxsc_live.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_419_active_env_dir_and_socket_probe_guards() {
+        assert!(is_live_socket_connect_error(ErrorKind::WouldBlock));
+        assert!(is_live_socket_connect_error(ErrorKind::PermissionDenied));
+        assert!(is_live_socket_connect_error(ErrorKind::TimedOut));
+        assert!(!is_live_socket_connect_error(ErrorKind::ConnectionRefused));
+        assert!(!is_live_socket_connect_error(ErrorKind::NotFound));
+
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let external_sock = outside.path().join("external.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&external_sock).unwrap();
+
+        // Missing s.sock -> false
+        let sxsc_missing = base.path().join("sxsc-missing");
+        std::fs::create_dir_all(&sxsc_missing).unwrap();
+        assert!(!is_live_sccache_socket_dir(&sxsc_missing));
+
+        // Regular file s.sock -> false
+        let sxsc_file = base.path().join("sxsc-file");
+        std::fs::create_dir_all(&sxsc_file).unwrap();
+        std::fs::write(sxsc_file.join("s.sock"), b"not-a-socket").unwrap();
+        assert!(!is_live_sccache_socket_dir(&sxsc_file));
+
+        // Symlink s.sock pointing to a live external socket -> false (must not follow symlinks)
+        let sxsc_symlink = base.path().join("sxsc-symlink");
+        std::fs::create_dir_all(&sxsc_symlink).unwrap();
+        std::os::unix::fs::symlink(&external_sock, sxsc_symlink.join("s.sock")).unwrap();
+        assert!(!is_live_sccache_socket_dir(&sxsc_symlink));
+
+        // Active TMPDIR and SCCACHE_SERVER_UDS skip stale matching dirs, ignore empty values,
+        // and allow sweeping once unset or pointing elsewhere.
+        let env_base = tempfile::tempdir().unwrap();
+        let tmp_dir = env_base.path().join("sumex-sandbox-tmp-active");
+        let uds_dir = env_base.path().join("sxsc-active");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&uds_dir).unwrap();
+        let aged = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::open(&tmp_dir)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        std::fs::File::open(&uds_dir)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        let uds_sock = uds_dir.join("s.sock");
+        let empty = std::ffi::OsStr::new("");
+        let other = outside.path().join("other");
+        let mounted_set = HashSet::new();
+
+        assert!(is_active_env_dir_with(
+            &tmp_dir,
+            Some(tmp_dir.as_os_str()),
+            None
+        ));
+        assert!(is_active_env_dir_with(
+            &uds_dir,
+            None,
+            Some(uds_sock.as_os_str())
+        ));
+        assert!(!is_active_env_dir_with(&tmp_dir, Some(empty), Some(empty)));
+        assert!(!is_active_env_dir_with(
+            &tmp_dir,
+            Some(other.as_os_str()),
+            Some(other.as_os_str())
+        ));
+
+        assert_eq!(
+            sweep_stale_temp_dirs_with_env(
+                env_base.path(),
+                Duration::from_secs(0),
+                &mounted_set,
+                Some(tmp_dir.as_os_str()),
+                Some(uds_sock.as_os_str()),
+            ),
+            0
+        );
+        assert!(tmp_dir.exists());
+        assert!(uds_dir.exists());
+
+        assert_eq!(
+            sweep_stale_temp_dirs_with_env(
+                env_base.path(),
+                Duration::from_secs(0),
+                &mounted_set,
+                Some(empty),
+                Some(other.as_os_str()),
+            ),
+            2
+        );
+        assert!(!tmp_dir.exists());
+        assert!(!uds_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_419_sweep_stale_tracked_children_reaps_dead_owner_and_keeps_live_owner() {
+        let pid_dir = tempfile::tempdir().unwrap();
+
+        // 1. Live owner child must NOT be killed.
+        let mut live_child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let live_guard =
+            TrackedChildGuard::register_in(pid_dir.path(), "test-live", live_child.id(), false)
+                .unwrap();
+        assert_eq!(sweep_stale_tracked_children_in(pid_dir.path()), 0);
+        assert!(live_child.try_wait().unwrap().is_none());
+        drop(live_guard);
+        let _ = live_child.kill();
+        let _ = live_child.wait();
+
+        // 2. Dead owner child MUST be killed and marker removed.
+        let mut dead_owner = std::process::Command::new("true").spawn().unwrap();
+        let dead_owner_pid = dead_owner.id();
+        let _ = dead_owner.wait().unwrap();
+
+        let mut orphan_child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let orphan_pid = orphan_child.id();
+        let orphan_start = proc_starttime_for_pid(orphan_pid);
+        let rec = TrackedChildRecord {
+            owner_pid: dead_owner_pid,
+            owner_starttime: Some(1),
+            child_pid: orphan_pid,
+            child_starttime: orphan_start,
+            is_pgid: false,
+        };
+        let marker = pid_dir.path().join("orphan.pid");
+        std::fs::write(&marker, format_tracked_child_record(&rec)).unwrap();
+
+        assert_eq!(sweep_stale_tracked_children_in(pid_dir.path()), 1);
+        assert!(!marker.exists());
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            if orphan_child.try_wait().unwrap().is_some() {
+                reaped = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if !reaped {
+            let _ = orphan_child.kill();
+        }
+        let _ = orphan_child.wait();
+        assert!(reaped, "orphaned child pid {orphan_pid} must be reaped");
+    }
+}

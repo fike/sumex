@@ -142,23 +142,31 @@ fn ensure_offline_cargo_deny_advisory_db(cargo_home: &Path, advisory_db: &Path) 
             ".{CARGO_DENY_DEFAULT_ADVISORY_DB_DIR}.tmp-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = crate::remove_dir_all_writable(&tmp_dir);
         if copy_dir_writable(advisory_db, &tmp_dir).is_err() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = crate::remove_dir_all_writable(&tmp_dir);
             return None;
         }
         if std::fs::rename(&tmp_dir, &deny_dir).is_err() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let _ = crate::remove_dir_all_writable(&tmp_dir);
         }
     }
     deny_dir.is_dir().then_some(deny_dir)
 }
 
 pub(crate) struct EphemeralCargoHome {
-    pub(crate) _temp_dir: tempfile::TempDir,
+    pub(crate) temp_dir: Option<tempfile::TempDir>,
     pub(crate) cargo_home: PathBuf,
     pub(crate) advisory_dbs_rw: PathBuf,
     pub(crate) orig_cargo_home_ro: PathBuf,
+}
+
+impl Drop for EphemeralCargoHome {
+    fn drop(&mut self) {
+        if let Some(td) = self.temp_dir.take() {
+            crate::remove_tempdir_writable(td);
+        }
+    }
 }
 
 pub(crate) fn stage_ephemeral_cargo_home_with_advisory_dbs(
@@ -181,6 +189,7 @@ pub(crate) fn stage_ephemeral_cargo_home_with_advisory_dbs(
             .prefix("sumex-cargo-home-")
             .tempdir()
             .ok()?;
+        crate::fs_cleanup::write_owner_pid_marker(temp_dir.path());
         let entries = std::fs::read_dir(orig_cargo_home).ok()?;
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -202,7 +211,7 @@ pub(crate) fn stage_ephemeral_cargo_home_with_advisory_dbs(
             .unwrap_or_else(|_| orig_cargo_home.to_path_buf());
         let cargo_home = temp_dir.path().to_path_buf();
         Some(EphemeralCargoHome {
-            _temp_dir: temp_dir,
+            temp_dir: Some(temp_dir),
             cargo_home,
             advisory_dbs_rw,
             orig_cargo_home_ro,
