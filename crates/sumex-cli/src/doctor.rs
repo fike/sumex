@@ -816,9 +816,9 @@ fn kernel_sandbox_check_from_flags(
     if has_landlock && has_cgroups_v2 && has_user_ns {
         if let Some(reason) = userns_restriction {
             let hint = if reason == "unprivileged_userns_clone=0" {
-                "use `--kernel-isolation best-effort` (default on overlay), enable `sysctl -w kernel.unprivileged_userns_clone=1`, or use Kata/Firecracker for strict isolation"
+                "use `--kernel-isolation best-effort` (default on overlay), enable `sysctl -w kernel.unprivileged_userns_clone=1`, or use Kata/Firecracker (`--kernel-isolation strict` fails closed)"
             } else {
-                "use `--kernel-isolation best-effort` (default on overlay), configure an AppArmor profile for `sumex-server`/`sumex-worker`, or use Kata/Firecracker for strict isolation"
+                "use `--kernel-isolation best-effort` (default on overlay), configure an AppArmor profile for `sumex-server`/`sumex-worker`, or use Kata/Firecracker (`--kernel-isolation strict` fails closed)"
             };
             warn(
                 "kernel_sandbox",
@@ -850,7 +850,7 @@ fn kernel_sandbox_check_from_flags(
             "kernel_sandbox",
             "security",
             format!("kernel sandbox features missing: {}", missing.join(", ")),
-            "enable missing features or use `--kernel-isolation best-effort` / Firecracker/Kata",
+            "enable missing features or use `--kernel-isolation best-effort` / Firecracker/Kata (`--kernel-isolation strict` fails closed)",
         )
     }
 }
@@ -1408,12 +1408,12 @@ mod tests {
                 .summary
                 .contains("apparmor_restrict_unprivileged_userns=1")
         );
-        assert!(
-            restricted
-                .hint
-                .as_deref()
-                .is_some_and(|h| h.contains("best-effort") && h.contains("AppArmor"))
-        );
+        assert!(restricted.hint.as_deref().is_some_and(|h| {
+            h.contains("best-effort")
+                && h.contains("AppArmor")
+                && h.contains("--kernel-isolation strict")
+                && h.contains("fails closed")
+        }));
         let sysctl_restricted =
             kernel_sandbox_check_from_flags(true, true, true, Some("unprivileged_userns_clone=0"));
         assert_eq!(sysctl_restricted.status, CheckStatus::Warn);
@@ -1423,11 +1423,19 @@ mod tests {
                 .contains("unprivileged_userns_clone=0")
         );
         assert!(sysctl_restricted.hint.as_deref().is_some_and(|h| {
-            h.contains("sysctl -w kernel.unprivileged_userns_clone=1") && !h.contains("AppArmor")
+            h.contains("sysctl -w kernel.unprivileged_userns_clone=1")
+                && h.contains("--kernel-isolation strict")
+                && h.contains("fails closed")
+                && !h.contains("AppArmor")
         }));
         let miss_ll = kernel_sandbox_check_from_flags(false, true, true, None);
         assert_eq!(miss_ll.status, CheckStatus::Warn);
         assert_eq!(miss_ll.summary, "kernel sandbox features missing: landlock");
+        assert!(
+            miss_ll.hint.as_deref().is_some_and(
+                |h| h.contains("--kernel-isolation strict") && h.contains("fails closed")
+            )
+        );
         let miss_cg = kernel_sandbox_check_from_flags(true, false, true, None);
         assert_eq!(
             miss_cg.summary,

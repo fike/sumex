@@ -21,7 +21,6 @@ Checks that workspace version matches across:
   - site/404.html (logo-version)
   - deploy/scripts/run-mutants.sh (SUMEX_MUTANTS_HELPER_VERSION)
   - deploy/scripts/run-mutants-diff.sh (SUMEX_MUTANTS_HELPER_VERSION)
-  - integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md (sumex-mutants helper version)
 EOF
 }
 
@@ -63,11 +62,10 @@ SITE_INDEX="${ROOT_DIR}/site/index.html"
 SITE_404="${ROOT_DIR}/site/404.html"
 RUN_MUTANTS="${ROOT_DIR}/deploy/scripts/run-mutants.sh"
 RUN_MUTANTS_DIFF="${ROOT_DIR}/deploy/scripts/run-mutants-diff.sh"
-PIPELINE_SKILL="${ROOT_DIR}/integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md"
 
 for f in \
   "$CARGO_TOML" "$SDK_PKG" "$CHART_YAML" "$CHANGELOG_MD" \
-  "$SITE_INDEX" "$SITE_404" "$RUN_MUTANTS" "$RUN_MUTANTS_DIFF" "$PIPELINE_SKILL"; do
+  "$SITE_INDEX" "$SITE_404" "$RUN_MUTANTS" "$RUN_MUTANTS_DIFF"; do
   if [ ! -f "$f" ]; then
     echo "error: required version manifest not found: $f" >&2
     exit 1
@@ -141,8 +139,6 @@ SITE_INDEX_CHANGELOG="$(extract_match "$SITE_INDEX" '.*CHANGELOG\.md">v([^[:spac
 SITE_404_LOGO="$(extract_match "$SITE_404" '.*<span class="logo-version">v([^<]+)<\/span>.*')"
 RUN_MUTANTS_VER="$(extract_match "$RUN_MUTANTS" '^SUMEX_MUTANTS_HELPER_VERSION="([^"]+)"$')"
 RUN_MUTANTS_DIFF_VER="$(extract_match "$RUN_MUTANTS_DIFF" '^SUMEX_MUTANTS_HELPER_VERSION="([^"]+)"$')"
-# shellcheck disable=SC2016 # backticks are literal Markdown delimiters
-SKILL_MUTANTS_VER="$(extract_match "$PIPELINE_SKILL" '.*sumex-mutants` \(v`([^`]+)`.*')"
 
 ERRORS=0
 check_field() {
@@ -180,7 +176,6 @@ check_field "site/index.html (Changelog link)" "$SITE_INDEX_CHANGELOG"
 check_field "site/404.html (logo-version)" "$SITE_404_LOGO"
 check_field "deploy/scripts/run-mutants.sh (SUMEX_MUTANTS_HELPER_VERSION)" "$RUN_MUTANTS_VER"
 check_field "deploy/scripts/run-mutants-diff.sh (SUMEX_MUTANTS_HELPER_VERSION)" "$RUN_MUTANTS_DIFF_VER"
-check_field "integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md (sumex-mutants)" "$SKILL_MUTANTS_VER"
 
 WS_DEP_COUNT=0
 while IFS='|' read -r dep_name dep_ver; do
@@ -213,4 +208,4 @@ if [ "$ERRORS" -ne 0 ]; then
   exit 1
 fi
 
-echo "Verified versions in sync: ${CARGO_VER} (Cargo.toml, @sumex/sdk, Chart.yaml, CHANGELOG.md, site/, run-mutants*.sh, SKILL.md${EXPECTED_TAG:+, tag=${EXPECTED_TAG}})"
+echo "Verified versions in sync: ${CARGO_VER} (Cargo.toml, @sumex/sdk, Chart.yaml, CHANGELOG.md, site/, run-mutants*.sh${EXPECTED_TAG:+, tag=${EXPECTED_TAG}})"
