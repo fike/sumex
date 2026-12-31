@@ -1158,10 +1158,33 @@ mod tests {
             ".badge-advisory",
             ".advisory-tag",
             ".diag-card-advisory",
+            "--color-control-border",
+            ".data-table caption",
+            ".runs-table tbody th button",
         ] {
             assert!(
                 APP_CSS.contains(css_needle),
-                "ui/app.css missing #364 style rule: {css_needle}"
+                "ui/app.css missing required style rule: {css_needle}"
+            );
+        }
+        assert!(INDEX_HTML.contains("data:image/svg+xml"));
+        assert!(INDEX_HTML.contains(r#"role="region" aria-label="Step log tail output""#));
+        assert!(INDEX_HTML.contains(r#"id="run-summary" class="summary-grid""#));
+        assert!(
+            !INDEX_HTML.contains(r#"id="run-summary" class="summary-grid" aria-live="polite""#)
+        );
+        for js_needle in [
+            "View logs for step ",
+            "Promise.allSettled",
+            "clearBanner(statusBanner)",
+            "effective_slots",
+            "PASSED_WAITING_HEAD",
+            "parseSseFrame",
+            "scheduleStreamReconnect",
+        ] {
+            assert!(
+                APP_JS.contains(js_needle),
+                "ui/app.js missing #407/#428 needle: {js_needle}"
             );
         }
     }
