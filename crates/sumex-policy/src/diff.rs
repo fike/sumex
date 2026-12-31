@@ -368,7 +368,7 @@ pub(super) fn parse_unified_diff(
                     );
                 }
             }
-        } else if line == "GIT binary patch" {
+        } else if sumex_diff::is_binary_diff_header(line) {
             expect_plus_plus_plus = false;
             *has_binary_patch = true;
         } else if let Some(rest) = line.strip_prefix("--- ") {

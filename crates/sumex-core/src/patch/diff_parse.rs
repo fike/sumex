@@ -4,11 +4,12 @@ use sumex_diff::{
     parse_diff_git_paths, parse_diff_header_path, strip_p1_prefix, visit_diff_header_lines,
 };
 
-/// Returns `true` if `diff` contains a `GIT binary patch` header outside `@@ ... @@` hunk bodies.
+/// Returns `true` if `diff` contains a binary diff header (`GIT binary patch` or
+/// `Binary files ... and ... differ`) outside `@@ ... @@` hunk bodies.
 pub fn contains_git_binary_patch(diff: &str) -> bool {
     let mut found = false;
     visit_diff_header_lines(diff, |line, _is_hunk| {
-        if line == "GIT binary patch" {
+        if sumex_diff::is_binary_diff_header(line) {
             found = true;
             return std::ops::ControlFlow::Break(());
         }

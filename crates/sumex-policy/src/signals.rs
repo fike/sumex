@@ -130,11 +130,55 @@ pub(super) fn matches_sensitive_prefix(norm_path: &str, raw_prefix: &str) -> boo
     if clean.is_empty() {
         return false;
     }
-    if norm_path == clean || norm_path.starts_with(&format!("{clean}/")) {
+    let path_lower = norm_path.to_ascii_lowercase();
+    let clean_lower = clean.to_ascii_lowercase();
+    if let Some(stem) = clean_lower.strip_suffix('*') {
+        if stem.is_empty() {
+            return false;
+        }
+        return if !stem.contains('/') {
+            path_lower
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with(stem))
+        } else {
+            path_lower.starts_with(stem)
+        };
+    }
+    if path_lower == clean_lower || path_lower.starts_with(&format!("{clean_lower}/")) {
         return true;
     }
     let had_trailing_slash = raw_prefix.trim().replace('\\', "/").ends_with('/');
-    !had_trailing_slash && !clean.contains('/') && norm_path.ends_with(&format!("/{clean}"))
+    if !clean_lower.contains('/') {
+        if had_trailing_slash {
+            return path_lower.contains(&format!("/{clean_lower}/"));
+        }
+        return path_lower.ends_with(&format!("/{clean_lower}"))
+            || path_lower.contains(&format!("/{clean_lower}/"));
+    }
+    false
+}
+
+pub(super) fn is_prod_code_path(norm_path: &str) -> bool {
+    if is_test_path(norm_path) || is_doc_or_non_code_path(norm_path) {
+        return false;
+    }
+    if norm_path.eq_ignore_ascii_case(".sumex")
+        || norm_path
+            .get(..7)
+            .is_some_and(|pref| pref.eq_ignore_ascii_case(".sumex/"))
+    {
+        return false;
+    }
+    let file_name = norm_path.rsplit('/').next().unwrap_or("");
+    let lower = file_name.to_ascii_lowercase();
+    [
+        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+        || norm_path.contains("/src/")
+        || norm_path.starts_with("src/")
 }
 pub(super) fn is_doc_or_non_code_path(norm_path: &str) -> bool {
     let file_name = norm_path.rsplit('/').next().unwrap_or("");

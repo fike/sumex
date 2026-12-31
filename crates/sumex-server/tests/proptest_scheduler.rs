@@ -92,15 +92,30 @@ proptest! {
             cron: None,
             interval_secs: Some(interval_b),
         };
+        let mut steps = vec![
+            mk_step("prep", Stage::PrePr, vec![], None),
+            mk_step("sa", Stage::Scheduled, vec!["prep".into()], Some(sched_a.clone())),
+            mk_step("sb", Stage::Scheduled, vec!["sa".into()], Some(sched_b.clone())),
+        ];
+        if use_top_schedule {
+            steps.push(mk_step("def", Stage::Scheduled, vec!["prep".into()], None));
+        } else {
+            let mut invalid_steps = steps.clone();
+            invalid_steps.push(mk_step("def", Stage::Scheduled, vec!["prep".into()], None));
+            let invalid_dag = DagSpec {
+                schema_version: "1.0".into(),
+                name: "prop-multi-missing-schedule".into(),
+                steps: invalid_steps,
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            };
+            prop_assert!(invalid_dag.validate_and_plan().is_err());
+        }
         let dag = DagSpec {
             schema_version: "1.0".into(),
             name: "prop-multi".into(),
-            steps: vec![
-                mk_step("prep", Stage::PrePr, vec![], None),
-                mk_step("def", Stage::Scheduled, vec!["prep".into()], None),
-                mk_step("sa", Stage::Scheduled, vec!["prep".into()], Some(sched_a.clone())),
-                mk_step("sb", Stage::Scheduled, vec!["sa".into()], Some(sched_b.clone())),
-            ],
+            steps,
             evals: vec![],
             schedule: top.clone(),
             concurrency_limits: BTreeMap::new(),

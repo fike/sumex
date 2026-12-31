@@ -300,6 +300,9 @@ impl SpeculativeMergeQueue {
                     ..MergeOutcomeReport::default()
                 };
             }
+            if self.is_lane_promoting(&lane_repo, &lane_base) {
+                return MergeOutcomeReport::default();
+            }
             let mut promoted_patches = Vec::new();
             if let Some(mut done) = self.queue.remove(pos) {
                 done.status = QueueItemStatus::Merged;
@@ -890,5 +893,45 @@ mod tests {
 
         q.end_lane_promotion("org/repo", "base1");
         assert!(!q.is_lane_promoting("org/repo", "base1"));
+    }
+
+    #[test]
+    fn issue_425_report_outcome_blocks_head_promotion_while_lane_promoting() {
+        let mut q = SpeculativeMergeQueue::new();
+        q.enqueue(mk_patch_scoped("org/repo", "base1", "P1", &["a.rs"]));
+        q.enqueue(mk_patch_scoped("org/repo", "base1", "P2", &["b.rs"]));
+        q.enqueue(mk_patch_scoped("org/repo", "base1", "P3", &["c.rs"]));
+        let _ = q.plan_speculative_batches(3);
+        let e1 = q.speculation_epoch("P1").unwrap();
+        let e2 = q.speculation_epoch("P2").unwrap();
+        let e3 = q.speculation_epoch("P3").unwrap();
+
+        assert!(q.report_outcome_for_epoch("P1", Some(e1), true).accepted);
+        q.begin_lane_promotion("org/repo", "base1");
+
+        // New lane head P2 cannot promote while P1's external promotion barrier is held.
+        let blocked = q.report_outcome_for_epoch("P2", Some(e2), true);
+        assert!(!blocked.accepted);
+        assert_eq!(q.item_status("P2"), Some(QueueItemStatus::Speculating));
+
+        // Non-head P3 can still transition to PassedWaitingHead.
+        let waiting = q.report_outcome_for_epoch("P3", Some(e3), true);
+        assert!(waiting.accepted);
+        assert_eq!(
+            q.item_status("P3"),
+            Some(QueueItemStatus::PassedWaitingHead)
+        );
+
+        // Once the barrier is released, P2 promotes together with P3.
+        q.end_lane_promotion("org/repo", "base1");
+        let promoted = q.report_outcome_for_epoch("P2", Some(e2), true);
+        assert!(promoted.accepted);
+        assert_eq!(promoted.status_after, Some(QueueItemStatus::Merged));
+        let ids: Vec<&str> = promoted
+            .promoted_patches
+            .iter()
+            .map(|p| p.patch_id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["P2", "P3"]);
     }
 }

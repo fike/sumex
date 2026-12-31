@@ -24,7 +24,7 @@ use diff::DiffHunk;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use signals::{
-    collect_patch_signals, is_doc_or_non_code_path, is_test_path, matches_sensitive_prefix,
+    collect_patch_signals, is_prod_code_path, is_test_path, matches_sensitive_prefix,
     push_violation,
 };
 use std::sync::LazyLock;
@@ -147,6 +147,15 @@ impl Default for PolicyEngine {
                 "build.gradle.kts".into(),
                 "pyproject.toml".into(),
                 "Dockerfile".into(),
+                ".github/workflows/".into(),
+                "Dockerfile.*".into(),
+                "Cargo.lock".into(),
+                "package-lock.json".into(),
+                "pnpm-lock.yaml".into(),
+                "yarn.lock".into(),
+                "go.sum".into(),
+                "poetry.lock".into(),
+                "uv.lock".into(),
             ],
         }
     }
@@ -301,11 +310,10 @@ impl PolicyEngine {
 
         // 3b. TDD Gate: production code changes should include or update tests
         if self.require_tests_on_src_change && signals.has_patch_changes {
-            let touches_prod_src = signals.all_touched_paths.iter().any(|p| {
-                (p.contains("/src/") || p.starts_with("src/"))
-                    && !is_test_path(p)
-                    && !is_doc_or_non_code_path(p)
-            });
+            let touches_prod_src = signals
+                .all_touched_paths
+                .iter()
+                .any(|p| is_prod_code_path(p));
             let touches_test_file = signals.non_deleted_paths.iter().any(|p| is_test_path(p));
 
             if touches_prod_src && !touches_test_file && !integrity_delta.inline_test_added {
@@ -368,6 +376,7 @@ impl PolicyEngine {
 mod tests {
     use super::diff::*;
     use super::mask::*;
+    use super::signals::is_doc_or_non_code_path;
     use super::*;
     use sumex_diff::{parse_diff_git_paths, parse_hunk_header};
 
@@ -603,10 +612,17 @@ mod tests {
         let empty_eval = tdd_engine.evaluate_patch(true, &["src/lib.rs".into()], "", &[]);
         assert_eq!(empty_eval.decision, PolicyDecision::AutoMerge);
 
-        // Non-src file (neither `/src/` nor `src/`) does not trigger TDD gate
+        // Non-code file does not trigger TDD gate, while root production source file does
+        let non_code_eval =
+            tdd_engine.evaluate_patch(true, &["Makefile".into()], "+all:\n\techo ok\n", &[]);
+        assert_eq!(non_code_eval.decision, PolicyDecision::AutoMerge);
         let root_eval =
             tdd_engine.evaluate_patch(true, &["main.rs".into()], "+fn helper() {}\n", &[]);
-        assert_eq!(root_eval.decision, PolicyDecision::AutoMerge);
+        assert!(
+            root_eval
+                .violations
+                .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string())
+        );
 
         // `.spec.ts` satisfies test requirement even without "test" in filename
         let spec_eval = tdd_engine.evaluate_patch(
@@ -3286,7 +3302,7 @@ mod tests {
         for benign in [
             "my-package.json",
             "package.json.bak",
-            "Dockerfile.bak",
+            "not-a-Dockerfile",
             "my-Dockerfile",
             "pyproject.toml.orig",
         ] {
@@ -3757,6 +3773,143 @@ mod tests {
                 .evaluate_patch(true, &[], fallback_non_trivial_kept, &[])
                 .violations
                 .contains(&"TEST_ASSERTIONS_REMOVED".to_string())
+        );
+    }
+
+    #[test]
+    fn issue_425_nested_sensitive_segments_tdd_gate_binary_files_and_ambiguous_renames() {
+        let engine = PolicyEngine::default();
+
+        // 1. Nested & case-insensitive sensitive segments + new default entries
+        for sensitive in [
+            "crates/sumex-server/src/auth/mod.rs",
+            "packages/api/SECURITY/jwt.ts",
+            "services/app/Deploy/k8s.yaml",
+            ".github/workflows/ci.yml",
+            "Dockerfile.server",
+            "deploy/docker/Dockerfile.worker",
+            "Cargo.lock",
+            "web/package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "go.sum",
+            "poetry.lock",
+            "uv.lock",
+        ] {
+            let ev = engine.evaluate_patch(false, &[sensitive.into()], "", &[]);
+            assert!(
+                (ev.blast_radius_score - 0.55).abs() < 1e-6,
+                "expected sensitive blast radius 0.55 for {sensitive}, got {}",
+                ev.blast_radius_score
+            );
+        }
+        for benign in [
+            "src/auth.rs",
+            "crates/oauth/lib.rs",
+            "src/security_helper.rs",
+        ] {
+            let ev = engine.evaluate_patch(false, &[benign.into()], "", &[]);
+            assert!(
+                (ev.blast_radius_score - 0.05).abs() < 1e-6,
+                "expected non-sensitive blast radius 0.05 for {benign}, got {}",
+                ev.blast_radius_score
+            );
+        }
+        assert!(matches_sensitive_prefix("pkg/auth/mod.rs", "auth"));
+        assert!(matches_sensitive_prefix("pkg/auth", "auth"));
+        assert!(!matches_sensitive_prefix("pkg/auth.rs", "auth"));
+        assert!(matches_sensitive_prefix(
+            "deploy/Dockerfile.prod",
+            "deploy/Dockerfile*"
+        ));
+        assert!(!matches_sensitive_prefix(
+            "other/Dockerfile.prod",
+            "deploy/Dockerfile*"
+        ));
+        assert!(!matches_sensitive_prefix("anything", "*"));
+        assert!(!matches_sensitive_prefix("Dockerfile.bak", "Dockerfile"));
+        assert!(!matches_sensitive_prefix("src/a/b", "src/a/c"));
+        assert!(!matches_sensitive_prefix("src/a/b", "a/b"));
+
+        // 2. Expanded TDD gate across app/, pkg/, internal/, lib/, root modules, and src/
+        let tdd = PolicyEngine {
+            require_tests_on_src_change: true,
+            ..Default::default()
+        };
+        for prod in [
+            "app/handler.ts",
+            "pkg/auth.go",
+            "internal/db.go",
+            "lib/util.rs",
+            "server.py",
+            "App.java",
+            "src/custom.c",
+            "crates/x/src/custom.c",
+        ] {
+            let ev = tdd.evaluate_patch(true, &[prod.into()], "+change\n", &[]);
+            assert!(
+                ev.violations
+                    .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()),
+                "expected MISSING_TESTS_FOR_CODE_CHANGE for {prod}, got {:?}",
+                ev.violations
+            );
+        }
+        for skipped in [".sumex/pipeline.ts", ".sumex", "Makefile", "README.md"] {
+            let ev = tdd.evaluate_patch(true, &[skipped.into()], "+change\n", &[]);
+            assert!(
+                !ev.violations
+                    .contains(&"MISSING_TESTS_FOR_CODE_CHANGE".to_string()),
+                "did not expect MISSING_TESTS_FOR_CODE_CHANGE for {skipped}, got {:?}",
+                ev.violations
+            );
+        }
+
+        // 3. `Binary files ... and ... differ` header detection (outside hunks only)
+        let binary_summary =
+            "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+        let ev_block = engine.evaluate_patch(true, &[], binary_summary, &[]);
+        assert_eq!(ev_block.decision, PolicyDecision::Block);
+        assert!(
+            ev_block
+                .violations
+                .contains(&"BINARY_PATCH_BLOCKED".to_string())
+        );
+
+        let no_secret_engine = PolicyEngine {
+            block_secrets: false,
+            ..Default::default()
+        };
+        let ev_review = no_secret_engine.evaluate_patch(true, &[], binary_summary, &[]);
+        assert_eq!(ev_review.decision, PolicyDecision::HumanReviewRequired);
+        assert!(
+            ev_review
+                .violations
+                .contains(&"BINARY_PATCH_REQUIRES_REVIEW".to_string())
+        );
+
+        let literal_summary_in_hunk = concat!(
+            "diff --git a/src/doc.rs b/src/doc.rs\n--- a/src/doc.rs\n+++ b/src/doc.rs\n",
+            "@@ -1,1 +1,2 @@\n pub fn f() {}\n+const S: &str = \"Binary files a/x and b/y differ\";\n",
+        );
+        assert!(
+            engine
+                .evaluate_patch(true, &[], literal_summary_in_hunk, &[])
+                .violations
+                .is_empty()
+        );
+
+        // 4. Ambiguous ` b/` rename containing `.sumex/pipeline.ts` still escalates
+        let ambig_rename = concat!(
+            "diff --git a/x b/y b/.sumex/pipeline.ts\n",
+            "--- a/x b/y\n",
+            "+++ b/.sumex/pipeline.ts\n",
+            "@@ -1,1 +1,1 @@\n-export default {};\n+export default { a: 1 };\n",
+        );
+        let ev_ambig = engine.evaluate_patch(true, &[], ambig_rename, &[]);
+        assert!(
+            ev_ambig
+                .violations
+                .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
         );
     }
 }
