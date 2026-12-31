@@ -3335,18 +3335,10 @@ jobs:
             .find(|s| s.id.ends_with("quoted-variants") && !s.id.contains("explicit-sh"))
             .unwrap();
         let argv = &quoted_step.effective_commands()[0];
-        assert_eq!(
-            argv.get(..4),
-            Some(
-                [
-                    "bash".to_string(),
-                    "-eo".to_string(),
-                    "pipefail".to_string(),
-                    "-c".to_string()
-                ]
-                .as_slice()
-            )
-        );
+        assert_eq!(argv.first().map(String::as_str), Some("bash"));
+        assert_eq!(argv.get(1).map(String::as_str), Some("-eo"));
+        assert_eq!(argv.get(2).map(String::as_str), Some("pipefail"));
+        assert_eq!(argv.get(3).map(String::as_str), Some("-c"));
         let out = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .output()
@@ -3369,10 +3361,8 @@ jobs:
             .find(|s| s.id.contains("explicit-sh"))
             .unwrap();
         let sh_argv = &sh_step.effective_commands()[0];
-        assert_eq!(
-            sh_argv.get(..2),
-            Some(["sh".to_string(), "-ec".to_string()].as_slice())
-        );
+        assert_eq!(sh_argv.first().map(String::as_str), Some("sh"));
+        assert_eq!(sh_argv.get(1).map(String::as_str), Some("-ec"));
         let sh_out = std::process::Command::new(&sh_argv[0])
             .args(&sh_argv[1..])
             .output()
@@ -3400,10 +3390,11 @@ jobs:
             rewrite_inline_gha_exprs("s", "\"${{ open\"", &mut al, &mut warned, &mut warns),
             "\"\\${{ open\""
         );
-        assert_eq!(
-            rewrite_inline_gha_exprs("s", "${{ open", &mut al, &mut warned, &mut warns),
-            "'${{' open"
-        );
+        let open_rewritten =
+            rewrite_inline_gha_exprs("s", "${{ open", &mut al, &mut warned, &mut warns);
+        assert_eq!(open_rewritten, "'${{' open");
+        assert!(al.is_empty());
+        assert!(warns.is_empty());
         assert_eq!(
             rewrite_inline_gha_exprs("s", "echo ${{ it's }}", &mut al, &mut warned, &mut warns),
             "echo '${{ it'\\''s }}'"
