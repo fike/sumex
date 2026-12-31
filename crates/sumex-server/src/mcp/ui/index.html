@@ -22,15 +22,33 @@
         </div>
       </div>
 
-      <form id="auth-form" class="auth-controls" aria-label="Session authentication">
-        <label for="bearer-token" class="token-label">Bearer token (in memory only)</label>
-        <input id="bearer-token" name="bearer_token" type="password" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="token-hint">
-        <button id="apply-token" type="submit">Apply</button>
-        <button id="clear-token" type="button" hidden>Clear</button>
-        <button id="refresh-all" type="button">Refresh</button>
-        <span id="auth-status" class="auth-status" aria-live="polite">No token</span>
-        <span id="token-hint" class="visually-hidden">Stored only in page memory for this tab and never written to storage or URLs.</span>
-      </form>
+      <div class="header-actions">
+        <form id="auth-form" class="auth-controls" aria-label="Session authentication">
+          <label for="bearer-token" class="token-label">Bearer token (in memory only)</label>
+          <input id="bearer-token" name="bearer_token" type="password" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" aria-describedby="token-hint">
+          <button id="apply-token" type="submit">Apply</button>
+          <button id="clear-token" type="button" hidden>Clear</button>
+          <button id="refresh-all" type="button">Refresh</button>
+          <button id="auto-refresh-toggle" type="button" aria-pressed="false">Auto-refresh: Off</button>
+          <button id="theme-toggle" class="theme-toggle" type="button">
+            <span class="icon-to-dark">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M21 12.79A9 9 0 1 1 11.21 3a7 7 0 0 0 9.79 9.79Z"></path>
+              </svg>
+              <span class="visually-hidden">Switch to dark theme</span>
+            </span>
+            <span class="icon-to-light">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <circle cx="12" cy="12" r="4"></circle>
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+              </svg>
+              <span class="visually-hidden">Switch to light theme</span>
+            </span>
+          </button>
+          <span id="auth-status" class="auth-status" aria-live="polite">No token</span>
+          <span id="token-hint" class="visually-hidden">Stored only in page memory for this tab and never written to storage or URLs.</span>
+        </form>
+      </div>
     </div>
 
     <div class="tabs-bar">
@@ -40,19 +58,30 @@
         <button type="button" role="tab" id="tab-finops" aria-controls="panel-finops" aria-selected="false" tabindex="-1">FinOps</button>
         <button type="button" role="tab" id="tab-cluster" aria-controls="panel-cluster" aria-selected="false" tabindex="-1">Cluster</button>
         <button type="button" role="tab" id="tab-queue" aria-controls="panel-queue" aria-selected="false" tabindex="-1">Queue</button>
+        <button type="button" role="tab" id="tab-poller" aria-controls="panel-poller" aria-selected="false" tabindex="-1">Poller</button>
+        <button type="button" role="tab" id="tab-scheduler" aria-controls="panel-scheduler" aria-selected="false" tabindex="-1">Scheduler</button>
+        <button type="button" role="tab" id="tab-audit" aria-controls="panel-audit" aria-selected="false" tabindex="-1">Audit</button>
       </div>
     </div>
   </header>
 
   <main id="main-content" tabindex="-1" class="container">
     <div id="status-banner" class="banner" role="status" aria-live="polite" hidden></div>
-    <div id="error-banner" class="banner banner-error" role="alert" hidden></div>
+    <div id="error-banner" class="banner banner-error" role="alert" hidden>
+      <span id="error-banner-text"></span>
+      <button id="dismiss-error" type="button" aria-label="Dismiss error">Dismiss</button>
+    </div>
+    <span id="copy-status" class="visually-hidden" role="status" aria-live="polite"></span>
 
     <section id="panel-runs" role="tabpanel" aria-labelledby="tab-runs" tabindex="0">
       <div class="panel-body">
         <div class="panel-toolbar">
           <h2>Recent Runs</h2>
           <form id="runs-filter-form" class="filter-form">
+            <div class="field">
+              <label for="filter-run-id">Run ID</label>
+              <input id="filter-run-id" type="text" placeholder="Filter fetched IDs" autocomplete="off" spellcheck="false">
+            </div>
             <div class="field">
               <label for="filter-repo">Repository</label>
               <input id="filter-repo" type="text" placeholder="owner/repo" autocomplete="off">
@@ -67,6 +96,15 @@
                 <option value="RUNNING">RUNNING</option>
                 <option value="QUEUED">QUEUED</option>
                 <option value="CANCELLED">CANCELLED</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="runs-limit">Limit</label>
+              <select id="runs-limit">
+                <option value="25">25</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
               </select>
             </div>
             <button type="submit">Filter</button>
@@ -90,6 +128,11 @@
             </thead>
             <tbody id="runs-tbody"></tbody>
           </table>
+        </div>
+        <div id="runs-pagination" class="pagination-bar" hidden>
+          <button id="runs-page-prev" type="button">Previous</button>
+          <span id="runs-page-info" class="meta-line">Page 1 of 1</span>
+          <button id="runs-page-next" type="button">Next</button>
         </div>
         <p id="runs-empty" class="empty-state" hidden>No matching runs found.</p>
       </div>
@@ -145,6 +188,25 @@
 
         <h3>Step Log Tail</h3>
         <div class="card">
+          <div class="log-toolbar" role="toolbar" aria-label="Step log controls">
+            <div class="field field-inline">
+              <label for="log-tail-bytes">Tail</label>
+              <select id="log-tail-bytes">
+                <option value="16384">16 KiB</option>
+                <option value="65536" selected>64 KiB</option>
+                <option value="262144">256 KiB</option>
+                <option value="1048576">1 MiB</option>
+              </select>
+            </div>
+            <div class="field field-inline">
+              <label for="log-search">Filter log</label>
+              <input id="log-search" type="text" placeholder="Filter log lines" autocomplete="off" spellcheck="false">
+            </div>
+            <button id="log-line-numbers" type="button" aria-pressed="false">Line Numbers</button>
+            <button id="log-wrap-toggle" type="button" aria-pressed="true">Wrap</button>
+            <button id="log-copy-btn" type="button">Copy Log</button>
+            <button id="log-download-btn" type="button">Download Log</button>
+          </div>
           <p id="log-meta" class="meta-line">Select a step log button above to view redacted output.</p>
           <pre id="log-viewer" class="log-viewer" tabindex="0" role="region" aria-label="Step log tail output"></pre>
         </div>
@@ -155,6 +217,10 @@
       <div class="panel-body">
         <h2>FinOps Summary</h2>
         <div id="finops-metrics" class="summary-grid"></div>
+
+        <h3>Compiler Cache</h3>
+        <div id="finops-compiler-cache" class="summary-grid"></div>
+
         <h3>By Repository</h3>
         <div tabindex="0" role="region" aria-labelledby="finops-repo-caption" class="table-wrapper">
           <table id="finops-repo-table" class="data-table finops-repo-table">
@@ -173,6 +239,25 @@
           </table>
         </div>
         <p id="finops-empty" class="empty-state" hidden>No repository FinOps records available.</p>
+
+        <h3>By Agent</h3>
+        <div tabindex="0" role="region" aria-labelledby="finops-agent-caption" class="table-wrapper">
+          <table id="finops-agent-table" class="data-table finops-agent-table">
+            <caption id="finops-agent-caption">Run outcomes, token savings, and compute usage grouped by agent</caption>
+            <thead>
+              <tr>
+                <th scope="col">Actor</th>
+                <th scope="col">Model</th>
+                <th scope="col">Runs</th>
+                <th scope="col">Pass / Fail / Block</th>
+                <th scope="col">Tokens Saved</th>
+                <th scope="col">vCPU ms</th>
+              </tr>
+            </thead>
+            <tbody id="finops-agent-tbody"></tbody>
+          </table>
+        </div>
+        <p id="finops-agent-empty" class="empty-state" hidden>No agent FinOps records available.</p>
       </div>
     </section>
 
@@ -222,6 +307,104 @@
           </table>
         </div>
         <p id="queue-empty" class="empty-state" hidden>No active queued patches.</p>
+
+        <div class="split-grid">
+          <div class="card">
+            <h3>Recent Merged Patches</h3>
+            <ul id="queue-merged-list" class="id-list"></ul>
+            <p id="queue-merged-empty" class="empty-state" hidden>No recently merged patches.</p>
+          </div>
+          <div class="card">
+            <h3>Recent Rejected Patches</h3>
+            <ul id="queue-rejected-list" class="id-list"></ul>
+            <p id="queue-rejected-empty" class="empty-state" hidden>No recently rejected patches.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="panel-poller" role="tabpanel" aria-labelledby="tab-poller" hidden="until-found">
+      <div class="panel-body">
+        <h2>GitHub Poller</h2>
+        <div id="poller-summary" class="summary-grid"></div>
+
+        <h3>Evaluated Pull Requests</h3>
+        <div tabindex="0" role="region" aria-labelledby="poller-prs-caption" class="table-wrapper">
+          <table id="poller-prs-table" class="data-table poller-prs-table">
+            <caption id="poller-prs-caption">Recent pull requests evaluated by outbound ETag polling</caption>
+            <thead>
+              <tr>
+                <th scope="col">Repository</th>
+                <th scope="col">PR</th>
+                <th scope="col">Head SHA</th>
+                <th scope="col">Run</th>
+                <th scope="col">State</th>
+                <th scope="col">Latency</th>
+              </tr>
+            </thead>
+            <tbody id="poller-prs-tbody"></tbody>
+          </table>
+        </div>
+        <p id="poller-prs-empty" class="empty-state" hidden>No pull requests evaluated yet.</p>
+
+        <h3>Evaluated Branch &amp; Tag Events</h3>
+        <div tabindex="0" role="region" aria-labelledby="poller-events-caption" class="table-wrapper">
+          <table id="poller-events-table" class="data-table poller-events-table">
+            <caption id="poller-events-caption">Recent branch and tag events evaluated by polling</caption>
+            <thead>
+              <tr>
+                <th scope="col">Kind</th>
+                <th scope="col">Repository</th>
+                <th scope="col">Reference</th>
+                <th scope="col">Head SHA</th>
+                <th scope="col">Run</th>
+                <th scope="col">State</th>
+                <th scope="col">Latency</th>
+              </tr>
+            </thead>
+            <tbody id="poller-events-tbody"></tbody>
+          </table>
+        </div>
+        <p id="poller-events-empty" class="empty-state" hidden>No branch or tag events evaluated yet.</p>
+      </div>
+    </section>
+
+    <section id="panel-scheduler" role="tabpanel" aria-labelledby="tab-scheduler" hidden="until-found">
+      <div class="panel-body">
+        <h2>Cron Scheduler</h2>
+        <div id="scheduler-summary" class="summary-grid"></div>
+
+        <h3>Recent Scheduled Runs</h3>
+        <div tabindex="0" role="region" aria-labelledby="scheduler-runs-caption" class="table-wrapper">
+          <table id="scheduler-runs-table" class="data-table scheduler-runs-table">
+            <caption id="scheduler-runs-caption">Recent scheduled pipeline runs triggered by UTC cron</caption>
+            <thead>
+              <tr>
+                <th scope="col">Repository</th>
+                <th scope="col">Pipeline</th>
+                <th scope="col">Run</th>
+                <th scope="col">State</th>
+                <th scope="col">Triggered</th>
+                <th scope="col">Latency</th>
+              </tr>
+            </thead>
+            <tbody id="scheduler-runs-tbody"></tbody>
+          </table>
+        </div>
+        <p id="scheduler-empty" class="empty-state" hidden>No scheduled runs triggered yet.</p>
+      </div>
+    </section>
+
+    <section id="panel-audit" role="tabpanel" aria-labelledby="tab-audit" hidden="until-found">
+      <div class="panel-body">
+        <div class="panel-toolbar">
+          <h2>Audit Log Verification</h2>
+          <button id="verify-audit-btn" type="button">Verify Audit Chain</button>
+        </div>
+        <p class="meta-line">Verification runs strictly on demand against the append-only SHA-256 hash chain.</p>
+        <div id="audit-result" class="card">
+          <p class="empty-state">Click Verify Audit Chain to validate the audit log.</p>
+        </div>
       </div>
     </section>
   </main>

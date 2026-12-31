@@ -1181,11 +1181,104 @@ mod tests {
             "PASSED_WAITING_HEAD",
             "parseSseFrame",
             "scheduleStreamReconnect",
+            "clean_stack_trace",
+            "verifyAuditChain",
+            "loadPoller",
+            "loadScheduler",
         ] {
             assert!(
                 APP_JS.contains(js_needle),
-                "ui/app.js missing #407/#428 needle: {js_needle}"
+                "ui/app.js missing #407/#428/#408 needle: {js_needle}"
             );
         }
+        for html_needle in [
+            r#"id="theme-toggle""#,
+            r#"id="auto-refresh-toggle""#,
+            r#"id="dismiss-error""#,
+            r#"id="tab-poller""#,
+            r#"id="tab-scheduler""#,
+            r#"id="tab-audit""#,
+            r#"id="verify-audit-btn""#,
+            r#"id="log-tail-bytes""#,
+            r#"id="log-search""#,
+            r#"id="log-download-btn""#,
+            r#"id="finops-agent-table""#,
+            r#"id="finops-compiler-cache""#,
+            r#"id="runs-limit""#,
+            r#"id="filter-run-id""#,
+        ] {
+            assert!(
+                INDEX_HTML.contains(html_needle),
+                "ui/index.html missing #408 element: {html_needle}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_408_get_run_http_exposes_persisted_actor_finops_and_cache_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok-408".into()),
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        cas.upsert_run(&StoredRun {
+            run_id: "r-408".into(),
+            repo_id: "acme/api".into(),
+            base_commit: "deadbeef".into(),
+            virtual_tree_hash: "sha256:vt".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 420,
+            policy_json: r#"{"risk_level":"LOW","decision":"AUTO_MERGE","violations":[],"blast_radius_score":0.1}"#.into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            actor_id: "codex-agent".into(),
+            actor_kind: "AGENT".into(),
+            model_name: Some("gpt-5".into()),
+            session_id: Some("sess-408".into()),
+            attempt_number: 2,
+            tokens_saved: 3200,
+            compute_vcpu_ms: 8100,
+            cache_hits_exact: 4,
+            cache_hits_ast: 1,
+            cache_misses: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let app = build_http_router(engine, None, None);
+        let resp = app
+            .oneshot(
+                Request::get("/runs/r-408")
+                    .header("authorization", "Bearer tok-408")
+                    .header("host", "127.0.0.1:8080")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["actor_id"], "codex-agent");
+        assert_eq!(body["actor_kind"], "AGENT");
+        assert_eq!(body["model_name"], "gpt-5");
+        assert_eq!(body["session_id"], "sess-408");
+        assert_eq!(body["attempt_number"], 2);
+        assert_eq!(body["tokens_saved"], 3200);
+        assert_eq!(body["compute_vcpu_ms"], 8100);
+        assert_eq!(body["cache_hits_exact"], 4);
+        assert_eq!(body["cache_hits_ast"], 1);
+        assert_eq!(body["cache_misses"], 2);
     }
 }

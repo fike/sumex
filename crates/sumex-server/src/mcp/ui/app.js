@@ -1,7 +1,7 @@
 "use strict";
 
 (() => {
-  // Stored strictly in page memory; never persisted to Web Storage, cookies, or URLs.
+  // Stored strictly in page memory; never persisted to browser storage, cookies, or URLs.
   let bearerToken = "";
   let activeRunId = "";
   let streamAbort = null;
@@ -14,9 +14,23 @@
   let streamAttempt = 0;
   let logAbort = null;
   let logRequestSeq = 0;
+  let activeLogStepId = "";
+  let activeLogRawText = "";
+  let activeLogMetaBase = "";
+  let logLineNumbers = false;
+  let logWrap = true;
+  let allFetchedRuns = [];
+  let runsPage = 1;
+  let autoRefreshTimer = null;
+  let lastCopyAnnouncement = "";
+  const copyTimers = new WeakMap();
 
+  const RUNS_PAGE_SIZE = 25;
+  const AUTO_REFRESH_MS = 15000;
   const SSE_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+
   const mainContent = document.getElementById("main-content");
+  const colorSchemeMeta = document.querySelector('meta[name="color-scheme"]');
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
 
@@ -25,13 +39,24 @@
   const clearTokenBtn = document.getElementById("clear-token");
   const authStatus = document.getElementById("auth-status");
   const refreshAllBtn = document.getElementById("refresh-all");
+  const autoRefreshBtn = document.getElementById("auto-refresh-toggle");
+  const themeToggleBtn = document.getElementById("theme-toggle");
   const statusBanner = document.getElementById("status-banner");
   const errorBanner = document.getElementById("error-banner");
+  const errorBannerText = document.getElementById("error-banner-text");
+  const dismissErrorBtn = document.getElementById("dismiss-error");
+  const copyStatus = document.getElementById("copy-status");
 
   const runsFilterForm = document.getElementById("runs-filter-form");
+  const filterRunIdInput = document.getElementById("filter-run-id");
   const filterRepoInput = document.getElementById("filter-repo");
   const filterStateSelect = document.getElementById("filter-state");
+  const runsLimitSelect = document.getElementById("runs-limit");
   const runsTbody = document.getElementById("runs-tbody");
+  const runsPagination = document.getElementById("runs-pagination");
+  const runsPagePrev = document.getElementById("runs-page-prev");
+  const runsPageInfo = document.getElementById("runs-page-info");
+  const runsPageNext = document.getElementById("runs-page-next");
   const runsEmpty = document.getElementById("runs-empty");
 
   const runLookupForm = document.getElementById("run-lookup-form");
@@ -44,18 +69,47 @@
   const stepsTbody = document.getElementById("steps-tbody");
   const stepsEmpty = document.getElementById("steps-empty");
   const diagnosticsList = document.getElementById("diagnostics-list");
+
+  const logTailSelect = document.getElementById("log-tail-bytes");
+  const logSearchInput = document.getElementById("log-search");
+  const logLineNumbersBtn = document.getElementById("log-line-numbers");
+  const logWrapToggleBtn = document.getElementById("log-wrap-toggle");
+  const logCopyBtn = document.getElementById("log-copy-btn");
+  const logDownloadBtn = document.getElementById("log-download-btn");
   const logMeta = document.getElementById("log-meta");
   const logViewer = document.getElementById("log-viewer");
 
   const finopsMetrics = document.getElementById("finops-metrics");
+  const finopsCompilerCache = document.getElementById("finops-compiler-cache");
   const finopsRepoTbody = document.getElementById("finops-repo-tbody");
   const finopsEmpty = document.getElementById("finops-empty");
+  const finopsAgentTbody = document.getElementById("finops-agent-tbody");
+  const finopsAgentEmpty = document.getElementById("finops-agent-empty");
+
   const clusterSummary = document.getElementById("cluster-summary");
   const clusterTbody = document.getElementById("cluster-tbody");
   const clusterEmpty = document.getElementById("cluster-empty");
+
   const queueSummary = document.getElementById("queue-summary");
   const queueTbody = document.getElementById("queue-tbody");
   const queueEmpty = document.getElementById("queue-empty");
+  const queueMergedList = document.getElementById("queue-merged-list");
+  const queueMergedEmpty = document.getElementById("queue-merged-empty");
+  const queueRejectedList = document.getElementById("queue-rejected-list");
+  const queueRejectedEmpty = document.getElementById("queue-rejected-empty");
+
+  const pollerSummary = document.getElementById("poller-summary");
+  const pollerPrsTbody = document.getElementById("poller-prs-tbody");
+  const pollerPrsEmpty = document.getElementById("poller-prs-empty");
+  const pollerEventsTbody = document.getElementById("poller-events-tbody");
+  const pollerEventsEmpty = document.getElementById("poller-events-empty");
+
+  const schedulerSummary = document.getElementById("scheduler-summary");
+  const schedulerRunsTbody = document.getElementById("scheduler-runs-tbody");
+  const schedulerEmpty = document.getElementById("scheduler-empty");
+
+  const verifyAuditBtn = document.getElementById("verify-audit-btn");
+  const auditResult = document.getElementById("audit-result");
 
   function el(tag, className, text) {
     const node = document.createElement(tag);
@@ -65,7 +119,11 @@
   }
 
   function clearBanner(node) {
-    node.textContent = "";
+    if (node === errorBanner) {
+      errorBannerText.textContent = "";
+    } else {
+      node.textContent = "";
+    }
     node.hidden = true;
   }
 
@@ -77,8 +135,128 @@
 
   function setError(message) {
     clearBanner(statusBanner);
-    errorBanner.textContent = message;
+    errorBannerText.textContent = message;
     errorBanner.hidden = !message;
+  }
+
+  function announceCopy(message) {
+    let text = message;
+    if (text === lastCopyAnnouncement) text += "\u00A0";
+    lastCopyAnnouncement = text;
+    copyStatus.textContent = "";
+    window.requestAnimationFrame(() => {
+      copyStatus.textContent = text;
+    });
+  }
+
+  function legacyCopy(text) {
+    const prev = document.activeElement;
+    const field = document.createElement("textarea");
+    field.value = text;
+    field.setAttribute("readonly", "");
+    field.style.position = "fixed";
+    field.style.insetBlockStart = "0";
+    field.style.opacity = "0";
+    document.body.appendChild(field);
+    field.select();
+    try {
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      field.remove();
+      if (prev && typeof prev.focus === "function") {
+        prev.focus({ preventScroll: true });
+      }
+    }
+  }
+
+  function reportCopyButton(button, ok, label) {
+    if (button) {
+      const prevTimer = copyTimers.get(button);
+      if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      button.removeAttribute("data-copied");
+      button.removeAttribute("data-failed");
+      button.setAttribute(ok ? "data-copied" : "data-failed", "");
+      const timer = window.setTimeout(() => {
+        button.removeAttribute("data-copied");
+        button.removeAttribute("data-failed");
+        copyTimers.delete(button);
+      }, 2000);
+      copyTimers.set(button, timer);
+    }
+    announceCopy(ok ? "Copied " + label : "Copy failed for " + label);
+  }
+
+  async function copyText(text, label, button) {
+    const value = String(text || "");
+    if (!value) {
+      reportCopyButton(button, false, label);
+      return;
+    }
+    let ok = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(value);
+        ok = true;
+      } else {
+        ok = legacyCopy(value);
+      }
+    } catch {
+      ok = legacyCopy(value);
+    }
+    reportCopyButton(button, ok, label);
+  }
+
+  function makeCopyButton(value, ariaLabel, visibleText) {
+    const btn = el("button", "btn-compact", visibleText || "Copy");
+    btn.type = "button";
+    btn.setAttribute("aria-label", ariaLabel);
+    btn.addEventListener("click", () => copyText(value, ariaLabel, btn));
+    return btn;
+  }
+
+  function systemScheme() {
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+
+  function renderedScheme() {
+    const content = colorSchemeMeta ? colorSchemeMeta.getAttribute("content") : "light dark";
+    if (content === "dark" || content === "light") return content;
+    return systemScheme();
+  }
+
+  function initThemeToggle() {
+    if (!themeToggleBtn || !colorSchemeMeta) return;
+    themeToggleBtn.addEventListener("click", () => {
+      const target = renderedScheme() === "dark" ? "light" : "dark";
+      colorSchemeMeta.setAttribute("content", target === systemScheme() ? "light dark" : target);
+    });
+  }
+
+  function stopAutoRefresh() {
+    if (autoRefreshTimer !== null) {
+      window.clearInterval(autoRefreshTimer);
+      autoRefreshTimer = null;
+    }
+    autoRefreshBtn.setAttribute("aria-pressed", "false");
+    autoRefreshBtn.textContent = "Auto-refresh: Off";
+  }
+
+  function toggleAutoRefresh() {
+    if (autoRefreshTimer !== null) {
+      stopAutoRefresh();
+      setStatus("Auto-refresh disabled.");
+      return;
+    }
+    autoRefreshBtn.setAttribute("aria-pressed", "true");
+    autoRefreshBtn.textContent = "Auto-refresh: On";
+    autoRefreshTimer = window.setInterval(() => {
+      if (!document.hidden) refreshAll();
+    }, AUTO_REFRESH_MS);
+    setStatus("Auto-refresh enabled (15s interval; Audit remains on demand).");
   }
 
   function updateAuthStatus() {
@@ -113,6 +291,7 @@
       signal,
     });
     if (resp.status === 401) {
+      stopAutoRefresh();
       tokenInput.focus();
       throw httpError(
         "Unauthorized (401). Enter a valid Bearer token above and click Apply.",
@@ -149,6 +328,7 @@
       up === "HEALTHY" ||
       up === "READY" ||
       up === "MERGED" ||
+      up === "VALID" ||
       up === "PASSED_WAITING_HEAD" ||
       up === "PASSEDWAITINGHEAD"
     ) {
@@ -156,11 +336,13 @@
     }
     if (
       up === "FAILED" ||
+      up === "ERROR" ||
       up === "BLOCKED_BY_POLICY" ||
       up === "CRITICAL" ||
       up === "SHEDDING" ||
       up === "UNHEALTHY" ||
-      up === "REJECTED"
+      up === "REJECTED" ||
+      up === "INVALID"
     ) {
       return "badge badge-err";
     }
@@ -169,7 +351,8 @@
       up === "QUEUED" ||
       up === "PENDING" ||
       up === "SPECULATING" ||
-      up === "BUSY"
+      up === "BUSY" ||
+      up === "INFO"
     ) {
       return "badge badge-info";
     }
@@ -192,10 +375,17 @@
     return "READY";
   }
 
-  function appendStat(container, label, value) {
+  function appendStat(container, label, value, copyValue, copyAriaLabel) {
     const card = el("div", "stat-card");
     card.appendChild(el("p", "stat-label", label));
-    card.appendChild(el("p", "stat-value", value));
+    if (copyValue) {
+      const row = el("div", "stat-value-row");
+      row.appendChild(el("p", "stat-value", value));
+      row.appendChild(makeCopyButton(copyValue, copyAriaLabel || "Copy " + label, "Copy"));
+      card.appendChild(row);
+    } else {
+      card.appendChild(el("p", "stat-value", value));
+    }
     container.appendChild(card);
   }
 
@@ -203,6 +393,37 @@
     const n = Number(ms);
     if (!Number.isFinite(n) || n <= 0) return "-";
     return new Date(n).toISOString().replace("T", " ").slice(0, 19) + "Z";
+  }
+
+  function formatBytes(bytes) {
+    const n = Number(bytes || 0);
+    if (!Number.isFinite(n) || n <= 0) return "0 B";
+    if (n >= 1073741824) return (n / 1073741824).toFixed(2) + " GiB";
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + " MiB";
+    if (n >= 1024) return (n / 1024).toFixed(1) + " KiB";
+    return String(n) + " B";
+  }
+
+  function formatPercent(ratio) {
+    const n = Number(ratio || 0);
+    if (!Number.isFinite(n)) return "0.0%";
+    return (n * 100).toFixed(1) + "%";
+  }
+
+  function makeOpenRunButton(runId) {
+    const id = String(runId || "");
+    const btn = el("button", "", id || "-");
+    btn.type = "button";
+    btn.addEventListener("click", async () => {
+      if (!id) return;
+      clearBanner(errorBanner);
+      try {
+        await openRunDetail(id, true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    });
+    return btn;
   }
 
   function selectTab(targetTab, moveFocus) {
@@ -448,25 +669,23 @@
     }
   }
 
-  function renderRuns(data) {
-    const runs = Array.isArray(data && data.runs) ? data.runs : [];
+  function renderFilteredRuns() {
+    const idNeedle = filterRunIdInput.value.trim().toLowerCase();
+    const filtered = idNeedle
+      ? allFetchedRuns.filter((run) => String(run.run_id || "").toLowerCase().includes(idNeedle))
+      : allFetchedRuns;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / RUNS_PAGE_SIZE));
+    if (runsPage > totalPages) runsPage = totalPages;
+    if (runsPage < 1) runsPage = 1;
+    const start = (runsPage - 1) * RUNS_PAGE_SIZE;
+    const slice = filtered.slice(start, start + RUNS_PAGE_SIZE);
+
     const rows = [];
-    for (const run of runs) {
+    for (const run of slice) {
       const tr = el("tr");
       const th = el("th");
       th.setAttribute("scope", "row");
-      const openBtn = el("button", "", run.run_id || "-");
-      openBtn.type = "button";
-      openBtn.addEventListener("click", async () => {
-        const id = String(run.run_id || "");
-        clearBanner(errorBanner);
-        try {
-          await openRunDetail(id, true);
-        } catch (err) {
-          setError(err instanceof Error ? err.message : String(err));
-        }
-      });
-      th.appendChild(openBtn);
+      th.appendChild(makeOpenRunButton(run.run_id));
       tr.appendChild(th);
 
       tr.appendChild(el("td", "", run.repo_id || "-"));
@@ -494,15 +713,35 @@
     }
     runsTbody.replaceChildren(...rows);
     runsEmpty.hidden = rows.length > 0;
+    runsPagination.hidden = filtered.length <= RUNS_PAGE_SIZE;
+    runsPageInfo.textContent =
+      "Page " +
+      String(runsPage) +
+      " of " +
+      String(totalPages) +
+      " (" +
+      String(filtered.length) +
+      " runs)";
+    runsPagePrev.disabled = runsPage <= 1;
+    runsPageNext.disabled = runsPage >= totalPages;
+  }
+
+  function renderRuns(data) {
+    allFetchedRuns = Array.isArray(data && data.runs) ? data.runs : [];
+    renderFilteredRuns();
   }
 
   async function loadRuns() {
     const params = new URLSearchParams();
     const repo = filterRepoInput.value.trim();
     const state = filterStateSelect.value.trim();
+    const limitVal = Number(runsLimitSelect.value || 50);
+    const clampedLimit = Number.isFinite(limitVal)
+      ? Math.max(1, Math.min(200, Math.round(limitVal)))
+      : 50;
     if (repo) params.set("repo_id", repo);
     if (state) params.set("state", state);
-    params.set("limit", "50");
+    params.set("limit", String(clampedLimit));
     const qs = params.toString();
     const data = await apiGetJson("/runs" + (qs ? "?" + qs : ""));
     renderRuns(data);
@@ -543,6 +782,12 @@
           "article",
           isAdvisory ? "diag-card diag-card-advisory" : "diag-card",
         );
+        const header = el("p", "diag-header");
+        if (item.severity) {
+          header.appendChild(
+            el("span", badgeClass(item.severity), String(item.severity).toUpperCase()),
+          );
+        }
         const locParts = [];
         if (item.file) {
           let loc = String(item.file);
@@ -553,13 +798,23 @@
         if (item.code) locParts.push("[" + String(item.code) + "]");
         locParts.push(stepId);
         if (isAdvisory) locParts.push("[advisory]");
-        card.appendChild(el("p", "diag-header", locParts.join(" ")));
+        header.appendChild(el("span", "", locParts.join(" ")));
+        card.appendChild(header);
         card.appendChild(el("p", "diag-message", item.message || ""));
         if (item.ast_context && item.ast_context.enclosing_symbol) {
           card.appendChild(el("p", "meta-line", "in " + String(item.ast_context.enclosing_symbol)));
         }
         if (item.ast_context && item.ast_context.snippet) {
           card.appendChild(el("pre", "diag-snippet", item.ast_context.snippet));
+        }
+        const stack = Array.isArray(item.clean_stack_trace) ? item.clean_stack_trace : [];
+        if (stack.length > 0) {
+          card.appendChild(el("p", "meta-line", "Stack trace:"));
+          const ol = el("ol", "diag-stack");
+          for (const frame of stack) {
+            ol.appendChild(el("li", "", frame));
+          }
+          card.appendChild(ol);
         }
         if (item.hint) {
           card.appendChild(el("p", "meta-line", "hint: " + String(item.hint)));
@@ -571,7 +826,11 @@
           el(
             "p",
             "meta-line",
-            "Step " + String(bundle.step_id || "") + ": " + String(bundle.truncated_count) + " additional diagnostic(s) truncated.",
+            "Step " +
+              String(bundle.step_id || "") +
+              ": " +
+              String(bundle.truncated_count) +
+              " additional diagnostic(s) truncated.",
           ),
         );
       }
@@ -583,23 +842,67 @@
     }
   }
 
+  function renderLogViewer() {
+    logViewer.classList.toggle("log-viewer-nowrap", !logWrap);
+    if (!activeLogStepId) {
+      logViewer.textContent = "";
+      return;
+    }
+    const allLines = activeLogRawText ? activeLogRawText.split("\n") : [];
+    const query = logSearchInput.value.trim().toLowerCase();
+    const matched = [];
+    for (let i = 0; i < allLines.length; i += 1) {
+      const line = allLines[i];
+      if (!query || line.toLowerCase().includes(query)) {
+        matched.push(logLineNumbers ? String(i + 1) + ": " + line : line);
+      }
+    }
+    logViewer.textContent = matched.join("\n");
+    if (query) {
+      logMeta.textContent =
+        activeLogMetaBase +
+        " · showing " +
+        String(matched.length) +
+        "/" +
+        String(allLines.length) +
+        " matching line(s)";
+    } else {
+      logMeta.textContent = activeLogMetaBase;
+    }
+  }
+
+  function clearActiveLog() {
+    activeLogStepId = "";
+    activeLogRawText = "";
+    activeLogMetaBase = "";
+    logMeta.textContent = "Select a step log button above to view redacted output.";
+    logViewer.textContent = "";
+  }
+
   async function loadStepLogs(runId, stepId) {
     if (logAbort) logAbort.abort();
     logAbort = new AbortController();
     const seq = (logRequestSeq += 1);
+    const tailBytes = Number(logTailSelect.value || 65536);
+    const clampedTail = Number.isFinite(tailBytes)
+      ? Math.max(1024, Math.min(1048576, Math.round(tailBytes)))
+      : 65536;
     const url =
       "/runs/" +
       encodeURIComponent(runId) +
       "/logs?step=" +
       encodeURIComponent(stepId) +
-      "&tail_bytes=65536";
+      "&tail_bytes=" +
+      String(clampedTail);
     logViewer.setAttribute("aria-busy", "true");
     try {
       const data = await apiGetJson(url, logAbort.signal);
       if (seq !== logRequestSeq) return;
-      logMeta.textContent =
+      activeLogStepId = String(data.step_id || stepId);
+      activeLogRawText = String(data.log || "");
+      activeLogMetaBase =
         "Step " +
-        String(data.step_id || stepId) +
+        activeLogStepId +
         " · exit=" +
         String(data.exit_code) +
         " · " +
@@ -608,10 +911,13 @@
         String(data.total_bytes || 0) +
         " bytes" +
         (data.truncated ? " (tail truncated)" : "");
-      logViewer.textContent = String(data.log || "");
+      renderLogViewer();
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (seq !== logRequestSeq) return;
+      activeLogStepId = "";
+      activeLogRawText = "";
+      activeLogMetaBase = "";
       logViewer.textContent = "";
       logMeta.textContent = "Failed to load logs for step " + stepId + ".";
       throw err;
@@ -632,11 +938,44 @@
     streamToggleBtn.hidden = !activeRunId || terminal;
 
     runSummary.replaceChildren();
-    appendStat(runSummary, "Run ID", run.run_id || "-");
+    appendStat(runSummary, "Run ID", run.run_id || "-", run.run_id || "", "Copy Run ID");
     appendStat(runSummary, "Repository", run.repo_id || "-");
     appendStat(runSummary, "State", run.state || "-");
     appendStat(runSummary, "Patch-to-Feedback", String(run.patch_to_feedback_ms || 0) + " ms");
-    appendStat(runSummary, "Base Commit", run.base_commit || "-");
+    appendStat(
+      runSummary,
+      "Base Commit",
+      run.base_commit || "-",
+      run.base_commit || "",
+      "Copy base commit",
+    );
+    appendStat(
+      runSummary,
+      "Virtual Tree Hash",
+      run.virtual_tree_hash || "-",
+      run.virtual_tree_hash || "",
+      "Copy virtual tree hash",
+    );
+    const actorText = [run.actor_id || "-", run.actor_kind || ""].filter(Boolean).join(" / ");
+    appendStat(runSummary, "Actor", actorText);
+    appendStat(runSummary, "Model", run.model_name || "-");
+    const sessText = run.session_id
+      ? String(run.session_id) + " (#" + String(run.attempt_number || 1) + ")"
+      : run.attempt_number
+        ? "attempt #" + String(run.attempt_number)
+        : "-";
+    appendStat(runSummary, "Session / Attempt", sessText);
+    appendStat(runSummary, "Tokens Saved", run.tokens_saved ?? 0);
+    appendStat(runSummary, "Compute vCPU ms", run.compute_vcpu_ms ?? 0);
+    appendStat(
+      runSummary,
+      "Cache (E/A/M)",
+      String(run.cache_hits_exact ?? 0) +
+        "/" +
+        String(run.cache_hits_ast ?? 0) +
+        "/" +
+        String(run.cache_misses ?? 0),
+    );
 
     const policy = run.policy || {};
     const violations = Array.isArray(policy.violations) ? policy.violations : [];
@@ -678,12 +1017,23 @@
       runProvenance.replaceChildren(el("p", "empty-state", "No provenance recorded."));
     } else {
       const provNodes = [];
-      provNodes.push(
-        el("p", "meta-line", "SLSA Provenance CAS Hash: " + (provHash || "None")),
+      const slsaRow = el("div", "inline-kv");
+      slsaRow.appendChild(
+        el("span", "meta-line", "SLSA Provenance CAS Hash: " + (provHash || "None")),
       );
-      provNodes.push(
-        el("p", "meta-line", "Cosign Bundle CAS Hash: " + (bundleHash || "None")),
+      if (provHash) {
+        slsaRow.appendChild(makeCopyButton(provHash, "Copy SLSA provenance CAS hash", "Copy"));
+      }
+      provNodes.push(slsaRow);
+
+      const cosignRow = el("div", "inline-kv");
+      cosignRow.appendChild(
+        el("span", "meta-line", "Cosign Bundle CAS Hash: " + (bundleHash || "None")),
       );
+      if (bundleHash) {
+        cosignRow.appendChild(makeCopyButton(bundleHash, "Copy Cosign bundle CAS hash", "Copy"));
+      }
+      provNodes.push(cosignRow);
       runProvenance.replaceChildren(...provNodes);
     }
 
@@ -729,16 +1079,33 @@
       const tr = el("tr");
       const sid = String(s.step_id || "");
       const isAdvisory = Boolean(s.advisory);
+      const isFlaky = Boolean(s.flaky_detected);
       if (isAdvisory) {
         advisorySteps.add(sid);
       }
       tr.setAttribute("id", "step-" + sid);
       tr.setAttribute("data-step-id", sid);
-      const th = el("th", "", sid);
+
+      const th = el("th");
       th.setAttribute("scope", "row");
+      const headWrap = el("div", "step-cell-head");
+      const permalink = el("a", "step-permalink", sid);
+      permalink.setAttribute("href", "#step-" + encodeURIComponent(sid));
+      headWrap.appendChild(permalink);
+      const fullStepUrl =
+        window.location.origin +
+        "/ui/runs/" +
+        encodeURIComponent(activeRunId) +
+        "#step-" +
+        encodeURIComponent(sid);
+      headWrap.appendChild(makeCopyButton(fullStepUrl, "Copy link for step " + sid, "Copy"));
       if (isAdvisory) {
-        th.appendChild(el("span", "advisory-tag", "[advisory]"));
+        headWrap.appendChild(el("span", "advisory-tag", "[advisory]"));
       }
+      if (isFlaky) {
+        headWrap.appendChild(el("span", "flaky-tag", "[flaky]"));
+      }
+      th.appendChild(headWrap);
       tr.appendChild(th);
 
       const stTd = el("td");
@@ -747,11 +1114,31 @@
 
       tr.appendChild(el("td", "", s.cache_hit || "-"));
       tr.appendChild(el("td", "", String(s.exit_code ?? "-")));
-      tr.appendChild(el("td", "", String(s.duration_ms || 0) + " ms"));
-      tr.appendChild(el("td", "", s.runner_backend || "-"));
+
+      const durTd = el("td");
+      durTd.appendChild(el("span", "", String(s.duration_ms || 0) + " ms"));
+      const timingParts = [];
+      if (Number(s.queue_wait_ms || 0) > 0) {
+        timingParts.push("queue " + String(s.queue_wait_ms) + " ms");
+      }
+      if (Number(s.vm_boot_ms || 0) > 0) {
+        timingParts.push("boot " + String(s.vm_boot_ms) + " ms");
+      }
+      if (timingParts.length > 0) {
+        durTd.appendChild(el("span", "cell-sub", timingParts.join(" · ")));
+      }
+      tr.appendChild(durTd);
+
+      const backendTd = el("td");
+      backendTd.appendChild(el("span", "", s.runner_backend || "-"));
+      if (s.worker_id) {
+        backendTd.appendChild(el("span", "cell-sub", String(s.worker_id)));
+      }
+      tr.appendChild(backendTd);
 
       const logTd = el("td");
-      const btn = el("button", "", "View Logs");
+      const actions = el("div", "cell-actions");
+      const btn = el("button", "btn-compact", "View Logs");
       btn.type = "button";
       btn.setAttribute("aria-label", "View logs for step " + sid);
       btn.addEventListener("click", async () => {
@@ -762,7 +1149,17 @@
           setError(err instanceof Error ? err.message : String(err));
         }
       });
-      logTd.appendChild(btn);
+      actions.appendChild(btn);
+      if (s.raw_log_cas_hash) {
+        actions.appendChild(
+          makeCopyButton(
+            s.raw_log_cas_hash,
+            "Copy log CAS hash for step " + sid,
+            "Copy Hash",
+          ),
+        );
+      }
+      logTd.appendChild(actions);
       tr.appendChild(logTd);
       stepRows.push(tr);
     }
@@ -789,8 +1186,8 @@
   async function loadRunDetail(runId, clearLog) {
     if (!runId) return;
     if (clearLog) {
-      logMeta.textContent = "Select a step log button above to view redacted output.";
-      logViewer.textContent = "";
+      logSearchInput.value = "";
+      clearActiveLog();
     }
     const run = await apiGetJson("/runs/" + encodeURIComponent(runId));
     renderRunDetail(run);
@@ -800,27 +1197,134 @@
     const data = await apiGetJson("/finops");
     finopsMetrics.replaceChildren();
     appendStat(finopsMetrics, "Total Runs", data.total_runs ?? 0);
-    appendStat(finopsMetrics, "Passed / Failed / Blocked", (data.passed_runs ?? 0) + " / " + (data.failed_runs ?? 0) + " / " + (data.blocked_runs ?? 0));
+    appendStat(
+      finopsMetrics,
+      "Passed / Failed / Blocked",
+      String(data.passed_runs ?? 0) +
+        " / " +
+        String(data.failed_runs ?? 0) +
+        " / " +
+        String(data.blocked_runs ?? 0),
+    );
     appendStat(finopsMetrics, "Tokens Saved", data.total_tokens_saved ?? 0);
     appendStat(finopsMetrics, "Compute vCPU ms", data.total_compute_vcpu_ms ?? 0);
-    appendStat(finopsMetrics, "Avg Feedback", Math.round(Number(data.avg_patch_to_feedback_ms || 0)) + " ms");
-    appendStat(finopsMetrics, "Cache (E/A/M)", (data.cache_hits_exact ?? 0) + " / " + (data.cache_hits_ast ?? 0) + " / " + (data.cache_misses ?? 0));
+    appendStat(
+      finopsMetrics,
+      "Avg Feedback",
+      String(Math.round(Number(data.avg_patch_to_feedback_ms || 0))) + " ms",
+    );
+    appendStat(
+      finopsMetrics,
+      "Cache (E/A/M)",
+      String(data.cache_hits_exact ?? 0) +
+        " / " +
+        String(data.cache_hits_ast ?? 0) +
+        " / " +
+        String(data.cache_misses ?? 0),
+    );
+    appendStat(finopsMetrics, "Abandonment Rate", formatPercent(data.abandonment_rate));
+    appendStat(
+      finopsMetrics,
+      "Avg Convergence Loops",
+      Number(data.avg_convergence_loops || 0).toFixed(2),
+    );
 
-    const rows = [];
+    const cc = data.compiler_cache || {};
+    finopsCompilerCache.replaceChildren();
+    appendStat(finopsCompilerCache, "Entries", cc.entries ?? 0);
+    appendStat(finopsCompilerCache, "Stored Bytes", formatBytes(cc.stored_bytes));
+    appendStat(
+      finopsCompilerCache,
+      "Step Hits / Misses",
+      String(cc.step_hits ?? 0) +
+        " / " +
+        String(cc.step_misses ?? 0) +
+        " (" +
+        formatPercent(cc.step_hit_ratio) +
+        ")",
+    );
+    appendStat(
+      finopsCompilerCache,
+      "Remote Hits / Misses",
+      String(cc.remote_hits ?? 0) +
+        " / " +
+        String(cc.remote_misses ?? 0) +
+        " (" +
+        formatPercent(cc.remote_hit_ratio) +
+        ")",
+    );
+    appendStat(
+      finopsCompilerCache,
+      "Pool A Hits / Misses",
+      String(cc.pool_a_hits ?? 0) + " / " + String(cc.pool_a_misses ?? 0),
+    );
+    appendStat(
+      finopsCompilerCache,
+      "Pool B Hits / Misses",
+      String(cc.pool_b_hits ?? 0) + " / " + String(cc.pool_b_misses ?? 0),
+    );
+
+    const repoRows = [];
     for (const repo of Array.isArray(data.by_repo) ? data.by_repo : []) {
       const tr = el("tr");
       const th = el("th", "", repo.repo_id || "-");
       th.setAttribute("scope", "row");
       tr.appendChild(th);
       tr.appendChild(el("td", "", repo.runs ?? 0));
-      tr.appendChild(el("td", "", (repo.passed_runs ?? 0) + " / " + (repo.failed_runs ?? 0) + " / " + (repo.blocked_runs ?? 0)));
+      tr.appendChild(
+        el(
+          "td",
+          "",
+          String(repo.passed_runs ?? 0) +
+            " / " +
+            String(repo.failed_runs ?? 0) +
+            " / " +
+            String(repo.blocked_runs ?? 0),
+        ),
+      );
       tr.appendChild(el("td", "", repo.tokens_saved ?? 0));
       tr.appendChild(el("td", "", repo.compute_vcpu_ms ?? 0));
-      tr.appendChild(el("td", "", (repo.cache_hits_exact ?? 0) + "/" + (repo.cache_hits_ast ?? 0) + "/" + (repo.cache_misses ?? 0)));
-      rows.push(tr);
+      tr.appendChild(
+        el(
+          "td",
+          "",
+          String(repo.cache_hits_exact ?? 0) +
+            "/" +
+            String(repo.cache_hits_ast ?? 0) +
+            "/" +
+            String(repo.cache_misses ?? 0),
+        ),
+      );
+      repoRows.push(tr);
     }
-    finopsRepoTbody.replaceChildren(...rows);
-    finopsEmpty.hidden = rows.length > 0;
+    finopsRepoTbody.replaceChildren(...repoRows);
+    finopsEmpty.hidden = repoRows.length > 0;
+
+    const agentRows = [];
+    for (const agent of Array.isArray(data.by_agent) ? data.by_agent : []) {
+      const tr = el("tr");
+      const th = el("th", "", agent.actor_id || "-");
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(el("td", "", agent.model_name || "-"));
+      tr.appendChild(el("td", "", agent.runs ?? 0));
+      tr.appendChild(
+        el(
+          "td",
+          "",
+          String(agent.passed_runs ?? 0) +
+            " / " +
+            String(agent.failed_runs ?? 0) +
+            " / " +
+            String(agent.blocked_runs ?? 0),
+        ),
+      );
+      tr.appendChild(el("td", "", agent.tokens_saved ?? 0));
+      tr.appendChild(el("td", "", agent.compute_vcpu_ms ?? 0));
+      agentRows.push(tr);
+    }
+    finopsAgentTbody.replaceChildren(...agentRows);
+    finopsAgentEmpty.hidden = agentRows.length > 0;
   }
 
   async function loadCluster() {
@@ -836,9 +1340,25 @@
     appendStat(clusterSummary, "Cluster Mode", "Enabled");
     appendStat(clusterSummary, "Queued Steps", c.queued_steps ?? 0);
     appendStat(clusterSummary, "Workers", Array.isArray(c.workers) ? c.workers.length : 0);
-    appendStat(clusterSummary, "Slots (used/eff/max)", (c.in_flight_slots ?? 0) + " / " + (c.effective_slots ?? 0) + " / " + (c.total_slots ?? 0));
-    appendStat(clusterSummary, "vCPUs (used/total)", (c.used_vcpus ?? 0) + " / " + (c.total_vcpus ?? 0));
-    appendStat(clusterSummary, "Memory MB (used/total)", (c.used_memory_mb ?? 0) + " / " + (c.total_memory_mb ?? 0));
+    appendStat(
+      clusterSummary,
+      "Slots (used/eff/max)",
+      String(c.in_flight_slots ?? 0) +
+        " / " +
+        String(c.effective_slots ?? 0) +
+        " / " +
+        String(c.total_slots ?? 0),
+    );
+    appendStat(
+      clusterSummary,
+      "vCPUs (used/total)",
+      String(c.used_vcpus ?? 0) + " / " + String(c.total_vcpus ?? 0),
+    );
+    appendStat(
+      clusterSummary,
+      "Memory MB (used/total)",
+      String(c.used_memory_mb ?? 0) + " / " + String(c.total_memory_mb ?? 0),
+    );
 
     const rows = [];
     for (const w of Array.isArray(c.workers) ? c.workers : []) {
@@ -852,14 +1372,38 @@
       tr.appendChild(stTd);
       tr.appendChild(el("td", "", w.pool || "-"));
       tr.appendChild(el("td", "", w.backend || "-"));
-      tr.appendChild(el("td", "", (w.in_flight ?? 0) + "/" + (w.effective_slots ?? 0) + "/" + (w.max_slots ?? 0)));
-      tr.appendChild(el("td", "", (w.used_vcpus ?? 0) + "/" + (w.capacity_vcpus ?? 0)));
-      tr.appendChild(el("td", "", (w.used_memory_mb ?? 0) + "/" + (w.capacity_memory_mb ?? 0)));
+      tr.appendChild(
+        el(
+          "td",
+          "",
+          String(w.in_flight ?? 0) +
+            "/" +
+            String(w.effective_slots ?? 0) +
+            "/" +
+            String(w.max_slots ?? 0),
+        ),
+      );
+      tr.appendChild(
+        el("td", "", String(w.used_vcpus ?? 0) + "/" + String(w.capacity_vcpus ?? 0)),
+      );
+      tr.appendChild(
+        el(
+          "td",
+          "",
+          String(w.used_memory_mb ?? 0) + "/" + String(w.capacity_memory_mb ?? 0),
+        ),
+      );
       tr.appendChild(el("td", "", w.l1_cached_blobs ?? 0));
       rows.push(tr);
     }
     clusterTbody.replaceChildren(...rows);
     clusterEmpty.hidden = rows.length > 0;
+  }
+
+  function renderIdList(listEl, emptyEl, ids) {
+    const items = (Array.isArray(ids) ? ids : []).map((id) => el("li", "", id));
+    listEl.replaceChildren(...items);
+    emptyEl.hidden = items.length > 0;
   }
 
   async function loadQueue() {
@@ -889,13 +1433,154 @@
     }
     queueTbody.replaceChildren(...rows);
     queueEmpty.hidden = rows.length > 0;
+    renderIdList(queueMergedList, queueMergedEmpty, merged);
+    renderIdList(queueRejectedList, queueRejectedEmpty, rejected);
+  }
+
+  async function loadPoller() {
+    const data = await apiGetJson("/github/status");
+    pollerSummary.replaceChildren();
+    if (!data || !data.enabled) {
+      appendStat(pollerSummary, "Poller Mode", "Disabled");
+      pollerPrsTbody.replaceChildren();
+      pollerPrsEmpty.hidden = false;
+      pollerEventsTbody.replaceChildren();
+      pollerEventsEmpty.hidden = false;
+      return;
+    }
+    const t = data.telemetry || {};
+    appendStat(pollerSummary, "Poller Mode", "Enabled");
+    appendStat(pollerSummary, "Auth Mode", t.auth_mode || "none");
+    appendStat(
+      pollerSummary,
+      "Monitored Repos",
+      Array.isArray(t.monitored_repos) && t.monitored_repos.length > 0
+        ? t.monitored_repos.join(", ")
+        : "-",
+    );
+    appendStat(pollerSummary, "Total Polls", t.total_polls ?? 0);
+    appendStat(pollerSummary, "304 Not Modified Hits", t.not_modified_304_hits ?? 0);
+    appendStat(pollerSummary, "Manual Reruns", t.manual_reruns_triggered ?? 0);
+    appendStat(pollerSummary, "Last Poll", formatTimestamp(t.last_poll_unix_ms));
+    appendStat(pollerSummary, "Rate-Limit Until", formatTimestamp(t.rate_limit_until_unix_ms));
+
+    const prRows = [];
+    for (const pr of Array.isArray(t.evaluated_prs) ? t.evaluated_prs : []) {
+      const tr = el("tr");
+      const th = el("th", "", pr.repo || "-");
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(el("td", "", "#" + String(pr.pr_number ?? "-")));
+      tr.appendChild(el("td", "", pr.head_sha || "-"));
+      const runTd = el("td");
+      runTd.appendChild(pr.run_id ? makeOpenRunButton(pr.run_id) : el("span", "", "-"));
+      tr.appendChild(runTd);
+      const stTd = el("td");
+      stTd.appendChild(el("span", badgeClass(pr.state), pr.state || "-"));
+      tr.appendChild(stTd);
+      tr.appendChild(el("td", "", String(pr.latency_ms || 0) + " ms"));
+      prRows.push(tr);
+    }
+    pollerPrsTbody.replaceChildren(...prRows);
+    pollerPrsEmpty.hidden = prRows.length > 0;
+
+    const evRows = [];
+    for (const ev of Array.isArray(t.evaluated_events) ? t.evaluated_events : []) {
+      const tr = el("tr");
+      const th = el("th", "", ev.kind || "-");
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(el("td", "", ev.repo || "-"));
+      tr.appendChild(el("td", "", ev.reference || "-"));
+      tr.appendChild(el("td", "", ev.head_sha || "-"));
+      const runTd = el("td");
+      runTd.appendChild(ev.run_id ? makeOpenRunButton(ev.run_id) : el("span", "", "-"));
+      tr.appendChild(runTd);
+      const stTd = el("td");
+      stTd.appendChild(el("span", badgeClass(ev.state), ev.state || "-"));
+      tr.appendChild(stTd);
+      tr.appendChild(el("td", "", String(ev.latency_ms || 0) + " ms"));
+      evRows.push(tr);
+    }
+    pollerEventsTbody.replaceChildren(...evRows);
+    pollerEventsEmpty.hidden = evRows.length > 0;
+  }
+
+  async function loadScheduler() {
+    const data = await apiGetJson("/scheduler/status");
+    schedulerSummary.replaceChildren();
+    if (!data || !data.enabled) {
+      appendStat(schedulerSummary, "Scheduler Mode", "Disabled");
+      schedulerRunsTbody.replaceChildren();
+      schedulerEmpty.hidden = false;
+      return;
+    }
+    const t = data.telemetry || {};
+    appendStat(schedulerSummary, "Scheduler Mode", "Enabled");
+    appendStat(schedulerSummary, "Total Ticks", t.total_ticks ?? 0);
+    appendStat(schedulerSummary, "Triggered Runs", t.triggered_runs ?? 0);
+    appendStat(schedulerSummary, "Last Tick", formatTimestamp(t.last_tick_unix_ms));
+
+    const rows = [];
+    for (const item of Array.isArray(t.recent_runs) ? t.recent_runs : []) {
+      const tr = el("tr");
+      const th = el("th", "", item.repo_id || "-");
+      th.setAttribute("scope", "row");
+      tr.appendChild(th);
+      tr.appendChild(el("td", "", item.pipeline_name || "-"));
+      const runTd = el("td");
+      runTd.appendChild(item.run_id ? makeOpenRunButton(item.run_id) : el("span", "", "-"));
+      tr.appendChild(runTd);
+      const stTd = el("td");
+      stTd.appendChild(el("span", badgeClass(item.state), item.state || "-"));
+      tr.appendChild(stTd);
+      tr.appendChild(el("td", "", formatTimestamp(item.triggered_at_unix_ms)));
+      tr.appendChild(el("td", "", String(item.latency_ms || 0) + " ms"));
+      rows.push(tr);
+    }
+    schedulerRunsTbody.replaceChildren(...rows);
+    schedulerEmpty.hidden = rows.length > 0;
+  }
+
+  async function verifyAuditChain() {
+    clearBanner(errorBanner);
+    auditResult.replaceChildren(el("p", "meta-line", "Verifying SHA-256 hash chain..."));
+    try {
+      const data = await apiGetJson("/audit/verify");
+      const grid = el("div", "summary-grid");
+      const statusCard = el("div", "stat-card");
+      statusCard.appendChild(el("p", "stat-label", "Chain Status"));
+      const statusVal = el("p", "stat-value");
+      const label = data && data.valid ? "VALID" : "INVALID";
+      statusVal.appendChild(el("span", badgeClass(label), label));
+      statusCard.appendChild(statusVal);
+      grid.appendChild(statusCard);
+      appendStat(grid, "Entries Verified", data && data.entries !== undefined ? data.entries : "-");
+      appendStat(grid, "Verified At", new Date().toISOString().replace("T", " ").slice(0, 19) + "Z");
+      const nodes = [grid];
+      if (data && data.error) {
+        nodes.push(el("p", "meta-line", "Error: " + String(data.error)));
+      }
+      auditResult.replaceChildren(...nodes);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      auditResult.replaceChildren(el("p", "meta-line", "Verification failed: " + msg));
+      setError(msg);
+    }
   }
 
   async function refreshAll() {
     clearBanner(errorBanner);
     mainContent.setAttribute("aria-busy", "true");
     try {
-      const tasks = [loadRuns(), loadFinOps(), loadCluster(), loadQueue()];
+      const tasks = [
+        loadRuns(),
+        loadFinOps(),
+        loadCluster(),
+        loadQueue(),
+        loadPoller(),
+        loadScheduler(),
+      ];
       if (activeRunId) {
         tasks.push(loadRunDetail(activeRunId, false));
       }
@@ -911,7 +1596,11 @@
         }
       }
       if (failures.length > 0) {
-        setError(sawUnauthorized ? "Unauthorized (401). Enter a valid Bearer token above and click Apply." : failures[0]);
+        setError(
+          sawUnauthorized
+            ? "Unauthorized (401). Enter a valid Bearer token above and click Apply."
+            : failures[0],
+        );
       } else {
         setStatus("Telemetry refreshed at " + new Date().toISOString().slice(11, 19) + "Z.");
       }
@@ -931,6 +1620,7 @@
   });
 
   clearTokenBtn.addEventListener("click", () => {
+    stopAutoRefresh();
     bearerToken = "";
     tokenInput.value = "";
     updateAuthStatus();
@@ -938,9 +1628,18 @@
   });
 
   refreshAllBtn.addEventListener("click", () => refreshAll());
+  autoRefreshBtn.addEventListener("click", () => toggleAutoRefresh());
+  dismissErrorBtn.addEventListener("click", () => clearBanner(errorBanner));
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !errorBanner.hidden) {
+      clearBanner(errorBanner);
+    }
+  });
 
   runsFilterForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
+    runsPage = 1;
     clearBanner(errorBanner);
     try {
       await loadRuns();
@@ -948,6 +1647,81 @@
       setError(err instanceof Error ? err.message : String(err));
     }
   });
+
+  filterRunIdInput.addEventListener("input", () => {
+    runsPage = 1;
+    renderFilteredRuns();
+  });
+
+  runsLimitSelect.addEventListener("change", async () => {
+    runsPage = 1;
+    clearBanner(errorBanner);
+    try {
+      await loadRuns();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  runsPagePrev.addEventListener("click", () => {
+    if (runsPage > 1) {
+      runsPage -= 1;
+      renderFilteredRuns();
+    }
+  });
+
+  runsPageNext.addEventListener("click", () => {
+    runsPage += 1;
+    renderFilteredRuns();
+  });
+
+  logTailSelect.addEventListener("change", async () => {
+    if (!activeRunId || !activeLogStepId) return;
+    clearBanner(errorBanner);
+    try {
+      await loadStepLogs(activeRunId, activeLogStepId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  logSearchInput.addEventListener("input", () => renderLogViewer());
+
+  logLineNumbersBtn.addEventListener("click", () => {
+    logLineNumbers = !logLineNumbers;
+    logLineNumbersBtn.setAttribute("aria-pressed", logLineNumbers ? "true" : "false");
+    renderLogViewer();
+  });
+
+  logWrapToggleBtn.addEventListener("click", () => {
+    logWrap = !logWrap;
+    logWrapToggleBtn.setAttribute("aria-pressed", logWrap ? "true" : "false");
+    renderLogViewer();
+  });
+
+  logCopyBtn.addEventListener("click", () => {
+    copyText(logViewer.textContent || "", "step log", logCopyBtn);
+  });
+
+  logDownloadBtn.addEventListener("click", () => {
+    if (!activeLogRawText) {
+      announceCopy("No step log loaded to download");
+      return;
+    }
+    const blob = new Blob([activeLogRawText], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const safeRun = (activeRunId || "run").replace(/[^A-Za-z0-9._-]/g, "_");
+    const safeStep = (activeLogStepId || "step").replace(/[^A-Za-z0-9._-]/g, "_");
+    link.href = url;
+    link.download = "sumex-" + safeRun + "-" + safeStep + ".log";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  verifyAuditBtn.addEventListener("click", () => verifyAuditChain());
 
   runLookupForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -973,8 +1747,8 @@
     stepsTbody.replaceChildren();
     stepsEmpty.hidden = true;
     diagnosticsList.replaceChildren();
-    logMeta.textContent = "Select a step log button above to view redacted output.";
-    logViewer.textContent = "";
+    logSearchInput.value = "";
+    clearActiveLog();
   }
 
   window.addEventListener("popstate", async () => {
@@ -1024,6 +1798,7 @@
     }
   }
 
+  initThemeToggle();
   updateAuthStatus();
   const initialRunId = detectInitialRunId();
   if (initialRunId) {
