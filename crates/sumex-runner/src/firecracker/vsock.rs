@@ -196,6 +196,7 @@ pub(super) async fn vsock_exec_bytes_for_step(
 
                 loop {
                     if marker_scan.advance_and_check(&raw_buf, end_marker) {
+                        let _ = writer.shutdown().await;
                         return Ok(raw_buf);
                     }
                     if Instant::now() >= deadline {
