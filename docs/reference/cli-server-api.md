@@ -116,6 +116,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--gc-runs-max-age-secs` | `SUMEX_GC_RUNS_MAX_AGE_SECS` | `2592000` | Retention window before GC prunes terminal `runs` rows (30 days; `0` disables) |
 | `--compiler-cache-max-bytes` | `SUMEX_COMPILER_CACHE_MAX_BYTES` | `0` | Optional deduplicated byte cap for L2 `compiler_cache` LRU eviction across distinct `cas_hash` blobs (`0` disables) |
 | `--gc-max-bytes` | `SUMEX_GC_MAX_BYTES` | `0` | Optional total L2 CAS `cas/objects` disk byte cap enforced via LRU eviction across `compiler_cache` and `action_cache` (`0` disables); crossing 95% of either active cap wakes GC asynchronously (debounced) |
+| `--audit-recover-truncated-tail` | `SUMEX_AUDIT_RECOVER_TRUNCATED_TAIL` | `false` | Explicitly truncate an incomplete trailing `audit.jsonl` line on startup after verifying the preceding hash chain; mid-file or newline-terminated corruption still fails closed |
 | `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Pipeline cron/interval scheduler tick period in seconds (`0` disables) |
 
 ### 2.2 Runners, Firecracker MicroVMs & Hybrid Spillover

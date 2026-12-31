@@ -10,7 +10,7 @@ mod diff;
 mod mask;
 mod signals;
 
-pub use audit::{AuditActor, AuditEntry, AuditLog, AuditRecord};
+pub use audit::{AuditActor, AuditEntry, AuditLog, AuditRecord, AuditTailRecoveryReport};
 pub use secrets::{SecretString, SecretVault};
 pub use slsa::{
     DsseEnvelope, DsseSignature, IN_TOTO_PAYLOAD_TYPE, SlsaArtifactDigest, SlsaError,

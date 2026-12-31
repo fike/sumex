@@ -337,6 +337,7 @@ define_config_struct! {
         gc_runs_max_age_secs: u64 => val,
         compiler_cache_max_bytes: u64 => val,
         gc_max_bytes: u64 => val,
+        audit_recover_truncated_tail: bool => val,
         scheduler_tick_secs: u64 => val,
         cluster_pool: String => val,
         cluster_no_worker_timeout_secs: u64 => val,
@@ -510,6 +511,7 @@ macro_rules! apply_server_config {
         set_val!(gc_runs_max_age_secs);
         set_val!(compiler_cache_max_bytes);
         set_val!(gc_max_bytes);
+        set_val!(audit_recover_truncated_tail);
         set_val!(scheduler_tick_secs);
         set_val!(cluster_pool);
         set_val!(cluster_no_worker_timeout_secs);

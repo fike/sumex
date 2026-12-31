@@ -141,10 +141,10 @@ fn open_or_create_audit_file(
     Ok((file, synced_parent))
 }
 
-fn read_bounded_line(
+fn read_bounded_raw_line(
     reader: &mut impl BufRead,
     max_bytes: usize,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut buf = Vec::new();
     let read = reader
         .by_ref()
@@ -163,9 +163,28 @@ fn read_bounded_line(
             format!("audit log line exceeds maximum allowed size ({max_bytes} bytes)"),
         ));
     }
+    Ok(Some(buf))
+}
+
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    let Some(buf) = read_bounded_raw_line(reader, max_bytes)? else {
+        return Ok(None);
+    };
     String::from_utf8(buf)
         .map(Some)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Outcome returned by [`AuditLog::recover_truncated_tail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditTailRecoveryReport {
+    pub recovered: bool,
+    pub preserved_entries: usize,
+    pub truncated_bytes: u64,
+    pub head_hash: String,
 }
 
 /// Record of fields appended to the hash-chained audit log.
@@ -378,6 +397,93 @@ impl AuditLog {
         unlock_res?;
         Ok((valid, count))
     }
+
+    /// Explicitly truncates an incomplete, unterminated trailing line at EOF after verifying the
+    /// entire preceding hash chain. Any newline-terminated corruption or hash/sequence mismatch
+    /// (even on an unterminated final line) fails closed with `InvalidData`.
+    pub fn recover_truncated_tail(
+        path: impl AsRef<Path>,
+    ) -> std::io::Result<AuditTailRecoveryReport> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(AuditTailRecoveryReport {
+                recovered: false,
+                preserved_entries: 0,
+                truncated_bytes: 0,
+                head_hash: GENESIS_HASH.to_string(),
+            });
+        }
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        file.lock()?;
+        let res = (|| -> std::io::Result<AuditTailRecoveryReport> {
+            let file_len = file.metadata()?.len();
+            let (preserved_entries, valid_offset, head_hash) =
+                scan_chain_for_recovery(BufReader::new(&file))?;
+            let truncated_bytes = file_len.saturating_sub(valid_offset);
+            if truncated_bytes > 0 {
+                file.set_len(valid_offset)?;
+                file.sync_data()?;
+            }
+            Ok(AuditTailRecoveryReport {
+                recovered: truncated_bytes > 0,
+                preserved_entries,
+                truncated_bytes,
+                head_hash,
+            })
+        })();
+        let unlock_res = file.unlock();
+        let report = res?;
+        unlock_res?;
+        Ok(report)
+    }
+}
+
+fn scan_chain_for_recovery(mut reader: impl BufRead) -> std::io::Result<(usize, u64, String)> {
+    let mut expected_prev = GENESIS_HASH.to_string();
+    let mut count = 0usize;
+    let mut valid_offset = 0u64;
+
+    while let Some(raw_buf) = read_bounded_raw_line(&mut reader, MAX_AUDIT_LINE_BYTES)? {
+        let has_newline = raw_buf.ends_with(b"\n");
+        let line_end_offset = valid_offset.saturating_add(raw_buf.len() as u64);
+        let raw = match std::str::from_utf8(&raw_buf) {
+            Ok(s) => s,
+            Err(err) => {
+                if !has_newline {
+                    break;
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+            }
+        };
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            valid_offset = line_end_offset;
+            continue;
+        }
+        let entry = match serde_json::from_str::<AuditEntry>(line) {
+            Ok(e) => e,
+            Err(err) => {
+                if !has_newline {
+                    break;
+                }
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, err));
+            }
+        };
+        if entry.seq != (count as u64) + 1
+            || entry.prev_hash != expected_prev
+            || entry.entry_hash != compute_entry_hash(&entry)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "audit log failed hash-chain verification",
+            ));
+        }
+        expected_prev = entry.entry_hash;
+        count += 1;
+        valid_offset = line_end_offset;
+    }
+
+    Ok((count, valid_offset, expected_prev))
 }
 
 fn verify_chain_reader(mut reader: impl BufRead) -> std::io::Result<(bool, usize, String)> {
@@ -1010,6 +1116,266 @@ mod tests {
                 .verify_chain_with_anchor(Some(GENESIS_HASH))
                 .unwrap(),
             (false, 0)
+        );
+    }
+
+    #[test]
+    fn issue_453_recover_truncated_tail_repairs_only_unterminated_eof_tail() {
+        let (_guard, dir) = unique_test_dir();
+
+        let mk_rec = |id: &str| AuditRecord {
+            timestamp_unix_ms: 1000,
+            actor: sample_actor(),
+            run_id: id.into(),
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:t".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "AUTO_MERGE".into(),
+            risk_level: "LOW".into(),
+            provenance_cas_hash: "sha256:p".into(),
+        };
+
+        // 1. Missing file returns genesis report without creating the file.
+        let missing = dir.join("missing.jsonl");
+        let missing_rep = AuditLog::recover_truncated_tail(&missing).unwrap();
+        assert_eq!(
+            missing_rep,
+            AuditTailRecoveryReport {
+                recovered: false,
+                preserved_entries: 0,
+                truncated_bytes: 0,
+                head_hash: GENESIS_HASH.to_string(),
+            }
+        );
+        assert!(!missing.exists());
+
+        // 2. Empty file reports no recovery.
+        let empty = dir.join("empty.jsonl");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&empty).unwrap(),
+            AuditTailRecoveryReport {
+                recovered: false,
+                preserved_entries: 0,
+                truncated_bytes: 0,
+                head_hash: GENESIS_HASH.to_string(),
+            }
+        );
+
+        // 3. Direct read_bounded_raw_line preserves non-UTF-8 bytes and enforces max_bytes vs max_bytes + 1.
+        let raw_bad_utf8 = b"\xff\xfe\n";
+        assert_eq!(
+            read_bounded_raw_line(&mut std::io::Cursor::new(&raw_bad_utf8[..]), 8).unwrap(),
+            Some(raw_bad_utf8.to_vec())
+        );
+        let raw_exact = b"12345678\r\n";
+        assert_eq!(
+            read_bounded_raw_line(&mut std::io::Cursor::new(&raw_exact[..]), 8).unwrap(),
+            Some(raw_exact.to_vec())
+        );
+        let raw_over = b"123456789\n";
+        assert_eq!(
+            read_bounded_raw_line(&mut std::io::Cursor::new(&raw_over[..]), 8)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // 4. Seed valid file with 2 entries (+ blank line between them), verify clean no-op report.
+        let path = dir.join("audit.jsonl");
+        let mut log = AuditLog::open(&path).unwrap();
+        let e1 = log.append(mk_rec("r1")).unwrap();
+        drop(log);
+        let mut text_with_blank = std::fs::read_to_string(&path).unwrap();
+        text_with_blank.push('\n');
+        std::fs::write(&path, &text_with_blank).unwrap();
+        let mut log2 = AuditLog::open(&path).unwrap();
+        let e2 = log2.append(mk_rec("r2")).unwrap();
+        drop(log2);
+        let clean_bytes = std::fs::read(&path).unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&path).unwrap(),
+            AuditTailRecoveryReport {
+                recovered: false,
+                preserved_entries: 2,
+                truncated_bytes: 0,
+                head_hash: e2.entry_hash.clone(),
+            }
+        );
+
+        // 5. Valid entry missing trailing newline reports recovered: false.
+        let no_nl_path = dir.join("no_nl.jsonl");
+        let e1_line = serde_json::to_string(&e1).unwrap();
+        std::fs::write(&no_nl_path, &e1_line).unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&no_nl_path).unwrap(),
+            AuditTailRecoveryReport {
+                recovered: false,
+                preserved_entries: 1,
+                truncated_bytes: 0,
+                head_hash: e1.entry_hash.clone(),
+            }
+        );
+
+        // 6. Unterminated truncated JSON tail: default open fails closed; recovery truncates exact tail.
+        let tail = br#"{"seq":3,"run_id":"partial"#;
+        let mut with_tail = clean_bytes.clone();
+        with_tail.extend_from_slice(tail);
+        std::fs::write(&path, &with_tail).unwrap();
+        assert_eq!(
+            AuditLog::open(&path).err().unwrap().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let rec_rep = AuditLog::recover_truncated_tail(&path).unwrap();
+        assert_eq!(
+            rec_rep,
+            AuditTailRecoveryReport {
+                recovered: true,
+                preserved_entries: 2,
+                truncated_bytes: tail.len() as u64,
+                head_hash: e2.entry_hash.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), clean_bytes);
+        let mut reopened = AuditLog::open(&path).unwrap();
+        let e3 = reopened.append(mk_rec("r3")).unwrap();
+        assert_eq!(e3.seq, 3);
+        assert_eq!(e3.prev_hash, e2.entry_hash);
+        assert_eq!(AuditLog::verify_chain_at(&path).unwrap(), (true, 3));
+
+        // 7. Unterminated non-UTF-8 EOF tail recovers cleanly; newline-terminated non-UTF-8 fails closed.
+        let bad_utf8_eof = dir.join("utf8_eof.jsonl");
+        let mut b_eof = clean_bytes.clone();
+        b_eof.extend_from_slice(b"\xff\xfe");
+        std::fs::write(&bad_utf8_eof, &b_eof).unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&bad_utf8_eof).unwrap(),
+            AuditTailRecoveryReport {
+                recovered: true,
+                preserved_entries: 2,
+                truncated_bytes: 2,
+                head_hash: e2.entry_hash.clone(),
+            }
+        );
+        assert_eq!(std::fs::read(&bad_utf8_eof).unwrap(), clean_bytes);
+
+        let bad_utf8_nl = dir.join("utf8_nl.jsonl");
+        let mut b_nl = clean_bytes.clone();
+        b_nl.extend_from_slice(b"\xff\xfe\n");
+        std::fs::write(&bad_utf8_nl, &b_nl).unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&bad_utf8_nl)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // 8. Truncated first line only truncates to 0 bytes with genesis head.
+        let only_partial = dir.join("only_partial.jsonl");
+        let p = b"{\"seq\":1";
+        std::fs::write(&only_partial, p).unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&only_partial).unwrap(),
+            AuditTailRecoveryReport {
+                recovered: true,
+                preserved_entries: 0,
+                truncated_bytes: p.len() as u64,
+                head_hash: GENESIS_HASH.to_string(),
+            }
+        );
+        assert_eq!(std::fs::read(&only_partial).unwrap(), b"");
+        assert_eq!(AuditLog::verify_chain_at(&only_partial).unwrap(), (true, 0));
+
+        // 9. Newline-terminated corrupt JSON (both mid-file and EOF) fails closed.
+        let mid_corrupt = dir.join("mid_corrupt.jsonl");
+        std::fs::write(
+            &mid_corrupt,
+            format!("{}\nnot-json\n{}\n", e1_line, serde_json::to_string(&e2).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&mid_corrupt)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        let eof_nl_corrupt = dir.join("eof_nl_corrupt.jsonl");
+        let mut c_nl = clean_bytes.clone();
+        c_nl.extend_from_slice(b"{not-json\n");
+        std::fs::write(&eof_nl_corrupt, &c_nl).unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&eof_nl_corrupt)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        // 10. Unterminated valid AuditEntry JSON with wrong seq, wrong prev_hash, or wrong entry_hash
+        //     MUST fail closed with InvalidData (never silently truncated).
+        let mut wrong_seq = e2.clone();
+        wrong_seq.seq = 9;
+        wrong_seq.prev_hash = e2.entry_hash.clone();
+        wrong_seq.entry_hash = String::new();
+        wrong_seq.entry_hash = compute_entry_hash(&wrong_seq);
+        let wrong_seq_path = dir.join("wrong_seq.jsonl");
+        std::fs::write(
+            &wrong_seq_path,
+            format!(
+                "{}{}",
+                String::from_utf8(clean_bytes.clone()).unwrap(),
+                serde_json::to_string(&wrong_seq).unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&wrong_seq_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut wrong_prev = e2.clone();
+        wrong_prev.seq = 3;
+        wrong_prev.prev_hash = "sha256:deadbeef".into();
+        wrong_prev.entry_hash = String::new();
+        wrong_prev.entry_hash = compute_entry_hash(&wrong_prev);
+        let wrong_prev_path = dir.join("wrong_prev.jsonl");
+        std::fs::write(
+            &wrong_prev_path,
+            format!(
+                "{}{}",
+                String::from_utf8(clean_bytes.clone()).unwrap(),
+                serde_json::to_string(&wrong_prev).unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&wrong_prev_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+
+        let mut wrong_hash = e2.clone();
+        wrong_hash.seq = 3;
+        wrong_hash.prev_hash = e2.entry_hash.clone();
+        wrong_hash.entry_hash = "sha256:0000".into();
+        let wrong_hash_path = dir.join("wrong_hash.jsonl");
+        std::fs::write(
+            &wrong_hash_path,
+            format!(
+                "{}{}",
+                String::from_utf8(clean_bytes).unwrap(),
+                serde_json::to_string(&wrong_hash).unwrap()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            AuditLog::recover_truncated_tail(&wrong_hash_path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
         );
     }
 }

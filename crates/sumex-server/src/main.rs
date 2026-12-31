@@ -372,6 +372,14 @@ struct Args {
     #[arg(long, env = "SUMEX_GC_MAX_BYTES", default_value_t = 0)]
     gc_max_bytes: u64,
 
+    /// Explicitly truncate an incomplete trailing `audit.jsonl` line on startup after verifying the prefix hash chain
+    #[arg(
+        long,
+        env = "SUMEX_AUDIT_RECOVER_TRUNCATED_TAIL",
+        default_value_t = false
+    )]
+    audit_recover_truncated_tail: bool,
+
     /// Pipeline cron/interval scheduler tick period in seconds (0 disables)
     #[arg(long, env = "SUMEX_SCHEDULER_TICK_SECS", default_value_t = 30)]
     scheduler_tick_secs: u64,
@@ -1147,6 +1155,25 @@ fn load_github_app_auth(args: &Args) -> Result<Option<GitHubAppAuth>> {
     }
 }
 
+fn open_audit_log_for_server(
+    path: &std::path::Path,
+    recover_truncated_tail: bool,
+) -> Result<AuditLog> {
+    if recover_truncated_tail {
+        let report = AuditLog::recover_truncated_tail(path)?;
+        if report.recovered {
+            tracing::warn!(
+                path = %path.display(),
+                preserved_entries = report.preserved_entries,
+                truncated_bytes = report.truncated_bytes,
+                head_hash = %report.head_hash,
+                "recovered truncated trailing line from audit log"
+            );
+        }
+    }
+    AuditLog::open(path).map_err(Into::into)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1238,7 +1265,10 @@ async fn run_server_with_shutdown(
             "reaped stale runner artifacts on startup"
         );
     }
-    let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
+    let audit_log = open_audit_log_for_server(
+        &args.data_dir.join("audit.jsonl"),
+        args.audit_recover_truncated_tail,
+    )?;
     let secrets = build_secret_vault(&args)?;
     let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
 
@@ -3498,5 +3528,62 @@ secrets_file = "{}"
                 .redact_cow(&format!("leak={secret_val}"))
                 .contains(&secret_val)
         );
+    }
+
+    #[test]
+    fn issue_453_audit_recover_truncated_tail_flag_config_and_open_helper() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert!(!defaults.audit_recover_truncated_tail);
+
+        let enabled =
+            Args::try_parse_from(["sumex-server", "--audit-recover-truncated-tail"]).unwrap();
+        assert!(enabled.audit_recover_truncated_tail);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("recover.toml");
+        std::fs::write(
+            &cfg_path,
+            "version = 1\naudit_recover_truncated_tail = true\n",
+        )
+        .unwrap();
+        let (from_cfg, _) = parse_args_with_config_from([
+            "sumex-server",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        assert!(from_cfg.audit_recover_truncated_tail);
+
+        let audit_path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&audit_path).unwrap();
+        log.append(sumex_policy::AuditRecord {
+            timestamp_unix_ms: 1000,
+            actor: sumex_policy::AuditActor {
+                kind: "AGENT".into(),
+                identity: "test".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            run_id: "r1".into(),
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:t".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "AUTO_MERGE".into(),
+            risk_level: "LOW".into(),
+            provenance_cas_hash: "sha256:p".into(),
+        })
+        .unwrap();
+        drop(log);
+
+        let mut bytes = std::fs::read(&audit_path).unwrap();
+        bytes.extend_from_slice(br#"{"seq":2,"truncated"#);
+        std::fs::write(&audit_path, &bytes).unwrap();
+
+        assert!(open_audit_log_for_server(&audit_path, false).is_err());
+        let recovered = open_audit_log_for_server(&audit_path, true).unwrap();
+        assert_eq!(recovered.verify_chain().unwrap(), (true, 1));
     }
 }
