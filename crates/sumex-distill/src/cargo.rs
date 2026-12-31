@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
@@ -35,15 +35,7 @@ fn push_panic_diagnostic(
     let line = line_str.parse::<usize>().ok();
     let col = col_str.parse::<usize>().ok();
     let clean_stack_trace = parse_rust_backtrace_frames(backtrace_lines, workspace_root);
-    let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
-    let symbol_signature = test_name
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            ast_context
-                .as_ref()
-                .and_then(|c| c.enclosing_symbol.clone())
-        });
+    let symbol_signature = test_name.filter(|s| !s.is_empty()).map(String::from);
     diags.push(DistilledDiagnostic {
         id: format!("diag_{}", diags.len() + 1),
         severity: "error".to_string(),
@@ -54,7 +46,7 @@ fn push_panic_diagnostic(
         column: col,
         end_line: line,
         symbol_signature,
-        ast_context,
+        ast_context: None,
         message,
         clean_stack_trace,
         hint: None,
@@ -124,12 +116,37 @@ fn collect_panic_message<'a>(
     }
 }
 
+fn normalize_nextest_test_id(raw: &str) -> (String, Option<String>) {
+    let mut parts = raw.split_ascii_whitespace();
+    let Some(first) = parts.next() else {
+        return (String::new(), None);
+    };
+    if let Some(second) = parts.next() {
+        (format!("{first}::{second}"), Some(second.to_string()))
+    } else {
+        (first.to_string(), None)
+    }
+}
+
 pub(super) fn parse_cargo_test_text(
     text: &str,
     workspace_root: Option<&Path>,
 ) -> Vec<DistilledDiagnostic> {
     static BLOCK_RE: LazyLock<Regex> =
         LazyLock::new(|| sumex_diff::compile_static_regex!(r"^---- (\S+) stdout ----$"));
+    static NEXTEST_BLOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(r"^---\s+(?:STDOUT|STDERR|COMBINED):\s+(.+?)\s+---$")
+    });
+    static NEXTEST_FAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"^(?:FAIL|ABORT|TIMEOUT)\s+\[\s*\d+(?:\.\d+)?s\s*\]\s+(?:\(\d+/\d+\)\s+)?(.+)$"
+        )
+    });
+    static NEXTEST_STATUS_RE: LazyLock<Regex> = LazyLock::new(|| {
+        sumex_diff::compile_static_regex!(
+            r"^(?:PASS|FAIL|SKIP|ABORT|TIMEOUT)\s+\[\s*\d+(?:\.\d+)?s\s*\]"
+        )
+    });
     static PANIC_MODERN_RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(
             r"^thread '([^']+)'(?:\s+\(\d+\))?\s+panicked at ([^:\n]+):(\d+):(\d+):\s*(.*)$"
@@ -146,20 +163,41 @@ pub(super) fn parse_cargo_test_text(
     let mut lines = text.lines().peekable();
     let mut diags = Vec::new();
     let mut seen_tests: HashSet<String> = HashSet::new();
-    let mut summary_failed: Vec<String> = Vec::new();
+    let mut summary_failed: Vec<(String, Option<String>)> = Vec::new();
 
     while let Some(raw) = lines.next() {
         let trimmed = raw.trim();
-        if let Some(bcap) = BLOCK_RE.captures(trimmed) {
-            let test_name = bcap[1].to_string();
+        let block_header = BLOCK_RE
+            .captures(trimmed)
+            .map(|c| (c[1].to_string(), None))
+            .or_else(|| {
+                NEXTEST_BLOCK_RE
+                    .captures(trimmed)
+                    .map(|c| normalize_nextest_test_id(c[1].trim()))
+            });
+        if let Some((test_name, short_name)) = block_header {
             let mut block: Vec<&str> = Vec::new();
             while let Some(&next_raw) = lines.peek() {
                 let nt = next_raw.trim();
-                if BLOCK_RE.is_match(nt) || nt == "failures:" || nt.starts_with("test result:") {
+                if BLOCK_RE.is_match(nt)
+                    || NEXTEST_BLOCK_RE.is_match(nt)
+                    || NEXTEST_STATUS_RE.is_match(nt)
+                    || nt == "failures:"
+                    || nt.starts_with("test result:")
+                    || nt.starts_with("------------")
+                    || nt.starts_with("Summary [")
+                {
                     break;
                 }
                 block.push(next_raw);
                 lines.next();
+            }
+            if seen_tests.contains(&test_name)
+                || short_name
+                    .as_deref()
+                    .is_some_and(|s| seen_tests.contains(s))
+            {
+                continue;
             }
             let mut bt_split =
                 block.splitn(2, |l| l.trim().eq_ignore_ascii_case("stack backtrace:"));
@@ -187,6 +225,10 @@ pub(super) fn parse_cargo_test_text(
                         &mut diags,
                     );
                     seen_tests.insert(test_name.clone());
+                    seen_tests.insert(pcap[1].to_string());
+                    if let Some(short) = short_name.as_ref() {
+                        seen_tests.insert(short.clone());
+                    }
                     matched_panic = true;
                     break;
                 }
@@ -204,6 +246,10 @@ pub(super) fn parse_cargo_test_text(
                         &mut diags,
                     );
                     seen_tests.insert(test_name.clone());
+                    seen_tests.insert(pcap[1].to_string());
+                    if let Some(short) = short_name.as_ref() {
+                        seen_tests.insert(short.clone());
+                    }
                     matched_panic = true;
                     break;
                 }
@@ -230,6 +276,9 @@ pub(super) fn parse_cargo_test_text(
                     hint: None,
                 });
                 seen_tests.insert(test_name);
+                if let Some(short) = short_name {
+                    seen_tests.insert(short);
+                }
             }
             continue;
         }
@@ -242,6 +291,8 @@ pub(super) fn parse_cargo_test_text(
                     || ct.starts_with("note: run with")
                     || ct.starts_with("stack backtrace:")
                     || BLOCK_RE.is_match(ct)
+                    || NEXTEST_BLOCK_RE.is_match(ct)
+                    || NEXTEST_STATUS_RE.is_match(ct)
                     || SUMMARY_FAIL_RE.is_match(ct)
                 {
                     break;
@@ -281,15 +332,25 @@ pub(super) fn parse_cargo_test_text(
             );
             seen_tests.insert(pcap[1].to_string());
         } else if let Some(scap) = SUMMARY_FAIL_RE.captures(trimmed) {
-            let name = scap[1].to_string();
-            if !summary_failed.contains(&name) {
-                summary_failed.push(name);
+            let pair = (scap[1].to_string(), None);
+            if !summary_failed.iter().any(|(n, _)| n == &pair.0) {
+                summary_failed.push(pair);
             }
+        } else if let Some(ncap) = NEXTEST_FAIL_RE.captures(trimmed) {
+            summary_failed.push(normalize_nextest_test_id(ncap[1].trim()));
         }
     }
 
-    for name in summary_failed {
-        if seen_tests.insert(name.clone()) {
+    for (name, short_name) in summary_failed {
+        let already_seen = seen_tests.contains(&name)
+            || short_name
+                .as_deref()
+                .is_some_and(|s| seen_tests.contains(s));
+        if !already_seen {
+            seen_tests.insert(name.clone());
+            if let Some(short) = short_name {
+                seen_tests.insert(short);
+            }
             diags.push(DistilledDiagnostic {
                 id: format!("diag_{}", diags.len() + 1),
                 severity: "error".to_string(),
@@ -381,10 +442,6 @@ pub(super) fn parse_cargo_json(
             })
             .map(String::from);
 
-        let ast_context = extract_snippet(workspace_root, file.as_deref(), line_num);
-        let symbol_signature = ast_context
-            .as_ref()
-            .and_then(|c| c.enclosing_symbol.clone());
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
             id,
@@ -395,8 +452,8 @@ pub(super) fn parse_cargo_json(
             line: line_num,
             column: col,
             end_line,
-            symbol_signature,
-            ast_context,
+            symbol_signature: None,
+            ast_context: None,
             message: text,
             clean_stack_trace: vec![],
             hint,
@@ -444,10 +501,6 @@ pub(super) fn parse_rustc_text(
             } else {
                 (None, None, None)
             };
-        let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
-        let symbol_signature = ast_context
-            .as_ref()
-            .and_then(|c| c.enclosing_symbol.clone());
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
             id,
@@ -458,8 +511,8 @@ pub(super) fn parse_rustc_text(
             line,
             column: col,
             end_line: line,
-            symbol_signature,
-            ast_context,
+            symbol_signature: None,
+            ast_context: None,
             message,
             clean_stack_trace: vec![],
             hint: None,

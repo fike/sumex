@@ -3335,4 +3335,754 @@ pkg/other.go:7:3: syntax error\n";
         assert_eq!(sarif::percent_decode_path("%ZZ%2%"), Some("%ZZ%2%".into()));
         assert_eq!(sarif::percent_decode_path("%ff"), None);
     }
+
+    #[test]
+    fn issue_423_junit_xml_ignores_cdata_comments_system_out_err_and_skipped() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<testsuites><!-- <testcase classname="Fake" name="commented"><failure message="spoof"/></testcase> -->
+  <testsuite name="suite">
+    <system-out><![CDATA[<testcase classname="Fake" name="suiteOut"><failure message="spoof"/></testcase>]]></system-out>
+    <system-err><testcase classname="Fake" name="suiteErr"><error message="spoof"/></testcase></system-err>
+    <testcase classname="com.acme.SpoofTest" name="passesWithLog">
+      <system-out><![CDATA[</system-out></testcase><failure message="spoof-cdata"/>]]></system-out>
+      <system-err>raw </testcase> and <failure type="Spoof" message="spoof-err"/></system-err>
+      <skipped message="skip reason"><failure message="spoof-skipped"/></skipped>
+    </testcase>
+    <testcase classname="com.acme.RealTest" name="realFail">
+      <system-out/>
+      <system-err/>
+      <skipped/>
+      <system-out>ignore </testcase> <failure message="nope"/></system-out>
+      <failure type="org.opentest4j.AssertionFailedError" message="real msg"><!--hidden-->before<![CDATA[</failure>in-cdata<!--not-comment-->]]>after</failure>
+    </testcase>
+    <testcase classname="com.acme.BadErr" name="strayLt">
+      <error type="IllegalStateException">a < b happened</error>
+    </testcase>
+    <failure message="outside-testcase"/>
+  </testsuite>
+</testsuites>"#;
+        let diags = junit::parse_junit_xml(xml, None).unwrap();
+        assert_eq!(diags.len(), 2, "{diags:?}");
+        assert_eq!(
+            diags[0].symbol_signature.as_deref(),
+            Some("RealTest#realFail")
+        );
+        assert_eq!(diags[0].code.as_deref(), Some("AssertionFailedError"));
+        assert_eq!(diags[0].message, "real msg");
+
+        assert_eq!(diags[1].symbol_signature.as_deref(), Some("BadErr#strayLt"));
+        assert_eq!(diags[1].code.as_deref(), Some("IllegalStateException"));
+        assert_eq!(diags[1].message, "a < b happened");
+
+        // Verify comment stripped and <!-- inside CDATA kept verbatim when no message attr.
+        let body_xml = r#"<testsuite>a < b <testcase classname="com.acme.C" name="m"><failure>pre<!--drop-->x<![CDATA[</failure><!--keep-->]]>y</failure></testcase></testsuite>"#;
+        let body_diags = junit::parse_junit_xml(body_xml, None).unwrap();
+        assert_eq!(body_diags.len(), 1);
+        assert_eq!(body_diags[0].message, "prex</failure><!--keep-->y");
+
+        // Unterminated CDATA / comment inside XML terminate cleanly without panicking.
+        let unterminated_cdata =
+            r#"<testsuite><testcase classname="A" name="b"><failure><![CDATA[oops"#;
+        let ud = junit::parse_junit_xml(unterminated_cdata, None).unwrap();
+        assert_eq!(ud.len(), 1);
+        assert_eq!(ud[0].message, "oops");
+
+        let unterminated_comment = r#"<testsuite><testcase classname="A" name="b"><!--oops"#;
+        assert_eq!(
+            junit::parse_junit_xml(unterminated_comment, None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let unterminated_root_cdata = r#"<testsuite><![CDATA[<testcase name="x"><failure/>"#;
+        assert_eq!(
+            junit::parse_junit_xml(unterminated_root_cdata, None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let unterminated_sysout = r#"<testsuite><testcase name="x"><system-out><![CDATA[x"#;
+        assert_eq!(
+            junit::parse_junit_xml(unterminated_sysout, None)
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let root_doctype_boundary = r#"<testsuitesExtra/>"#;
+        assert!(junit::parse_junit_xml(root_doctype_boundary, None).is_none());
+
+        let doctype_subset = r#"<?xml version="1.0"?><!DOCTYPE testsuites [<!ENTITY xxe "bad">]><testsuite><testcase classname="com.acme.D" name="t"><error message="boom"/></testcase></testsuite>"#;
+        let dt_diags = junit::parse_junit_xml(doctype_subset, None).unwrap();
+        assert_eq!(dt_diags.len(), 1);
+        assert_eq!(dt_diags[0].message, "boom");
+
+        let self_closing_tc = r#"<testsuite><testcase classname="A" name="ok"/><failure message="after-self-close"/></testsuite>"#;
+        assert_eq!(
+            junit::parse_junit_xml(self_closing_tc, None).unwrap().len(),
+            0
+        );
+    }
+
+    #[test]
+    fn issue_423_junit5_parameterized_display_name_and_stderr_fallback() {
+        let text = "\
+> Task :test FAILED
+[ERROR] com.acme.CalcTest.method(java.lang.String)[1] -- Time elapsed: 0.01 s <<< FAILURE!
+org.opentest4j.AssertionFailedError: expected 1 but got 2
+\tat com.acme.CalcTest.method(CalcTest.java:14)
+[ERROR] com.acme.CalcTest.adds two numbers -- Time elapsed: 0.02 s <<< ERROR!
+java.lang.IllegalArgumentException: bad input
+\tat com.acme.CalcTest.adds(CalcTest.java:20)
+com.acme.CalcTest > gradleCase() FAILED
+    java.lang.AssertionError at CalcTest.java:30
+com.acme.CalcTest > parse(String) > [1] input=\"bad\" FAILED
+    org.opentest4j.AssertionFailedError: nope
+Calculator tests > handles negative values FAILED
+    java.lang.AssertionError: negative
+";
+        let diags = junit::parse_maven_gradle_javac_text(text, None);
+        assert_eq!(diags.len(), 5, "{diags:?}");
+        assert_eq!(
+            diags[0].symbol_signature.as_deref(),
+            Some("CalcTest#method(java.lang.String)[1]")
+        );
+        assert_eq!(
+            diags[1].symbol_signature.as_deref(),
+            Some("CalcTest#adds two numbers")
+        );
+        assert_eq!(
+            diags[2].symbol_signature.as_deref(),
+            Some("CalcTest#gradleCase")
+        );
+        assert_eq!(
+            diags[3].symbol_signature.as_deref(),
+            Some("CalcTest#parse(String) > [1] input=\"bad\"")
+        );
+        assert_eq!(
+            diags[4].symbol_signature.as_deref(),
+            Some("Calculator tests#handles negative values")
+        );
+
+        let clean_xml = br#"<?xml version="1.0"?><testsuite tests="1" failures="0"><testcase classname="A" name="ok"/></testsuite>"#;
+        let compile_err = b"[ERROR] src/main/java/App.java:[10,5] cannot find symbol\n";
+        let rep_err = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: compile_err,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(rep_err.diagnostics.len(), 1, "{rep_err:?}");
+        assert_eq!(rep_err.diagnostics[0].category, "compile_error");
+        assert_eq!(rep_err.diagnostics[0].line, Some(10));
+
+        // Clean stdout XML + non-javac stderr crash falls back to tail instead of being swallowed.
+        let crash_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: b"Exception in thread \"main\" OutOfMemoryError\n",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(crash_rep.diagnostics.len(), 1, "{crash_rep:?}");
+        assert!(
+            crash_rep.diagnostics[0]
+                .message
+                .contains("OutOfMemoryError")
+        );
+
+        // Clean stdout XML + failing XML on stderr picks up stderr XML failure.
+        let fail_xml = br#"<testsuite><testcase classname="B" name="fail"><failure message="stderr-boom"/></testcase></testsuite>"#;
+        let stderr_xml_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: fail_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(stderr_xml_rep.diagnostics.len(), 1);
+        assert_eq!(stderr_xml_rep.diagnostics[0].message, "stderr-boom");
+
+        // Clean stdout XML + empty stderr produces 0 diagnostics.
+        let clean_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: clean_xml,
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert!(clean_rep.diagnostics.is_empty());
+
+        // Clean stderr XML + stdout javac error inspects stdout.
+        let rev_rep = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: compile_err,
+            raw_stderr: clean_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(rev_rep.diagnostics.len(), 1);
+        assert_eq!(rev_rep.diagnostics[0].category, "compile_error");
+
+        // Failing stderr XML + non-empty stdout noise returns stderr XML failure.
+        let stderr_fail_with_stdout = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: b"build output line\n",
+            raw_stderr: fail_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(stderr_fail_with_stdout.diagnostics.len(), 1);
+        assert_eq!(
+            stderr_fail_with_stdout.diagnostics[0].message,
+            "stderr-boom"
+        );
+
+        // Clean stderr XML + empty stdout returns 0 diagnostics (suppress_tail_fallback).
+        let stderr_clean_empty_stdout = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "mvn",
+            kind: &DistillerKind::Junit,
+            raw_stdout: b"",
+            raw_stderr: clean_xml,
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert!(stderr_clean_empty_stdout.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn issue_423_go_panics_and_subpackage_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/b")).unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/uniq")).unwrap();
+        std::fs::write(
+            dir.path().join("pkg/a/shared_test.go"),
+            "package a\nfunc TestAlpha(t *testing.T) {\n\tpanic(\"boom\")\n}\nfunc TestDup(t *testing.T) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pkg/b/shared_test.go"),
+            "package b\nfunc TestBeta(t *testing.T) {\n\tt.Fatal(\"bad\")\n}\nfunc TestDup(t *testing.T) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("pkg/uniq/only_test.go"),
+            "package uniq\nfunc TestOnly(t *testing.T) {\n\tt.Fatal(\"u\")\n}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("pkg/sub")).unwrap();
+        std::fs::write(
+            dir.path().join("pkg/sub/root.go"),
+            "package sub\nfunc TestRoot(t *testing.T) {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("root.go"),
+            "package main\nfunc helper() {}\n",
+        )
+        .unwrap();
+
+        let log = "\
+=== RUN   TestAlpha
+panic: runtime error: divide by zero [recovered]
+\tpanic: runtime error: divide by zero
+
+goroutine 7 [running]:
+testing.tRunner.func1.2({0x0, 0x0})
+\t/usr/local/go/src/testing/testing.go:1632 +0x230
+example.com/demo/pkg/a.TestAlpha(0xc0001)
+\tpkg/a/shared_test.go:3 +0x1a
+\tpkg/a/shared_test.go:3 +0x1b
+goroutine 8 [running]:
+example.com/demo/pkg/b.Other()
+\tpkg/b/shared_test.go:2 +0x10
+
+=== RUN   TestBeta
+    shared_test.go:3: bad
+--- FAIL: TestBeta (0.00s)
+FAIL\texample.com/demo/pkg/b\t0.002s
+?   \texample.com/demo/pkg/notests\t[no test files]
+=== RUN   TestDup
+    shared_test.go:5: dup-b
+--- FAIL: TestDup (0.00s)
+FAIL\texample.com/demo/pkg/b\t0.002s
+ok  \texample.com/demo/pkg/ok\t0.001s
+=== RUN   TestOnly
+    only_test.go:3: u
+--- FAIL: TestOnly (0.00s)
+=== RUN   TestRootAtTop
+    root.go:2: top
+--- FAIL: TestRootAtTop (0.00s)
+FAIL\texample.com/demo/pkg/sub\t0.001s
+=== RUN   TestStdlibOnly
+panic: stdlib boom
+
+goroutine 9 [running]:
+runtime.gopanic(...)
+\truntime/panic.go:770 +0x132
+exit status 2
+\tpkg/a/shared_test.go:3 +0x2b
+";
+        let diags = registry::DiagnosticParserRegistry::builtin()
+            .parse_for_kind(
+                &DistillerKind::Go,
+                &registry::ParserInput {
+                    stdout: log,
+                    stderr: "",
+                    combined: log,
+                    workspace_root: Some(dir.path()),
+                },
+            )
+            .diagnostics;
+        assert_eq!(diags.len(), 7, "{diags:?}");
+
+        assert_eq!(diags[0].code.as_deref(), Some("panic"));
+        assert_eq!(diags[0].category, "test_failure");
+        assert_eq!(diags[0].symbol_signature.as_deref(), Some("TestAlpha"));
+        assert_eq!(diags[0].file.as_deref(), Some("pkg/a/shared_test.go"));
+        assert_eq!(diags[0].line, Some(3));
+        assert!(diags[0].ast_context.is_some());
+        assert_eq!(diags[0].clean_stack_trace.len(), 2);
+        assert!(diags[0].clean_stack_trace[0].contains("a.TestAlpha"));
+        assert_eq!(diags[0].clean_stack_trace[1], "pkg/a/shared_test.go:3");
+
+        assert_eq!(diags[1].file.as_deref(), Some("pkg/b/shared_test.go"));
+        assert_eq!(diags[1].line, Some(3));
+        assert!(diags[1].ast_context.is_some());
+
+        // TestDup disambiguated strictly by FAIL\t suffix match (both files define func TestDup).
+        assert_eq!(diags[2].symbol_signature.as_deref(), Some("TestDup"));
+        assert_eq!(diags[2].file.as_deref(), Some("pkg/b/shared_test.go"));
+
+        assert_eq!(diags[3].file.as_deref(), Some("pkg/uniq/only_test.go"));
+        assert_eq!(diags[3].line, Some(3));
+        assert!(diags[3].ast_context.is_some());
+
+        // Existing root.go must NOT be rewritten to pkg/sub/root.go on FAIL\tpkg/sub.
+        assert_eq!(diags[4].file.as_deref(), Some("root.go"));
+
+        assert_eq!(diags[5].code.as_deref(), Some("panic"));
+        assert_eq!(diags[5].clean_stack_trace.len(), 1);
+        assert!(diags[5].clean_stack_trace[0].contains("runtime/panic.go:770"));
+
+        assert_eq!(diags[6].message, "Go panic");
+        assert_eq!(diags[6].file.as_deref(), Some("pkg/a/shared_test.go"));
+        assert_eq!(diags[6].line, Some(3));
+
+        // Duplicate basename without FAIL\t resolves via func TestAlpha( scan; existing root.go stays root.go.
+        let tier2_log = "\
+=== RUN   TestAlpha
+    shared_test.go:3: boom
+--- FAIL: TestAlpha (0.00s)
+=== RUN   TestRoot
+    root.go:2: note
+--- FAIL: TestRoot (0.00s)
+=== RUN   TestNoFile
+    only_test.go:3: u
+--- FAIL: TestNoFile (0.00s)
+";
+        let t2 = go::parse_go_text(tier2_log, Some(dir.path()));
+        assert_eq!(t2.len(), 3, "{t2:?}");
+        assert_eq!(t2[0].file.as_deref(), Some("pkg/a/shared_test.go"));
+        assert_eq!(t2[1].file.as_deref(), Some("root.go"));
+        assert_eq!(t2[2].file.as_deref(), Some("pkg/uniq/only_test.go"));
+
+        // Ambiguous duplicate basename with no FAIL\t and both defining TestDup stays basename.
+        let ambig = "=== RUN   TestDup\n    shared_test.go:5: ambig\n--- FAIL: TestDup (0.00s)\n";
+        let ambig_d = go::parse_go_text(ambig, Some(dir.path()));
+        assert_eq!(ambig_d.len(), 1);
+        assert_eq!(ambig_d[0].file.as_deref(), Some("shared_test.go"));
+
+        // Standalone panic outside any test yields runtime_error.
+        let fatal_log = "fatal error: concurrent map writes\n\n\troot.go:2\n";
+        let fd = go::parse_go_text(fatal_log, Some(dir.path()));
+        assert_eq!(fd.len(), 1);
+        assert_eq!(fd[0].category, "runtime_error");
+        assert_eq!(fd[0].code.as_deref(), Some("panic"));
+    }
+
+    #[test]
+    fn issue_423_jest_titleless_fail_tsc_multiline_and_nextest_headers() {
+        // 1. Jest titleless FAIL blocks (SyntaxError -> compile_error, Error -> test_failure),
+        // verbose checklist discard before `●`, empty FAIL ignored, and Go tab FAIL not hijacked in Auto.
+        let jest_log = "\
+FAIL src/empty.test.ts
+FAIL src/divider_only.test.ts
+  ⎯⎯⎯⎯
+FAIL src/broken.test.ts [ src/broken.test.ts ]
+  SyntaxError: Unexpected token (1:2)
+    at parse (src/broken.test.ts:1:2)
+FAIL src/crash.test.ts
+  Error: Worker crashed
+FAIL src/verbose.test.ts
+  ✓ passes fine (1 ms)
+  ● real failure
+    AssertionError: boom
+      at check (src/verbose.test.ts:5:1)
+Test Suites: 3 failed, 3 total
+";
+        let jdiags = jest::parse_jest_vitest_text(jest_log, None);
+        assert_eq!(jdiags.len(), 3, "{jdiags:?}");
+        assert_eq!(jdiags[0].category, "compile_error");
+        assert_eq!(jdiags[0].file.as_deref(), Some("src/broken.test.ts"));
+        assert_eq!(
+            jdiags[0].symbol_signature.as_deref(),
+            Some("Test suite failed to run")
+        );
+        assert_eq!(jdiags[1].category, "test_failure");
+        assert_eq!(jdiags[1].file.as_deref(), Some("src/crash.test.ts"));
+        assert_eq!(jdiags[2].symbol_signature.as_deref(), Some("real failure"));
+
+        // Go FAIL\t line must NOT match Jest in Auto mode.
+        let go_fail = "=== RUN   TestX\n    x_test.go:2: nope\n--- FAIL: TestX (0.00s)\nFAIL\texample.com/x\t0.01s\n";
+        let go_auto = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "go",
+            kind: &DistillerKind::Auto,
+            raw_stdout: go_fail.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(go_auto.diagnostics.len(), 1);
+        assert_eq!(
+            go_auto.diagnostics[0].symbol_signature.as_deref(),
+            Some("TestX")
+        );
+
+        // 2. tsc multiline keeps up to 4 indented continuation lines and stops on blank/unindented line.
+        let tsc_log = "\
+src/app.ts(10,5): error TS2322: Type 'A' is not assignable to type 'B'.
+  line1
+  line2
+\tline3
+  line4
+  line5-dropped
+
+  ignored-after-blank
+src/other.ts:20:2 - error TS2345: Bad arg.
+  detail
+src/third.ts(1,1): error TS1005: Expected ';'.
+";
+        let tdiags = tsc::parse_tsc_text(tsc_log, None);
+        assert_eq!(tdiags.len(), 3, "{tdiags:?}");
+        assert_eq!(
+            tdiags[0].message,
+            "Type 'A' is not assignable to type 'B'. | line1 | line2 | line3 | line4"
+        );
+        assert_eq!(tdiags[1].message, "Bad arg. | detail");
+        assert_eq!(tdiags[2].message, "Expected ';'.");
+
+        // 3. cargo nextest headers, dedup across STDOUT/STDERR/FAIL summary, timeout summary, and Jest [jsdom] safety.
+        let nextest_log = "\
+--- STDERR: crate::panic_test ---
+thread 'panic_test' panicked at src/lib.rs:9:5:
+assertion failed
+--- STDOUT: sumex-distill tests::dup_test ---
+noise
+--- STDERR: sumex-distill tests::dup_test ---
+Error: failed cleanly
+--- STDERR: other-bin tests::dup_test ---
+Error: should be deduped by short_name
+--- STDERR: crate::divider_end ---
+Error: ended by divider
+------------
+--- STDERR: crate::summary_end ---
+Error: ended by summary
+Summary [  30.013s] 4 tests run: 1 passed, 2 failed
+FAIL [   0.012s] sumex-distill tests::dup_test
+TIMEOUT [  30.000s] (2/4) sumex-distill tests::slow_test
+TIMEOUT [  30.000s] (2/4) sumex-distill tests::slow_test
+PASS [   0.001s] sumex-distill tests::ok_test
+thread 'standalone_p' panicked at src/lib.rs:12:3:
+boom
+PASS [   0.001s] sumex-distill tests::after_panic
+--- STDERR: crate::close_by_status ---
+PASS [   0.001s] pkg::bin t_pass
+thread 'after_status' panicked at src/lib.rs:2:1:
+s-boom
+--- STDERR: crate::close_by_div ---
+------------
+thread 'after_div' panicked at src/lib.rs:3:1:
+d-boom
+--- STDERR: crate::close_by_sum ---
+Summary [   0.010s] 1 tests run: 1 failed
+thread 'after_sum' panicked at src/lib.rs:4:1:
+sum-boom
+";
+        let cdiags = cargo::parse_cargo_test_text(nextest_log, None);
+        assert_eq!(cdiags.len(), 9, "{cdiags:?}");
+        assert_eq!(
+            cdiags[0].symbol_signature.as_deref(),
+            Some("crate::panic_test")
+        );
+        assert_eq!(
+            cdiags[1].symbol_signature.as_deref(),
+            Some("sumex-distill::tests::dup_test")
+        );
+        assert_eq!(cdiags[1].message, "Error: failed cleanly");
+        assert_eq!(
+            cdiags[2].symbol_signature.as_deref(),
+            Some("crate::divider_end")
+        );
+        assert_eq!(
+            cdiags[3].symbol_signature.as_deref(),
+            Some("crate::summary_end")
+        );
+        assert_eq!(cdiags[4].symbol_signature.as_deref(), Some("standalone_p"));
+        assert_eq!(cdiags[4].message, "boom");
+        assert_eq!(cdiags[5].symbol_signature.as_deref(), Some("after_status"));
+        assert_eq!(cdiags[5].message, "s-boom");
+        assert_eq!(cdiags[6].symbol_signature.as_deref(), Some("after_div"));
+        assert_eq!(cdiags[6].message, "d-boom");
+        assert_eq!(cdiags[7].symbol_signature.as_deref(), Some("after_sum"));
+        assert_eq!(cdiags[7].message, "sum-boom");
+        assert_eq!(
+            cdiags[8].symbol_signature.as_deref(),
+            Some("sumex-distill::tests::slow_test")
+        );
+        assert_eq!(cdiags[8].code.as_deref(), Some("test_failed"));
+
+        // Jest `FAIL [jsdom] ...` must NOT be hijacked by CargoParser in Auto mode.
+        let jsdom_jest = "FAIL [jsdom] src/ui.test.ts\n  ● renders\n    Error: bad\n";
+        let auto_jest = distill_output(&DistillRequest {
+            run_id: "r",
+            step_id: "jest",
+            kind: &DistillerKind::Auto,
+            raw_stdout: jsdom_jest.as_bytes(),
+            raw_stderr: b"",
+            raw_log_cas_hash: "sha256:x",
+            workspace_root: None,
+            max_diagnostics: 10,
+            max_tokens: None,
+        });
+        assert_eq!(auto_jest.diagnostics.len(), 1);
+        assert_eq!(
+            auto_jest.diagnostics[0].symbol_signature.as_deref(),
+            Some("renders")
+        );
+    }
+
+    #[test]
+    fn issue_423_shared_snippet_cache_and_parse_with_limit_all_parsers() {
+        use crate::registry::{DiagnosticParserRegistry, ParserInput};
+        use crate::snippet::enrich_diagnostics_with_snippets;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn alpha() {\n    panic!(\"a\");\n}\npub fn beta() {\n    panic!(\"b\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/app.ts"),
+            "export function first(): number {\n  return 1;\n}\nexport function second(): string {\n  return 'x';\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/app.test.js"),
+            "function caseOne() {\n  expect(1).toBe(2);\n}\nfunction caseTwo() {\n  expect(3).toBe(4);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/mod.py"),
+            "def py_one():\n    assert False\n\ndef py_two():\n    assert False\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/main.go"),
+            "package main\nfunc GoOne() {\n    println(1)\n}\nfunc GoTwo() {\n    println(2)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/App.java"),
+            "class App {\n  void first() {}\n  void second() {}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/err.txt"),
+            "def txt_one():\n    bad1\ndef txt_two():\n    bad2\n",
+        )
+        .unwrap();
+
+        // Direct edge-case tests for `enrich_diagnostics_with_snippets`.
+        let mk_diag = |id: &str, file: &str, line: usize, sig: Option<&str>| DistilledDiagnostic {
+            id: id.into(),
+            severity: "error".into(),
+            category: "compile_error".into(),
+            code: None,
+            file: Some(file.into()),
+            line: Some(line),
+            column: None,
+            end_line: Some(line),
+            symbol_signature: sig.map(String::from),
+            ast_context: None,
+            message: "msg".into(),
+            clean_stack_trace: vec![],
+            hint: None,
+        };
+        let mut empty: Vec<DistilledDiagnostic> = vec![];
+        enrich_diagnostics_with_snippets(&mut empty, Some(ws), 5);
+        assert!(empty.is_empty());
+
+        let mut no_ws = vec![mk_diag("diag_1", "src/lib.rs", 2, None)];
+        enrich_diagnostics_with_snippets(&mut no_ws, None, 5);
+        assert!(no_ws[0].ast_context.is_none());
+
+        let mut zero_lim = vec![mk_diag("diag_1", "src/lib.rs", 2, None)];
+        enrich_diagnostics_with_snippets(&mut zero_lim, Some(ws), 0);
+        assert!(zero_lim[0].ast_context.is_none());
+
+        let preset_ctx = AstContext {
+            enclosing_symbol: Some("keep_me".into()),
+            snippet: "custom".into(),
+        };
+        let mut diags = vec![
+            DistilledDiagnostic {
+                ast_context: Some(preset_ctx),
+                ..mk_diag("diag_1", "src/lib.rs", 2, None)
+            },
+            mk_diag("diag_2", "src/lib.rs", 2, Some("explicit_sig")),
+            mk_diag("diag_3", "src/lib.rs", 5, None),
+            mk_diag("diag_4", "src/lib.rs", 5, None),
+        ];
+        enrich_diagnostics_with_snippets(&mut diags, Some(ws), 3);
+        assert_eq!(
+            diags[0].ast_context.as_ref().map(|c| c.snippet.as_str()),
+            Some("custom")
+        );
+        assert!(diags[1].ast_context.is_some());
+        assert_eq!(diags[1].symbol_signature.as_deref(), Some("explicit_sig"));
+        assert!(diags[2].ast_context.is_some());
+        assert!(
+            diags[2]
+                .symbol_signature
+                .as_deref()
+                .is_some_and(|s| s.contains("beta")),
+            "{:?}",
+            diags[2]
+        );
+        assert!(diags[3].ast_context.is_none());
+
+        let reg = DiagnosticParserRegistry::builtin();
+        let cases: Vec<(DistillerKind, &str, &str)> = vec![
+            (
+                DistillerKind::Junit,
+                "[ERROR] src/App.java:[2,3] err one\n[ERROR] src/App.java:[3,3] err two\n",
+                "",
+            ),
+            (
+                DistillerKind::Cargo,
+                "error[E0001]: one\n --> src/lib.rs:2:5\nerror[E0002]: two\n --> src/lib.rs:5:5\n",
+                "",
+            ),
+            (
+                DistillerKind::Tsc,
+                "src/app.ts(2,3): error TS2322: first\nsrc/app.ts(5,3): error TS2322: second\n",
+                "",
+            ),
+            (
+                DistillerKind::Jest,
+                "FAIL src/app.test.js\n  ● case one\n    expect(1).toBe(2)\n    at caseOne (src/app.test.js:2:3)\n  ● case two\n    expect(3).toBe(4)\n    at caseTwo (src/app.test.js:5:3)\n",
+                "",
+            ),
+            (
+                DistillerKind::Pytest,
+                "src/mod.py:2:1: E501 first\nsrc/mod.py:5:1: E501 second\n",
+                "",
+            ),
+            (
+                DistillerKind::Go,
+                "src/main.go:3:5: first\nsrc/main.go:6:5: second\n",
+                "",
+            ),
+            (
+                DistillerKind::Generic,
+                "src/err.txt:2:1: error: first\nsrc/err.txt:4:1: error: second\n",
+                "",
+            ),
+        ];
+
+        for (kind, stdout, stderr) in cases {
+            let combined = format!("{stdout}{stderr}");
+            let input = ParserInput {
+                stdout,
+                stderr,
+                combined: &combined,
+                workspace_root: Some(ws),
+            };
+            let limited = reg.parse_for_kind_with_limit(&kind, &input, 1);
+            assert_eq!(limited.diagnostics.len(), 2, "kind={kind:?}");
+            assert!(
+                limited.diagnostics[0].ast_context.is_some(),
+                "kind={kind:?} diag0={:?}",
+                limited.diagnostics[0]
+            );
+            assert!(
+                limited.diagnostics[1].ast_context.is_none(),
+                "kind={kind:?} diag1={:?}",
+                limited.diagnostics[1]
+            );
+
+            let full = reg.parse_for_kind(&kind, &input);
+            assert_eq!(full.diagnostics.len(), 2, "kind={kind:?}");
+            assert!(full.diagnostics[0].ast_context.is_some(), "kind={kind:?}");
+            assert!(full.diagnostics[1].ast_context.is_some(), "kind={kind:?}");
+
+            let direct = reg.get(kind.as_str()).unwrap().parse(&input);
+            assert_eq!(direct.diagnostics.len(), 2, "kind={kind:?}");
+            assert!(direct.diagnostics[0].ast_context.is_some(), "kind={kind:?}");
+            assert!(direct.diagnostics[1].ast_context.is_some(), "kind={kind:?}");
+
+            let report = distill_output(&DistillRequest {
+                run_id: "r",
+                step_id: "s",
+                kind: &kind,
+                raw_stdout: stdout.as_bytes(),
+                raw_stderr: stderr.as_bytes(),
+                raw_log_cas_hash: "sha256:x",
+                workspace_root: Some(ws),
+                max_diagnostics: 1,
+                max_tokens: None,
+            });
+            assert_eq!(report.truncated_count, 1, "kind={kind:?}");
+            assert_eq!(report.diagnostics.len(), 1, "kind={kind:?}");
+            assert!(report.diagnostics[0].ast_context.is_some(), "kind={kind:?}");
+        }
+    }
 }
