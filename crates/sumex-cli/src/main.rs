@@ -14,6 +14,7 @@ use sumex_cli::validate;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sha2::{Digest, Sha256};
+use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use tonic::Request;
@@ -24,31 +25,47 @@ pub mod pb {
     tonic::include_proto!("sumex.v1");
 }
 
+fn parse_runs_limit(raw: &str) -> std::result::Result<usize, String> {
+    let val = raw
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| format!("invalid limit '{raw}': {e}"))?;
+    if !(1..=200).contains(&val) {
+        return Err(format!("limit must be between 1 and 200 (got {val})"));
+    }
+    Ok(val)
+}
+
 #[derive(Parser, Debug)]
 #[command(name = "sumex", version, about = "Sumex Agent-Native CI/CD CLI & TUI")]
 struct Cli {
     /// Control plane gRPC server URL (port 50051 by default; port 8080 serves HTTP/MCP)
-    #[arg(long, env = "SUMEX_SERVER", default_value = "http://127.0.0.1:50051")]
+    #[arg(
+        long,
+        global = true,
+        env = "SUMEX_SERVER",
+        default_value = "http://127.0.0.1:50051"
+    )]
     server: String,
 
     /// Optional Bearer authentication token for protected `sumex-server` endpoints
-    #[arg(long, env = "SUMEX_AUTH_TOKEN")]
+    #[arg(long, global = true, env = "SUMEX_AUTH_TOKEN")]
     token: Option<String>,
 
     /// Optional PEM CA certificate verifying `sumex-server` gRPC TLS
-    #[arg(long, env = "SUMEX_GRPC_CA_CERT")]
+    #[arg(long, global = true, env = "SUMEX_GRPC_CA_CERT")]
     grpc_ca_cert: Option<PathBuf>,
 
     /// Optional PEM client certificate for gRPC mutual TLS (mTLS)
-    #[arg(long, env = "SUMEX_GRPC_TLS_CERT")]
+    #[arg(long, global = true, env = "SUMEX_GRPC_TLS_CERT")]
     grpc_tls_cert: Option<PathBuf>,
 
     /// Optional PEM client private key matching `--grpc-tls-cert`
-    #[arg(long, env = "SUMEX_GRPC_TLS_KEY")]
+    #[arg(long, global = true, env = "SUMEX_GRPC_TLS_KEY")]
     grpc_tls_key: Option<PathBuf>,
 
     /// Optional TLS server SAN domain override when connecting to `sumex-server`
-    #[arg(long, env = "SUMEX_GRPC_TLS_DOMAIN")]
+    #[arg(long, global = true, env = "SUMEX_GRPC_TLS_DOMAIN")]
     grpc_tls_domain: Option<String>,
 
     #[command(subcommand)]
@@ -148,6 +165,15 @@ enum Commands {
         /// Allow submitting a patch even when untracked files exceed count or byte caps
         #[arg(long)]
         allow_truncated_untracked: bool,
+        /// Render live interactive TUI across watch cycles (falls back to plain text on non-TTY)
+        #[arg(long)]
+        tui: bool,
+        /// Emit one structured JSON object per run to stdout (NDJSON)
+        #[arg(long, conflicts_with = "tui")]
+        json: bool,
+        /// Enqueue each patch in the server's optimistic speculative merge queue
+        #[arg(long)]
+        speculative_queue: bool,
     },
     /// Inspect status and distilled diagnostics for a run
     Status {
@@ -190,6 +216,9 @@ enum Commands {
         /// Emit structured JSON log payload
         #[arg(long)]
         json: bool,
+        /// Emit raw log body to stdout and metadata header to stderr
+        #[arg(long, conflicts_with = "json")]
+        raw: bool,
     },
     /// List recent speculative runs stored on `sumex-server`
     Runs {
@@ -200,7 +229,7 @@ enum Commands {
         #[arg(long)]
         state: Option<String>,
         /// Maximum number of runs to return (1..=200, default 25)
-        #[arg(long, default_value_t = 25)]
+        #[arg(long, default_value_t = 25, value_parser = parse_runs_limit)]
         limit: usize,
         /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
         #[arg(long, env = "SUMEX_HTTP_URL")]
@@ -293,11 +322,12 @@ async fn main() -> Result<()> {
             println!(
                 "  1. Add `.sumex-data/` to `.gitignore` if running `sumex-server` in this repo."
             );
+            println!("  2. Validate the generated pipeline offline: `sumex validate`");
             println!(
-                "  2. Start the control plane: `sumex-server --repo-root . --runner overlay --data-dir .sumex-data`"
+                "  3. Start the control plane: `sumex-server --repo-root . --runner overlay --data-dir .sumex-data`"
             );
-            println!("  3. Verify prerequisites and connectivity: `sumex doctor`");
-            println!("  4. Run a speculative check: `sumex run`");
+            println!("  4. Verify prerequisites and connectivity: `sumex doctor`");
+            println!("  5. Run a speculative check: `sumex run`");
         }
         Commands::Run {
             repo_id,
@@ -347,27 +377,58 @@ async fn main() -> Result<()> {
                     })?
                     .into_inner();
                 let (tx, rx) = tokio::sync::mpsc::channel::<tui::LiveUpdate>(128);
+                let (action_tx, mut action_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<tui::TuiAction>();
+                let stream_tx = tx.clone();
                 let stream_task = if !tui::is_terminal_state(initial.state) {
                     let stream_client = client.clone();
                     let run_id = initial.run_id.clone();
                     let token = auth_token.clone();
                     Some(tokio::spawn(async move {
-                        stream_run_updates(stream_client, run_id, token, tx).await;
+                        stream_run_updates(stream_client, run_id, token, stream_tx).await;
                     }))
                 } else {
                     None
                 };
-                let final_resp =
-                    tokio::task::spawn_blocking(move || tui::render_live_run_tui(initial, rx))
-                        .await
-                        .context("TUI task panicked or was cancelled")??;
+                let cancel_client = client.clone();
+                let cancel_run_id = initial.run_id.clone();
+                let cancel_token = auth_token.clone();
+                let cancel_tx = tx.clone();
+                let cancel_task = tokio::spawn(async move {
+                    while let Some(tui::TuiAction::CancelRun) = action_rx.recv().await {
+                        let mut creq = Request::new(pb::CancelRunRequest {
+                            run_id: cancel_run_id.clone(),
+                        });
+                        if attach_auth(&mut creq, cancel_token.as_deref()).is_ok() {
+                            let note = match cancel_client.clone().cancel_run(creq).await {
+                                Ok(r) => format!("cancel: {}", r.into_inner().message),
+                                Err(e) => format!("cancel failed: {}", e.message()),
+                            };
+                            let _ = cancel_tx
+                                .send(tui::LiveUpdate::StatusNote(Some(note)))
+                                .await;
+                        }
+                    }
+                });
+                let final_resp = tokio::task::spawn_blocking(move || {
+                    tui::render_live_run_tui_with_actions(initial, rx, Some(action_tx))
+                })
+                .await
+                .context("TUI task panicked or was cancelled")??;
                 if let Some(task) = stream_task {
                     task.abort();
                 }
+                cancel_task.abort();
                 output::print_run_summary_with_truncation(
                     &final_resp,
                     untracked_truncation.as_ref(),
                 );
+                if !tui::is_terminal_state(final_resp.state) {
+                    eprintln!(
+                        "sumex: exited TUI while run '{}' is still active. Inspect with `sumex status {}` or cancel with `sumex cancel {}`.",
+                        final_resp.run_id, final_resp.run_id, final_resp.run_id
+                    );
+                }
                 if final_resp.state != pb::RunState::Passed as i32 {
                     std::process::exit(1);
                 }
@@ -427,6 +488,9 @@ async fn main() -> Result<()> {
             interval_ms,
             debounce_ms,
             allow_truncated_untracked,
+            tui,
+            json,
+            speculative_queue,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
@@ -439,86 +503,274 @@ async fn main() -> Result<()> {
             if let Some(notice) = clamp_notice {
                 eprintln!("{notice}");
             }
-            println!(
-                "Watching {} (polling every {}ms, debounce {}ms; press Ctrl+C to stop)...",
-                repo, effective_ms, debounce_ms
-            );
-            let mut last_sig = String::new();
-            let mut debounce = WatchDebounce::new(debounce_ms);
-            let mut backoff = WatchBackoff::new(effective_ms);
-            let mut cached_client = None;
-            loop {
-                let sleep_dur = match collect_workspace_patch(&repo_root).and_then(|patch| {
-                    enforce_untracked_truncation(&patch, allow_truncated_untracked)?;
-                    Ok(patch)
-                }) {
-                    Ok(patch) => {
-                        let untracked_truncation = patch.untracked_truncation.clone();
-                        let sig = compute_watch_signature(
-                            &patch.base_commit,
-                            &patch.unified_diff,
-                            &patch.extra_files,
-                        );
-                        let now = tokio::time::Instant::now();
-                        if debounce.check(&sig, &last_sig, now) {
-                            let req = build_submit_patch_request(
-                                repo.clone(),
-                                patch,
-                                step.clone(),
-                                stage.clone(),
-                            )
-                            .into_inner();
-                            let submit_res = tokio::select! {
-                                _ = tokio::signal::ctrl_c() => {
-                                    eprintln!("\nsumex watch: stopped by Ctrl+C.");
-                                    break;
-                                }
-                                res = submit_watch_with_reused_client(
-                                    &mut cached_client,
-                                    &server_url,
-                                    &tls_opts,
-                                    auth_token.as_deref(),
-                                    req,
-                                ) => res,
-                            };
-                            match submit_res {
-                                Ok(resp) => {
-                                    last_sig = sig;
-                                    output::print_run_summary_with_truncation(
-                                        &resp,
-                                        untracked_truncation.as_ref(),
+            let use_tui = tui && tui::can_launch_interactive_tui();
+            if tui && !use_tui {
+                eprintln!(
+                    "sumex watch: stdout/stdin is not an interactive TTY; falling back to plain text."
+                );
+            }
+            if json || use_tui {
+                eprintln!(
+                    "Watching {} (polling every {}ms, debounce {}ms; press Ctrl+C to stop)...",
+                    repo, effective_ms, debounce_ms
+                );
+            } else {
+                println!(
+                    "Watching {} (polling every {}ms, debounce {}ms; press Ctrl+C to stop)...",
+                    repo, effective_ms, debounce_ms
+                );
+            }
+            if use_tui {
+                let (tx, rx) = tokio::sync::mpsc::channel::<tui::LiveUpdate>(128);
+                let (action_tx, mut action_rx) =
+                    tokio::sync::mpsc::unbounded_channel::<tui::TuiAction>();
+                let watch_tx = tx.clone();
+                let watch_server = server_url.clone();
+                let watch_tls = tls_opts.clone();
+                let watch_token = auth_token.clone();
+                let watch_repo = repo.clone();
+                let watch_root = repo_root.clone();
+                let current_run_id = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                let cancel_run_id = std::sync::Arc::clone(&current_run_id);
+                let watch_task = tokio::spawn(async move {
+                    let mut last_sig = String::new();
+                    let mut debounce = WatchDebounce::new(debounce_ms);
+                    let mut backoff = WatchBackoff::new(effective_ms);
+                    let mut cached_client = None;
+                    let mut active_stream: Option<tokio::task::JoinHandle<()>> = None;
+                    loop {
+                        if watch_tx.is_closed() {
+                            break;
+                        }
+                        let sleep_dur =
+                            match collect_workspace_patch(&watch_root).and_then(|patch| {
+                                enforce_untracked_truncation(&patch, allow_truncated_untracked)?;
+                                Ok(patch)
+                            }) {
+                                Ok(patch) => {
+                                    let sig = compute_watch_signature(
+                                        &patch.base_commit,
+                                        &patch.unified_diff,
+                                        &patch.extra_files,
                                     );
-                                    backoff.on_success()
+                                    let now = tokio::time::Instant::now();
+                                    if debounce.check(&sig, &last_sig, now) {
+                                        let changed = summarize_changed_paths(&patch);
+                                        let _ = watch_tx
+                                            .send(tui::LiveUpdate::StatusNote(Some(changed)))
+                                            .await;
+                                        let req = build_submit_patch_request_with_options(
+                                            watch_repo.clone(),
+                                            patch,
+                                            step.clone(),
+                                            stage.clone(),
+                                            false,
+                                            speculative_queue,
+                                        )
+                                        .into_inner();
+                                        match submit_watch_with_reused_client(
+                                            &mut cached_client,
+                                            &watch_server,
+                                            &watch_tls,
+                                            watch_token.as_deref(),
+                                            req,
+                                        )
+                                        .await
+                                        {
+                                            Ok(resp) => {
+                                                last_sig = sig;
+                                                if let Ok(mut id_guard) = current_run_id.lock() {
+                                                    *id_guard = resp.run_id.clone();
+                                                }
+                                                if let Some(prev) = active_stream.take() {
+                                                    prev.abort();
+                                                }
+                                                let rid = resp.run_id.clone();
+                                                let is_done = tui::is_terminal_state(resp.state);
+                                                if watch_tx
+                                                    .send(tui::LiveUpdate::NewRun(resp))
+                                                    .await
+                                                    .is_err()
+                                                {
+                                                    break;
+                                                }
+                                                if !is_done && let Some(c) = cached_client.clone() {
+                                                    let stx = watch_tx.clone();
+                                                    let tok = watch_token.clone();
+                                                    active_stream =
+                                                        Some(tokio::spawn(async move {
+                                                            stream_run_updates(c, rid, tok, stx)
+                                                                .await;
+                                                        }));
+                                                }
+                                                backoff.on_success()
+                                            }
+                                            Err(e) => {
+                                                let wait = backoff.on_failure();
+                                                let _ = watch_tx
+                                                    .send(tui::LiveUpdate::StatusNote(Some(
+                                                        format!("watch error: {e}"),
+                                                    )))
+                                                    .await;
+                                                wait
+                                            }
+                                        }
+                                    } else {
+                                        let poll_dur =
+                                            std::time::Duration::from_millis(effective_ms);
+                                        debounce
+                                            .remaining(now)
+                                            .map(|r| r.min(poll_dur))
+                                            .unwrap_or(poll_dur)
+                                    }
                                 }
                                 Err(e) => {
                                     let wait = backoff.on_failure();
-                                    eprintln!(
-                                        "sumex watch error (retry in {}ms): {e:#}",
-                                        wait.as_millis()
-                                    );
+                                    let _ = watch_tx
+                                        .send(tui::LiveUpdate::StatusNote(Some(format!(
+                                            "watch error: {e}"
+                                        ))))
+                                        .await;
                                     wait
                                 }
+                            };
+                        tokio::time::sleep(sleep_dur).await;
+                    }
+                    if let Some(prev) = active_stream {
+                        prev.abort();
+                    }
+                });
+                let cancel_server = server_url.clone();
+                let cancel_tls = tls_opts.clone();
+                let cancel_token = auth_token.clone();
+                let cancel_tx = tx;
+                let cancel_task = tokio::spawn(async move {
+                    while let Some(tui::TuiAction::CancelRun) = action_rx.recv().await {
+                        let rid = cancel_run_id.lock().map(|g| g.clone()).unwrap_or_default();
+                        if rid.is_empty() {
+                            continue;
+                        }
+                        if let Ok(mut c) = connect_control_plane(&cancel_server, &cancel_tls).await
+                        {
+                            let mut creq = Request::new(pb::CancelRunRequest { run_id: rid });
+                            if attach_auth(&mut creq, cancel_token.as_deref()).is_ok() {
+                                let note = match c.cancel_run(creq).await {
+                                    Ok(r) => format!("cancel: {}", r.into_inner().message),
+                                    Err(e) => format!("cancel failed: {}", e.message()),
+                                };
+                                let _ = cancel_tx
+                                    .send(tui::LiveUpdate::StatusNote(Some(note)))
+                                    .await;
                             }
-                        } else {
-                            let poll_dur = std::time::Duration::from_millis(effective_ms);
-                            debounce
-                                .remaining(now)
-                                .map(|r| r.min(poll_dur))
-                                .unwrap_or(poll_dur)
                         }
                     }
-                    Err(e) => {
-                        let wait = backoff.on_failure();
-                        eprintln!("sumex watch error (retry in {}ms): {e:#}", wait.as_millis());
-                        wait
-                    }
+                });
+                let initial = pb::SubmitPatchResponse {
+                    run_id: "watching...".into(),
+                    state: pb::RunState::Queued as i32,
+                    ..Default::default()
                 };
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {
-                        eprintln!("\nsumex watch: stopped by Ctrl+C.");
-                        break;
+                let _ = tokio::task::spawn_blocking(move || {
+                    tui::render_live_run_tui_with_actions(initial, rx, Some(action_tx))
+                })
+                .await
+                .context("TUI task panicked or was cancelled")??;
+                watch_task.abort();
+                cancel_task.abort();
+            } else {
+                let mut last_sig = String::new();
+                let mut debounce = WatchDebounce::new(debounce_ms);
+                let mut backoff = WatchBackoff::new(effective_ms);
+                let mut cached_client = None;
+                loop {
+                    let sleep_dur = match collect_workspace_patch(&repo_root).and_then(|patch| {
+                        enforce_untracked_truncation(&patch, allow_truncated_untracked)?;
+                        Ok(patch)
+                    }) {
+                        Ok(patch) => {
+                            let untracked_truncation = patch.untracked_truncation.clone();
+                            let sig = compute_watch_signature(
+                                &patch.base_commit,
+                                &patch.unified_diff,
+                                &patch.extra_files,
+                            );
+                            let now = tokio::time::Instant::now();
+                            if debounce.check(&sig, &last_sig, now) {
+                                eprintln!(
+                                    "sumex watch: submitting changes ({})",
+                                    summarize_changed_paths(&patch)
+                                );
+                                let req = build_submit_patch_request_with_options(
+                                    repo.clone(),
+                                    patch,
+                                    step.clone(),
+                                    stage.clone(),
+                                    true,
+                                    speculative_queue,
+                                )
+                                .into_inner();
+                                let submit_res = tokio::select! {
+                                    _ = tokio::signal::ctrl_c() => {
+                                        eprintln!("\nsumex watch: stopped by Ctrl+C.");
+                                        break;
+                                    }
+                                    res = submit_watch_with_reused_client(
+                                        &mut cached_client,
+                                        &server_url,
+                                        &tls_opts,
+                                        auth_token.as_deref(),
+                                        req,
+                                    ) => res,
+                                };
+                                match submit_res {
+                                    Ok(resp) => {
+                                        last_sig = sig;
+                                        if json {
+                                            print!(
+                                                "{}",
+                                                output::format_run_json_with_truncation(
+                                                    &resp,
+                                                    untracked_truncation.as_ref()
+                                                )?
+                                            );
+                                        } else {
+                                            output::print_run_summary_with_truncation(
+                                                &resp,
+                                                untracked_truncation.as_ref(),
+                                            );
+                                        }
+                                        backoff.on_success()
+                                    }
+                                    Err(e) => {
+                                        let wait = backoff.on_failure();
+                                        eprintln!(
+                                            "sumex watch error (retry in {}ms): {e:#}",
+                                            wait.as_millis()
+                                        );
+                                        wait
+                                    }
+                                }
+                            } else {
+                                let poll_dur = std::time::Duration::from_millis(effective_ms);
+                                debounce
+                                    .remaining(now)
+                                    .map(|r| r.min(poll_dur))
+                                    .unwrap_or(poll_dur)
+                            }
+                        }
+                        Err(e) => {
+                            let wait = backoff.on_failure();
+                            eprintln!("sumex watch error (retry in {}ms): {e:#}", wait.as_millis());
+                            wait
+                        }
+                    };
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {
+                            eprintln!("\nsumex watch: stopped by Ctrl+C.");
+                            break;
+                        }
+                        () = tokio::time::sleep(sleep_dur) => {}
                     }
-                    () = tokio::time::sleep(sleep_dur) => {}
                 }
             }
         }
@@ -577,6 +829,7 @@ async fn main() -> Result<()> {
             tail_bytes,
             http_url,
             json,
+            raw,
         } => {
             let base = doctor::derive_http_url(&server_url, http_url.as_deref());
             let data = http_commands::fetch_step_logs(
@@ -589,6 +842,12 @@ async fn main() -> Result<()> {
             .await?;
             if json {
                 print!("{}", http_commands::format_json_pretty(&data)?);
+            } else if raw {
+                eprint!("{}", http_commands::format_logs_header(&data));
+                print!("{}", http_commands::format_logs_raw_body(&data));
+            } else if !std::io::stdout().is_terminal() {
+                eprint!("{}", http_commands::format_logs_header(&data));
+                print!("{}", http_commands::format_logs_body(&data));
             } else {
                 print!("{}", http_commands::format_logs_text(&data));
             }
@@ -1470,6 +1729,37 @@ where
     }
 }
 
+fn summarize_changed_paths(patch: &LocalWorkspacePatch) -> String {
+    let mut paths = std::collections::BTreeSet::new();
+    for line in patch.unified_diff.lines() {
+        if let Some(p) = line.strip_prefix("+++ b/") {
+            if !p.is_empty() && p != "/dev/null" {
+                paths.insert(p.to_string());
+            }
+        } else if let Some(p) = line.strip_prefix("--- a/")
+            && !p.is_empty()
+            && p != "/dev/null"
+        {
+            paths.insert(p.to_string());
+        }
+    }
+    for ef in &patch.extra_files {
+        if !ef.path.is_empty() {
+            paths.insert(ef.path.clone());
+        }
+    }
+    if paths.is_empty() {
+        return "workspace clean".to_string();
+    }
+    let total = paths.len();
+    let preview: Vec<String> = paths.into_iter().take(5).collect();
+    if total > preview.len() {
+        format!("{} (+{} more)", preview.join(", "), total - preview.len())
+    } else {
+        preview.join(", ")
+    }
+}
+
 async fn stream_run_updates(
     mut client: pb::control_plane_client::ControlPlaneClient<tonic::transport::Channel>,
     run_id: String,
@@ -1495,6 +1785,17 @@ async fn stream_run_updates(
                 break;
             }
         }
+    }
+
+    if !completed
+        && tx
+            .send(tui::LiveUpdate::StatusNote(Some(
+                "stream interrupted — polling status".into(),
+            )))
+            .await
+            .is_err()
+    {
+        return;
     }
 
     // Fetch authoritative status snapshot after stream close/error (and once after completion so
@@ -1566,6 +1867,7 @@ async fn stream_run_updates(
     }
 }
 
+#[cfg(test)]
 fn build_submit_patch_request(
     repo_id: String,
     patch: LocalWorkspacePatch,
@@ -1575,6 +1877,7 @@ fn build_submit_patch_request(
     build_submit_patch_request_with_wait(repo_id, patch, target_steps, stage, true)
 }
 
+#[cfg(test)]
 fn build_submit_patch_request_with_wait(
     repo_id: String,
     patch: LocalWorkspacePatch,
@@ -2347,12 +2650,14 @@ mod tests {
                 tail_bytes,
                 http_url,
                 json,
+                raw,
             } => {
                 assert_eq!(run_id, "run_xyz");
                 assert_eq!(step.as_deref(), Some("test"));
                 assert_eq!(tail_bytes, Some(1024));
                 assert_eq!(http_url.as_deref(), Some("http://127.0.0.1:9090"));
                 assert!(json);
+                assert!(!raw);
             }
             other => panic!("unexpected command {other:?}"),
         }
@@ -3050,11 +3355,70 @@ mod tests {
             "expected 10 errors with backoff sleeps, got {poll_elapsed:?}"
         );
         match rx.recv().await.unwrap() {
+            tui::LiveUpdate::StatusNote(Some(msg)) => {
+                assert!(msg.contains("polling"), "{msg}");
+            }
+            other => panic!("expected StatusNote(polling), got {other:?}"),
+        }
+        match rx.recv().await.unwrap() {
             tui::LiveUpdate::StreamClosed(Some(msg)) => {
                 assert!(msg.contains("lost connection"), "{msg}");
             }
             other => panic!("expected StreamClosed(Some), got {other:?}"),
         }
+
+        // Global flags before/after subcommands, runs limit bounds, watch flags, and changed paths.
+        let after = Cli::try_parse_from([
+            "sumex",
+            "run",
+            "--server",
+            "https://ci.example:50051",
+            "--token",
+            "tok",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(after.server, "https://ci.example:50051");
+        assert_eq!(after.token.as_deref(), Some("tok"));
+        assert!(Cli::try_parse_from(["sumex", "runs", "--limit", "0"]).is_err());
+        assert!(Cli::try_parse_from(["sumex", "runs", "--limit", "201"]).is_err());
+        let w = Cli::try_parse_from(["sumex", "watch", "--json", "--speculative-queue"]).unwrap();
+        assert!(matches!(
+            w.command,
+            Commands::Watch {
+                json: true,
+                speculative_queue: true,
+                tui: false,
+                ..
+            }
+        ));
+        let patch = LocalWorkspacePatch {
+            base_commit: "abc".into(),
+            unified_diff: "--- a/old.rs\n+++ b/a.rs\n+++ b/b.rs\n".into(),
+            extra_files: vec![
+                pb::FileDelta {
+                    path: "c.rs".into(),
+                    op: pb::file_delta::Op::Upsert as i32,
+                    content: vec![],
+                    mode: 0o644,
+                },
+                pb::FileDelta {
+                    path: "d.rs".into(),
+                    op: pb::file_delta::Op::Upsert as i32,
+                    content: vec![],
+                    mode: 0o644,
+                },
+                pb::FileDelta {
+                    path: "e.rs".into(),
+                    op: pb::file_delta::Op::Upsert as i32,
+                    content: vec![],
+                    mode: 0o644,
+                },
+            ],
+            untracked_truncation: None,
+        };
+        let summary = summarize_changed_paths(&patch);
+        assert!(summary.contains("(+1 more)"), "{summary}");
     }
 
     #[test]

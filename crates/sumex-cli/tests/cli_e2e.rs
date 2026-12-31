@@ -523,4 +523,25 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     assert_eq!(val_missing.status.code(), Some(1));
     let val_missing_json: serde_json::Value = serde_json::from_slice(&val_missing.stdout).unwrap();
     assert_eq!(val_missing_json["ok"], false);
+
+    // 14. Global `--server` works both before and after subcommands, and `sumex init` suggests `sumex validate`.
+    assert!(empty_stdout.contains("sumex validate"), "{empty_stdout}");
+    let after_run = Command::new(bin)
+        .args(["run", "--server", &dead_url, "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!after_run.status.success());
+    let after_err = String::from_utf8_lossy(&after_run.stderr);
+    assert!(
+        !after_err.contains("unexpected argument '--server'"),
+        "got: {after_err}"
+    );
+    assert!(after_err.contains("sumex doctor"), "got: {after_err}");
+    let runs_bad = Command::new(bin)
+        .args(["runs", "--limit", "201"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!runs_bad.status.success());
 }
