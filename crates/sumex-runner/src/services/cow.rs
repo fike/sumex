@@ -5,7 +5,7 @@
 
 use crate::RunnerError;
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Copy strategy used when materializing an ephemeral snapshot directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -113,6 +113,7 @@ fn clone_dir_recursive(
     src: &Path,
     dst: &Path,
     result: &mut CowCloneResult,
+    dir_perms: &mut Vec<(PathBuf, fs::Permissions)>,
 ) -> Result<(), RunnerError> {
     let mut entries: Vec<_> = fs::read_dir(src)
         .map_err(|e| {
@@ -153,13 +154,10 @@ fn clone_dir_recursive(
                     dst_path.display()
                 ))
             })?;
-            clone_dir_recursive(&src_path, &dst_path, result)?;
-            fs::set_permissions(&dst_path, meta.permissions()).map_err(|e| {
-                RunnerError::ServiceFailed(format!(
-                    "failed to preserve permissions on '{}': {e}",
-                    dst_path.display()
-                ))
-            })?;
+            clone_dir_recursive(&src_path, &dst_path, result, dir_perms)?;
+            // Record post-order so restrictive modes (e.g. 0o555) are only applied after
+            // every descendant in the entire snapshot tree succeeds.
+            dir_perms.push((dst_path, meta.permissions()));
         } else if ftype.is_file() {
             let (reflinked, bytes) = clone_regular_file(&src_path, &dst_path).map_err(|e| {
                 RunnerError::ServiceFailed(format!(
@@ -212,7 +210,16 @@ pub fn clone_snapshot_dir(src: &Path, dst: &Path) -> Result<CowCloneResult, Runn
         bytes_copied: 0,
         mode: CowCloneMode::FullCopy,
     };
-    clone_dir_recursive(src, dst, &mut result)?;
+    let mut dir_perms = Vec::new();
+    clone_dir_recursive(src, dst, &mut result, &mut dir_perms)?;
+    for (dir_path, perms) in dir_perms {
+        fs::set_permissions(&dir_path, perms).map_err(|e| {
+            RunnerError::ServiceFailed(format!(
+                "failed to preserve permissions on '{}': {e}",
+                dir_path.display()
+            ))
+        })?;
+    }
     result.mode = compute_clone_mode(result.files_copied, result.files_reflinked);
     Ok(result)
 }
@@ -445,5 +452,34 @@ mod tests {
         let src_f = File::open(&ro_src).unwrap();
         let dst_ro_f = File::open(&ro_dst).unwrap();
         assert!(try_reflink_files(&src_f, &dst_ro_f).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_453_clone_snapshot_defers_readonly_dir_perms_until_full_copy_succeeds() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        let aaa = src.join("aaa");
+        let zzz = src.join("zzz");
+        fs::create_dir_all(&aaa).unwrap();
+        fs::create_dir_all(&zzz).unwrap();
+        let ok_file = aaa.join("ok.txt");
+        fs::write(&ok_file, b"ok").unwrap();
+        fs::set_permissions(&aaa, fs::Permissions::from_mode(0o555)).unwrap();
+        std::os::unix::fs::symlink(&ok_file, zzz.join("bad_link")).unwrap();
+
+        let dst = root.path().join("dst");
+        let err = clone_snapshot_dir(&src, &dst).unwrap_err();
+        assert!(matches!(err, RunnerError::ServiceFailed(msg) if msg.contains("symlink")));
+
+        let dst_aaa_mode = fs::metadata(dst.join("aaa")).unwrap().permissions().mode();
+        assert_ne!(
+            dst_aaa_mode & 0o200,
+            0,
+            "partial clone failure must not chmod dst/aaa read-only before full copy completes"
+        );
+        fs::set_permissions(&aaa, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }

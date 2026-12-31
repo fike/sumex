@@ -588,6 +588,33 @@ fn issue_204_l1_cas_sweep_stale_artifacts_reaps_orphans_and_skips_symlinks() {
     assert!(tmp_link.symlink_metadata().is_ok());
 }
 
+#[cfg(unix)]
+#[test]
+fn issue_453_l1_cas_sweep_reaps_stale_svc_snap_outside_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = L1CasStore::open(dir.path().join("worker")).unwrap();
+    let ws_dir = store.workspaces_dir();
+
+    let mut exited = std::process::Command::new("true").spawn().unwrap();
+    let dead_pid = exited.id();
+    let _ = exited.wait().unwrap();
+
+    let dead_snap = ws_dir.join("sumex-svc-snap-dead");
+    let live_snap = ws_dir.join("sumex-svc-snap-live");
+    std::fs::create_dir_all(&dead_snap).unwrap();
+    std::fs::create_dir_all(&live_snap).unwrap();
+    std::fs::write(
+        dead_snap.join(".sumex-owner-pid"),
+        format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+    )
+    .unwrap();
+    sumex_runner::write_owner_pid_marker(&live_snap);
+
+    assert_eq!(store.sweep_stale_artifacts(Duration::from_secs(60)), (0, 0));
+    assert!(!dead_snap.exists());
+    assert!(live_snap.exists());
+}
+
 #[tokio::test]
 async fn issue_225_remote_worker_receives_step_diff_and_rejects_invalid_or_oversized() {
     let cas_dir = tempfile::tempdir().unwrap();

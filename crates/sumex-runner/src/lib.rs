@@ -32,11 +32,12 @@ pub(crate) use env::{is_denied_static_env_var, is_protected_runner_env_var};
 pub use firecracker::{FirecrackerConfig, FirecrackerRunner};
 pub use fs_cleanup::{
     OwnerPidMarker, StaleArtifactSweepReport, TrackedChildGuard, TrackedChildRecord,
-    WritableTempDir, is_owner_marker_alive, parse_proc_mountinfo_sumex_overlays,
-    parse_proc_stat_starttime, parse_proc_stat_state, proc_starttime_for_pid,
-    remove_dir_all_writable, remove_tempdir_writable, sweep_stale_overlay_mounts,
-    sweep_stale_overlay_mounts_with, sweep_stale_runner_artifacts, sweep_stale_temp_dirs_in,
-    sweep_stale_tracked_children, sweep_stale_tracked_children_in, write_owner_pid_marker,
+    TrackedTempDirGuard, TrackedTempDirRecord, WritableTempDir, is_owner_marker_alive,
+    parse_proc_mountinfo_sumex_overlays, parse_proc_stat_starttime, parse_proc_stat_state,
+    proc_starttime_for_pid, remove_dir_all_writable, remove_tempdir_writable,
+    sweep_stale_overlay_mounts, sweep_stale_overlay_mounts_with, sweep_stale_runner_artifacts,
+    sweep_stale_temp_dirs_in, sweep_stale_tracked_children, sweep_stale_tracked_children_in,
+    sweep_stale_tracked_temp_dirs, sweep_stale_tracked_temp_dirs_in, write_owner_pid_marker,
 };
 pub use fs_usage::{FilesystemSpace, filesystem_space_bytes};
 pub use local::{

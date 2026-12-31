@@ -1937,8 +1937,18 @@ async fn run_worker_with_shutdown(
                             "completed periodic L1 CAS LRU eviction sweep"
                         );
                     }
-                    if let Ok(runner_rep) = tokio::task::spawn_blocking(|| {
-                        sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(6 * 3600))
+                    let ws_dir = l1_bg.workspaces_dir();
+                    if let Ok(runner_rep) = tokio::task::spawn_blocking(move || {
+                        let min_age = Duration::from_secs(6 * 3600);
+                        let mut rep = sumex_runner::sweep_stale_runner_artifacts(min_age);
+                        rep.removed_temp_dirs = rep.removed_temp_dirs.saturating_add(
+                            sumex_runner::sweep_stale_temp_dirs_in(
+                                &ws_dir,
+                                min_age,
+                                &std::collections::HashSet::new(),
+                            ),
+                        );
+                        rep
                     })
                     .await
                         && runner_rep.any_reaped()
