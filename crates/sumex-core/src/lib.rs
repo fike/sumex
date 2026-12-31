@@ -2,14 +2,20 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "engine")]
 pub mod ast;
+pub mod ast_language;
 pub mod boundary;
+#[cfg(feature = "engine")]
 pub mod cas;
 pub mod dag;
+#[cfg(feature = "engine")]
 pub mod merge_queue;
+#[cfg(feature = "engine")]
 pub mod patch;
 pub mod schedule;
 
+#[cfg(feature = "engine")]
 pub use ast::registry::{
     AstRegistryError, CompiledLanguagePack, EnclosingSymbol, LanguagePackRegistry,
     LanguagePackSource, MAX_SCM_FILE_BYTES, TestIntegrityCounts, are_distinct_const_literals,
@@ -18,23 +24,27 @@ pub use ast::registry::{
     find_enclosing_symbol_with_pack, is_trivial_bool_expr, is_trivial_false_expr,
     load_pack_sources_from_dir,
 };
+#[cfg(feature = "engine")]
 pub use ast::wasm_cache::{
     CasGrammarCache, MAX_WASM_GRAMMAR_BYTES, WasmGrammarManifest, validate_language_id,
     validate_wasm_grammar_bytes,
 };
+#[cfg(feature = "engine")]
 pub use ast::{
-    AstLanguage, FileSemanticDiff, MAX_AST_SOURCE_BYTES, ModifiedSignature, SemanticDiffSummary,
+    FileSemanticDiff, MAX_AST_SOURCE_BYTES, ModifiedSignature, SemanticDiffSummary,
     diff_file_public_api, extract_public_signatures, extract_public_signatures_checked,
     public_api_hash, summarize_semantic_diffs,
 };
+pub use ast_language::AstLanguage;
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
+#[cfg(feature = "engine")]
 pub use cas::{
-    ActionCacheEntry, AgentFinOpsSummary, CasError, CasStore, CompilerCacheFinOpsSummary,
-    CompilerCacheMeta, DEFAULT_GC_MIN_BLOB_AGE_SECS, DEFAULT_MAX_BLOB_BYTES, FinOpsSummary,
-    GcOptions, GcStats, GitHubPrRepoSummary, GitHubPrRunStateSummary, MAX_COMPILER_CACHE_KEY_BYTES,
-    RepoFinOpsSummary, RunSummaryRow, StoredMutantOutcome, StoredRun, StoredStepQueueEntry,
-    TriggerRunStateSummary, is_cacheable_mutant_outcome, is_valid_compiler_cache_key,
-    is_valid_mutant_key,
+    ActionCacheEntry, AgentFinOpsSummary, CasBackend, CasError, CasStore,
+    CompilerCacheFinOpsSummary, CompilerCacheMeta, DEFAULT_GC_MIN_BLOB_AGE_SECS,
+    DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats, GitHubPrRepoSummary,
+    GitHubPrRunStateSummary, MAX_COMPILER_CACHE_KEY_BYTES, MetadataStore, RepoFinOpsSummary,
+    RunSummaryRow, StoredMutantOutcome, StoredRun, StoredStepQueueEntry, TriggerRunStateSummary,
+    is_cacheable_mutant_outcome, is_valid_compiler_cache_key, is_valid_mutant_key,
 };
 pub use dag::{
     AstEarlyCutoffConfig, CachePolicy, DagError, DagSpec, DistillerKind, EvalSpec, FlakinessConfig,
@@ -44,10 +54,12 @@ pub use dag::{
     ServiceBranchHook, ServiceKind, ServiceSpec, Stage, StepConcurrencySpec, StepPriority,
     StepSpec, normalize_service_env_prefix, validate_concurrency_group_name,
 };
+#[cfg(feature = "engine")]
 pub use merge_queue::{
     MergeOutcomeReport, PatchStackPlan, QueueItemStatus, QueuedPatch, SpeculativeBatch,
     SpeculativeMergeQueue,
 };
+#[cfg(feature = "engine")]
 pub use patch::{
     ActionKeyInputs, BASE_TREE_TEMPDIR_PREFIX, BaseTreeCacheStats, CachedWorkspaceProvider,
     DEFAULT_MAX_OUTPUT_FILE_BYTES, DEFAULT_MAX_TOTAL_OUTPUT_BYTES, FileDelta, FileDeltaOp,

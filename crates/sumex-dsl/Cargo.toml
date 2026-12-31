@@ -24,7 +24,7 @@ regex.workspace = true
 rquickjs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sumex-core.workspace = true
+sumex-core = { workspace = true, default-features = false }
 thiserror.workspace = true
 
 [lints]

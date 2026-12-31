@@ -8,6 +8,7 @@ pub mod semantic_diff;
 mod typescript;
 pub mod wasm_cache;
 
+pub use crate::ast_language::AstLanguage;
 pub use semantic_diff::{
     FileSemanticDiff, ModifiedSignature, SemanticDiffSummary, diff_file_public_api,
     summarize_semantic_diffs,
@@ -17,7 +18,6 @@ use crate::cas::sha256_hex;
 use rust::{ExtractMode, RustCollector, collect_rust_local_names};
 use std::collections::HashSet;
 use std::ops::ControlFlow;
-use std::path::Path;
 use std::time::{Duration, Instant};
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 use typescript::{TsCollector, TsScope};
@@ -27,41 +27,7 @@ pub const MAX_AST_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const MAX_AST_PARSE_TIMEOUT: Duration = Duration::from_millis(500);
 pub(super) const MAX_AST_WALK_DEPTH: usize = 128;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AstLanguage {
-    Rust,
-    TypeScript,
-    Tsx,
-    Python,
-    Go,
-    Java,
-}
-
 impl AstLanguage {
-    pub const ALL: [Self; 6] = [
-        Self::Rust,
-        Self::TypeScript,
-        Self::Tsx,
-        Self::Python,
-        Self::Go,
-        Self::Java,
-    ];
-
-    pub fn all() -> &'static [Self] {
-        &Self::ALL
-    }
-
-    pub fn canonical_name(self) -> &'static str {
-        match self {
-            Self::Rust => "rust",
-            Self::TypeScript => "typescript",
-            Self::Tsx => "tsx",
-            Self::Python => "python",
-            Self::Go => "go",
-            Self::Java => "java",
-        }
-    }
-
     pub fn tree_sitter_language(self) -> tree_sitter::Language {
         match self {
             Self::Rust => tree_sitter_rust::LANGUAGE.into(),
@@ -70,44 +36,6 @@ impl AstLanguage {
             Self::Python => tree_sitter_python::LANGUAGE.into(),
             Self::Go => tree_sitter_go::LANGUAGE.into(),
             Self::Java => tree_sitter_java::LANGUAGE.into(),
-        }
-    }
-
-    pub fn from_path(path: &Path) -> Option<Self> {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some("rs") => Some(Self::Rust),
-            Some("ts") => Some(Self::TypeScript),
-            Some("tsx") => Some(Self::Tsx),
-            Some("py" | "pyi") => Some(Self::Python),
-            Some("go") => Some(Self::Go),
-            Some("java") => Some(Self::Java),
-            _ => None,
-        }
-    }
-
-    pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_lowercase().as_str() {
-            "rust" | "rs" => Some(Self::Rust),
-            "typescript" | "ts" => Some(Self::TypeScript),
-            "tsx" => Some(Self::Tsx),
-            "python" | "py" => Some(Self::Python),
-            "go" | "golang" => Some(Self::Go),
-            "java" => Some(Self::Java),
-            _ => None,
-        }
-    }
-
-    /// Expands a language config name into all matching `AstLanguage` variants.
-    /// `"typescript"` / `"ts"` enables both `.ts` (`TypeScript`) and `.tsx` (`Tsx`).
-    pub fn enabled_for(name: &str) -> &'static [Self] {
-        match name.to_lowercase().as_str() {
-            "rust" | "rs" => &[Self::Rust],
-            "typescript" | "ts" => &[Self::TypeScript, Self::Tsx],
-            "tsx" => &[Self::Tsx],
-            "python" | "py" => &[Self::Python],
-            "go" | "golang" => &[Self::Go],
-            "java" => &[Self::Java],
-            _ => &[],
         }
     }
 }
@@ -273,6 +201,7 @@ pub(super) fn extract_public_signatures_for_diff(
 mod tests {
     use super::normalize::*;
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn rust_internal_body_change_preserves_public_api_hash() {

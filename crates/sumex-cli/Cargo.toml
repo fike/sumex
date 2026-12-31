@@ -39,7 +39,7 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true
 sha2.workspace = true
-sumex-core.workspace = true
+sumex-core = { workspace = true, default-features = false }
 sumex-dsl.workspace = true
 tokio.workspace = true
 tonic.workspace = true
