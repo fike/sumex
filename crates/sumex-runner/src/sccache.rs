@@ -335,6 +335,7 @@ fn allocate_sccache_socket_dir(prefix: &str) -> Option<(tempfile::TempDir, PathB
         .tempdir_in("/tmp")
         .or_else(|_| tempfile::Builder::new().prefix(prefix).tempdir())
         .ok()?;
+    crate::fs_cleanup::write_owner_pid_marker(sock_dir.path());
     let sock_path = sock_dir.path().join("s.sock");
     if sock_path.as_os_str().len() >= MAX_UNIX_SOCKET_PATH_BYTES {
         warn!(
@@ -371,6 +372,7 @@ struct PersistentSccacheDaemon {
     path_env: Option<String>,
     #[cfg(unix)]
     pg_guard: super::process::ProcessGroupGuard,
+    _tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
     child: Child,
     last_reported: SccacheStats,
 }
@@ -495,6 +497,7 @@ impl SccacheDaemonPool {
             path_env,
             #[cfg(unix)]
             pg_guard: started.pg_guard,
+            _tracked_child: started.tracked_child,
             child: started.child,
             last_reported: SccacheStats::default(),
         });
@@ -684,6 +687,7 @@ struct SpawnedSccacheDaemon {
     child: Child,
     #[cfg(unix)]
     pg_guard: super::process::ProcessGroupGuard,
+    tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
 }
 
 async fn spawn_sccache_daemon(
@@ -726,6 +730,9 @@ async fn spawn_sccache_daemon(
     };
     #[cfg(unix)]
     let mut pg_guard = super::process::ProcessGroupGuard::new(child.id());
+    let tracked_child = child
+        .id()
+        .and_then(|pid| crate::fs_cleanup::TrackedChildGuard::register("sccache", pid, true));
 
     let deadline = Instant::now() + SCCACHE_START_TIMEOUT;
     loop {
@@ -743,6 +750,7 @@ async fn spawn_sccache_daemon(
                 child,
                 #[cfg(unix)]
                 pg_guard,
+                tracked_child,
             });
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -798,6 +806,7 @@ pub(crate) struct SccacheServerGuard {
     path_env: Option<String>,
     #[cfg(unix)]
     pg_guard: super::process::ProcessGroupGuard,
+    _tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
     child: Child,
 }
 
@@ -816,6 +825,7 @@ impl SccacheServerGuard {
             path_env,
             #[cfg(unix)]
             pg_guard: started.pg_guard,
+            _tracked_child: started.tracked_child,
             child: started.child,
         })
     }
@@ -1033,27 +1043,17 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn fake_sccache_lifecycle_env_tamper_protection_and_landlock_read_only() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let ws = tempfile::tempdir().unwrap();
-        let cache_dir = tmp.path().join("sccache-cache");
-        std::fs::create_dir_all(&cache_dir).unwrap();
-        let fake_bin = tmp.path().join("sccache");
-        let script = r#"#!/bin/sh
-if [ "${SCCACHE_START_SERVER:-0}" = "1" ]; then
-  if [ -n "${SCCACHE_DIR:-}" ]; then
-    if printf 'w\n' > "${SCCACHE_DIR}/probe-${SCCACHE_LOCAL_RW_MODE}.txt" 2>/dev/null; then
-      printf 'writable\n' > "${SCCACHE_DIR}/status.txt" 2>/dev/null || true
-    else
-      printf 'readonly\n' > "${TMPDIR:-/tmp}/sumex-sccache-probe" 2>/dev/null || true
-    fi
-  fi
-  PY=/usr/bin/python3
-  [ -x "$PY" ] || PY=python3
-  exec "$PY" -c 'import os, signal, socket, sys
+    fn mock_sccache_python_uds_snippet(max_runtime_secs: u64) -> String {
+        format!(
+            r#"import ctypes, os, signal, socket, sys, time
+orig_ppid = os.getppid()
+deadline = time.monotonic() + {max_runtime_secs}
+try:
+    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
+except Exception:
+    pass
+if os.getppid() != orig_ppid or os.getppid() == 1:
+    sys.exit(0)
 p = os.environ["SCCACHE_SERVER_UDS"]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.bind(p); s.listen(8); s.settimeout(0.1)
@@ -1063,7 +1063,7 @@ def stop(*_):
     run = False
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
-while run and os.path.exists(p):
+while run and os.path.exists(p) and time.monotonic() < deadline and os.getppid() == orig_ppid:
     try:
         c, _ = s.accept(); c.close()
     except socket.timeout:
@@ -1072,19 +1072,46 @@ while run and os.path.exists(p):
         break
 s.close()
 if os.path.exists(p):
-    os.unlink(p)
-'
+    os.unlink(p)"#
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fake_sccache_lifecycle_env_tamper_protection_and_landlock_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("sccache-cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let fake_bin = tmp.path().join("sccache");
+        let py_snippet = mock_sccache_python_uds_snippet(30);
+        let script = format!(
+            r#"#!/bin/sh
+if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
+  if [ -n "${{SCCACHE_DIR:-}}" ]; then
+    if printf 'w\n' > "${{SCCACHE_DIR}}/probe-${{SCCACHE_LOCAL_RW_MODE}}.txt" 2>/dev/null; then
+      printf 'writable\n' > "${{SCCACHE_DIR}}/status.txt" 2>/dev/null || true
+    else
+      printf 'readonly\n' > "${{TMPDIR:-/tmp}}/sumex-sccache-probe" 2>/dev/null || true
+    fi
+  fi
+  PY=/usr/bin/python3
+  [ -x "$PY" ] || PY=python3
+  exec "$PY" -c '{py_snippet}'
 fi
-if [ "${1:-}" = "--show-stats" ]; then
-  printf '{"stats":{"cache_hits":{"counts":{"Rust":9}},"cache_misses":{"counts":{"Rust":3}}}}\n'
+if [ "${{1:-}}" = "--show-stats" ]; then
+  printf '{{"stats":{{"cache_hits":{{"counts":{{"Rust":9}}}},"cache_misses":{{"counts":{{"Rust":3}}}}}}}}\n'
   exit 0
 fi
-if [ "${1:-}" = "--stop-server" ]; then
-  rm -f "${SCCACHE_SERVER_UDS}"
+if [ "${{1:-}}" = "--stop-server" ]; then
+  rm -f "${{SCCACHE_SERVER_UDS}}"
   exit 0
 fi
 exit 0
-"#;
+"#
+        );
         std::fs::write(&fake_bin, script).unwrap();
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1229,42 +1256,25 @@ exit 0
         let cache_dir = tmp.path().join("sccache-cache");
         std::fs::create_dir_all(&cache_dir).unwrap();
         let fake_bin = tmp.path().join("sccache-bad-stats");
-        let script = r#"#!/bin/sh
-if [ "${SCCACHE_START_SERVER:-0}" = "1" ]; then
+        let py_snippet = mock_sccache_python_uds_snippet(30);
+        let script = format!(
+            r#"#!/bin/sh
+if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
   PY=/usr/bin/python3
   [ -x "$PY" ] || PY=python3
-  exec "$PY" -c 'import os, signal, socket
-p = os.environ["SCCACHE_SERVER_UDS"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(p); s.listen(8); s.settimeout(0.1)
-run = True
-def stop(*_):
-    global run
-    run = False
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
-while run and os.path.exists(p):
-    try:
-        c, _ = s.accept(); c.close()
-    except socket.timeout:
-        pass
-    except OSError:
-        break
-s.close()
-if os.path.exists(p):
-    os.unlink(p)
-'
+  exec "$PY" -c '{py_snippet}'
 fi
-if [ "${1:-}" = "--show-stats" ]; then
-  printf '{"stats":{"cache_hits":5,"cache_misses":2}}\n'
+if [ "${{1:-}}" = "--show-stats" ]; then
+  printf '{{"stats":{{"cache_hits":5,"cache_misses":2}}}}\n'
   exit 1
 fi
-if [ "${1:-}" = "--stop-server" ]; then
-  rm -f "${SCCACHE_SERVER_UDS}"
+if [ "${{1:-}}" = "--stop-server" ]; then
+  rm -f "${{SCCACHE_SERVER_UDS}}"
   exit 0
 fi
 exit 0
-"#;
+"#
+        );
         std::fs::write(&fake_bin, script).unwrap();
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -1304,32 +1314,13 @@ exit 0
         std::fs::create_dir_all(&cache_dir).unwrap();
         let stats_marker = tmp.path().join("stats-called");
         let fake_bin = tmp.path().join("sccache-timeout");
+        let py_snippet = mock_sccache_python_uds_snippet(30);
         let script = format!(
             r#"#!/bin/sh
 if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
   PY=/usr/bin/python3
   [ -x "$PY" ] || PY=python3
-  exec "$PY" -c 'import os, signal, socket
-p = os.environ["SCCACHE_SERVER_UDS"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(p); s.listen(8); s.settimeout(0.1)
-run = True
-def stop(*_):
-    global run
-    run = False
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
-while run and os.path.exists(p):
-    try:
-        c, _ = s.accept(); c.close()
-    except socket.timeout:
-        pass
-    except OSError:
-        break
-s.close()
-if os.path.exists(p):
-    os.unlink(p)
-'
+  exec "$PY" -c '{py_snippet}'
 fi
 if [ "${{1:-}}" = "--show-stats" ]; then
   : > "{}"
@@ -1485,6 +1476,7 @@ exit 0
         let state_dir = tmp.path().join("state");
         std::fs::create_dir_all(&state_dir).unwrap();
         let fake_bin = tmp.path().join("sccache-remote");
+        let py_snippet = mock_sccache_python_uds_snippet(30);
         let script = format!(
             r#"#!/bin/sh
 STATE_DIR="{}"
@@ -1494,27 +1486,7 @@ if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
   printf '0\n' > "$STATE_DIR/count-$TAG"
   PY=/usr/bin/python3
   [ -x "$PY" ] || PY=python3
-  exec "$PY" -c 'import os, signal, socket
-p = os.environ["SCCACHE_SERVER_UDS"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(p); s.listen(8); s.settimeout(0.1)
-run = True
-def stop(*_):
-    global run
-    run = False
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
-while run and os.path.exists(p):
-    try:
-        c, _ = s.accept(); c.close()
-    except socket.timeout:
-        pass
-    except OSError:
-        break
-s.close()
-if os.path.exists(p):
-    os.unlink(p)
-'
+  exec "$PY" -c '{py_snippet}'
 fi
 if [ "${{1:-}}" = "--show-stats" ]; then
   CASE_TAG="RW"
@@ -1788,6 +1760,7 @@ exit 0
             sock_path: daemon_sock.clone(),
             path_env: None,
             pg_guard,
+            _tracked_child: None,
             child: live_child,
             last_reported: SccacheStats::default(),
         };
@@ -1807,5 +1780,91 @@ exit 0
             !live_daemon.is_healthy().await,
             "exited daemon must report unhealthy"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_419_python_mock_sccache_server_exits_on_parent_sigkill_and_deadline() {
+        // 1. SIGKILL parent -> mock python3 server exits automatically (no orphan left behind).
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("pdeath.sock");
+        let pid_file = dir.path().join("mock.pid");
+        let py_bin = if Path::new("/usr/bin/python3").exists() {
+            "/usr/bin/python3"
+        } else {
+            "python3"
+        };
+        let py_long = mock_sccache_python_uds_snippet(60);
+        let mut parent = Command::new("sh")
+            .args([
+                "-c",
+                "\"$1\" -c \"$2\" &\necho $! > \"$3\"\nwait\n",
+                "_",
+                py_bin,
+                &py_long,
+            ])
+            .arg(&pid_file)
+            .env("SCCACHE_SERVER_UDS", &sock)
+            .spawn()
+            .unwrap();
+        let wait_deadline = Instant::now() + Duration::from_secs(3);
+        while (!sock.exists() || !pid_file.exists()) && Instant::now() < wait_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(sock.exists(), "mock socket did not appear");
+        let mock_pid: u32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(mock_pid > 1);
+
+        // Send SIGKILL directly to the parent `sh`, NOT the mock `python3`.
+        let _ = parent.kill().await;
+        let _ = parent.wait().await;
+
+        let exit_deadline = Instant::now() + Duration::from_secs(3);
+        let mut exited = false;
+        while Instant::now() < exit_deadline {
+            let alive = if cfg!(target_os = "linux") {
+                std::fs::read_to_string(format!("/proc/{mock_pid}/stat"))
+                    .is_ok_and(|s| crate::parse_proc_stat_state(&s) != Some('Z'))
+            } else {
+                // SAFETY: signal 0 only probes process liveness.
+                unsafe { libc::kill(mock_pid as libc::pid_t, 0) == 0 }
+            };
+            if !alive {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !exited {
+            // SAFETY: clean up leaked test fixture before failing assertion.
+            unsafe {
+                let _ = libc::kill(mock_pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+        assert!(
+            exited,
+            "python3 mock sccache server pid {mock_pid} survived parent SIGKILL"
+        );
+
+        // 2. Hard deadline exits cleanly even while parent stays alive and socket stays present.
+        let sock_dl = dir.path().join("deadline.sock");
+        let py_short = mock_sccache_python_uds_snippet(1);
+        let t0 = Instant::now();
+        let status = tokio::time::timeout(
+            Duration::from_secs(4),
+            Command::new(py_bin)
+                .args(["-c", &py_short])
+                .env("SCCACHE_SERVER_UDS", &sock_dl)
+                .status(),
+        )
+        .await
+        .expect("python3 mock sccache server ignored hard deadline")
+        .unwrap();
+        assert!(status.success(), "mock exited with {status}");
+        assert!(t0.elapsed() >= Duration::from_millis(900));
     }
 }

@@ -39,7 +39,7 @@ impl VmSocketDir {
 impl Drop for VmSocketDir {
     fn drop(&mut self) {
         if let Self::Manual(path) = self {
-            let _ = std::fs::remove_dir_all(path);
+            let _ = crate::remove_dir_all_writable(path);
         }
     }
 }
@@ -48,14 +48,19 @@ pub(super) struct FirecrackerVmGuard {
     pub(super) child: Option<Child>,
     pub(super) api_sock: PathBuf,
     pub(super) vsock_path: PathBuf,
+    pub(super) tracked_child: Option<crate::fs_cleanup::TrackedChildGuard>,
 }
 
 impl FirecrackerVmGuard {
     pub(super) fn new(child: Child, api_sock: PathBuf, vsock_path: PathBuf) -> Self {
+        let tracked_child = child
+            .id()
+            .and_then(|pid| crate::fs_cleanup::TrackedChildGuard::register("fc", pid, false));
         Self {
             child: Some(child),
             api_sock,
             vsock_path,
+            tracked_child,
         }
     }
 
@@ -63,6 +68,9 @@ impl FirecrackerVmGuard {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
+        }
+        if let Some(guard) = self.tracked_child.take() {
+            guard.clear();
         }
         let _ = std::fs::remove_file(&self.api_sock);
         let _ = std::fs::remove_file(&self.vsock_path);
@@ -151,7 +159,7 @@ pub fn sweep_stale_socket_dirs_in(base_dir: &Path, min_age: Duration) -> usize {
             .ok()
             .and_then(|m| m.elapsed().ok())
             .is_some_and(|age| age >= min_age);
-        if is_old && std::fs::remove_dir_all(&path).is_ok() {
+        if is_old && crate::remove_dir_all_writable(&path).is_ok() {
             removed = removed.saturating_add(1);
         }
     }
