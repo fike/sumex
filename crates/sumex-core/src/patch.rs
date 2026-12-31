@@ -3782,13 +3782,31 @@ mod tests {
             )
             .unwrap();
             std::fs::set_permissions(&fake_tar, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let producer = Command::new("printf")
-                .arg("payload")
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            let err = run_streaming_tar_pipeline(producer, &fake_tar, bin_dir.path()).unwrap_err();
+            let err = {
+                let mut last_err = None;
+                for attempt in 0..10 {
+                    let producer = Command::new("printf")
+                        .arg("payload")
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .unwrap();
+                    match run_streaming_tar_pipeline(producer, &fake_tar, bin_dir.path()) {
+                        Ok(()) => panic!("expected fake-tar to fail"),
+                        Err(PatchError::Io(e))
+                            if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                                && attempt < 9 =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(other) => {
+                            last_err = Some(other);
+                            break;
+                        }
+                    }
+                }
+                last_err.expect("fake-tar retry loop must return an error")
+            };
             assert!(
                 err.to_string().contains("tar-boom-detail"),
                 "expected captured tar stderr, got: {err}"
