@@ -352,9 +352,15 @@ pub(super) fn validate_origin_and_host_for_request(
                 s == origin_scheme && h.eq_ignore_ascii_case(&origin_host) && p == origin_port
             })
         });
+        let expected_scheme = if cfg.expected_scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "http"
+        };
         let req_effective_port =
-            request_port.unwrap_or(if origin_scheme == "https" { 443 } else { 80 });
-        let same_origin_or_loopback = origin_port == Some(req_effective_port)
+            request_port.unwrap_or(if expected_scheme == "https" { 443 } else { 80 });
+        let same_origin_or_loopback = origin_scheme == expected_scheme
+            && origin_port == Some(req_effective_port)
             && (hostname.eq_ignore_ascii_case(&origin_host)
                 || (is_loopback_name(&origin_host) && is_loopback_name(&hostname)));
         if !explicitly_allowed && !same_origin_or_loopback {
@@ -2354,6 +2360,7 @@ export default definePipeline({
             strict_loopback_host: true,
             allowed_hosts: vec!["ci.internal".into()],
             allowed_origins: vec!["https://ui.internal".into()],
+            expected_scheme: "http".into(),
             rate_limit_per_sec: 1,
             rate_limit_burst: 20,
             max_http_concurrency: 16,
@@ -2857,17 +2864,35 @@ export default definePipeline({
             );
         }
 
-        // 5. Default-port HTTPS reverse proxy case (Host without explicit port).
+        // 5. Default-port HTTPS reverse proxy case (Host without explicit port) and exact scheme check.
+        let https_cfg = crate::engine::HttpSecurityConfig {
+            strict_loopback_host: false,
+            allowed_hosts: vec!["ci.internal".into()],
+            ..crate::engine::HttpSecurityConfig::default().with_expected_scheme("https")
+        };
         let mut h_tls = HeaderMap::new();
         h_tls.insert("host", "ci.internal".parse().unwrap());
         h_tls.insert("origin", "https://ci.internal".parse().unwrap());
         assert_eq!(
             validate_origin_and_host(&h_tls, engine.http_security()),
-            Ok(())
+            Err(StatusCode::FORBIDDEN)
+        );
+        assert_eq!(validate_origin_and_host(&h_tls, &https_cfg), Ok(()));
+        h_tls.insert("origin", "http://ci.internal".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_tls, &https_cfg),
+            Err(StatusCode::FORBIDDEN)
         );
         h_tls.insert("origin", "https://ci.internal:8443".parse().unwrap());
         assert_eq!(
-            validate_origin_and_host(&h_tls, engine.http_security()),
+            validate_origin_and_host(&h_tls, &https_cfg),
+            Err(StatusCode::FORBIDDEN)
+        );
+        let mut h_scheme_mismatch = HeaderMap::new();
+        h_scheme_mismatch.insert("host", "127.0.0.1:8080".parse().unwrap());
+        h_scheme_mismatch.insert("origin", "https://127.0.0.1:8080".parse().unwrap());
+        assert_eq!(
+            validate_origin_and_host(&h_scheme_mismatch, engine.http_security()),
             Err(StatusCode::FORBIDDEN)
         );
 
@@ -3948,6 +3973,7 @@ export default definePipeline({
             strict_loopback_host: true,
             allowed_hosts: vec![],
             allowed_origins: vec![],
+            expected_scheme: "http".into(),
             rate_limit_per_sec: 100,
             rate_limit_burst: 100,
             max_http_concurrency: 16,

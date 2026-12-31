@@ -232,7 +232,17 @@ async fn handle_compiler_cache(state: HttpState, raw_path: &str, request: Reques
                 Ok(bytes) => bytes,
                 Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
             };
-            match state.engine.cas.put_compiler_cache_entry(&key, &body).await {
+            let is_probe = key == ".sccache_check" || key.ends_with("/.sccache_check");
+            let put_res = if is_probe {
+                state.engine.cas.put_compiler_cache_entry(&key, &body).await
+            } else {
+                state
+                    .engine
+                    .cas
+                    .put_compiler_cache_entry_if_absent(&key, &body)
+                    .await
+            };
+            match put_res {
                 Ok(meta) => {
                     state
                         .engine
@@ -827,6 +837,7 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method(Method::DELETE)
@@ -838,5 +849,94 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // Issue #403: duplicate object PUT must preserve original bytes (non-authoritative DO NOTHING),
+        // while `.sccache_check` probes may overwrite cleanly.
+        let put1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/repo-x/ab/immut")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from("orig-obj"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put1.status(), StatusCode::CREATED);
+        let put2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/repo-x/ab/immut")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from("poison-obj"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put2.status(), StatusCode::CREATED);
+        let get_immut = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/repo-x/ab/immut")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_immut.status(), StatusCode::OK);
+        let body_immut = axum::body::to_bytes(get_immut.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body_immut[..], b"orig-obj");
+
+        let probe1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/repo-x/.sccache_check")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from("p1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe1.status(), StatusCode::CREATED);
+        let probe2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/repo-x/.sccache_check")
+                    .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                    .body(Body::from("p2"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe2.status(), StatusCode::CREATED);
+        let get_probe = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/repo-x/.sccache_check")
+                    .header(header::AUTHORIZATION, "Bearer pool-b-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_probe.status(), StatusCode::OK);
+        let body_probe = axum::body::to_bytes(get_probe.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&body_probe[..], b"p2");
     }
 }

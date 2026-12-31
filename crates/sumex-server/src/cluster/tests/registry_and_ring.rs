@@ -1376,6 +1376,7 @@ async fn issue_373_multi_worker_fast_lane_backfills_while_heavy_waits_to_drain()
         pressure: None,
         pressure_tier: PressureTier::Normal,
         last_seen_unix_ms: 0,
+        peer_identity: None,
     };
     assert_eq!(
         WorkerRegistry::evaluate_worker_fit(

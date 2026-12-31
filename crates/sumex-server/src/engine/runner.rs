@@ -2703,7 +2703,7 @@ impl SumexEngine {
                         let allow_cache_write = !force_high_risk_isolation;
                         let allow_compiler_cache_write = compute_allow_compiler_cache_write(
                             force_high_risk_isolation,
-                            &dispatch_risk_level,
+                            policy_eval,
                             &step,
                         );
                         let hydrate_cargo_target_seed = compute_hydrate_cargo_target_seed(
@@ -4009,11 +4009,20 @@ fn compute_allow_warm_trunk_routing(
 
 fn compute_allow_compiler_cache_write(
     force_high_risk_isolation: bool,
-    risk_level: &str,
+    policy_eval: &sumex_policy::PolicyEvaluation,
     step: &sumex_core::StepSpec,
 ) -> bool {
     !force_high_risk_isolation
-        && !risk_level.eq_ignore_ascii_case("HIGH")
+        && policy_eval.risk_level == sumex_policy::RiskLevel::Low
+        && matches!(
+            policy_eval.decision,
+            sumex_policy::PolicyDecision::Allow | sumex_policy::PolicyDecision::AutoMerge
+        )
+        && policy_eval.violations.is_empty()
+        && policy_eval
+            .blast_radius_contributors
+            .iter()
+            .all(|c| !c.contains("sensitive prefix"))
         && step.isolation != sumex_core::IsolationTier::EphemeralVm
         && step.stage != sumex_core::Stage::Release
 }

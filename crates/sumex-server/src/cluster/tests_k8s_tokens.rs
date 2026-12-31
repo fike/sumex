@@ -1161,7 +1161,9 @@ async fn issue_200_validates_k8s_dns_ip_https_worker_endpoints_and_cp_allowlist_
     let dir = tempfile::tempdir().unwrap();
     let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
     let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
-    let reg_tls = WorkerRegistryGrpcService::new(registry.clone()).with_require_tls(true);
+    let reg_tls = WorkerRegistryGrpcService::new(registry.clone())
+        .with_require_tls(true)
+        .with_allowed_worker_hosts(vec!["10.0.0.0/8".into()]);
     for bad_ep in [
         "http://10.0.0.1:50052",
         "https://user:pass@10.0.0.1:50052",
@@ -2217,6 +2219,7 @@ fn issue_226_compute_effective_slots_covers_all_pressure_boundaries() {
             pressure: None,
             pressure_tier: PressureTier::Normal,
             last_seen_unix_ms: 0,
+            peer_identity: None,
         }),
         512
     );
@@ -4397,6 +4400,30 @@ async fn wave_a2_worker_auth_host_allowlist_and_ssrf_fail_closed() {
         "http://anything.example:50052",
         &[]
     ));
+    // Issue #403: metadata/link-local targets are rejected even with empty allowlist,
+    // and TLS mode fails closed when --allowed-worker-hosts is empty.
+    for blocked in [
+        "http://169.254.169.254:50052",
+        "http://[fe80::1]:50052",
+        "http://[fd00:ec2::254]:50052",
+        "http://metadata.google.internal:50052",
+        "http://metadata.goog:50052",
+    ] {
+        assert!(
+            !registry::worker_endpoint_host_allowed(blocked, &[]),
+            "expected metadata/link-local target to be rejected: {blocked}"
+        );
+    }
+    assert!(!registry::worker_endpoint_host_allowed_with_policy(
+        "https://anything.example:50052",
+        &[],
+        true
+    ));
+    assert!(registry::worker_endpoint_host_allowed_with_policy(
+        "https://worker-1.internal:50052",
+        &allowed,
+        true
+    ));
     assert!(registry::worker_endpoint_host_allowed(
         "http://WORKER-1.internal:50052",
         &allowed
@@ -4514,6 +4541,100 @@ async fn wave_a2_worker_auth_host_allowlist_and_ssrf_fail_closed() {
         .unwrap_err();
     assert_eq!(err_strict.code(), tonic::Code::PermissionDenied);
     assert!(err_strict.message().contains("--allowed-control-plane-url"));
+
+    // 4. Issue #403: peer identity binding prevents hijacking, spoofed heartbeats, and peer deregister.
+    let reg_id = Arc::new(WorkerRegistry::new(
+        CasStore::open(dir.path().join("cas-id")).await.unwrap(),
+        30_000,
+    ));
+    let peer_a = registry::WorkerPeerIdentity {
+        tls_cert_sha256: Some([0xAA; 32]),
+        remote_ip: Some("10.0.0.10".parse().unwrap()),
+    };
+    let peer_b = registry::WorkerPeerIdentity {
+        tls_cert_sha256: Some([0xBB; 32]),
+        remote_ip: Some("10.0.0.11".parse().unwrap()),
+    };
+    let reg_req = pb::RegisterWorkerRequest {
+        worker_id: "w-pinned".into(),
+        endpoint: "https://10.0.0.10:50052".into(),
+        pool: "warm".into(),
+        backend: "local".into(),
+        max_slots: 1,
+        capacity_vcpus: 1,
+        capacity_memory_mb: 512,
+        boot_nonce: "n1".into(),
+    };
+    reg_id
+        .register_worker_with_peer(&reg_req, Some(peer_a.clone()))
+        .unwrap();
+    assert_eq!(
+        reg_id
+            .register_worker_with_peer(&reg_req, Some(peer_b.clone()))
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        reg_id
+            .heartbeat_with_peer(
+                &pb::HeartbeatRequest {
+                    worker_id: "w-pinned".into(),
+                    ..Default::default()
+                },
+                Some(peer_b.clone())
+            )
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert_eq!(
+        reg_id
+            .deregister_worker_with_peer("w-pinned", Some(peer_b))
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert!(
+        reg_id
+            .heartbeat_with_peer(
+                &pb::HeartbeatRequest {
+                    worker_id: "w-pinned".into(),
+                    ..Default::default()
+                },
+                Some(peer_a.clone())
+            )
+            .unwrap()
+    );
+    assert!(
+        reg_id
+            .deregister_worker_with_peer("w-pinned", Some(peer_a))
+            .unwrap()
+    );
+    // Same check for non-loopback IP binding without mTLS certs.
+    let ip_a = registry::WorkerPeerIdentity {
+        tls_cert_sha256: None,
+        remote_ip: Some("10.0.0.20".parse().unwrap()),
+    };
+    let ip_b = registry::WorkerPeerIdentity {
+        tls_cert_sha256: None,
+        remote_ip: Some("10.0.0.21".parse().unwrap()),
+    };
+    reg_id
+        .register_worker_with_peer(&reg_req, Some(ip_a.clone()))
+        .unwrap();
+    assert_eq!(
+        reg_id
+            .deregister_worker_with_peer("w-pinned", Some(ip_b))
+            .unwrap_err()
+            .code(),
+        tonic::Code::PermissionDenied
+    );
+    assert!(
+        reg_id
+            .deregister_worker_with_peer("w-pinned", Some(ip_a))
+            .unwrap()
+    );
 }
 
 #[tokio::test]

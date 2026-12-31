@@ -1511,7 +1511,18 @@ impl CasStore {
         cache_key: &str,
         bytes: &[u8],
     ) -> Result<CompilerCacheMeta> {
-        self.put_compiler_cache_entry_with_hook(cache_key, bytes, std::future::ready(()))
+        self.put_compiler_cache_entry_with_hook(cache_key, bytes, true, std::future::ready(()))
+            .await
+    }
+
+    /// Inserts a remote `sccache` entry without overwriting an existing valid blob.
+    /// If the existing row points to a missing blob on disk, it self-heals to the new valid blob.
+    pub async fn put_compiler_cache_entry_if_absent(
+        &self,
+        cache_key: &str,
+        bytes: &[u8],
+    ) -> Result<CompilerCacheMeta> {
+        self.put_compiler_cache_entry_with_hook(cache_key, bytes, false, std::future::ready(()))
             .await
     }
 
@@ -1519,6 +1530,7 @@ impl CasStore {
         &self,
         cache_key: &str,
         bytes: &[u8],
+        overwrite: bool,
         after_put_blob: F,
     ) -> Result<CompilerCacheMeta> {
         if !is_valid_compiler_cache_key(cache_key) {
@@ -1529,14 +1541,39 @@ impl CasStore {
         after_put_blob.await;
         let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
         let size_bytes = bytes.len() as u64;
-        sqlx::query(
+        if overwrite {
+            sqlx::query(
+                r#"
+                INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO UPDATE SET
+                    cas_hash = excluded.cas_hash,
+                    size_bytes = excluded.size_bytes,
+                    last_accessed_at = excluded.last_accessed_at
+                "#,
+            )
+            .bind(cache_key)
+            .bind(&cas_hash)
+            .bind(size_bytes as i64)
+            .bind(now_ms)
+            .bind(now_ms)
+            .execute(&self.pool)
+            .await?;
+            drop(active_guard);
+            return Ok(CompilerCacheMeta {
+                cache_key: cache_key.to_string(),
+                cas_hash,
+                size_bytes,
+                created_at: now_ms,
+                last_accessed_at: now_ms,
+            });
+        }
+
+        let res = sqlx::query(
             r#"
             INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
             VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(cache_key) DO UPDATE SET
-                cas_hash = excluded.cas_hash,
-                size_bytes = excluded.size_bytes,
-                last_accessed_at = excluded.last_accessed_at
+            ON CONFLICT(cache_key) DO NOTHING
             "#,
         )
         .bind(cache_key)
@@ -1546,6 +1583,53 @@ impl CasStore {
         .bind(now_ms)
         .execute(&self.pool)
         .await?;
+        if res.rows_affected() > 0 {
+            drop(active_guard);
+            return Ok(CompilerCacheMeta {
+                cache_key: cache_key.to_string(),
+                cas_hash,
+                size_bytes,
+                created_at: now_ms,
+                last_accessed_at: now_ms,
+            });
+        }
+
+        if let Some(existing) = self.head_compiler_cache_entry(cache_key).await? {
+            let existing_present = Sha256Digest::parse(&existing.cas_hash)
+                .is_ok_and(|d| self.objects_dir.join(d.relative_object_path()).is_file());
+            if existing_present {
+                drop(active_guard);
+                return Ok(existing);
+            }
+            let healed = sqlx::query(
+                r#"
+                UPDATE compiler_cache
+                SET cas_hash = ?, size_bytes = ?, last_accessed_at = ?
+                WHERE cache_key = ? AND cas_hash = ?
+                "#,
+            )
+            .bind(&cas_hash)
+            .bind(size_bytes as i64)
+            .bind(now_ms)
+            .bind(cache_key)
+            .bind(&existing.cas_hash)
+            .execute(&self.pool)
+            .await?;
+            if healed.rows_affected() > 0 {
+                drop(active_guard);
+                return Ok(CompilerCacheMeta {
+                    cache_key: cache_key.to_string(),
+                    cas_hash,
+                    size_bytes,
+                    created_at: existing.created_at,
+                    last_accessed_at: now_ms,
+                });
+            }
+            if let Some(winner) = self.head_compiler_cache_entry(cache_key).await? {
+                drop(active_guard);
+                return Ok(winner);
+            }
+        }
         drop(active_guard);
         Ok(CompilerCacheMeta {
             cache_key: cache_key.to_string(),
@@ -5574,7 +5658,7 @@ mod tests {
 
         let cas_for_gc = cas.clone();
         let meta = cas
-            .put_compiler_cache_entry_with_hook("a/b/dedup-race", payload, async move {
+            .put_compiler_cache_entry_with_hook("a/b/dedup-race", payload, true, async move {
                 let stats = cas_for_gc
                     .gc_with_options(GcOptions {
                         max_age_secs: 0,
@@ -5802,6 +5886,63 @@ mod tests {
         std::fs::remove_file(&path_b).unwrap();
         assert!(cas.get_compiler_cache_entry(key).await.unwrap().is_none());
         assert!(cas.head_compiler_cache_entry(key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn issue_403_put_compiler_cache_entry_if_absent_preserves_valid_and_heals_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let key = "repo-abc/aa/immutable-obj";
+
+        assert!(
+            cas.put_compiler_cache_entry_if_absent("../bad", b"x")
+                .await
+                .is_err()
+        );
+
+        let first = cas
+            .put_compiler_cache_entry_if_absent(key, b"first-bytes")
+            .await
+            .unwrap();
+        assert_eq!(first.cache_key, key);
+        assert_eq!(first.size_bytes, b"first-bytes".len() as u64);
+
+        let dup = cas
+            .put_compiler_cache_entry_if_absent(key, b"second-bytes-longer")
+            .await
+            .unwrap();
+        assert_eq!(dup.cas_hash, first.cas_hash);
+        assert_eq!(dup.size_bytes, first.size_bytes);
+        assert_eq!(dup.created_at, first.created_at);
+        let (_, stored) = cas.get_compiler_cache_entry(key).await.unwrap().unwrap();
+        assert_eq!(stored, b"first-bytes");
+
+        // Remove underlying blob -> if_absent must self-heal to the new valid blob.
+        let first_path = cas.objects_dir.join(
+            Sha256Digest::parse(&first.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&first_path).unwrap();
+        let healed = cas
+            .put_compiler_cache_entry_if_absent(key, b"healed-bytes")
+            .await
+            .unwrap();
+        assert_ne!(healed.cas_hash, first.cas_hash);
+        assert_eq!(healed.size_bytes, b"healed-bytes".len() as u64);
+        assert_eq!(healed.created_at, first.created_at);
+        let (fetched, data) = cas.get_compiler_cache_entry(key).await.unwrap().unwrap();
+        assert_eq!(fetched.cas_hash, healed.cas_hash);
+        assert_eq!(data, b"healed-bytes");
+
+        // Authoritative overwrite mode still replaces valid entries.
+        let overwritten = cas
+            .put_compiler_cache_entry(key, b"auth-overwrite")
+            .await
+            .unwrap();
+        assert_ne!(overwritten.cas_hash, healed.cas_hash);
+        let (_, data2) = cas.get_compiler_cache_entry(key).await.unwrap().unwrap();
+        assert_eq!(data2, b"auth-overwrite");
     }
 
     #[tokio::test]

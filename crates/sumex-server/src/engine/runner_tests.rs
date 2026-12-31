@@ -510,14 +510,81 @@ fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
         schedule: None,
     };
 
-    assert!(compute_allow_compiler_cache_write(false, "LOW", &step));
-    assert!(compute_allow_compiler_cache_write(false, "MEDIUM", &step));
-    assert!(!compute_allow_compiler_cache_write(true, "LOW", &step));
-    assert!(!compute_allow_compiler_cache_write(false, "HIGH", &step));
-    assert!(!compute_allow_compiler_cache_write(false, "high", &step));
+    let eval_with = |risk_level, decision, violations: Vec<String>, contribs: Vec<String>| {
+        sumex_policy::PolicyEvaluation {
+            risk_level,
+            decision,
+            violations,
+            blast_radius_score: 0.0,
+            blast_radius_contributors: contribs,
+        }
+    };
+    let low_allow = eval_with(
+        sumex_policy::RiskLevel::Low,
+        sumex_policy::PolicyDecision::Allow,
+        vec![],
+        vec![],
+    );
+    let low_auto = eval_with(
+        sumex_policy::RiskLevel::Low,
+        sumex_policy::PolicyDecision::AutoMerge,
+        vec![],
+        vec![],
+    );
+    let med_allow = eval_with(
+        sumex_policy::RiskLevel::Medium,
+        sumex_policy::PolicyDecision::Allow,
+        vec![],
+        vec![],
+    );
+    let high_allow = eval_with(
+        sumex_policy::RiskLevel::High,
+        sumex_policy::PolicyDecision::Allow,
+        vec![],
+        vec![],
+    );
+    let low_review = eval_with(
+        sumex_policy::RiskLevel::Low,
+        sumex_policy::PolicyDecision::HumanReviewRequired,
+        vec![],
+        vec![],
+    );
+    let low_supp = eval_with(
+        sumex_policy::RiskLevel::Low,
+        sumex_policy::PolicyDecision::Allow,
+        vec!["LINT_OR_TEST_SUPPRESSION_ADDED".into()],
+        vec![],
+    );
+    let low_sens = eval_with(
+        sumex_policy::RiskLevel::Low,
+        sumex_policy::PolicyDecision::Allow,
+        vec![],
+        vec!["auth/mod.rs (sensitive prefix 'auth/')".into()],
+    );
+
+    assert!(compute_allow_compiler_cache_write(false, &low_allow, &step));
+    assert!(compute_allow_compiler_cache_write(false, &low_auto, &step));
+    assert!(!compute_allow_compiler_cache_write(
+        false, &med_allow, &step
+    ));
+    assert!(!compute_allow_compiler_cache_write(true, &low_allow, &step));
+    assert!(!compute_allow_compiler_cache_write(
+        false,
+        &high_allow,
+        &step
+    ));
+    assert!(!compute_allow_compiler_cache_write(
+        false,
+        &low_review,
+        &step
+    ));
+    assert!(!compute_allow_compiler_cache_write(false, &low_supp, &step));
+    assert!(!compute_allow_compiler_cache_write(false, &low_sens, &step));
 
     step.isolation = sumex_core::IsolationTier::EphemeralVm;
-    assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
+    assert!(!compute_allow_compiler_cache_write(
+        false, &low_allow, &step
+    ));
     assert!(!compute_hydrate_cargo_target_seed(
         true,
         true,
@@ -529,7 +596,9 @@ fn issue_273_compiler_cache_write_and_seed_hydration_policies_fail_closed() {
 
     step.isolation = sumex_core::IsolationTier::Auto;
     step.stage = sumex_core::Stage::Release;
-    assert!(!compute_allow_compiler_cache_write(false, "LOW", &step));
+    assert!(!compute_allow_compiler_cache_write(
+        false, &low_allow, &step
+    ));
     assert!(!compute_hydrate_cargo_target_seed(
         true,
         true,
@@ -796,7 +865,7 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
     };
     assert!(!compute_allow_compiler_cache_write(
         false,
-        high_review.risk_level.as_str(),
+        &high_review,
         &pages_step
     ));
     assert!(!compute_hydrate_cargo_target_seed(
@@ -808,8 +877,13 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
         &pages_step
     ));
 
-    let allow_pages =
-        compute_allow_compiler_cache_write(false, med_review.risk_level.as_str(), &pages_step);
+    // Issue #403: MEDIUM review runs must not write shared compiler caches; clean LOW runs may.
+    assert!(!compute_allow_compiler_cache_write(
+        false,
+        &med_review,
+        &pages_step
+    ));
+    let allow_pages = compute_allow_compiler_cache_write(false, &low_auto, &pages_step);
     assert!(allow_pages);
     assert!(compute_hydrate_cargo_target_seed(
         allow_pages,
@@ -823,7 +897,7 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
     pages_step.stage = sumex_core::Stage::Release;
     assert!(!compute_allow_compiler_cache_write(
         false,
-        med_review.risk_level.as_str(),
+        &low_auto,
         &pages_step
     ));
     assert!(!compute_hydrate_cargo_target_seed(
@@ -839,7 +913,7 @@ fn issue_294_and_300_warm_trunk_routing_never_downgrades_risk_level() {
     pages_step.isolation = sumex_core::IsolationTier::EphemeralVm;
     assert!(!compute_allow_compiler_cache_write(
         false,
-        med_review.risk_level.as_str(),
+        &low_auto,
         &pages_step
     ));
     assert!(!compute_hydrate_cargo_target_seed(

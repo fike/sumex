@@ -151,6 +151,7 @@ pub struct HttpSecurityConfig {
     pub strict_loopback_host: bool,
     pub allowed_hosts: Vec<String>,
     pub allowed_origins: Vec<String>,
+    pub expected_scheme: String,
     pub rate_limit_per_sec: u32,
     pub rate_limit_burst: u32,
     pub max_http_concurrency: usize,
@@ -164,12 +165,21 @@ impl Default for HttpSecurityConfig {
             strict_loopback_host: true,
             allowed_hosts: Vec::new(),
             allowed_origins: Vec::new(),
+            expected_scheme: "http".to_string(),
             rate_limit_per_sec: 120,
             rate_limit_burst: 240,
             max_http_concurrency: 128,
             max_sse_connections: 64,
             sse_idle_timeout: Duration::from_secs(300),
         }
+    }
+}
+
+impl HttpSecurityConfig {
+    /// Sets the expected transport scheme (`"http"` or `"https"`) used for Origin validation.
+    pub fn with_expected_scheme(mut self, scheme: impl Into<String>) -> Self {
+        self.expected_scheme = scheme.into().to_ascii_lowercase();
+        self
     }
 }
 
