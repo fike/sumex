@@ -984,7 +984,10 @@ fn resolve_test_fn_scope(
         }
         parts.reverse();
         parts.push(fn_label);
-        return ((scope_node.start_byte(), scope_node.end_byte()), parts.join("::"));
+        return (
+            (scope_node.start_byte(), scope_node.end_byte()),
+            parts.join("::"),
+        );
     }
 
     let mut scope_node = cap_node.parent().unwrap_or(cap_node);

@@ -3940,7 +3940,8 @@ mod tests {
             true,
             &[],
             "",
-            &[PolicyFileDelta::upsert("tests/a.rs", new_rs).with_previous_content(Some(old_rs.to_vec()))],
+            &[PolicyFileDelta::upsert("tests/a.rs", new_rs)
+                .with_previous_content(Some(old_rs.to_vec()))],
         );
         assert!(ev_extra.violations.is_empty(), "{ev_extra:?}");
         assert_eq!(ev_extra.decision, PolicyDecision::AutoMerge);
@@ -3975,7 +3976,8 @@ mod tests {
             true,
             &[],
             "",
-            &[PolicyFileDelta::upsert("tests/a.rs", new_unscoped).with_previous_content(Some(old_unscoped.to_vec()))],
+            &[PolicyFileDelta::upsert("tests/a.rs", new_unscoped)
+                .with_previous_content(Some(old_unscoped.to_vec()))],
         );
         assert!(
             ev_unscoped
@@ -3991,7 +3993,8 @@ mod tests {
             true,
             &[],
             "",
-            &[PolicyFileDelta::upsert("tests/a.rs", new_sup_move).with_previous_content(Some(old_sup_move.to_vec()))],
+            &[PolicyFileDelta::upsert("tests/a.rs", new_sup_move)
+                .with_previous_content(Some(old_sup_move.to_vec()))],
         );
         assert!(
             ev_sup_move
@@ -4001,13 +4004,16 @@ mod tests {
         );
 
         // 6. Same-hunk suppression smuggling: fn a -> unscoped (total unchanged!) -> LINT_OR_TEST_SUPPRESSION_ADDED
-        let old_sup_unsc = b"#[test]\n#[ignore]\nfn a() {\n    assert_eq!(x, 1);\n}\nfn helper() {}\n";
-        let new_sup_unsc = b"#[test]\nfn a() {\n    assert_eq!(x, 1);\n}\n#[allow(dead_code)]\nfn helper() {}\n";
+        let old_sup_unsc =
+            b"#[test]\n#[ignore]\nfn a() {\n    assert_eq!(x, 1);\n}\nfn helper() {}\n";
+        let new_sup_unsc =
+            b"#[test]\nfn a() {\n    assert_eq!(x, 1);\n}\n#[allow(dead_code)]\nfn helper() {}\n";
         let ev_sup_unsc = engine.evaluate_patch(
             true,
             &[],
             "",
-            &[PolicyFileDelta::upsert("tests/a.rs", new_sup_unsc).with_previous_content(Some(old_sup_unsc.to_vec()))],
+            &[PolicyFileDelta::upsert("tests/a.rs", new_sup_unsc)
+                .with_previous_content(Some(old_sup_unsc.to_vec()))],
         );
         assert!(
             ev_sup_unsc
@@ -4041,7 +4047,8 @@ mod tests {
             true,
             &[],
             "",
-            &[PolicyFileDelta::upsert("tests/a.rs", new_ctx_sup).with_previous_content(Some(old_ctx_sup.to_vec()))],
+            &[PolicyFileDelta::upsert("tests/a.rs", new_ctx_sup)
+                .with_previous_content(Some(old_ctx_sup.to_vec()))],
         );
         assert!(ev_ctx_sup.violations.is_empty(), "{ev_ctx_sup:?}");
         assert_eq!(ev_ctx_sup.decision, PolicyDecision::AutoMerge);
@@ -4053,7 +4060,8 @@ mod tests {
             true,
             &[],
             "",
-            &[PolicyFileDelta::upsert("web/a.test.ts", new_ts).with_previous_content(Some(old_ts.to_vec()))],
+            &[PolicyFileDelta::upsert("web/a.test.ts", new_ts)
+                .with_previous_content(Some(old_ts.to_vec()))],
         );
         assert!(
             ev_ts
@@ -4084,11 +4092,26 @@ mod tests {
         }
         for (path, line) in [
             ("tests/a.rs", "let broken = (\n+#[cfg(not(test))]\n"),
-            ("web/a.test.ts", "function broken( {\n+fit('a', () => {});\n"),
-            ("web/a.test.ts", "function broken( {\n+xdescribe('a', () => {});\n"),
-            ("web/a.test.ts", "function broken( {\n+fdescribe('a', () => {});\n"),
-            ("web/a.test.ts", "function broken( {\n+xit('a', () => {});\n"),
-            ("web/a.test.ts", "function broken( {\n+xtest('a', () => {});\n"),
+            (
+                "web/a.test.ts",
+                "function broken( {\n+fit('a', () => {});\n",
+            ),
+            (
+                "web/a.test.ts",
+                "function broken( {\n+xdescribe('a', () => {});\n",
+            ),
+            (
+                "web/a.test.ts",
+                "function broken( {\n+fdescribe('a', () => {});\n",
+            ),
+            (
+                "web/a.test.ts",
+                "function broken( {\n+xit('a', () => {});\n",
+            ),
+            (
+                "web/a.test.ts",
+                "function broken( {\n+xtest('a', () => {});\n",
+            ),
         ] {
             let diff = format!(
                 "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,2 @@\n {line}"
