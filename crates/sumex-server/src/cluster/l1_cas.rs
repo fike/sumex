@@ -388,7 +388,7 @@ impl L1CasStore {
                     .ok()
                     .and_then(|m| m.elapsed().ok())
                     .is_some_and(|age| age >= min_age);
-                if is_old && std::fs::remove_dir_all(&path).is_ok() {
+                if is_old && sumex_runner::remove_dir_all_writable(&path).is_ok() {
                     swept_ws = swept_ws.saturating_add(1);
                 }
             }

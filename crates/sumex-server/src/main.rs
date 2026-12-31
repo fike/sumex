@@ -1297,11 +1297,14 @@ async fn run_server_with_shutdown(
             tracing::warn!(error = %e, "failed clearing stale step_queue_entries rows during startup");
         }
     }
-    let swept_socks = sumex_runner::firecracker::sweep_stale_socket_dirs(Duration::from_secs(300));
-    if swept_socks > 0 {
+    let swept_runner = sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(300));
+    if swept_runner.any_reaped() {
         tracing::info!(
-            swept_socket_dirs = swept_socks,
-            "reaped stale Firecracker socket directories on startup"
+            reaped_processes = swept_runner.reaped_processes,
+            unmounted_overlays = swept_runner.unmounted_overlays,
+            removed_temp_dirs = swept_runner.removed_temp_dirs,
+            removed_socket_dirs = swept_runner.removed_socket_dirs,
+            "reaped stale runner artifacts on startup"
         );
     }
     let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;

@@ -1018,7 +1018,7 @@ fn remove_gc_candidate(
         }
         return None;
     }
-    let removed = std::fs::remove_dir_all(&candidate.path).is_ok();
+    let removed = sumex_runner::remove_dir_all_writable(&candidate.path).is_ok();
     if let Some(ref f) = lock_guard {
         let _ = f.unlock();
     }
@@ -1658,6 +1658,28 @@ async fn run_worker_with_shutdown(
             "reaped stale worker artifacts from prior run"
         );
     }
+    let swept_runner = sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(300));
+    if swept_runner.any_reaped() {
+        tracing::info!(
+            reaped_processes = swept_runner.reaped_processes,
+            unmounted_overlays = swept_runner.unmounted_overlays,
+            removed_temp_dirs = swept_runner.removed_temp_dirs,
+            removed_socket_dirs = swept_runner.removed_socket_dirs,
+            "reaped stale runner artifacts on worker startup"
+        );
+    }
+    if matches!(args.runner, WorkerRunnerBackend::Firecracker) {
+        let swept_snaps = sumex_runner::firecracker::sweep_stale_snapshot_temps(
+            &args.fc_snapshot_dir,
+            Duration::from_secs(0),
+        );
+        if swept_snaps > 0 {
+            tracing::info!(
+                swept_snapshot_temps = swept_snaps,
+                "reaped stale Firecracker snapshot temp files on worker startup"
+            );
+        }
+    }
 
     let mut extra_env = build_worker_extra_env(
         &args.data_dir,
@@ -1958,6 +1980,20 @@ async fn run_worker_with_shutdown(
                             bytes_reclaimed = report.bytes_reclaimed,
                             entries_removed = report.entries_removed,
                             "completed periodic L1 CAS LRU eviction sweep"
+                        );
+                    }
+                    if let Ok(runner_rep) = tokio::task::spawn_blocking(|| {
+                        sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(300))
+                    })
+                    .await
+                        && runner_rep.any_reaped()
+                    {
+                        tracing::info!(
+                            reaped_processes = runner_rep.reaped_processes,
+                            unmounted_overlays = runner_rep.unmounted_overlays,
+                            removed_temp_dirs = runner_rep.removed_temp_dirs,
+                            removed_socket_dirs = runner_rep.removed_socket_dirs,
+                            "reaped stale runner artifacts during periodic worker GC"
                         );
                     }
                 }

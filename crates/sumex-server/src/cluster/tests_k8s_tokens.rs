@@ -1382,6 +1382,15 @@ fn issue_204_l1_cas_sweep_stale_artifacts_reaps_orphans_and_skips_symlinks() {
     let fresh_ws = ws_dir.join("step-fresh");
     let real_target = dir.path().join("real-ws");
     std::fs::create_dir_all(&stale_ws).unwrap();
+    let ro_sub = stale_ws.join("go-mod");
+    std::fs::create_dir_all(&ro_sub).unwrap();
+    let ro_file = ro_sub.join("mod.txt");
+    std::fs::write(&ro_file, b"ro").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
     std::fs::create_dir_all(&fresh_ws).unwrap();
     std::fs::create_dir_all(&real_target).unwrap();
     let ws_link = ws_dir.join("step-link");

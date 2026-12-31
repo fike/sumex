@@ -356,7 +356,58 @@ if [[ -n "$COVERAGE_FILE" ]]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "${TMP_DIR:-}"' EXIT INT TERM
+# shellcheck disable=SC2329
+cleanup_sumex_stale_overlays() {
+  local base_dir d marker owner_pid merged
+  for base_dir in /tmp "${TMPDIR:-}"; do
+    [[ -n "$base_dir" && -d "$base_dir" ]] || continue
+    for d in "$base_dir"/sumex-ovl-*; do
+      [[ -d "$d" && ! -L "$d" && -O "$d" ]] || continue
+      marker="${d}/.sumex-owner-pid"
+      [[ -f "$marker" && ! -L "$marker" ]] || continue
+      owner_pid="$(awk -F= '$1 == "owner_pid" { gsub(/[^0-9]/, "", $2); print $2; exit }' "$marker" 2>/dev/null || true)"
+      [[ -n "$owner_pid" ]] || continue
+      if kill -0 "$owner_pid" 2>/dev/null; then
+        continue
+      fi
+      merged="${d}/merged"
+      if [[ -d "$merged" ]]; then
+        if command -v mountpoint >/dev/null 2>&1; then
+          if mountpoint -q "$merged" 2>/dev/null; then
+            fusermount3 -u "$merged" 2>/dev/null \
+              || fusermount -u "$merged" 2>/dev/null \
+              || umount "$merged" 2>/dev/null \
+              || fusermount3 -u -z "$merged" 2>/dev/null \
+              || fusermount -u -z "$merged" 2>/dev/null \
+              || umount -l "$merged" 2>/dev/null \
+              || continue
+          fi
+        elif [[ -r /proc/self/mountinfo ]] && grep -qF " ${merged} " /proc/self/mountinfo 2>/dev/null; then
+          fusermount3 -u "$merged" 2>/dev/null \
+            || fusermount -u "$merged" 2>/dev/null \
+            || umount "$merged" 2>/dev/null \
+            || fusermount3 -u -z "$merged" 2>/dev/null \
+            || fusermount -u -z "$merged" 2>/dev/null \
+            || umount -l "$merged" 2>/dev/null \
+            || continue
+        elif [[ ! -r /proc/self/mountinfo ]]; then
+          continue
+        fi
+      fi
+      chmod -R u+w "$d" 2>/dev/null || true
+      rm -rf "$d" 2>/dev/null || true
+    done
+  done
+}
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR:-}" ]]; then
+    chmod -R u+w "${TMP_DIR}" 2>/dev/null || true
+    rm -rf "${TMP_DIR}" 2>/dev/null || true
+  fi
+  cleanup_sumex_stale_overlays
+}
+trap cleanup EXIT INT TERM
 
 EFFECTIVE_COVERAGE=""
 if [[ -n "$COVERAGE_FILE" ]]; then
