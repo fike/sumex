@@ -17,11 +17,12 @@ sumex import-gha --workflow .github/workflows/ci.yml --out .sumex/pipeline.ts
 # Pass --force to overwrite an existing destination file (symlinks are always refused)
 ```
 
-`sumex import-gha` automatically extracts `run:` commands, `needs:` job dependencies (`depends_on`), `working-directory` (`workdir`), `timeout-minutes` (`resources.timeout_ms`), topologically ordered `env:` references, `on.schedule[].cron` (`schedule: { cron }`), and word-boundary polyglot `distiller` presets (`cargo`, `tsc`, `jest` for Jest/Vitest, `pytest`, `go`, `junit` for Maven/Gradle/`javac`) plus language-specific `inputs`. It refuses symlink outputs and existing destination files without `--force`, and prints stderr warnings for skipped `uses:` wrappers (`actions/checkout`, `actions/cache`, `actions/setup-*`), `if:` conditions, `services:`, `continue-on-error`, extra cron entries, matrices truncated past `32` combinations, cyclic `env:` references, and non-POSIX shells (`python`, `pwsh`, `cmd`).
+- `sumex import-gha` emits zero-shell `command`/`commands` with declarative static `env` for simple `run:` steps, falling back to `sh -ec` / `bash -eo pipefail -c` for shell syntax or dynamic `env`. It maps `needs:`, `working-directory`, `timeout-minutes`, validated `on.schedule[].cron` (`stage: "scheduled"` when schedule-only), leaf `continue-on-error: true` (`blocking: false`), language-sized `resources`, auto Jest `--maxWorkers`, and polyglot `distiller`/`inputs`.
+- It refuses symlink outputs and existing files without `--force`, adds sanitized `// TODO(import-gha)` comments for unsupported `${{ ... }}` expressions, and prints stderr warnings for skipped `uses:`, `if:`, `services:`, non-leaf/dynamic `continue-on-error`, invalid/extra cron entries, mixed triggers, runner-stripped `env`, matrices truncated past `32`, cyclic `env:`, and non-POSIX shells (`python`, `pwsh`, `cmd`).
 
 ## 2. Refine the Imported `.sumex/pipeline.ts`
 
-1. **Eliminate Shell Wrappers:** If a multi-line `run:` block was imported as a shell invocation, replace it with `commands: [["prog1", ...], ["prog2", ...]]` and declarative static `env: Record<string, string>` (avoiding `["sh", "-c", ...]`), split discrete phases across `step(...)` nodes linked via `depends_on`, or invoke a versioned repository script (`./deploy/scripts/...`).
+1. **Eliminate Remaining Shell Wrappers:** For any step that fell back to `sh -ec` / `bash -eo pipefail -c` due to shell syntax or dynamic `env`, replace it with `commands: [["prog1", ...], ["prog2", ...]]` and declarative static `env: Record<string, string>`, split discrete phases across `step(...)` nodes linked via `depends_on`, or invoke a versioned repository script (`./deploy/scripts/...`).
 2. **Map Lifecycle Stages (`stage`):**
    - Pull request & default validation -> `"pre_pr"` (default)
    - Main branch deployment / Pages publish -> `"post_merge"` (set `cache_policy: "disabled"`)

@@ -43,7 +43,7 @@ Sumex lets teams write typed, refactoring-friendly DAGs in `.sumex/pipeline.ts` 
 - **DAG planning & ready-queue scheduling (`depends_on` & `parallel(...)`):** `DagSpec` validates the DAG and computes topological levels. At runtime, `DagReadyQueue` (`#342`) replaces global wave barriers—dispatching each step **as soon as all its `depends_on` predecessors pass**, ordered Longest-Processing-Time-First (LPT) from historical durations.
   - **Failure & cancellation:** When a blocking step fails, new ready steps stop dispatching. Siblings with `cancel_on_wave_failure: true` cancel immediately to free queue slots, while normal siblings finish reporting diagnostics.
   - **`parallel(...)` helper:** Returns its array unchanged for readability—spread it as `...parallel([...])` inside `steps: [...]`.
-- **Shell-free `command` / `commands` vs. `sumex import-gha`:** Native Sumex steps execute `command: string[]` or sequential `commands: string[][]` directly via `execve` argument arrays without `sh -c`. When migrating existing YAML workflows with `sumex import-gha`, imported `run:` shell scripts are wrapped in `sh -ec` (or `bash -eo pipefail -c`) so multi-line scripts continue working immediately until you refactor them into direct argument vectors.
+- **Shell-free `command` / `commands` vs. `sumex import-gha`:** Native Sumex steps execute `command: string[]` or `commands: string[][]` directly via `execve` argument arrays without `sh -c`. `sumex import-gha` emits zero-shell `command`/`commands` arrays with declarative `env` for simple `run:` steps, falling back to `sh -ec` (or `bash -eo pipefail -c`) only for shell syntax or dynamic `env` bindings.
 
 Full DSL schema details live in [TypeScript Pipeline DSL & `@sumex/sdk`](../reference/pipeline-sdk.md).
 
