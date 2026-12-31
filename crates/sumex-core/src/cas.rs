@@ -295,6 +295,13 @@ pub fn is_cacheable_mutant_outcome(outcome: &str) -> bool {
     matches!(outcome, "caught" | "unviable")
 }
 
+/// Byte deltas written to CAS objects and the distinct `compiler_cache` index after persistence commits.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CasWriteDelta {
+    pub total_cas_bytes: u64,
+    pub compiler_cache_bytes: u64,
+}
+
 /// Configuration options for a single CAS garbage collection cycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GcOptions {
@@ -464,6 +471,7 @@ pub struct CasStore {
     pool: SqlitePool,
     active_runs: Arc<Mutex<ActiveRunsState>>,
     max_blob_bytes: usize,
+    write_observer: Option<Arc<dyn Fn(CasWriteDelta) + Send + Sync>>,
 }
 
 impl CasStore {
@@ -495,11 +503,9 @@ impl CasStore {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            .pragma("journal_size_limit", "67108864")
             .busy_timeout(std::time::Duration::from_secs(30));
         let pool = SqlitePool::connect_with(opts).await?;
-        let _ = sqlx::query("PRAGMA journal_size_limit = 67108864;")
-            .execute(&pool)
-            .await;
 
         apply_schema_migrations(&pool).await?;
         let _ = init_lock.unlock();
@@ -511,6 +517,7 @@ impl CasStore {
             pool,
             active_runs: Arc::new(Mutex::new(ActiveRunsState::default())),
             max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
+            write_observer: None,
         })
     }
 
@@ -518,6 +525,23 @@ impl CasStore {
     pub fn with_max_blob_bytes(mut self, max_bytes: usize) -> Self {
         self.max_blob_bytes = max_bytes;
         self
+    }
+
+    /// Installs an observer invoked with exact newly written CAS byte deltas after persistence commits.
+    pub fn with_write_observer(
+        mut self,
+        observer: Arc<dyn Fn(CasWriteDelta) + Send + Sync>,
+    ) -> Self {
+        self.write_observer = Some(observer);
+        self
+    }
+
+    fn notify_write(&self, delta: CasWriteDelta) {
+        if (delta.total_cas_bytes != 0 || delta.compiler_cache_bytes != 0)
+            && let Some(ref observer) = self.write_observer
+        {
+            observer(delta);
+        }
     }
 
     /// Returns the maximum permitted byte size for single CAS blob reads and writes.
@@ -544,6 +568,15 @@ impl CasStore {
 
     /// Stores arbitrary bytes in content-addressable storage atomically and returns `sha256:<hex>`.
     pub async fn put_blob(&self, bytes: &[u8]) -> Result<String> {
+        let (hash, written_bytes) = self.put_blob_inner(bytes).await?;
+        self.notify_write(CasWriteDelta {
+            total_cas_bytes: written_bytes,
+            compiler_cache_bytes: 0,
+        });
+        Ok(hash)
+    }
+
+    async fn put_blob_inner(&self, bytes: &[u8]) -> Result<(String, u64)> {
         if bytes.len() > self.max_blob_bytes {
             return Err(CasError::BlobTooLarge {
                 label: format!("payload ({} bytes)", bytes.len()),
@@ -572,7 +605,7 @@ impl CasStore {
         let cap_dir = Arc::clone(&self.objects_cap_dir);
         let shard_dir = self.objects_dir.join(&shard);
         let payload = bytes.to_vec();
-        tokio::task::spawn_blocking(move || -> Result<()> {
+        let written_bytes = tokio::task::spawn_blocking(move || -> Result<u64> {
             let needs_write = match cap_dir.metadata(&rel_path) {
                 Ok(meta) => !existing_blob_matches(
                     &meta,
@@ -598,12 +631,14 @@ impl CasStore {
                     let _ = cap_dir.remove_file(&tmp_rel);
                 }
                 res?;
+                Ok(payload.len() as u64)
+            } else {
+                Ok(0)
             }
-            Ok(())
         })
         .await??;
 
-        Ok(digest.prefixed())
+        Ok((digest.prefixed(), written_bytes))
     }
 
     pub async fn get_blob(&self, hash: &str) -> Result<Vec<u8>> {
@@ -1617,15 +1652,38 @@ impl CasStore {
         overwrite: bool,
         after_put_blob: F,
     ) -> Result<CompilerCacheMeta> {
+        self.put_compiler_cache_entry_with_hooks(
+            cache_key,
+            bytes,
+            overwrite,
+            after_put_blob,
+            std::future::ready(()),
+        )
+        .await
+    }
+
+    async fn put_compiler_cache_entry_with_hooks<
+        F1: std::future::Future<Output = ()>,
+        F2: std::future::Future<Output = ()>,
+    >(
+        &self,
+        cache_key: &str,
+        bytes: &[u8],
+        overwrite: bool,
+        after_put_blob: F1,
+        after_missing_check: F2,
+    ) -> Result<CompilerCacheMeta> {
         if !is_valid_compiler_cache_key(cache_key) {
             anyhow::bail!("invalid compiler cache key");
         }
         let active_guard = self.enter_active_run();
-        let cas_hash = self.put_blob(bytes).await?;
+        let (cas_hash, written_bytes) = self.put_blob_inner(bytes).await?;
         after_put_blob.await;
         let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
         let size_bytes = bytes.len() as u64;
         if overwrite {
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+            let hash_already_indexed = compiler_cache_has_hash(&mut *tx, &cas_hash).await?;
             sqlx::query(
                 r#"
                 INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
@@ -1641,9 +1699,14 @@ impl CasStore {
             .bind(size_bytes as i64)
             .bind(now_ms)
             .bind(now_ms)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await?;
+            tx.commit().await?;
             drop(active_guard);
+            self.notify_write(CasWriteDelta {
+                total_cas_bytes: written_bytes,
+                compiler_cache_bytes: if hash_already_indexed { 0 } else { size_bytes },
+            });
             return Ok(CompilerCacheMeta {
                 cache_key: cache_key.to_string(),
                 cas_hash,
@@ -1653,7 +1716,9 @@ impl CasStore {
             });
         }
 
-        sqlx::query(
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let hash_already_indexed = compiler_cache_has_hash(&mut *tx, &cas_hash).await?;
+        let inserted = sqlx::query(
             r#"
             INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
             VALUES (?, ?, ?, ?, ?)
@@ -1665,41 +1730,101 @@ impl CasStore {
         .bind(size_bytes as i64)
         .bind(now_ms)
         .bind(now_ms)
-        .execute(&self.pool)
-        .await?;
-        let mut meta =
-            self.head_compiler_cache_entry(cache_key)
-                .await?
-                .unwrap_or(CompilerCacheMeta {
-                    cache_key: cache_key.to_string(),
-                    cas_hash: cas_hash.clone(),
-                    size_bytes,
-                    created_at: now_ms,
-                    last_accessed_at: now_ms,
-                });
-        let existing_present = Sha256Digest::parse(&meta.cas_hash)
-            .is_ok_and(|d| self.objects_dir.join(d.relative_object_path()).is_file());
-        if !existing_present {
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if inserted > 0 {
+            tx.commit().await?;
+            drop(active_guard);
+            self.notify_write(CasWriteDelta {
+                total_cas_bytes: written_bytes,
+                compiler_cache_bytes: if hash_already_indexed { 0 } else { size_bytes },
+            });
+            return Ok(CompilerCacheMeta {
+                cache_key: cache_key.to_string(),
+                cas_hash,
+                size_bytes,
+                created_at: now_ms,
+                last_accessed_at: now_ms,
+            });
+        }
+        let existing = fetch_compiler_cache_meta(&mut *tx, cache_key)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("compiler_cache row missing after conflict for {cache_key}")
+            })?;
+        tx.commit().await?;
+
+        let existing_present = match Sha256Digest::parse(&existing.cas_hash) {
+            Ok(d) => fs::try_exists(self.objects_dir.join(d.relative_object_path()))
+                .await
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if existing_present {
+            drop(active_guard);
+            self.notify_write(CasWriteDelta {
+                total_cas_bytes: written_bytes,
+                compiler_cache_bytes: 0,
+            });
+            return Ok(existing);
+        }
+
+        after_missing_check.await;
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let hash_already_indexed = compiler_cache_has_hash(&mut *tx, &cas_hash).await?;
+        let updated = sqlx::query(
+            r#"
+            UPDATE compiler_cache
+            SET cas_hash = ?, size_bytes = ?, last_accessed_at = ?
+            WHERE cache_key = ? AND cas_hash = ?
+            "#,
+        )
+        .bind(&cas_hash)
+        .bind(size_bytes as i64)
+        .bind(now_ms)
+        .bind(cache_key)
+        .bind(&existing.cas_hash)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        let mutated = if updated > 0 {
+            true
+        } else {
             sqlx::query(
                 r#"
-                UPDATE compiler_cache
-                SET cas_hash = ?, size_bytes = ?, last_accessed_at = ?
-                WHERE cache_key = ? AND cas_hash = ?
+                INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(cache_key) DO NOTHING
                 "#,
             )
+            .bind(cache_key)
             .bind(&cas_hash)
             .bind(size_bytes as i64)
             .bind(now_ms)
-            .bind(cache_key)
-            .bind(&meta.cas_hash)
-            .execute(&self.pool)
-            .await?;
-            if let Some(updated) = self.head_compiler_cache_entry(cache_key).await? {
-                meta = updated;
-            }
-        }
+            .bind(now_ms)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                > 0
+        };
+        let final_meta = fetch_compiler_cache_meta(&mut *tx, cache_key)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("compiler_cache row missing after heal/reinsert for {cache_key}")
+            })?;
+        tx.commit().await?;
         drop(active_guard);
-        Ok(meta)
+        self.notify_write(CasWriteDelta {
+            total_cas_bytes: written_bytes,
+            compiler_cache_bytes: if mutated && !hash_already_indexed {
+                size_bytes
+            } else {
+                0
+            },
+        });
+        Ok(final_meta)
     }
 
     /// Looks up metadata for a remote `sccache` entry without reading blob bytes.
@@ -1710,19 +1835,7 @@ impl CasStore {
         if !is_valid_compiler_cache_key(cache_key) {
             anyhow::bail!("invalid compiler cache key");
         }
-        let row = sqlx::query(
-            "SELECT cache_key, cas_hash, size_bytes, created_at, last_accessed_at FROM compiler_cache WHERE cache_key = ?",
-        )
-        .bind(cache_key)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(|r| CompilerCacheMeta {
-            cache_key: r.get("cache_key"),
-            cas_hash: r.get("cas_hash"),
-            size_bytes: r.get::<i64, _>("size_bytes").max(0) as u64,
-            created_at: r.get("created_at"),
-            last_accessed_at: r.get("last_accessed_at"),
-        }))
+        fetch_compiler_cache_meta(&self.pool, cache_key).await
     }
 
     async fn self_heal_missing_compiler_cache_row(
@@ -1839,11 +1952,34 @@ impl CasStore {
         pinned_hashes: &HashSet<String>,
         batch_size: usize,
     ) -> Result<(u64, u64, HashSet<String>)> {
+        self.evict_compiler_cache_to_quota_with_hooks(
+            max_bytes,
+            pinned_hashes,
+            batch_size,
+            std::future::ready(()),
+            std::future::ready(()),
+        )
+        .await
+    }
+
+    async fn evict_compiler_cache_to_quota_with_hooks<
+        F1: std::future::Future<Output = ()>,
+        F2: std::future::Future<Output = ()>,
+    >(
+        &self,
+        max_bytes: u64,
+        pinned_hashes: &HashSet<String>,
+        batch_size: usize,
+        after_agg: F1,
+        after_snapshot: F2,
+    ) -> Result<(u64, u64, HashSet<String>)> {
+        let mut read_tx = self.pool.begin().await?;
         let agg_rows = sqlx::query(
             "SELECT cas_hash, COUNT(*) AS cnt, MAX(size_bytes) AS sz FROM compiler_cache GROUP BY cas_hash",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *read_tx)
         .await?;
+        after_agg.await;
         let mut ref_counts: HashMap<String, u64> = HashMap::new();
         let mut hash_sizes: HashMap<String, u64> = HashMap::new();
         for row in agg_rows {
@@ -1858,12 +1994,13 @@ impl CasStore {
         }
         let mut distinct_bytes: u64 = hash_sizes.values().copied().fold(0u64, u64::saturating_add);
         if distinct_bytes <= max_bytes {
+            read_tx.commit().await?;
             return Ok((0, 0, HashSet::new()));
         }
 
-        let mut to_delete: Vec<i64> = Vec::new();
-        let mut evicted_hashes: HashSet<String> = HashSet::new();
-        let mut evicted_bytes = 0u64;
+        let mut planned_rc = ref_counts.clone();
+        let mut to_delete: Vec<(i64, i64)> = Vec::new();
+        let mut planned_entries: Vec<(i64, String)> = Vec::new();
         let mut last_ts = i64::MIN;
         let mut last_rowid = 0i64;
         'outer: loop {
@@ -1876,7 +2013,7 @@ impl CasStore {
             .bind(last_ts)
             .bind(last_rowid)
             .bind(GC_PAGE_SIZE)
-            .fetch_all(&self.pool)
+            .fetch_all(&mut *read_tx)
             .await?;
             if rows.is_empty() {
                 break;
@@ -1892,14 +2029,13 @@ impl CasStore {
                 if pinned_hashes.contains(&key) {
                     continue;
                 }
-                to_delete.push(rowid);
-                if let Some(rc) = ref_counts.get_mut(&key) {
+                to_delete.push((rowid, ts));
+                planned_entries.push((rowid, key.clone()));
+                if let Some(rc) = planned_rc.get_mut(&key) {
                     *rc = rc.saturating_sub(1);
                     if *rc == 0 {
                         let sz = hash_sizes.get(&key).copied().unwrap_or(0);
                         distinct_bytes = distinct_bytes.saturating_sub(sz);
-                        evicted_bytes = evicted_bytes.saturating_add(sz);
-                        evicted_hashes.insert(key);
                     }
                 }
                 if distinct_bytes <= max_bytes {
@@ -1907,9 +2043,27 @@ impl CasStore {
                 }
             }
         }
-        let deleted =
+        read_tx.commit().await?;
+
+        after_snapshot.await;
+
+        let deleted_rowids =
             delete_rowids_in_batches(&self.pool, "compiler_cache", &to_delete, batch_size).await?;
-        Ok((deleted, evicted_bytes, evicted_hashes))
+        let mut evicted_hashes: HashSet<String> = HashSet::new();
+        let mut evicted_bytes = 0u64;
+        for (rowid, key) in planned_entries {
+            if deleted_rowids.contains(&rowid)
+                && let Some(rc) = ref_counts.get_mut(&key)
+            {
+                *rc = rc.saturating_sub(1);
+                if *rc == 0 {
+                    let sz = hash_sizes.get(&key).copied().unwrap_or(0);
+                    evicted_bytes = evicted_bytes.saturating_add(sz);
+                    evicted_hashes.insert(key);
+                }
+            }
+        }
+        Ok((deleted_rowids.len() as u64, evicted_bytes, evicted_hashes))
     }
 
     async fn evict_all_caches_to_disk_quota(
@@ -1919,6 +2073,26 @@ impl CasStore {
         blob_sizes: &HashMap<[u8; 32], u64>,
         pinned_hashes: &HashSet<[u8; 32]>,
         batch_size: usize,
+    ) -> Result<Option<(u64, u64, HashSet<[u8; 32]>)>> {
+        self.evict_all_caches_to_disk_quota_with_hook(
+            max_bytes,
+            current_disk_bytes,
+            blob_sizes,
+            pinned_hashes,
+            batch_size,
+            std::future::ready(()),
+        )
+        .await
+    }
+
+    async fn evict_all_caches_to_disk_quota_with_hook<F: std::future::Future<Output = ()>>(
+        &self,
+        max_bytes: u64,
+        current_disk_bytes: u64,
+        blob_sizes: &HashMap<[u8; 32], u64>,
+        pinned_hashes: &HashSet<[u8; 32]>,
+        batch_size: usize,
+        after_snapshot: F,
     ) -> Result<Option<(u64, u64, HashSet<[u8; 32]>)>> {
         if current_disk_bytes <= max_bytes {
             return Ok(None);
@@ -2006,13 +2180,16 @@ impl CasStore {
         }
         read_tx.commit().await?;
 
+        after_snapshot.await;
+
         candidates.sort_by_key(|c| (c.ts, c.is_compiler, c.rowid));
 
         let mut remaining_bytes = current_disk_bytes;
-        let mut cc_rowids: Vec<i64> = Vec::new();
-        let mut ac_rowids: Vec<i64> = Vec::new();
-        let mut evicted_hashes: HashSet<[u8; 32]> = HashSet::new();
-        let mut evicted_bytes = 0u64;
+        let mut planned_rc = ref_counts.clone();
+        let mut cc_targets: Vec<(i64, i64)> = Vec::new();
+        let mut ac_targets: Vec<(i64, i64)> = Vec::new();
+        let mut cc_planned: Vec<(i64, Vec<[u8; 32]>)> = Vec::new();
+        let mut ac_planned: Vec<(i64, Vec<[u8; 32]>)> = Vec::new();
 
         for c in candidates {
             if remaining_bytes <= max_bytes {
@@ -2025,32 +2202,67 @@ impl CasStore {
                 continue;
             }
             if c.is_compiler {
-                cc_rowids.push(c.rowid);
+                cc_targets.push((c.rowid, c.ts));
+                cc_planned.push((c.rowid, c.hashes.clone()));
             } else {
-                ac_rowids.push(c.rowid);
+                ac_targets.push((c.rowid, c.ts));
+                ac_planned.push((c.rowid, c.hashes.clone()));
             }
             for h in c.hashes {
-                if let Some(rc) = ref_counts.get_mut(&h) {
+                if let Some(rc) = planned_rc.get_mut(&h) {
                     *rc = rc.saturating_sub(1);
                     if *rc == 0 && !protected_hashes.contains(&h) {
                         let sz = blob_sizes.get(&h).copied().unwrap_or(0);
                         remaining_bytes = remaining_bytes.saturating_sub(sz);
-                        evicted_bytes = evicted_bytes.saturating_add(sz);
-                        evicted_hashes.insert(h);
                     }
                 }
             }
         }
 
-        if cc_rowids.is_empty() && ac_rowids.is_empty() {
+        if cc_targets.is_empty() && ac_targets.is_empty() {
             return Ok(None);
         }
         let deleted_cc =
-            delete_rowids_in_batches(&self.pool, "compiler_cache", &cc_rowids, batch_size).await?;
+            delete_rowids_in_batches(&self.pool, "compiler_cache", &cc_targets, batch_size).await?;
         let deleted_ac =
-            delete_rowids_in_batches(&self.pool, "action_cache", &ac_rowids, batch_size).await?;
+            delete_rowids_in_batches(&self.pool, "action_cache", &ac_targets, batch_size).await?;
+        if deleted_cc.is_empty() && deleted_ac.is_empty() {
+            return Ok(None);
+        }
+
+        let mut evicted_hashes: HashSet<[u8; 32]> = HashSet::new();
+        let mut evicted_bytes = 0u64;
+        for (rowid, hashes) in cc_planned {
+            if deleted_cc.contains(&rowid) {
+                for h in hashes {
+                    if let Some(rc) = ref_counts.get_mut(&h) {
+                        *rc = rc.saturating_sub(1);
+                        if *rc == 0 && !protected_hashes.contains(&h) {
+                            let sz = blob_sizes.get(&h).copied().unwrap_or(0);
+                            evicted_bytes = evicted_bytes.saturating_add(sz);
+                            evicted_hashes.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+        for (rowid, hashes) in ac_planned {
+            if deleted_ac.contains(&rowid) {
+                for h in hashes {
+                    if let Some(rc) = ref_counts.get_mut(&h) {
+                        *rc = rc.saturating_sub(1);
+                        if *rc == 0 && !protected_hashes.contains(&h) {
+                            let sz = blob_sizes.get(&h).copied().unwrap_or(0);
+                            evicted_bytes = evicted_bytes.saturating_add(sz);
+                            evicted_hashes.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Some((
-            deleted_cc.saturating_add(deleted_ac),
+            (deleted_cc.len() as u64).saturating_add(deleted_ac.len() as u64),
             evicted_bytes,
             evicted_hashes,
         )))
@@ -2244,34 +2456,72 @@ impl CasStore {
     }
 }
 
+async fn fetch_compiler_cache_meta<'e, E>(
+    executor: E,
+    cache_key: &str,
+) -> Result<Option<CompilerCacheMeta>>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let row = sqlx::query(
+        "SELECT cache_key, cas_hash, size_bytes, created_at, last_accessed_at FROM compiler_cache WHERE cache_key = ?",
+    )
+    .bind(cache_key)
+    .fetch_optional(executor)
+    .await?;
+    Ok(row.map(|r| CompilerCacheMeta {
+        cache_key: r.get("cache_key"),
+        cas_hash: r.get("cas_hash"),
+        size_bytes: r.get::<i64, _>("size_bytes").max(0) as u64,
+        created_at: r.get("created_at"),
+        last_accessed_at: r.get("last_accessed_at"),
+    }))
+}
+
+async fn compiler_cache_has_hash<'e, E>(executor: E, cas_hash: &str) -> Result<bool>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let exists: Option<i64> =
+        sqlx::query_scalar("SELECT 1 FROM compiler_cache WHERE cas_hash = ? LIMIT 1")
+            .bind(cas_hash)
+            .fetch_optional(executor)
+            .await?;
+    Ok(exists.is_some())
+}
+
 async fn delete_rowids_in_batches(
     pool: &SqlitePool,
     table: &str,
-    rowids: &[i64],
+    targets: &[(i64, i64)],
     batch_size: usize,
-) -> Result<u64> {
-    if rowids.is_empty() {
-        return Ok(0);
-    }
-    let prefix = match table {
-        "compiler_cache" => "DELETE FROM compiler_cache WHERE rowid IN (",
-        "action_cache" => "DELETE FROM action_cache WHERE rowid IN (",
+) -> Result<HashSet<i64>> {
+    let delete_sql = match table {
+        "compiler_cache" => "DELETE FROM compiler_cache WHERE rowid = ? AND last_accessed_at <= ?",
+        "action_cache" => "DELETE FROM action_cache WHERE rowid = ? AND last_accessed_at <= ?",
         other => anyhow::bail!("unsupported table for batched delete: {other}"),
     };
+    if targets.is_empty() {
+        return Ok(HashSet::new());
+    }
     let step = batch_size.max(1);
-    let mut total = 0u64;
-    for chunk in rowids.chunks(step) {
-        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(prefix);
-        let mut separated = qb.separated(",");
-        for &rowid in chunk {
-            separated.push_bind(rowid);
-        }
-        separated.push_unseparated(")");
+    let mut deleted = HashSet::new();
+    for chunk in targets.chunks(step) {
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
-        total = total.saturating_add(qb.build().execute(&mut *tx).await?.rows_affected());
+        for &(rowid, expected_ts) in chunk {
+            let affected = sqlx::query(delete_sql)
+                .bind(rowid)
+                .bind(expected_ts)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            if affected > 0 {
+                deleted.insert(rowid);
+            }
+        }
         tx.commit().await?;
     }
-    Ok(total)
+    Ok(deleted)
 }
 
 type CasSweepResult = (u64, u64, u64, HashMap<[u8; 32], u64>);
@@ -6962,14 +7212,19 @@ mod tests {
         // Direct test of delete_rowids_in_batches (multiple chunks + invalid table).
         let b_dir = tempfile::tempdir().unwrap();
         let b_cas = CasStore::open(b_dir.path()).await.unwrap();
-        assert_eq!(
+        assert!(
             delete_rowids_in_batches(&b_cas.pool, "compiler_cache", &[], 2)
                 .await
-                .unwrap(),
-            0
+                .unwrap()
+                .is_empty()
         );
         assert!(
-            delete_rowids_in_batches(&b_cas.pool, "invalid_table", &[1], 2)
+            delete_rowids_in_batches(&b_cas.pool, "invalid_table", &[], 2)
+                .await
+                .is_err()
+        );
+        assert!(
+            delete_rowids_in_batches(&b_cas.pool, "invalid_table", &[(1, i64::MAX)], 2)
                 .await
                 .is_err()
         );
@@ -6977,18 +7232,23 @@ mod tests {
         for i in 0..5u8 {
             let k = format!("{:064x}", i + 1);
             b_cas.put_compiler_cache_entry(&k, &[i]).await.unwrap();
-            let rid: i64 =
-                sqlx::query_scalar("SELECT rowid FROM compiler_cache WHERE cache_key = ?")
-                    .bind(&k)
-                    .fetch_one(&b_cas.pool)
-                    .await
-                    .unwrap();
-            rowids.push(rid);
+            let row = sqlx::query(
+                "SELECT rowid, last_accessed_at FROM compiler_cache WHERE cache_key = ?",
+            )
+            .bind(&k)
+            .fetch_one(&b_cas.pool)
+            .await
+            .unwrap();
+            rowids.push((
+                row.get::<i64, _>("rowid"),
+                row.get::<i64, _>("last_accessed_at"),
+            ));
         }
         assert_eq!(
             delete_rowids_in_batches(&b_cas.pool, "compiler_cache", &rowids, 2)
                 .await
-                .unwrap(),
+                .unwrap()
+                .len(),
             5
         );
         assert_eq!(b_cas.compiler_cache_stats().await.unwrap().0, 0);
@@ -7118,5 +7378,841 @@ mod tests {
         let dir_meta = tempfile::tempdir().unwrap();
         let cas_meta = CasStore::open(dir_meta.path()).await.unwrap();
         exercise_metadata_store(&cas_meta, &cas_meta).await;
+    }
+
+    #[tokio::test]
+    async fn issue_452_sqlite_journal_size_limit_applied_to_all_pool_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let mut conns = Vec::new();
+        for _ in 0..5 {
+            conns.push(cas.pool.acquire().await.unwrap());
+        }
+        for (idx, conn) in conns.iter_mut().enumerate() {
+            let limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit;")
+                .fetch_one(&mut **conn)
+                .await
+                .unwrap();
+            assert_eq!(
+                limit, 67_108_864,
+                "pool connection {idx} must enforce journal_size_limit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_452_write_observer_reports_exact_deltas_for_blobs_and_compiler_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let events: Arc<Mutex<Vec<CasWriteDelta>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_obs = Arc::clone(&events);
+        let cas = CasStore::open(dir.path())
+            .await
+            .unwrap()
+            .with_write_observer(Arc::new(move |delta| {
+                events_obs.lock().unwrap().push(delta);
+            }));
+
+        let drain = || -> Vec<CasWriteDelta> { std::mem::take(&mut *events.lock().unwrap()) };
+
+        // Direct notify_write boundary checks (kills || / != mutants).
+        cas.notify_write(CasWriteDelta {
+            total_cas_bytes: 0,
+            compiler_cache_bytes: 0,
+        });
+        assert!(drain().is_empty());
+        cas.notify_write(CasWriteDelta {
+            total_cas_bytes: 7,
+            compiler_cache_bytes: 0,
+        });
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 7,
+                compiler_cache_bytes: 0
+            }]
+        );
+        cas.notify_write(CasWriteDelta {
+            total_cas_bytes: 0,
+            compiler_cache_bytes: 9,
+        });
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 0,
+                compiler_cache_bytes: 9
+            }]
+        );
+
+        // put_blob reports written bytes only on create or heal.
+        let blob_hash = cas.put_blob(b"hello-world").await.unwrap();
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 11,
+                compiler_cache_bytes: 0
+            }]
+        );
+        assert_eq!(cas.put_blob(b"hello-world").await.unwrap(), blob_hash);
+        assert!(drain().is_empty());
+
+        // Corrupted/truncated blob triggers heal write delta.
+        let blob_path = cas.objects_dir.join(
+            Sha256Digest::parse(&blob_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::write(&blob_path, b"bad").unwrap();
+        assert_eq!(cas.put_blob(b"hello-world").await.unwrap(), blob_hash);
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 11,
+                compiler_cache_bytes: 0
+            }]
+        );
+
+        // Overwrite compiler_cache: new blob emits (sz, sz); duplicate hash emits nothing.
+        cas.put_compiler_cache_entry("k/1", b"cc-data-12")
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 10,
+                compiler_cache_bytes: 10
+            }]
+        );
+        cas.put_compiler_cache_entry("k/2", b"cc-data-12")
+            .await
+            .unwrap();
+        assert!(drain().is_empty());
+        cas.put_compiler_cache_entry("k/1", b"cc-data-12")
+            .await
+            .unwrap();
+        assert!(drain().is_empty());
+
+        // Overwrite with brand-new blob notifies strictly after DB commit (not in after_put_blob).
+        let events_hook = Arc::clone(&events);
+        cas.put_compiler_cache_entry_with_hooks(
+            "k/1",
+            b"cc-new-12345",
+            true,
+            async move {
+                assert!(
+                    events_hook.lock().unwrap().is_empty(),
+                    "observer must not fire before DB commit on overwrite"
+                );
+            },
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 12,
+                compiler_cache_bytes: 12
+            }]
+        );
+
+        // if_absent: new key + new blob emits (sz, sz) after commit.
+        let events_hook2 = Arc::clone(&events);
+        let k3_meta = cas
+            .put_compiler_cache_entry_with_hooks(
+                "k/3",
+                b"absent-123456",
+                false,
+                async move {
+                    assert!(
+                        events_hook2.lock().unwrap().is_empty(),
+                        "observer must not fire before DB commit on if_absent insert"
+                    );
+                },
+                std::future::ready(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 13,
+                compiler_cache_bytes: 13
+            }]
+        );
+
+        // if_absent: existing valid key + new blob emits (blob_len, 0).
+        cas.put_compiler_cache_entry_if_absent("k/3", b"other-new-payload!")
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 18,
+                compiler_cache_bytes: 0
+            }]
+        );
+
+        // if_absent: existing valid key + already-stored blob emits nothing.
+        cas.put_compiler_cache_entry_if_absent("k/3", b"cc-new-12345")
+            .await
+            .unwrap();
+        assert!(drain().is_empty());
+
+        // if_absent: new key + already-indexed blob emits nothing.
+        cas.put_compiler_cache_entry_if_absent("k/4", b"cc-new-12345")
+            .await
+            .unwrap();
+        assert!(drain().is_empty());
+
+        // if_absent: healing a missing blob with a brand-new blob emits (sz, sz).
+        let k3_path = cas.objects_dir.join(
+            Sha256Digest::parse(&k3_meta.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&k3_path).unwrap();
+        let healed_meta = cas
+            .put_compiler_cache_entry_if_absent("k/3", b"healed-blob-999")
+            .await
+            .unwrap();
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: 15,
+                compiler_cache_bytes: 15
+            }]
+        );
+
+        // if_absent: healing a missing blob with an already-indexed blob emits (0, 0) -> nothing.
+        let healed_path = cas.objects_dir.join(
+            Sha256Digest::parse(&healed_meta.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&healed_path).unwrap();
+        cas.put_compiler_cache_entry_if_absent("k/3", b"cc-new-12345")
+            .await
+            .unwrap();
+        assert!(drain().is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue_452_put_compiler_cache_if_absent_races_and_corrupt_hash_heal() {
+        let dir = tempfile::tempdir().unwrap();
+        let events: Arc<Mutex<Vec<CasWriteDelta>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_obs = Arc::clone(&events);
+        let cas = CasStore::open(dir.path())
+            .await
+            .unwrap()
+            .with_write_observer(Arc::new(move |delta| {
+                events_obs.lock().unwrap().push(delta);
+            }));
+        let drain = || -> Vec<CasWriteDelta> { std::mem::take(&mut *events.lock().unwrap()) };
+
+        // Race 1: row disappears between Phase 1 and Phase 2 -> Phase 2 re-inserts it.
+        let key_del = "race/deleted";
+        let orig = cas
+            .put_compiler_cache_entry_if_absent(key_del, b"orig-del")
+            .await
+            .unwrap();
+        drain();
+        let orig_path = cas.objects_dir.join(
+            Sha256Digest::parse(&orig.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&orig_path).unwrap();
+
+        let cas_del = cas.clone();
+        let events_p2 = Arc::clone(&events);
+        let reinserted = cas
+            .put_compiler_cache_entry_with_hooks(
+                key_del,
+                b"healed-after-delete",
+                false,
+                std::future::ready(()),
+                async move {
+                    assert!(
+                        events_p2.lock().unwrap().is_empty(),
+                        "observer must not fire before Phase 2 commit"
+                    );
+                    sqlx::query("DELETE FROM compiler_cache WHERE cache_key = ?")
+                        .bind(key_del)
+                        .execute(&cas_del.pool)
+                        .await
+                        .unwrap();
+                },
+            )
+            .await
+            .unwrap();
+        let (fetched, body) = cas
+            .get_compiler_cache_entry(key_del)
+            .await
+            .unwrap()
+            .expect("re-inserted row must exist in DB");
+        assert_eq!(fetched.cas_hash, reinserted.cas_hash);
+        assert_eq!(body, b"healed-after-delete");
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: b"healed-after-delete".len() as u64,
+                compiler_cache_bytes: b"healed-after-delete".len() as u64,
+            }]
+        );
+
+        // Race 2: row concurrently overwritten by winner between Phase 1 and Phase 2 -> winner kept.
+        let key_win = "race/winner";
+        let orig_win = cas
+            .put_compiler_cache_entry_if_absent(key_win, b"orig-win")
+            .await
+            .unwrap();
+        drain();
+        let orig_win_path = cas.objects_dir.join(
+            Sha256Digest::parse(&orig_win.cas_hash)
+                .unwrap()
+                .relative_object_path(),
+        );
+        std::fs::remove_file(&orig_win_path).unwrap();
+
+        let cas_win = cas.clone();
+        let winner_hash_cell = Arc::new(Mutex::new(String::new()));
+        let winner_hash_hook = Arc::clone(&winner_hash_cell);
+        let loser_res = cas
+            .put_compiler_cache_entry_with_hooks(
+                key_win,
+                b"loser-payload-1",
+                false,
+                std::future::ready(()),
+                async move {
+                    let winner = cas_win
+                        .put_compiler_cache_entry(key_win, b"winner-payload-22")
+                        .await
+                        .unwrap();
+                    *winner_hash_hook.lock().unwrap() = winner.cas_hash;
+                },
+            )
+            .await
+            .unwrap();
+        let winner_hash = winner_hash_cell.lock().unwrap().clone();
+        assert_eq!(loser_res.cas_hash, winner_hash);
+        let (fetched_win, body_win) = cas
+            .get_compiler_cache_entry(key_win)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched_win.cas_hash, winner_hash);
+        assert_eq!(body_win, b"winner-payload-22");
+        let deltas = drain();
+        assert_eq!(
+            deltas,
+            vec![
+                CasWriteDelta {
+                    total_cas_bytes: b"winner-payload-22".len() as u64,
+                    compiler_cache_bytes: b"winner-payload-22".len() as u64,
+                },
+                CasWriteDelta {
+                    total_cas_bytes: b"loser-payload-1".len() as u64,
+                    compiler_cache_bytes: 0,
+                },
+            ]
+        );
+
+        // Corrupt/unparseable cas_hash in DB heals cleanly to new blob.
+        let key_corrupt = "race/corrupt-hash";
+        sqlx::query(
+            "INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at) VALUES (?, 'not-a-sha256', 5, 1, 1)",
+        )
+        .bind(key_corrupt)
+        .execute(&cas.pool)
+        .await
+        .unwrap();
+        let healed_corrupt = cas
+            .put_compiler_cache_entry_if_absent(key_corrupt, b"valid-healed")
+            .await
+            .unwrap();
+        assert_eq!(healed_corrupt.size_bytes, b"valid-healed".len() as u64);
+        assert!(Sha256Digest::parse(&healed_corrupt.cas_hash).is_ok());
+        let (_, body_corrupt) = cas
+            .get_compiler_cache_entry(key_corrupt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(body_corrupt, b"valid-healed");
+        assert_eq!(
+            drain(),
+            vec![CasWriteDelta {
+                total_cas_bytes: b"valid-healed".len() as u64,
+                compiler_cache_bytes: b"valid-healed".len() as u64,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn issue_452_eviction_snapshot_consistency_and_conditional_rowid_deletes() {
+        // 1. Direct conditional rowid delete tests for both compiler_cache and action_cache.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        assert!(
+            delete_rowids_in_batches(&cas.pool, "compiler_cache", &[], 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            delete_rowids_in_batches(&cas.pool, "action_cache", &[], 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            delete_rowids_in_batches(&cas.pool, "unknown", &[], 2)
+                .await
+                .is_err()
+        );
+
+        let cc_meta = cas
+            .put_compiler_cache_entry("cond/cc", b"cc-val")
+            .await
+            .unwrap();
+        let cc_rid: i64 =
+            sqlx::query_scalar("SELECT rowid FROM compiler_cache WHERE cache_key = 'cond/cc'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 200 WHERE rowid = ?")
+            .bind(cc_rid)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        // Older expected_ts does not delete hot row.
+        assert!(
+            delete_rowids_in_batches(&cas.pool, "compiler_cache", &[(cc_rid, 199)], 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cas.head_compiler_cache_entry("cond/cc")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // Matching expected_ts deletes row.
+        let del_cc = delete_rowids_in_batches(&cas.pool, "compiler_cache", &[(cc_rid, 200)], 2)
+            .await
+            .unwrap();
+        assert_eq!(del_cc, HashSet::from([cc_rid]));
+        assert!(
+            cas.head_compiler_cache_entry("cond/cc")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "cond/ac".into(),
+            exit_code: 0,
+            raw_log_cas_hash: cc_meta.cas_hash.clone(),
+            distilled_json: None,
+            duration_ms: 1,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+        let ac_rid: i64 =
+            sqlx::query_scalar("SELECT rowid FROM action_cache WHERE action_key = 'cond/ac'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE action_cache SET last_accessed_at = 300 WHERE rowid = ?")
+            .bind(ac_rid)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        // Older expected_ts does not delete hot row.
+        assert!(
+            delete_rowids_in_batches(&cas.pool, "action_cache", &[(ac_rid, 299)], 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let ac_still_present: Option<i64> =
+            sqlx::query_scalar("SELECT rowid FROM action_cache WHERE action_key = 'cond/ac'")
+                .fetch_optional(&cas.pool)
+                .await
+                .unwrap();
+        assert_eq!(ac_still_present, Some(ac_rid));
+        // Matching expected_ts deletes untouched row (using batch_size = 0 guards .max(1)).
+        let del_ac = delete_rowids_in_batches(&cas.pool, "action_cache", &[(ac_rid, 300)], 0)
+            .await
+            .unwrap();
+        assert_eq!(del_ac, HashSet::from([ac_rid]));
+        assert!(cas.get_action_cache("cond/ac").await.unwrap().is_none());
+
+        // Calling get_action_cache refreshes stale last_accessed_at and protects the row from stale expected_ts.
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "cond/ac-hot".into(),
+            exit_code: 0,
+            raw_log_cas_hash: cc_meta.cas_hash.clone(),
+            distilled_json: None,
+            duration_ms: 1,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+        let ac_hot_rid: i64 =
+            sqlx::query_scalar("SELECT rowid FROM action_cache WHERE action_key = 'cond/ac-hot'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE action_cache SET last_accessed_at = 300 WHERE rowid = ?")
+            .bind(ac_hot_rid)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        assert!(cas.get_action_cache("cond/ac-hot").await.unwrap().is_some());
+        assert!(
+            delete_rowids_in_batches(&cas.pool, "action_cache", &[(ac_hot_rid, 300)], 2)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Legacy action_cache row with last_accessed_at = 0 uses created_at and deletes cleanly.
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "cond/ac-zero".into(),
+            exit_code: 0,
+            raw_log_cas_hash: cc_meta.cas_hash.clone(),
+            distilled_json: None,
+            duration_ms: 1,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+        let ac_zero_rid: i64 =
+            sqlx::query_scalar("SELECT rowid FROM action_cache WHERE action_key = 'cond/ac-zero'")
+                .fetch_one(&cas.pool)
+                .await
+                .unwrap();
+        sqlx::query(
+            "UPDATE action_cache SET last_accessed_at = 0, created_at = 123 WHERE rowid = ?",
+        )
+        .bind(ac_zero_rid)
+        .execute(&cas.pool)
+        .await
+        .unwrap();
+        let del_zero =
+            delete_rowids_in_batches(&cas.pool, "action_cache", &[(ac_zero_rid, 123)], 2)
+                .await
+                .unwrap();
+        assert_eq!(del_zero, HashSet::from([ac_zero_rid]));
+
+        // 2. evict_compiler_cache_to_quota_with_hooks: snapshot isolation across after_agg.
+        let snap_dir = tempfile::tempdir().unwrap();
+        let snap_cas = CasStore::open(snap_dir.path()).await.unwrap();
+        snap_cas
+            .put_compiler_cache_entry("snap/k1", &[b'a'; 100])
+            .await
+            .unwrap();
+        snap_cas
+            .put_compiler_cache_entry("snap/k2", &[b'b'; 100])
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE compiler_cache SET last_accessed_at = 1000 WHERE cache_key = 'snap/k1'",
+        )
+        .execute(&snap_cas.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE compiler_cache SET last_accessed_at = 2000 WHERE cache_key = 'snap/k2'",
+        )
+        .execute(&snap_cas.pool)
+        .await
+        .unwrap();
+        let snap_cas_hook = snap_cas.clone();
+        let (cnt, evicted_bytes, evicted_hashes) = snap_cas
+            .evict_compiler_cache_to_quota_with_hooks(
+                100,
+                &HashSet::new(),
+                10,
+                async move {
+                    // Insert an even older key after GROUP BY; snapshot isolation must hide it.
+                    snap_cas_hook
+                        .put_compiler_cache_entry("snap/k3-new-older", &[b'c'; 50])
+                        .await
+                        .unwrap();
+                    sqlx::query(
+                        "UPDATE compiler_cache SET last_accessed_at = 500 WHERE cache_key = 'snap/k3-new-older'",
+                    )
+                    .execute(&snap_cas_hook.pool)
+                    .await
+                    .unwrap();
+                },
+                std::future::ready(()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cnt, 1);
+        assert_eq!(evicted_bytes, 100);
+        assert_eq!(evicted_hashes.len(), 1);
+        assert!(
+            snap_cas
+                .head_compiler_cache_entry("snap/k1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            snap_cas
+                .head_compiler_cache_entry("snap/k2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            snap_cas
+                .head_compiler_cache_entry("snap/k3-new-older")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. evict_compiler_cache_to_quota_with_hooks: concurrent touch preserves shared blob refcount.
+        let rc_dir = tempfile::tempdir().unwrap();
+        let rc_cas = CasStore::open(rc_dir.path()).await.unwrap();
+        let shared = [b's'; 100];
+        let _ms1 = rc_cas
+            .put_compiler_cache_entry("rc/s1", &shared)
+            .await
+            .unwrap();
+        let _ms2 = rc_cas
+            .put_compiler_cache_entry("rc/s2", &shared)
+            .await
+            .unwrap();
+        rc_cas
+            .put_compiler_cache_entry("rc/hot", &[b'h'; 50])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 100 WHERE cache_key = 'rc/s1'")
+            .execute(&rc_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 200 WHERE cache_key = 'rc/s2'")
+            .execute(&rc_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 300 WHERE cache_key = 'rc/hot'")
+            .execute(&rc_cas.pool)
+            .await
+            .unwrap();
+        let rc_cas_hook = rc_cas.clone();
+        let (rc_cnt, rc_bytes, rc_hashes) = rc_cas
+            .evict_compiler_cache_to_quota_with_hooks(
+                50,
+                &HashSet::new(),
+                10,
+                std::future::ready(()),
+                async move {
+                    sqlx::query(
+                        "UPDATE compiler_cache SET last_accessed_at = 5000 WHERE cache_key = 'rc/s2'",
+                    )
+                    .execute(&rc_cas_hook.pool)
+                    .await
+                    .unwrap();
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(rc_cnt, 1);
+        assert_eq!(rc_bytes, 0);
+        assert!(rc_hashes.is_empty());
+        assert!(
+            rc_cas
+                .head_compiler_cache_entry("rc/s1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            rc_cas
+                .head_compiler_cache_entry("rc/s2")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            rc_cas
+                .head_compiler_cache_entry("rc/hot")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 4. evict_all_caches_to_disk_quota_with_hook: concurrent touch yields None or recomputed bytes.
+        let disk_dir = tempfile::tempdir().unwrap();
+        let disk_cas = CasStore::open(disk_dir.path()).await.unwrap();
+        let shared_blob = disk_cas.put_blob(&[b'd'; 100]).await.unwrap();
+        let shared_digest = decode_sha256_bytes(&shared_blob).unwrap();
+        let mut blob_sizes = HashMap::new();
+        blob_sizes.insert(shared_digest, 100u64);
+        disk_cas
+            .put_compiler_cache_entry("d/cc1", &[b'd'; 100])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 100 WHERE cache_key = 'd/cc1'")
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+
+        // All planned candidates touched -> returns Ok(None).
+        let disk_cas_hook1 = disk_cas.clone();
+        let res_none = disk_cas
+            .evict_all_caches_to_disk_quota_with_hook(
+                10,
+                100,
+                &blob_sizes,
+                &HashSet::new(),
+                10,
+                async move {
+                    sqlx::query(
+                        "UPDATE compiler_cache SET last_accessed_at = 999 WHERE cache_key = 'd/cc1'",
+                    )
+                    .execute(&disk_cas_hook1.pool)
+                    .await
+                    .unwrap();
+                },
+            )
+            .await
+            .unwrap();
+        assert!(res_none.is_none());
+        assert!(
+            disk_cas
+                .head_compiler_cache_entry("d/cc1")
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Shared across compiler_cache and action_cache: touch action_cache row -> cc deleted, 0 bytes evicted.
+        disk_cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: "d/ac1".into(),
+                exit_code: 0,
+                raw_log_cas_hash: shared_blob.clone(),
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![],
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 100 WHERE cache_key = 'd/cc1'")
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE action_cache SET last_accessed_at = 200 WHERE action_key = 'd/ac1'")
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+        let disk_cas_hook2 = disk_cas.clone();
+        let (d_cnt, d_bytes, d_hashes) = disk_cas
+            .evict_all_caches_to_disk_quota_with_hook(
+                10,
+                100,
+                &blob_sizes,
+                &HashSet::new(),
+                10,
+                async move {
+                    sqlx::query(
+                        "UPDATE action_cache SET last_accessed_at = 999 WHERE action_key = 'd/ac1'",
+                    )
+                    .execute(&disk_cas_hook2.pool)
+                    .await
+                    .unwrap();
+                },
+            )
+            .await
+            .unwrap()
+            .expect("d/cc1 must still be deleted");
+        assert_eq!(d_cnt, 1);
+        assert_eq!(d_bytes, 0);
+        assert!(d_hashes.is_empty());
+        assert!(
+            disk_cas
+                .head_compiler_cache_entry("d/cc1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(disk_cas.get_action_cache("d/ac1").await.unwrap().is_some());
+
+        // Deleting remaining action_cache row alone evicts the shared blob's 100 bytes.
+        let (ac_cnt, ac_bytes, ac_hashes) = disk_cas
+            .evict_all_caches_to_disk_quota_with_hook(
+                10,
+                100,
+                &blob_sizes,
+                &HashSet::new(),
+                10,
+                std::future::ready(()),
+            )
+            .await
+            .unwrap()
+            .expect("d/ac1 must be deleted");
+        assert_eq!(ac_cnt, 1);
+        assert_eq!(ac_bytes, 100);
+        assert_eq!(ac_hashes, HashSet::from([shared_digest]));
+
+        // Stopping condition decrements remaining_bytes for unprotected blobs only (kills ! mutant).
+        let stop_dir = tempfile::tempdir().unwrap();
+        let stop_cas = CasStore::open(stop_dir.path()).await.unwrap();
+        let stop_m1 = stop_cas
+            .put_compiler_cache_entry("stop/k1", &[b'1'; 100])
+            .await
+            .unwrap();
+        let stop_m2 = stop_cas
+            .put_compiler_cache_entry("stop/k2", &[b'2'; 100])
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 100 WHERE cache_key = 'stop/k1'")
+            .execute(&stop_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = 200 WHERE cache_key = 'stop/k2'")
+            .execute(&stop_cas.pool)
+            .await
+            .unwrap();
+        let stop_d1 = decode_sha256_bytes(&stop_m1.cas_hash).unwrap();
+        let stop_d2 = decode_sha256_bytes(&stop_m2.cas_hash).unwrap();
+        let stop_sizes = HashMap::from([(stop_d1, 100u64), (stop_d2, 100u64)]);
+        let (stop_cnt, stop_bytes, stop_hashes) = stop_cas
+            .evict_all_caches_to_disk_quota_with_hook(
+                100,
+                200,
+                &stop_sizes,
+                &HashSet::new(),
+                10,
+                std::future::ready(()),
+            )
+            .await
+            .unwrap()
+            .expect("stop/k1 must be evicted");
+        assert_eq!(stop_cnt, 1);
+        assert_eq!(stop_bytes, 100);
+        assert_eq!(stop_hashes, HashSet::from([stop_d1]));
+        assert!(
+            stop_cas
+                .head_compiler_cache_entry("stop/k1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            stop_cas
+                .head_compiler_cache_entry("stop/k2")
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

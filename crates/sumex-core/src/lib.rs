@@ -40,7 +40,7 @@ pub use ast_language::AstLanguage;
 pub use boundary::{BoundaryError, SafeGitRev, Sha256Digest, ValidatedGlob, WorkspaceRelPath};
 #[cfg(feature = "engine")]
 pub use cas::{
-    ActionCacheEntry, AgentFinOpsSummary, CasBackend, CasError, CasStore,
+    ActionCacheEntry, AgentFinOpsSummary, CasBackend, CasError, CasStore, CasWriteDelta,
     CompilerCacheFinOpsSummary, CompilerCacheMeta, DEFAULT_GC_MIN_BLOB_AGE_SECS,
     DEFAULT_MAX_BLOB_BYTES, FinOpsSummary, GcOptions, GcStats, GitHubPrRepoSummary,
     GitHubPrRunStateSummary, MAX_COMPILER_CACHE_KEY_BYTES, MetadataStore, RepoFinOpsSummary,
