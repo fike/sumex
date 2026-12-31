@@ -10,7 +10,7 @@ pub(crate) const MIN_RUST_OR_POOL_B_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum ValidateSeverity {
+pub enum ValidateSeverity {
     Warning,
     Error,
 }
@@ -25,22 +25,22 @@ impl ValidateSeverity {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct ValidateFinding {
-    pub(crate) code: &'static str,
-    pub(crate) severity: ValidateSeverity,
+pub struct ValidateFinding {
+    pub code: &'static str,
+    pub severity: ValidateSeverity,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) step_id: Option<String>,
-    pub(crate) message: String,
-    pub(crate) hint: String,
+    pub step_id: Option<String>,
+    pub message: String,
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub(crate) struct ValidateReport {
-    pub(crate) ok: bool,
-    pub(crate) path: String,
-    pub(crate) steps: usize,
-    pub(crate) evals: usize,
-    pub(crate) findings: Vec<ValidateFinding>,
+pub struct ValidateReport {
+    pub ok: bool,
+    pub path: String,
+    pub steps: usize,
+    pub evals: usize,
+    pub findings: Vec<ValidateFinding>,
 }
 
 fn is_rust_command_prog(prog: &str) -> bool {
@@ -114,7 +114,7 @@ fn is_bun_test_command(step: &StepSpec) -> bool {
     })
 }
 
-fn is_jest_prog_basename(tok: &str) -> bool {
+pub(crate) fn is_jest_prog_basename(tok: &str) -> bool {
     matches!(prog_basename(tok), "jest" | "jest.cmd" | "jest.js")
 }
 
@@ -141,7 +141,7 @@ fn skip_wrapper_flags<'a>(
     None
 }
 
-fn is_jest_command_argv(argv: &[String]) -> bool {
+pub(crate) fn is_jest_command_argv(argv: &[String]) -> bool {
     let Some((first, rest)) = argv.split_first() else {
         return false;
     };
@@ -306,23 +306,27 @@ fn is_jest_step(step: &StepSpec, repo_root: Option<&Path>) -> bool {
         && !package_json_script_is_non_jest_runner(step, repo_root)
 }
 
-fn has_jest_worker_bound(step: &StepSpec) -> bool {
-    step.effective_commands().iter().any(|argv| {
-        argv.iter().any(|tok| {
-            tok == "--maxWorkers"
-                || tok.starts_with("--maxWorkers=")
-                || tok == "--max-workers"
-                || tok.starts_with("--max-workers=")
-                || tok == "-w"
-                || tok.strip_prefix("-w").is_some_and(|rest| {
-                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
-                })
-                || matches!(tok.as_str(), "--runInBand" | "--run-in-band" | "-i")
-        })
+pub(crate) fn has_jest_worker_bound_argv(argv: &[String]) -> bool {
+    argv.iter().any(|tok| {
+        tok == "--maxWorkers"
+            || tok.starts_with("--maxWorkers=")
+            || tok == "--max-workers"
+            || tok.starts_with("--max-workers=")
+            || tok == "-w"
+            || tok
+                .strip_prefix("-w")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            || matches!(tok.as_str(), "--runInBand" | "--run-in-band" | "-i")
     })
 }
 
-pub(crate) fn lint_dag_in_repo(dag: &DagSpec, repo_root: Option<&Path>) -> Vec<ValidateFinding> {
+fn has_jest_worker_bound(step: &StepSpec) -> bool {
+    step.effective_commands()
+        .iter()
+        .any(|argv| has_jest_worker_bound_argv(argv))
+}
+
+pub fn lint_dag_in_repo(dag: &DagSpec, repo_root: Option<&Path>) -> Vec<ValidateFinding> {
     let mut findings = Vec::new();
     for step in &dag.steps {
         if step.ast_early_cutoff.enabled && has_broad_default_inputs(step) {
@@ -388,7 +392,7 @@ fn error_report(path: &Path, code: &'static str, message: String, hint: &str) ->
     }
 }
 
-pub(crate) fn validate_pipeline_file(path: &Path, repo_root: &Path) -> ValidateReport {
+pub fn validate_pipeline_file(path: &Path, repo_root: &Path) -> ValidateReport {
     let target = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -492,7 +496,7 @@ pub(crate) fn validate_pipeline_file(path: &Path, repo_root: &Path) -> ValidateR
     }
 }
 
-pub(crate) fn format_validate_text(report: &ValidateReport) -> String {
+pub fn format_validate_text(report: &ValidateReport) -> String {
     let mut out = String::new();
     let status = if report.ok { "OK" } else { "FAILED" };
     let _ = writeln!(
@@ -522,7 +526,7 @@ pub(crate) fn format_validate_text(report: &ValidateReport) -> String {
     out
 }
 
-pub(crate) fn format_validate_json(report: &ValidateReport) -> Result<String> {
+pub fn format_validate_json(report: &ValidateReport) -> Result<String> {
     let mut s = serde_json::to_string_pretty(report)?;
     s.push('\n');
     Ok(s)
@@ -824,6 +828,10 @@ export default definePipeline({
             None
         );
         assert!(!script_text_uses_non_jest_runner("bun lint && echo test"));
+        assert!(!has_jest_worker_bound_argv(&[
+            "jest".into(),
+            "-watch".into()
+        ]));
 
         // Root-level package.json, symlinked package.json, dir named package.json, npx --, bun flags.
         std::fs::write(

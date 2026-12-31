@@ -7,9 +7,9 @@ mod doctor;
 mod http_commands;
 mod output;
 mod tui;
-mod validate;
 
 use sumex_cli::import_gha;
+use sumex_cli::validate;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
