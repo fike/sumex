@@ -1751,3 +1751,246 @@ async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
     update_surplus_claim_drain_state(&[Arc::clone(&c1)], &c1, 2, 1);
     assert!(c1.draining_for_yield.load(Ordering::Acquire));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_451_pool_b_concurrency_gate_no_ping_pong_livelock() {
+    use crate::cluster::tests::mk_test_step;
+    use axum::http::StatusCode;
+    use tokio::sync::Notify;
+
+    struct DropCheckPermit {
+        on_drop: Arc<dyn Fn() + Send + Sync>,
+    }
+    impl Drop for DropCheckPermit {
+        fn drop(&mut self) {
+            (self.on_drop)();
+        }
+    }
+    struct ScriptedGate {
+        try_calls: Arc<AtomicUsize>,
+        acquire_calls: Arc<AtomicUsize>,
+        entered_acquire: Arc<Notify>,
+        release_acquire: Arc<Notify>,
+        on_permit_drop: Arc<dyn Fn() + Send + Sync>,
+    }
+    #[async_trait]
+    impl sumex_runner::StepConcurrencyGate for ScriptedGate {
+        fn try_acquire(
+            &self,
+        ) -> Result<Option<sumex_runner::ConcurrencyPermitGuard>, sumex_runner::RunnerError>
+        {
+            if self.try_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(Box::new(DropCheckPermit {
+                    on_drop: Arc::clone(&self.on_permit_drop),
+                })))
+            }
+        }
+        async fn acquire(
+            &self,
+        ) -> Result<sumex_runner::ConcurrencyPermitGuard, sumex_runner::RunnerError> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered_acquire.notify_waiters();
+            self.release_acquire.notified().await;
+            Ok(Box::new(DropCheckPermit {
+                on_drop: Arc::clone(&self.on_permit_drop),
+            }))
+        }
+    }
+
+    struct TwoSlotWorker;
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for TwoSlotWorker {
+        async fn ping(
+            &self,
+            _req: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "w-451-b".into(),
+                backend: "local_isolated".into(),
+                kernel_release: "6.12-kata".into(),
+                ready: true,
+                max_slots: 2,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            _req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                runner_backend: "mock_kata_451".into(),
+                worker_id: "w-451-b".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(tmp.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let w_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = w_l.local_addr().unwrap().port();
+    let w_srv = tokio::spawn(async move {
+        let _ = Server::builder()
+            .add_service(
+                pb::worker_node_service_server::WorkerNodeServiceServer::new(TwoSlotWorker),
+            )
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_l))
+            .await;
+    });
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+            post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": "sb-451-b", "podIPs": ["127.0.0.1"] }
+                    }
+                }))
+            })
+            .delete(|| async { StatusCode::OK }),
+        );
+    let k8s_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_addr = k8s_l.local_addr().unwrap();
+    let k8s_srv = tokio::spawn(async move {
+        let _ = axum::serve(k8s_l, k8s_app).await;
+    });
+
+    let runner = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: w_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(3),
+                worker_auth_token: None,
+            },
+            reg,
+        )
+        .unwrap()
+        .with_max_concurrent_claims(1)
+        .with_claim_queue_timeout(Duration::from_millis(600)),
+    );
+
+    // Seed an active 2-slot claim for run-451-b by running one step without a gate.
+    let seed_ctx = StepDispatchContext {
+        run_id: Some("run-451-b".into()),
+        repo_id: "org/b".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    runner
+        .execute_step_with_context(dir.path(), &mk_test_step("seed", vec!["true"]), &seed_ctx)
+        .await
+        .unwrap();
+    let lease = runner
+        .run_leases
+        .lock()
+        .await
+        .get("run-451-b")
+        .cloned()
+        .expect("seeded run lease");
+    let claim_arc = lease.state.lock().unwrap().active[0].clone();
+    // Occupy 1 of the 2 slots so 1 slot remains free while waiter_queue holds a higher-priority ticket.
+    let holder_permit = claim_arc
+        .dispatch_slots
+        .as_ref()
+        .unwrap()
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    claim_arc.in_flight_steps.fetch_add(1, Ordering::AcqRel);
+
+    let try_calls = Arc::new(AtomicUsize::new(0));
+    let acquire_calls = Arc::new(AtomicUsize::new(0));
+    let entered_acquire = Arc::new(Notify::new());
+    let release_acquire = Arc::new(Notify::new());
+    let avail_on_drop = Arc::new(AtomicUsize::new(99));
+    let inflight_on_drop = Arc::new(AtomicUsize::new(99));
+    let claim_chk = Arc::clone(&claim_arc);
+    let av_chk = Arc::clone(&avail_on_drop);
+    let inf_chk = Arc::clone(&inflight_on_drop);
+    let gate = Arc::new(ScriptedGate {
+        try_calls: Arc::clone(&try_calls),
+        acquire_calls: Arc::clone(&acquire_calls),
+        entered_acquire: Arc::clone(&entered_acquire),
+        release_acquire: Arc::clone(&release_acquire),
+        on_permit_drop: Arc::new(move || {
+            let av = claim_chk
+                .dispatch_slots
+                .as_ref()
+                .map(|s| s.available_permits())
+                .unwrap_or(99);
+            av_chk.store(av, Ordering::SeqCst);
+            inf_chk.store(
+                claim_chk.in_flight_steps.load(Ordering::Acquire),
+                Ordering::SeqCst,
+            );
+        }),
+    });
+
+    let ctx_a = StepDispatchContext {
+        run_id: Some("run-451-b".into()),
+        repo_id: "org/b".into(),
+        risk_level: "HIGH".into(),
+        concurrency_gate: Some(sumex_runner::StepConcurrencyGateHandle::new(gate)),
+        ..Default::default()
+    };
+    let runner_a = Arc::clone(&runner);
+    let ws_a = dir.path().to_path_buf();
+    let a_task = tokio::spawn(async move {
+        runner_a
+            .execute_step_with_context(&ws_a, &mk_test_step("step-b-451", vec!["true"]), &ctx_a)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_acquire.notified())
+        .await
+        .expect("Pool B step A must enter gate.acquire()");
+    // Inject a higher-priority waiter ticket into waiter_queue while 1 slot is free.
+    lease
+        .state
+        .lock()
+        .unwrap()
+        .waiter_queue
+        .push_back(LeaseWaiter::with_priority(999, 1000, 0));
+    release_acquire.notify_waiters();
+
+    let a_res = tokio::time::timeout(Duration::from_secs(2), a_task)
+        .await
+        .expect("Pool B step A must not livelock behind waiter_queue")
+        .unwrap();
+    assert!(a_res.is_ok(), "Pool B step A failed: {a_res:?}");
+    assert_eq!(acquire_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        avail_on_drop.load(Ordering::SeqCst),
+        1,
+        "slot_guard must be dropped BEFORE held_concurrency_permit (1 slot free while holder holds 1)"
+    );
+    assert_eq!(
+        inflight_on_drop.load(Ordering::SeqCst),
+        1,
+        "in_flight_steps must already be decremented BEFORE held_concurrency_permit drops"
+    );
+
+    lease.state.lock().unwrap().waiter_queue.clear();
+    claim_arc.in_flight_steps.fetch_sub(1, Ordering::AcqRel);
+    drop(holder_permit);
+    runner.release_run_lease("run-451-b").await;
+    runner.drain_claim_cleanups(Duration::from_secs(2)).await;
+    w_srv.abort();
+    k8s_srv.abort();
+}

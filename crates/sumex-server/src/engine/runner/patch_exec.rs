@@ -236,6 +236,8 @@ impl SumexEngine {
         let mut ext_cancel_rx = options.cancel_rx.clone();
         let wait_timeout = self.merge_queue_config.effective_wait_timeout();
         let wait_deadline = tokio::time::Instant::now() + wait_timeout;
+        let touched_paths = initial_ws.touched_paths.clone();
+        let mut initial_ws_opt = Some(initial_ws);
         // Backpressure new admissions when `lane_promoted` reaches depth 64 instead of silently
         // truncating layers required by in-flight patches on this lane.
         loop {
@@ -247,7 +249,7 @@ impl SumexEngine {
             {
                 break;
             }
-            drop(run_permit.take());
+            release_resources_before_queue_wait(run_permit, &mut initial_ws_opt);
             match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
                 QueueWaitOutcome::Notified => continue,
                 QueueWaitOutcome::Cancelled => {
@@ -266,36 +268,76 @@ impl SumexEngine {
                 }
             }
         }
-        let enqueued = {
+        let enqueue_res = {
             let mut mq = self
                 .merge_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            mq.enqueue(QueuedPatch {
+            mq.try_enqueue(QueuedPatch {
                 patch_id: run_id.clone(),
                 repo_id: sub.repo_id.clone(),
                 base_commit: sub.base_commit.clone(),
-                touched_paths: initial_ws.touched_paths.clone(),
+                touched_paths: touched_paths.clone(),
                 unified_diff: sub.unified_diff.clone(),
                 extra_files: sub.extra_files.clone(),
                 status: QueueItemStatus::Pending,
             })
         };
-        if !enqueued {
-            return self
-                .execute_single_non_queued(
-                    tx,
-                    SingleRunInput {
-                        run_id,
-                        sub,
-                        options,
-                        observer,
-                        ws: initial_ws,
-                        policy_eval: individual_policy,
-                        t0,
-                    },
-                )
-                .await;
+        match enqueue_res {
+            Ok(()) => {}
+            Err(sumex_core::MergeQueueEnqueueError::QueueFull { max_depth }) => {
+                drop(initial_ws_opt.take());
+                return Err(anyhow::Error::new(ServerOverloadedError).context(format!(
+                    "speculative merge queue full (max depth {max_depth})"
+                )));
+            }
+            Err(
+                sumex_core::MergeQueueEnqueueError::InvalidPatchId
+                | sumex_core::MergeQueueEnqueueError::DuplicatePatchId,
+            ) => {
+                let ws = match initial_ws_opt.take() {
+                    Some(ws) => ws,
+                    None => {
+                        let _mat_guard = match options.materialize_lock.as_ref() {
+                            Some(lock) => Some(lock.lock().await),
+                            None => None,
+                        };
+                        let base_repo_mat = base_repo.clone();
+                        let base_commit_mat = sub.base_commit.clone();
+                        let unified_diff_mat = sub.unified_diff.clone();
+                        let extra_files_mat = sub.extra_files.clone();
+                        let apply_unified_diff = !sub.preapplied_diff;
+                        tokio::task::spawn_blocking(move || {
+                            VirtualWorkspace::materialize_with_options(
+                                base_repo_mat.as_deref(),
+                                &base_commit_mat,
+                                &unified_diff_mat,
+                                &extra_files_mat,
+                                apply_unified_diff,
+                            )
+                        })
+                        .await
+                        .context("virtual workspace materialization task panicked")?
+                        .map_err(|e| {
+                            anyhow::anyhow!("failed to materialize virtual workspace: {e}")
+                        })?
+                    }
+                };
+                return self
+                    .execute_single_non_queued(
+                        tx,
+                        SingleRunInput {
+                            run_id,
+                            sub,
+                            options,
+                            observer,
+                            ws,
+                            policy_eval: individual_policy,
+                            t0,
+                        },
+                    )
+                    .await;
+            }
         }
         *queued_in_mq = true;
         self.merge_coordinator.register_entry(
@@ -307,7 +349,7 @@ impl SumexEngine {
                 force_high_risk_isolation: options.force_high_risk_isolation,
                 trusted_pipeline_ts: options.trusted_pipeline_ts.clone(),
                 base_repo: base_repo.clone(),
-                touched_paths: initial_ws.touched_paths.clone(),
+                touched_paths,
                 policy_files: policy_files.clone(),
                 individual_policy: individual_policy.clone(),
                 pr_number: options.pr_number,
@@ -316,7 +358,6 @@ impl SumexEngine {
             },
         );
 
-        let mut initial_ws_opt = Some(initial_ws);
         let mut respec_retries: usize = 0;
 
         'spec: loop {
@@ -365,7 +406,7 @@ impl SumexEngine {
                 }
             };
             if lane_promoting {
-                drop(run_permit.take());
+                release_resources_before_queue_wait(run_permit, &mut initial_ws_opt);
                 match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
                     QueueWaitOutcome::Notified => continue,
                     outcome => {
@@ -402,7 +443,7 @@ impl SumexEngine {
                         "speculative merge queue entry '{run_id}' disappeared before completion"
                     ));
                 }
-                drop(run_permit.take());
+                release_resources_before_queue_wait(run_permit, &mut initial_ws_opt);
                 match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
                     QueueWaitOutcome::Notified => continue,
                     outcome => {
@@ -426,7 +467,7 @@ impl SumexEngine {
             };
 
             if stack.has_path_conflict {
-                drop(run_permit.take());
+                release_resources_before_queue_wait(run_permit, &mut initial_ws_opt);
                 match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
                     QueueWaitOutcome::Notified => continue,
                     outcome => {
@@ -450,6 +491,7 @@ impl SumexEngine {
             }
 
             if run_permit.is_none() {
+                release_resources_before_queue_wait(run_permit, &mut initial_ws_opt);
                 match reacquire_run_permit(
                     Arc::clone(&self.active_run_semaphore),
                     &mut ext_cancel_rx,
@@ -530,6 +572,7 @@ impl SumexEngine {
             {
                 reused
             } else {
+                drop(initial_ws_opt.take());
                 struct OwnedStackLayer {
                     patch_id: String,
                     unified_diff: String,
@@ -582,7 +625,7 @@ impl SumexEngine {
                     Ok(ws) => ws,
                     Err(PatchError::StackConflict { patch_id, reason }) => {
                         if should_wait_after_stack_conflict(stack.patches.len()) {
-                            drop(run_permit.take());
+                            release_resources_before_queue_wait(run_permit, &mut initial_ws_opt);
                             match await_merge_queue_signal(
                                 &mut ext_cancel_rx,
                                 notified,
@@ -842,11 +885,22 @@ impl SumexEngine {
                 let has_more = lane_has_pending_entries(&mq, &lane_key);
                 (report, has_more, entered)
             };
+            let promoted_patch_ids = if entered_promotion {
+                report
+                    .promoted_patches
+                    .iter()
+                    .map(|p| p.patch_id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let mut promotion_guard = entered_promotion.then(|| {
                 LanePromotionGuard::new(
                     &self.merge_queue,
-                    Arc::clone(&self.merge_coordinator.notify),
+                    Arc::clone(&self.merge_coordinator),
                     lane_key.clone(),
+                    run_id.clone(),
+                    promoted_patch_ids,
                 )
             });
             if !report.accepted {
@@ -983,8 +1037,11 @@ impl SumexEngine {
                             *queued_in_mq = false;
                             let promoted_outcome =
                                 self.merge_coordinator.take_promoted_outcome(&run_id);
-                            let (waiter_state, waiter_err) =
-                                promoted_waiter_outcome(&run_id, promoted_outcome);
+                            let (waiter_state, waiter_err) = promoted_waiter_outcome(
+                                &run_id,
+                                promoted_outcome,
+                                self.merge_queue_config.auto_merge_mode,
+                            );
                             let finalized = self
                                 .finalize_terminal_run(TerminalRunInput {
                                     run_id: &run_id,

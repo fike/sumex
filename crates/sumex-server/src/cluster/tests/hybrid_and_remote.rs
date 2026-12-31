@@ -2071,3 +2071,368 @@ async fn issue_406_remote_step_timeout_exceeding_grpc_ceiling_fails_fast() {
     let err_b = pool_b.execute_step(ws.path(), &step).await.unwrap_err();
     assert!(err_b.to_string().contains("3600000ms"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_451_pool_a_concurrency_gate_no_ping_pong_livelock() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropCheckPermit {
+        on_drop: Arc<dyn Fn() + Send + Sync>,
+    }
+    impl Drop for DropCheckPermit {
+        fn drop(&mut self) {
+            (self.on_drop)();
+        }
+    }
+    struct ScriptedGate {
+        try_calls: Arc<AtomicUsize>,
+        acquire_calls: Arc<AtomicUsize>,
+        entered_acquire: Arc<Notify>,
+        release_acquire: Arc<Notify>,
+        on_permit_drop: Arc<dyn Fn() + Send + Sync>,
+    }
+    #[async_trait]
+    impl sumex_runner::StepConcurrencyGate for ScriptedGate {
+        fn try_acquire(
+            &self,
+        ) -> Result<Option<sumex_runner::ConcurrencyPermitGuard>, sumex_runner::RunnerError>
+        {
+            let call = self.try_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(Box::new(DropCheckPermit {
+                    on_drop: Arc::clone(&self.on_permit_drop),
+                })))
+            }
+        }
+        async fn acquire(
+            &self,
+        ) -> Result<sumex_runner::ConcurrencyPermitGuard, sumex_runner::RunnerError> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered_acquire.notify_waiters();
+            self.release_acquire.notified().await;
+            Ok(Box::new(DropCheckPermit {
+                on_drop: Arc::clone(&self.on_permit_drop),
+            }))
+        }
+    }
+
+    let srv_dir = tempfile::tempdir().unwrap();
+    let w_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ws_dir.path().join("in.txt"), "ok\n").unwrap();
+
+    let cas = CasStore::open(srv_dir.path().join("cas")).await.unwrap();
+    let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+    let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+        WorkerRegistryGrpcService::new(registry.clone()),
+    );
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+        let _ = Server::builder()
+            .add_service(reg_svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let w_l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+    let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+        "w-451".into(),
+        Arc::new(LocalIsolatedRunner),
+        w_l1,
+        2,
+    ));
+    let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+    let w_grpc = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc);
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+        let _ = Server::builder()
+            .add_service(w_grpc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    registry.register_worker(&pb::RegisterWorkerRequest {
+        worker_id: "w-451".into(),
+        endpoint: w_ep,
+        pool: "warm".into(),
+        backend: "local_isolated".into(),
+        max_slots: 2,
+        capacity_vcpus: 2,
+        capacity_memory_mb: 2048,
+        boot_nonce: String::new(),
+    });
+
+    // Blocker holds 1 slot / 1 vcpu so 1 vcpu stays free for A while C (2 vcpus) sits in wait_queue.
+    let blocker = registry
+        .try_reserve_resources(
+            "warm",
+            "org/a",
+            StepResourceDemand {
+                vcpus: 1,
+                memory_mb: 512,
+                ..Default::default()
+            },
+        )
+        .expect("blocker lease");
+    let reg_c = Arc::clone(&registry);
+    let c_task = tokio::spawn(async move {
+        reg_c
+            .acquire_worker_resources_queued_bounded_excluding(
+                "warm",
+                "org/c",
+                StepResourceDemand {
+                    vcpus: 2,
+                    memory_mb: 512,
+                    ..Default::default()
+                },
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+                &HashSet::new(),
+            )
+            .await
+    });
+    wait_for_queued_steps(&registry, 1).await;
+
+    let try_calls = Arc::new(AtomicUsize::new(0));
+    let acquire_calls = Arc::new(AtomicUsize::new(0));
+    let entered_acquire = Arc::new(Notify::new());
+    let release_acquire = Arc::new(Notify::new());
+    let in_flight_on_permit_drop = Arc::new(AtomicUsize::new(99));
+    let reg_chk = Arc::clone(&registry);
+    let inf_chk = Arc::clone(&in_flight_on_permit_drop);
+    let gate = Arc::new(ScriptedGate {
+        try_calls: Arc::clone(&try_calls),
+        acquire_calls: Arc::clone(&acquire_calls),
+        entered_acquire: Arc::clone(&entered_acquire),
+        release_acquire: Arc::clone(&release_acquire),
+        on_permit_drop: Arc::new(move || {
+            let inf = reg_chk
+                .state
+                .lock()
+                .unwrap()
+                .workers
+                .get("w-451")
+                .map(|w| w.in_flight)
+                .unwrap_or(99);
+            inf_chk.store(usize::try_from(inf).unwrap(), Ordering::SeqCst);
+        }),
+    });
+
+    let pool_runner = RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
+        .with_no_worker_timeout(Duration::from_secs(5))
+        .with_queue_timeout(Duration::from_secs(2));
+    let mut step_a = mk_test_step("step-a-451", vec!["true"]);
+    step_a.resources.vcpus = 1;
+    step_a.resources.memory_mb = 512;
+    let ctx_a = StepDispatchContext {
+        repo_id: "org/a".into(),
+        concurrency_gate: Some(sumex_runner::StepConcurrencyGateHandle::new(gate)),
+        ..Default::default()
+    };
+    let ws_a = ws_dir.path().to_path_buf();
+    let a_task = tokio::spawn(async move {
+        pool_runner
+            .execute_step_with_context(&ws_a, &step_a, &ctx_a)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_acquire.notified())
+        .await
+        .expect("step A must enter gate.acquire()");
+    // Confirm C is still queued while 1 vcpu is free.
+    assert_eq!(registry.snapshot().queued_steps, 1);
+    release_acquire.notify_waiters();
+
+    let a_res = tokio::time::timeout(Duration::from_secs(2), a_task)
+        .await
+        .expect("step A must not livelock with queued waiter C")
+        .unwrap();
+    assert!(a_res.is_ok(), "step A failed: {a_res:?}");
+    assert_eq!(
+        acquire_calls.load(Ordering::SeqCst),
+        1,
+        "step A must reserve directly without dropping concurrency permit and re-acquiring"
+    );
+    assert_eq!(
+        in_flight_on_permit_drop.load(Ordering::SeqCst),
+        1,
+        "Pool A WorkerSlotLease must be dropped BEFORE held_concurrency_permit (only blocker remains)"
+    );
+
+    drop(blocker);
+    let c_lease = tokio::time::timeout(Duration::from_secs(2), c_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    drop(c_lease);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn issue_451_hybrid_local_concurrency_gate_no_ping_pong_livelock() {
+    use std::sync::atomic::AtomicUsize;
+
+    struct DropCheckPermit {
+        on_drop: Arc<dyn Fn() + Send + Sync>,
+    }
+    impl Drop for DropCheckPermit {
+        fn drop(&mut self) {
+            (self.on_drop)();
+        }
+    }
+    struct ScriptedGate {
+        try_calls: Arc<AtomicUsize>,
+        acquire_calls: Arc<AtomicUsize>,
+        entered_acquire: Arc<Notify>,
+        release_acquire: Arc<Notify>,
+        on_permit_drop: Arc<dyn Fn() + Send + Sync>,
+    }
+    #[async_trait]
+    impl sumex_runner::StepConcurrencyGate for ScriptedGate {
+        fn try_acquire(
+            &self,
+        ) -> Result<Option<sumex_runner::ConcurrencyPermitGuard>, sumex_runner::RunnerError>
+        {
+            let call = self.try_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(Box::new(DropCheckPermit {
+                    on_drop: Arc::clone(&self.on_permit_drop),
+                })))
+            }
+        }
+        async fn acquire(
+            &self,
+        ) -> Result<sumex_runner::ConcurrencyPermitGuard, sumex_runner::RunnerError> {
+            self.acquire_calls.fetch_add(1, Ordering::SeqCst);
+            self.entered_acquire.notify_waiters();
+            self.release_acquire.notified().await;
+            Ok(Box::new(DropCheckPermit {
+                on_drop: Arc::clone(&self.on_permit_drop),
+            }))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(tmp.path()).await.unwrap();
+    let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let pool_a = Arc::new(RemoteWorkerPoolRunner::new(
+        Arc::clone(&registry),
+        "default",
+        "http://127.0.0.1:1",
+    ));
+    let hybrid = Arc::new(HybridSpilloverRunner::new(
+        Arc::new(LocalIsolatedRunner),
+        pool_a,
+        None,
+        registry,
+        HybridSpilloverConfig {
+            local_slots: 2,
+            local_vcpus: 2,
+            pool: "default".into(),
+            queue_for_autoscaler: false,
+        },
+    ));
+
+    let blocker = hybrid
+        .local_scheduler
+        .try_acquire_fast(1)
+        .expect("blocker local permit");
+    let sched_c = Arc::clone(&hybrid.local_scheduler);
+    let c_task = tokio::spawn(async move { sched_c.acquire_queued(2).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while hybrid
+            .local_scheduler
+            .state
+            .lock()
+            .unwrap()
+            .wait_queue
+            .is_empty()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("C must enqueue in local_scheduler.wait_queue");
+
+    assert!(
+        hybrid.local_scheduler.try_acquire_fast(1).is_none(),
+        "try_acquire_fast must respect wait_queue"
+    );
+    let initial_a = hybrid
+        .local_scheduler
+        .try_acquire_immediate(1)
+        .expect("initial permit for A");
+
+    let try_calls = Arc::new(AtomicUsize::new(0));
+    let acquire_calls = Arc::new(AtomicUsize::new(0));
+    let entered_acquire = Arc::new(Notify::new());
+    let release_acquire = Arc::new(Notify::new());
+    let used_on_permit_drop = Arc::new(AtomicUsize::new(99));
+    let sched_chk = Arc::clone(&hybrid.local_scheduler);
+    let used_chk = Arc::clone(&used_on_permit_drop);
+    let gate = Arc::new(ScriptedGate {
+        try_calls: Arc::clone(&try_calls),
+        acquire_calls: Arc::clone(&acquire_calls),
+        entered_acquire: Arc::clone(&entered_acquire),
+        release_acquire: Arc::clone(&release_acquire),
+        on_permit_drop: Arc::new(move || {
+            let used = sched_chk.state.lock().unwrap().used_slots;
+            used_chk.store(used, Ordering::SeqCst);
+        }),
+    });
+
+    let mut step_a = mk_test_step("hybrid-a-451", vec!["true"]);
+    step_a.resources.vcpus = 1;
+    let ctx_a = StepDispatchContext {
+        repo_id: "org/h".into(),
+        concurrency_gate: Some(sumex_runner::StepConcurrencyGateHandle::new(gate)),
+        ..Default::default()
+    };
+    let hybrid_a = Arc::clone(&hybrid);
+    let ws_a = ws_dir.path().to_path_buf();
+    let a_task = tokio::spawn(async move {
+        hybrid_a
+            .run_local_with_permit(&ws_a, &step_a, &ctx_a, initial_a)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), entered_acquire.notified())
+        .await
+        .expect("hybrid A must enter gate.acquire()");
+    assert!(
+        !hybrid
+            .local_scheduler
+            .state
+            .lock()
+            .unwrap()
+            .wait_queue
+            .is_empty()
+    );
+    release_acquire.notify_waiters();
+
+    let a_res = tokio::time::timeout(Duration::from_secs(2), a_task)
+        .await
+        .expect("hybrid A must not livelock with queued local waiter C")
+        .unwrap();
+    assert!(a_res.is_ok(), "hybrid A failed: {a_res:?}");
+    assert_eq!(acquire_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        used_on_permit_drop.load(Ordering::SeqCst),
+        1,
+        "local_permit must be dropped BEFORE held_concurrency_permit (only blocker remains)"
+    );
+
+    drop(blocker);
+    let c_permit = tokio::time::timeout(Duration::from_secs(2), c_task)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(c_permit);
+}

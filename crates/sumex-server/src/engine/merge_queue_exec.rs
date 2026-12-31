@@ -23,6 +23,10 @@ fn default_merge_queue_wait_timeout_ms() -> u64 {
     DEFAULT_MERGE_QUEUE_WAIT_TIMEOUT_MS
 }
 
+fn default_max_merge_queue_depth() -> usize {
+    sumex_core::DEFAULT_MAX_MERGE_QUEUE_DEPTH
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AutoMergeMode {
@@ -54,6 +58,8 @@ impl GitHubMergeMethod {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MergeQueueConfig {
     pub max_speculative_depth: usize,
+    #[serde(default = "default_max_merge_queue_depth")]
+    pub max_queue_depth: usize,
     pub auto_merge_mode: AutoMergeMode,
     pub auto_merge_branch: String,
     pub github_merge_method: GitHubMergeMethod,
@@ -65,6 +71,7 @@ impl Default for MergeQueueConfig {
     fn default() -> Self {
         Self {
             max_speculative_depth: DEFAULT_MAX_SPECULATIVE_DEPTH,
+            max_queue_depth: sumex_core::DEFAULT_MAX_MERGE_QUEUE_DEPTH,
             auto_merge_mode: AutoMergeMode::Disabled,
             auto_merge_branch: "main".to_string(),
             github_merge_method: GitHubMergeMethod::Squash,
@@ -76,6 +83,10 @@ impl Default for MergeQueueConfig {
 impl MergeQueueConfig {
     pub fn effective_depth(&self) -> usize {
         self.max_speculative_depth.clamp(1, MAX_SPECULATIVE_DEPTH)
+    }
+
+    pub fn effective_max_queue_depth(&self) -> usize {
+        self.max_queue_depth.max(1)
     }
 
     pub fn effective_wait_timeout(&self) -> std::time::Duration {
@@ -4165,5 +4176,304 @@ mod tests {
         drainer.await.unwrap();
         assert_eq!(res.unwrap().state, "PASSED");
         assert_eq!(eng.merge_coordinator.promoted_layer_count(&lane), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue_451_cancelling_lane_head_mid_promotion_fails_waiter_and_cleans_lane_state() {
+        struct BlockingMergeExecutor {
+            entered: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+
+        #[async_trait]
+        impl MergeExecutor for BlockingMergeExecutor {
+            async fn execute_merge(&self, req: &MergeCommitRequest) -> MergeExecutionReceipt {
+                self.entered.notify_waiters();
+                self.release.notified().await;
+                MergeExecutionReceipt {
+                    status: MergeExecutionStatus::Merged,
+                    commit_oid: Some("b".repeat(40)),
+                    message: format!("merged {}", req.patch_id),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo-cancel-promo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+
+        let p1_started = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let p2_passed = Arc::new(Notify::new());
+        let p1_s = Arc::clone(&p1_started);
+        let p1_r = Arc::clone(&p1_release);
+        let p2_p = Arc::clone(&p2_passed);
+
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                let has_p1 = ws.join("p1.txt").exists();
+                let has_p2 = ws.join("p2.txt").exists();
+                let p1_s = Arc::clone(&p1_s);
+                let p1_r = Arc::clone(&p1_r);
+                let p2_p = Arc::clone(&p2_p);
+                Box::pin(async move {
+                    if has_p1 && !has_p2 {
+                        p1_s.notify_waiters();
+                        p1_r.notified().await;
+                    } else if has_p2 {
+                        p2_p.notify_waiters();
+                    }
+                    0
+                })
+            }),
+        });
+
+        let merge_entered = Arc::new(Notify::new());
+        let merge_release = Arc::new(Notify::new());
+        let exec = Arc::new(BlockingMergeExecutor {
+            entered: Arc::clone(&merge_entered),
+            release: Arc::clone(&merge_release),
+        });
+        let cfg = MergeQueueConfig {
+            auto_merge_mode: AutoMergeMode::GitFastForward,
+            ..Default::default()
+        };
+        let (eng, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-cancel-promo"),
+            runner,
+            cfg,
+            exec,
+        );
+        let lane = (repo.to_string_lossy().to_string(), base_oid.clone());
+
+        let eng1 = Arc::clone(&eng);
+        let repo1 = repo.clone();
+        let base1 = base_oid.clone();
+        let p1_task = tokio::spawn(async move {
+            eng1.execute_patch_with_events_and_id(
+                mk_submission(&repo1, &base1, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                None,
+                Some("P1".into()),
+            )
+            .await
+        });
+        wait_notify(&p1_started, "p1_started").await;
+
+        let eng2 = Arc::clone(&eng);
+        let repo2 = repo.clone();
+        let base2 = base_oid.clone();
+        let p2_task = tokio::spawn(async move {
+            eng2.execute_patch_with_events_and_id(
+                mk_submission(&repo2, &base2, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                None,
+                Some("P2".into()),
+            )
+            .await
+        });
+        wait_notify(&p2_passed, "p2_passed").await;
+        with_timeout("p2_waiting_head", async {
+            while eng.merge_queue.lock().unwrap().item_status("P2")
+                != Some(sumex_core::QueueItemStatus::PassedWaitingHead)
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+
+        // Release P1 so it enters execute_promoted_merges and blocks inside BlockingMergeExecutor.
+        let entered_fut = merge_entered.notified();
+        tokio::pin!(entered_fut);
+        entered_fut.as_mut().enable();
+        p1_release.notify_waiters();
+        wait_notify(&merge_entered, "merge_entered").await;
+        assert!(
+            eng.merge_queue
+                .lock()
+                .unwrap()
+                .is_lane_promoting(&lane.0, &lane.1)
+        );
+
+        // Abort P1 mid-promotion: LanePromotionGuard::drop must fail closed.
+        p1_task.abort();
+        let _ = p1_task.await;
+
+        let p2_res = with_timeout("p2_failed_after_abort", p2_task)
+            .await
+            .unwrap();
+        let p2_err =
+            p2_res.expect_err("waiter P2 must fail when lane head is aborted mid-promotion");
+        assert!(
+            p2_err.to_string().contains("auto-merge failed")
+                || p2_err.to_string().contains("missing"),
+            "unexpected P2 error: {p2_err}"
+        );
+
+        {
+            let mq = eng.merge_queue.lock().unwrap();
+            assert!(!mq.is_lane_promoting(&lane.0, &lane.1));
+            let (active, merged, rejected) = mq.snapshot();
+            assert!(active.is_empty());
+            assert!(merged.is_empty());
+            assert!(rejected.contains(&"P1".to_string()));
+            assert!(rejected.contains(&"P2".to_string()));
+        }
+        assert!(eng.merge_coordinator.entry_meta("P1").is_none());
+        assert!(eng.merge_coordinator.entry_meta("P2").is_none());
+        assert!(!eng.merge_coordinator.has_lane_merge_lock(&lane));
+        assert_eq!(eng.merge_coordinator.promoted_layer_count(&lane), 0);
+        assert!(eng.merge_coordinator.lane_head_oid(&lane).is_none());
+        assert_eq!(eng.merge_coordinator.promoted_outcomes_len(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn issue_451_merge_queue_full_returns_overload_and_drops_initial_ws_across_waits() {
+        let cfg_deser: MergeQueueConfig = serde_json::from_str(
+            r#"{"max_speculative_depth":4,"auto_merge_mode":"disabled","auto_merge_branch":"main","github_merge_method":"squash"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_deser.max_queue_depth,
+            sumex_core::DEFAULT_MAX_MERGE_QUEUE_DEPTH
+        );
+        let zero_cfg = MergeQueueConfig {
+            max_queue_depth: 0,
+            ..Default::default()
+        };
+        assert_eq!(zero_cfg.effective_max_queue_depth(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo-qcap");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+
+        let p1_started = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let runner_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p1_s = Arc::clone(&p1_started);
+        let p1_r = Arc::clone(&p1_release);
+        let rc = Arc::clone(&runner_calls);
+
+        let runner = Arc::new(HookRunner {
+            inner: sumex_runner::LocalIsolatedRunner,
+            on_step: Arc::new(move |ws, _step| {
+                rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let has_p1 = ws.join("p1.txt").exists() && !ws.join("p2.txt").exists();
+                let p1_s = Arc::clone(&p1_s);
+                let p1_r = Arc::clone(&p1_r);
+                Box::pin(async move {
+                    if has_p1 {
+                        p1_s.notify_waiters();
+                        p1_r.notified().await;
+                    }
+                    0
+                })
+            }),
+        });
+
+        let cfg = MergeQueueConfig {
+            max_speculative_depth: 1,
+            max_queue_depth: 1,
+            ..Default::default()
+        };
+        let (eng, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-qcap"),
+            runner,
+            cfg,
+            Arc::new(NoopMergeExecutor),
+        );
+        assert_eq!(eng.merge_queue.lock().unwrap().max_queue_depth(), 1);
+
+        let p1_ready = p1_started.notified();
+        tokio::pin!(p1_ready);
+        p1_ready.as_mut().enable();
+        let eng1 = Arc::clone(&eng);
+        let repo1 = repo.clone();
+        let base1 = base_oid.clone();
+        let p1_task = tokio::spawn(async move {
+            eng1.execute_patch_with_events_and_id(
+                mk_submission(&repo1, &base1, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                None,
+                Some("P1".into()),
+            )
+            .await
+        });
+        with_timeout("p1_started_qcap", p1_ready).await;
+
+        // P2 hits QueueFull -> must return ServerOverloadedError and NEVER fall back to executing directly.
+        let p2_err = eng
+            .execute_patch_with_events_and_id(
+                mk_submission(&repo, &base_oid, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                None,
+                Some("P2".into()),
+            )
+            .await
+            .expect_err("queue full must return overload error");
+        assert!(
+            crate::engine::is_overloaded_error(&p2_err),
+            "expected ServerOverloadedError, got: {p2_err:?}"
+        );
+        assert!(
+            format!("{p2_err:#}").contains("speculative merge queue full (max depth 1)"),
+            "unexpected error: {p2_err:#}"
+        );
+        assert_eq!(runner_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        p1_release.notify_waiters();
+        assert_eq!(p1_task.await.unwrap().unwrap().state, "PASSED");
+
+        // Now raise max_queue_depth to 2 while keeping max_speculative_depth = 1 so P2 waits for slot
+        // (dropping initial_ws_opt and run_permit across the wait) and then re-materializes cleanly.
+        eng.merge_queue.lock().unwrap().set_max_queue_depth(2);
+        let p1b_ready = p1_started.notified();
+        tokio::pin!(p1b_ready);
+        p1b_ready.as_mut().enable();
+        let eng1b = Arc::clone(&eng);
+        let repo1b = repo.clone();
+        let base1b = base_oid.clone();
+        let p1b_task = tokio::spawn(async move {
+            eng1b
+                .execute_patch_with_events_and_id(
+                    mk_submission(&repo1b, &base1b, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                    None,
+                    Some("P1B".into()),
+                )
+                .await
+        });
+        with_timeout("p1b_started", p1b_ready).await;
+
+        let eng2b = Arc::clone(&eng);
+        let repo2b = repo.clone();
+        let base2b = base_oid.clone();
+        let p2b_task = tokio::spawn(async move {
+            eng2b
+                .execute_patch_with_events_and_id(
+                    mk_submission(&repo2b, &base2b, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                    None,
+                    Some("P2B".into()),
+                )
+                .await
+        });
+        wait_for_queued_entry(&eng, "P2B").await;
+        p1_release.notify_waiters();
+        assert_eq!(
+            with_timeout("p1b_done", p1b_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "PASSED"
+        );
+        assert_eq!(
+            with_timeout("p2b_done", p2b_task)
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "PASSED"
+        );
     }
 }

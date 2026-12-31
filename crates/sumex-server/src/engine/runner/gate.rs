@@ -163,10 +163,11 @@ impl RunLeaseScopeGuard {
         if !self.armed {
             return;
         }
-        self.armed = false;
-        if let Some(pool_b) = self.pool_b.take() {
+        if let Some(pool_b) = self.pool_b.as_ref() {
             pool_b.release_run_lease(&self.run_id).await;
         }
+        self.armed = false;
+        self.pool_b = None;
     }
 }
 

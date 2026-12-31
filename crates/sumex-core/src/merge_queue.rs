@@ -55,6 +55,15 @@ pub struct MergeOutcomeReport {
 }
 
 pub const MAX_MERGE_QUEUE_HISTORY: usize = 1024;
+pub const DEFAULT_MAX_MERGE_QUEUE_DEPTH: usize = 256;
+
+/// Reason [`SpeculativeMergeQueue::try_enqueue`] rejected a patch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeQueueEnqueueError {
+    InvalidPatchId,
+    DuplicatePatchId,
+    QueueFull { max_depth: usize },
+}
 
 /// Optimistic Concurrency Control (OCC) Speculative Merge Queue.
 /// Scales merge throughput from O(N * T) toward O(T + log N) by speculating
@@ -69,11 +78,12 @@ pub struct SpeculativeMergeQueue {
     promoting_lanes: HashMap<(String, String), usize>,
     next_epoch: u64,
     max_history: usize,
+    max_queue_depth: usize,
 }
 
 impl Default for SpeculativeMergeQueue {
     fn default() -> Self {
-        Self::with_max_history(MAX_MERGE_QUEUE_HISTORY)
+        Self::with_limits(MAX_MERGE_QUEUE_HISTORY, DEFAULT_MAX_MERGE_QUEUE_DEPTH)
     }
 }
 
@@ -89,6 +99,10 @@ impl SpeculativeMergeQueue {
     }
 
     pub fn with_max_history(max_history: usize) -> Self {
+        Self::with_limits(max_history, DEFAULT_MAX_MERGE_QUEUE_DEPTH)
+    }
+
+    pub fn with_limits(max_history: usize, max_queue_depth: usize) -> Self {
         Self {
             queue: VecDeque::new(),
             merged: VecDeque::new(),
@@ -98,21 +112,43 @@ impl SpeculativeMergeQueue {
             promoting_lanes: HashMap::new(),
             next_epoch: 0,
             max_history: max_history.max(1),
+            max_queue_depth: max_queue_depth.max(1),
         }
     }
 
-    /// Enqueues a patch if its `patch_id` is non-empty and not already active, merged, or rejected.
-    pub fn enqueue(&mut self, mut patch: QueuedPatch) -> bool {
-        if patch.patch_id.trim().is_empty()
-            || self.queue.iter().any(|p| p.patch_id == patch.patch_id)
+    pub fn max_queue_depth(&self) -> usize {
+        self.max_queue_depth
+    }
+
+    pub fn set_max_queue_depth(&mut self, max_queue_depth: usize) {
+        self.max_queue_depth = max_queue_depth.max(1);
+    }
+
+    /// Enqueues a patch if its `patch_id` is non-empty, not already active/merged/rejected,
+    /// and the active queue depth is below `max_queue_depth`.
+    pub fn try_enqueue(&mut self, mut patch: QueuedPatch) -> Result<(), MergeQueueEnqueueError> {
+        if patch.patch_id.trim().is_empty() {
+            return Err(MergeQueueEnqueueError::InvalidPatchId);
+        }
+        if self.queue.iter().any(|p| p.patch_id == patch.patch_id)
             || self.merged.contains(&patch.patch_id)
             || self.rejected.contains(&patch.patch_id)
         {
-            return false;
+            return Err(MergeQueueEnqueueError::DuplicatePatchId);
+        }
+        if self.queue.len() >= self.max_queue_depth {
+            return Err(MergeQueueEnqueueError::QueueFull {
+                max_depth: self.max_queue_depth,
+            });
         }
         patch.status = QueueItemStatus::Pending;
         self.queue.push_back(patch);
-        true
+        Ok(())
+    }
+
+    /// Enqueues a patch if its `patch_id` is non-empty and not already active, merged, or rejected.
+    pub fn enqueue(&mut self, patch: QueuedPatch) -> bool {
+        self.try_enqueue(patch).is_ok()
     }
 
     /// Generates speculative prefix batches `[P1]`, `[P1, P2]`, ..., `[P1..Pk]` up to `max_depth`
@@ -933,5 +969,83 @@ mod tests {
             .map(|p| p.patch_id.as_str())
             .collect();
         assert_eq!(ids, vec!["P2", "P3"]);
+    }
+
+    #[test]
+    fn issue_451_merge_queue_enforces_max_queue_depth_cap() {
+        let def = SpeculativeMergeQueue::default();
+        assert_eq!(def.max_history, MAX_MERGE_QUEUE_HISTORY);
+        assert_eq!(def.max_queue_depth(), DEFAULT_MAX_MERGE_QUEUE_DEPTH);
+
+        let mut clamped = SpeculativeMergeQueue::with_limits(0, 0);
+        assert_eq!(clamped.max_history, 1);
+        assert_eq!(clamped.max_queue_depth(), 1);
+        clamped.set_max_queue_depth(0);
+        assert_eq!(clamped.max_queue_depth(), 1);
+
+        let mut q = SpeculativeMergeQueue::with_limits(5, 2);
+        assert_eq!(q.max_history, 5);
+        assert_eq!(q.max_queue_depth(), 2);
+
+        assert_eq!(q.try_enqueue(mk_patch("P1", &["src/a.rs"])), Ok(()));
+        assert!(q.enqueue(mk_patch("P2", &["src/b.rs"])));
+        assert_eq!(q.snapshot().0.len(), 2);
+        assert_eq!(q.item_status("P2"), Some(QueueItemStatus::Pending));
+
+        // Invalid and duplicate checks take precedence over QueueFull even at capacity.
+        assert_eq!(
+            q.try_enqueue(mk_patch("", &["src/x.rs"])),
+            Err(MergeQueueEnqueueError::InvalidPatchId)
+        );
+        assert_eq!(
+            q.try_enqueue(mk_patch("   ", &["src/x.rs"])),
+            Err(MergeQueueEnqueueError::InvalidPatchId)
+        );
+        assert_eq!(
+            q.try_enqueue(mk_patch("P1", &["src/x.rs"])),
+            Err(MergeQueueEnqueueError::DuplicatePatchId)
+        );
+        assert_eq!(
+            q.try_enqueue(mk_patch("P3", &["src/c.rs"])),
+            Err(MergeQueueEnqueueError::QueueFull { max_depth: 2 })
+        );
+        assert!(!q.enqueue(mk_patch("P3", &["src/c.rs"])));
+        assert_eq!(q.snapshot().0.len(), 2);
+
+        // Lowering max_queue_depth below current queue.len() also rejects new entries (`>=`, not `==`).
+        q.set_max_queue_depth(1);
+        assert_eq!(q.max_queue_depth(), 1);
+        assert_eq!(
+            q.try_enqueue(mk_patch("P3", &["src/c.rs"])),
+            Err(MergeQueueEnqueueError::QueueFull { max_depth: 1 })
+        );
+
+        // Restore limit to 2; popping P1 frees a slot for P3 while merged P1 remains DuplicatePatchId.
+        q.set_max_queue_depth(2);
+        let _ = q.plan_speculative_batches(2);
+        q.report_outcome("P1", true);
+        assert_eq!(q.snapshot().0.len(), 1);
+        assert_eq!(q.try_enqueue(mk_patch("P3", &["src/c.rs"])), Ok(()));
+        assert_eq!(q.snapshot().0.len(), 2);
+        assert_eq!(
+            q.try_enqueue(mk_patch("P1", &["src/a.rs"])),
+            Err(MergeQueueEnqueueError::DuplicatePatchId)
+        );
+        assert_eq!(
+            q.try_enqueue(mk_patch("P4", &["src/d.rs"])),
+            Err(MergeQueueEnqueueError::QueueFull { max_depth: 2 })
+        );
+
+        // Rejecting P2 frees a slot for P4 while rejected P2 remains DuplicatePatchId even at capacity.
+        q.report_outcome("P2", false);
+        assert!(q.enqueue(mk_patch("P4", &["src/d.rs"])));
+        assert_eq!(
+            q.try_enqueue(mk_patch("P2", &["src/b.rs"])),
+            Err(MergeQueueEnqueueError::DuplicatePatchId)
+        );
+        assert_eq!(
+            q.try_enqueue(mk_patch("P5", &["src/e.rs"])),
+            Err(MergeQueueEnqueueError::QueueFull { max_depth: 2 })
+        );
     }
 }

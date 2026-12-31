@@ -255,7 +255,8 @@ fn issue_67_runner_helper_predicates_and_policy_gates() {
 #[tokio::test]
 async fn issue_352_lane_promotion_guard_and_execute_promoted_merges_force_review() {
     let mq = std::sync::Mutex::new(SpeculativeMergeQueue::new());
-    let notify = Arc::new(tokio::sync::Notify::new());
+    let coord = Arc::new(crate::engine::merge_queue_exec::SpeculativeQueueCoordinator::new());
+    let notify = Arc::clone(&coord.notify);
     let lane = ("org/repo".to_string(), "base1".to_string());
 
     // 1. Dropping without finish_locked releases barrier and notifies waiters.
@@ -264,7 +265,8 @@ async fn issue_352_lane_promotion_guard_and_execute_promoted_merges_force_review
         let woken = notify.notified();
         tokio::pin!(woken);
         woken.as_mut().enable();
-        let guard = LanePromotionGuard::new(&mq, Arc::clone(&notify), lane.clone());
+        let guard =
+            LanePromotionGuard::new(&mq, Arc::clone(&coord), lane.clone(), "P1".into(), vec![]);
         assert!(mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
         drop(guard);
         assert!(!mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
@@ -276,7 +278,8 @@ async fn issue_352_lane_promotion_guard_and_execute_promoted_merges_force_review
     // 2. finish_locked releases exactly once (both single and nested) and prevents double-decrement on drop.
     // Always drop `lock` before asserting so a mutated no-op `finish_locked` cannot self-deadlock on unwind.
     {
-        let mut guard = LanePromotionGuard::new(&mq, Arc::clone(&notify), lane.clone());
+        let mut guard =
+            LanePromotionGuard::new(&mq, Arc::clone(&coord), lane.clone(), "P1".into(), vec![]);
         let promoting_after_finish = {
             let mut lock = mq.lock().unwrap();
             lock.begin_lane_promotion(&lane.0, &lane.1);
@@ -288,7 +291,8 @@ async fn issue_352_lane_promotion_guard_and_execute_promoted_merges_force_review
         assert!(!mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
     }
     {
-        let mut guard = LanePromotionGuard::new(&mq, Arc::clone(&notify), lane.clone());
+        let mut guard =
+            LanePromotionGuard::new(&mq, Arc::clone(&coord), lane.clone(), "P1".into(), vec![]);
         let promoting_after_finish = {
             let mut lock = mq.lock().unwrap();
             lock.begin_lane_promotion(&lane.0, &lane.1);
@@ -306,20 +310,34 @@ async fn issue_352_lane_promotion_guard_and_execute_promoted_merges_force_review
         assert!(!mq.lock().unwrap().is_lane_promoting(&lane.0, &lane.1));
     }
 
-    // 3. promoted_waiter_outcome distinguishes Failed, Blocked, and non-blocking statuses.
-    let (s_fail, e_fail) = promoted_waiter_outcome("P2", Some(MergeExecutionStatus::Failed));
+    // 3. promoted_waiter_outcome distinguishes Failed, Blocked, missing outcome under auto-merge, and non-blocking statuses.
+    let (s_fail, e_fail) = promoted_waiter_outcome(
+        "P2",
+        Some(MergeExecutionStatus::Failed),
+        AutoMergeMode::GitFastForward,
+    );
     assert_eq!(s_fail, "FAILED");
     assert!(e_fail.unwrap().to_string().contains("P2"));
-    let (s_blk, e_blk) = promoted_waiter_outcome("P2", Some(MergeExecutionStatus::Blocked));
+    let (s_blk, e_blk) = promoted_waiter_outcome(
+        "P2",
+        Some(MergeExecutionStatus::Blocked),
+        AutoMergeMode::GitFastForward,
+    );
     assert_eq!(s_blk, "BLOCKED_BY_POLICY");
     assert!(e_blk.is_none());
+    for active_mode in [AutoMergeMode::GitFastForward, AutoMergeMode::GitHubApi] {
+        let (s_miss, e_miss) = promoted_waiter_outcome("P2", None, active_mode);
+        assert_eq!(s_miss, "FAILED");
+        let msg = e_miss.unwrap().to_string();
+        assert!(msg.contains("missing") && msg.contains("P2"), "msg={msg}");
+    }
     for ok_status in [
         Some(MergeExecutionStatus::HeldForReview),
         Some(MergeExecutionStatus::Merged),
         Some(MergeExecutionStatus::Disabled),
         None,
     ] {
-        let (st, err) = promoted_waiter_outcome("P2", ok_status);
+        let (st, err) = promoted_waiter_outcome("P2", ok_status, AutoMergeMode::Disabled);
         assert_eq!(st, "PASSED");
         assert!(err.is_none());
     }
@@ -2919,4 +2937,214 @@ async fn issue_373_cross_run_step_concurrency_max_parallel_1_and_fast_lane_prior
     }
     assert_eq!(peak_cov.load(Ordering::SeqCst), 1);
     assert_eq!(active_cov.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn issue_451_lane_promotion_guard_drop_fails_closed_demotes_and_prunes_lane() {
+    let lane = ("org/repo".to_string(), "base1".to_string());
+    let other_lane = ("org/other".to_string(), "base2".to_string());
+    let low_auto = PolicyEvaluation {
+        risk_level: sumex_policy::RiskLevel::Low,
+        decision: PolicyDecision::AutoMerge,
+        violations: vec![],
+        blast_radius_score: 0.01,
+        blast_radius_contributors: vec![],
+    };
+    let mk_meta = |lk: &(String, String)| MergeEntryMeta {
+        lane_key: lk.clone(),
+        apply_unified_diff: false,
+        is_agent: false,
+        force_high_risk_isolation: false,
+        trusted_pipeline_ts: None,
+        base_repo: None,
+        touched_paths: vec!["a.txt".into()],
+        policy_files: vec![],
+        individual_policy: low_auto.clone(),
+        pr_number: None,
+        head_sha: None,
+        epoch_cancel_tx: None,
+    };
+
+    // Case 1: Dropping unfinished guard while P3 remains in lane demotes P1/P2, records Failed for P2 only,
+    // cancels/resets P3, leaves other lane untouched, and clears entries for P1/P2.
+    {
+        let mq = std::sync::Mutex::new(SpeculativeMergeQueue::new());
+        let coord = Arc::new(crate::engine::merge_queue_exec::SpeculativeQueueCoordinator::new());
+        let (p3_tx, p3_rx) = tokio::sync::watch::channel(false);
+        let e3 = {
+            let mut lock = mq.lock().unwrap();
+            assert!(lock.enqueue(dummy_patch("P1", &lane.0, &lane.1)));
+            assert!(lock.enqueue(dummy_patch("P2", &lane.0, &lane.1)));
+            assert!(lock.enqueue(dummy_patch("P3", &lane.0, &lane.1)));
+            assert!(lock.enqueue(dummy_patch("O1", &other_lane.0, &other_lane.1)));
+            let _ = lock.plan_speculative_batches(4);
+            let e1 = lock.speculation_epoch("P1").unwrap();
+            let e2 = lock.speculation_epoch("P2").unwrap();
+            let e3 = lock.speculation_epoch("P3").unwrap();
+            assert!(lock.report_outcome_for_epoch("P2", Some(e2), true).accepted);
+            let r1 = lock.report_outcome_for_epoch("P1", Some(e1), true);
+            assert_eq!(r1.status_after, Some(QueueItemStatus::Merged));
+            lock.begin_lane_promotion(&lane.0, &lane.1);
+            e3
+        };
+        coord.register_entry("P1".into(), mk_meta(&lane));
+        coord.register_entry("P2".into(), mk_meta(&lane));
+        coord.register_entry("P3".into(), mk_meta(&lane));
+        coord.register_epoch_cancel("P3", e3, p3_tx);
+        let lane_guard = coord.lock_lane_merge(&lane).await;
+        drop(lane_guard);
+
+        let guard = LanePromotionGuard::new(
+            &mq,
+            Arc::clone(&coord),
+            lane.clone(),
+            "P1".into(),
+            vec!["P1".into(), "P2".into()],
+        );
+        drop(guard);
+
+        {
+            let lock = mq.lock().unwrap();
+            assert!(!lock.is_lane_promoting(&lane.0, &lane.1));
+            let (active, merged, rejected) = lock.snapshot();
+            assert!(merged.is_empty());
+            assert_eq!(rejected, vec!["P1", "P2"]);
+            let p3 = active.iter().find(|p| p.patch_id == "P3").unwrap();
+            assert_eq!(p3.status, QueueItemStatus::Pending);
+            assert!(lock.speculation_epoch("P3").is_none());
+            let o1 = active.iter().find(|p| p.patch_id == "O1").unwrap();
+            assert_eq!(o1.status, QueueItemStatus::Speculating);
+        }
+        assert!(*p3_rx.borrow(), "P3 epoch cancel must fire on guard drop");
+        assert!(coord.entry_meta("P1").is_none());
+        assert!(coord.entry_meta("P2").is_none());
+        assert!(coord.entry_meta("P3").is_some());
+        assert_eq!(
+            coord.take_promoted_outcome("P2"),
+            Some(MergeExecutionStatus::Failed)
+        );
+        assert_eq!(coord.take_promoted_outcome("P1"), None);
+    }
+
+    // Case 2: Dropping unfinished guard when lane is now empty prunes lane_promoted, lane_head_oid, and lane_merge_locks.
+    {
+        let mq = std::sync::Mutex::new(SpeculativeMergeQueue::new());
+        let coord = Arc::new(crate::engine::merge_queue_exec::SpeculativeQueueCoordinator::new());
+        {
+            let mut lock = mq.lock().unwrap();
+            assert!(lock.enqueue(dummy_patch("H1", &lane.0, &lane.1)));
+            assert!(lock.enqueue(dummy_patch("W2", &lane.0, &lane.1)));
+            let _ = lock.plan_speculative_batches(4);
+            let e1 = lock.speculation_epoch("H1").unwrap();
+            let e2 = lock.speculation_epoch("W2").unwrap();
+            assert!(lock.report_outcome_for_epoch("W2", Some(e2), true).accepted);
+            assert!(lock.report_outcome_for_epoch("H1", Some(e1), true).accepted);
+            lock.begin_lane_promotion(&lane.0, &lane.1);
+        }
+        coord.register_entry("H1".into(), mk_meta(&lane));
+        coord.register_entry("W2".into(), mk_meta(&lane));
+        coord.set_lane_head_oid(&lane, Some("a".repeat(40)), true);
+        coord.record_promoted_layers(
+            &lane,
+            vec![PromotedLayer {
+                patch_id: "OLD".into(),
+                unified_diff: String::new(),
+                extra_files: vec![],
+                apply_unified_diff: false,
+                is_agent: false,
+                force_high_risk_isolation: false,
+                trusted_pipeline_ts: None,
+                touched_paths: vec![],
+                policy_files: vec![],
+            }],
+            true,
+        );
+        let lane_lock = coord.lock_lane_merge(&lane).await;
+        drop(lane_lock);
+        assert!(coord.has_lane_merge_lock(&lane));
+
+        let woken = coord.notify.notified();
+        tokio::pin!(woken);
+        woken.as_mut().enable();
+        let guard = LanePromotionGuard::new(
+            &mq,
+            Arc::clone(&coord),
+            lane.clone(),
+            "H1".into(),
+            vec!["H1".into(), "W2".into()],
+        );
+        drop(guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), woken)
+            .await
+            .expect("empty lane guard drop must notify waiters");
+        assert_eq!(coord.promoted_layer_count(&lane), 0);
+        assert!(coord.lane_head_oid(&lane).is_none());
+        assert!(!coord.has_lane_merge_lock(&lane));
+        assert_eq!(
+            coord.take_promoted_outcome("W2"),
+            Some(MergeExecutionStatus::Failed)
+        );
+    }
+
+    // Case 3: Calling finish_locked prevents Drop from demoting merged patches or recording Failed outcome.
+    {
+        let mq = std::sync::Mutex::new(SpeculativeMergeQueue::new());
+        let coord = Arc::new(crate::engine::merge_queue_exec::SpeculativeQueueCoordinator::new());
+        {
+            let mut lock = mq.lock().unwrap();
+            assert!(lock.enqueue(dummy_patch("F1", &lane.0, &lane.1)));
+            assert!(lock.enqueue(dummy_patch("F2", &lane.0, &lane.1)));
+            let _ = lock.plan_speculative_batches(4);
+            let e1 = lock.speculation_epoch("F1").unwrap();
+            let e2 = lock.speculation_epoch("F2").unwrap();
+            assert!(lock.report_outcome_for_epoch("F2", Some(e2), true).accepted);
+            assert!(lock.report_outcome_for_epoch("F1", Some(e1), true).accepted);
+            lock.begin_lane_promotion(&lane.0, &lane.1);
+        }
+        coord.register_entry("F1".into(), mk_meta(&lane));
+        coord.register_entry("F2".into(), mk_meta(&lane));
+        let mut guard = LanePromotionGuard::new(
+            &mq,
+            Arc::clone(&coord),
+            lane.clone(),
+            "F1".into(),
+            vec!["F1".into(), "F2".into()],
+        );
+        {
+            let mut lock = mq.lock().unwrap();
+            guard.finish_locked(&mut lock);
+        }
+        drop(guard);
+        let (_, merged, rejected) = mq.lock().unwrap().snapshot();
+        assert_eq!(merged, vec!["F1", "F2"]);
+        assert!(rejected.is_empty());
+        assert!(coord.take_promoted_outcome("F2").is_none());
+    }
+}
+
+#[tokio::test]
+async fn issue_451_release_resources_before_queue_wait_drops_workspace_and_permit() {
+    let sem = Arc::new(tokio::sync::Semaphore::new(1));
+    let mut run_permit = Some(sem.clone().try_acquire_owned().unwrap());
+    assert_eq!(sem.available_permits(), 0);
+
+    let ws = VirtualWorkspace::materialize_with_options(None, "", "", &[], false).unwrap();
+    let ws_root = ws.root.clone();
+    assert!(ws_root.exists());
+    let mut initial_ws_opt = Some(ws);
+
+    release_resources_before_queue_wait(&mut run_permit, &mut initial_ws_opt);
+
+    assert!(run_permit.is_none());
+    assert!(initial_ws_opt.is_none());
+    assert_eq!(sem.available_permits(), 1);
+    assert!(
+        !ws_root.exists(),
+        "VirtualWorkspace tempdir must be removed before waiting"
+    );
+
+    // Idempotent when called again with both options already None.
+    release_resources_before_queue_wait(&mut run_permit, &mut initial_ws_opt);
+    assert_eq!(sem.available_permits(), 1);
 }
