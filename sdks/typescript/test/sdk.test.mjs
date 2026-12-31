@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
@@ -481,4 +482,117 @@ test("step() supports and validates concurrency and priority across ESM and CJS"
       );
     }
   }
+});
+
+test("step(), evalStep(), and definePipeline() enforce identifier, resource, flakiness, schedule, and object parity", () => {
+  const len129 = "a".repeat(129);
+  for (const sdk of [{ step, evalStep, definePipeline }, cjsSdk]) {
+    const valid = sdk.definePipeline({
+      name: "parity-424",
+      steps: [
+        sdk.step("ok:step_1.0", {
+          command: ["true"],
+          resources: { vcpus: 1, memory_mb: 16, timeout_ms: 1 },
+          flakiness: { retry_on_fail: false, max_retries: 0 },
+        }),
+        sdk.step("ok-max", {
+          command: ["true"],
+          resources: { vcpus: 128, memory_mb: 524288, timeout_ms: 86400000 },
+          flakiness: { retry_on_fail: true, max_retries: 10 },
+        }),
+      ],
+      evals: [
+        sdk.evalStep("judge:1", {
+          depends_on: ["ok:step_1.0"],
+          model_profile: "",
+          rubric: "Check invariants",
+          blocking: false,
+        }),
+      ],
+    });
+    assert.equal(valid.schema_version, "1.0");
+    assert.equal(valid.evals.length, 1);
+
+    for (const badId of ["", "   ", "-bad", ".bad", "bad id", len129, 42]) {
+      assert.throws(() => sdk.step(badId, { command: ["true"] }), /step id/);
+      assert.throws(() => sdk.evalStep(badId, { rubric: "ok" }), /eval id/);
+    }
+    for (const badRes of [
+      null,
+      [],
+      { vcpus: 0 },
+      { vcpus: 129 },
+      { vcpus: 1.5 },
+      { memory_mb: 15 },
+      { memory_mb: 524289 },
+      { timeout_ms: 0 },
+      { timeout_ms: 86400001 },
+    ]) {
+      assert.throws(
+        () => sdk.step("r", { command: ["true"], resources: badRes }),
+        /resources/,
+      );
+    }
+    for (const badFlake of [
+      null,
+      [],
+      { retry_on_fail: "yes" },
+      { retry_on_fail: true, max_retries: -1 },
+      { retry_on_fail: true, max_retries: 11 },
+      { retry_on_fail: true, max_retries: 1.5 },
+    ]) {
+      assert.throws(
+        () => sdk.step("f", { command: ["true"], flakiness: badFlake }),
+        /flakiness/,
+      );
+    }
+    assert.throws(
+      () =>
+        sdk.definePipeline({
+          name: "both-sched",
+          schedule: { cron: "0 3 * * *", interval_secs: 60 },
+          steps: [],
+        }),
+      /cannot specify both 'cron' and 'interval_secs'/,
+    );
+    assert.throws(
+      () =>
+        sdk.step("both-sched", {
+          stage: "scheduled",
+          schedule: { cron: "0 3 * * *", interval_secs: 60 },
+          command: ["true"],
+        }),
+      /cannot specify both 'cron' and 'interval_secs'/,
+    );
+    for (const badEvalCfg of [
+      null,
+      [],
+      { rubric: "" },
+      { rubric: "   " },
+      { rubric: "ok", depends_on: "s1" },
+      { rubric: "ok", depends_on: [""] },
+      { rubric: "ok", model_profile: 1 },
+      { rubric: "ok", blocking: "no" },
+    ]) {
+      assert.throws(() => sdk.evalStep("e", badEvalCfg));
+    }
+    for (const badPipeline of [null, [], "bad", 42]) {
+      assert.throws(
+        () => sdk.definePipeline(badPipeline),
+        /pipeline config must be an object/,
+      );
+    }
+  }
+});
+
+test("build.mjs derives dist artifacts idempotently from src/index.ts", () => {
+  const files = ["index.mjs", "index.cjs", "index.d.ts", "index.d.cts"];
+  const before = Object.fromEntries(
+    files.map((f) => [f, readFileSync(join(pkgRoot, "dist", f), "utf8")]),
+  );
+  execFileSync(process.execPath, [join(pkgRoot, "scripts", "build.mjs")]);
+  const after = Object.fromEntries(
+    files.map((f) => [f, readFileSync(join(pkgRoot, "dist", f), "utf8")]),
+  );
+  assert.deepEqual(after, before);
 });
