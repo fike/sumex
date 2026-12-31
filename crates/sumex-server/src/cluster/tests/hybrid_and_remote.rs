@@ -1760,3 +1760,253 @@ async fn issue_372_remote_runner_notifies_claim_only_after_worker_slot_acquired(
         info
     );
 }
+
+#[tokio::test]
+async fn issue_427_engine_emits_updated_step_started_on_retry_and_defers_concurrency_permit() {
+    use crate::engine::queue::{ConcurrencyScheduler, StepQueueConfig};
+    use crate::engine::{PatchSubmission, SumexEngine};
+    use sumex_policy::{AuditActor, AuditLog, SecretVault};
+
+    // Part A (#386): Pool A retry claiming worker-1 then worker-2 emits updated StepStarted and
+    // records worker-2 + cumulative queue_wait_ms on StepFinished.
+    struct RetryClaimRunner;
+    #[async_trait]
+    impl SandboxRunner for RetryClaimRunner {
+        fn backend_name(&self) -> &'static str {
+            "remote_worker_pool"
+        }
+        async fn execute_step(
+            &self,
+            _workspace_root: &Path,
+            _step: &StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, RunnerError> {
+            unreachable!("engine always calls execute_step_with_context")
+        }
+        async fn execute_step_with_context(
+            &self,
+            _workspace_root: &Path,
+            _step: &StepSpec,
+            ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, RunnerError> {
+            ctx.notify_claimed(sumex_runner::StepClaimInfo {
+                runner_backend: "remote_worker_pool".into(),
+                worker_id: Some("worker-1".into()),
+                vm_boot_ms: 0,
+                queue_wait_ms: 50,
+            });
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            ctx.notify_claimed(sumex_runner::StepClaimInfo {
+                runner_backend: "remote_worker_pool".into(),
+                worker_id: Some("worker-2".into()),
+                vm_boot_ms: 0,
+                queue_wait_ms: 175,
+            });
+            Ok(sumex_runner::StepExecutionOutput {
+                exit_code: 0,
+                stdout: b"ok\n".to_vec(),
+                stderr: Vec::new(),
+                duration_ms: 10,
+                vm_boot_ms: 0,
+                runner_backend: "remote_worker_pool".into(),
+                worker_id: Some("worker-2".into()),
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            })
+        }
+    }
+
+    let retry_dir = tempfile::tempdir().unwrap();
+    let pipe_retry = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "retry-claim-telemetry",
+  steps: [step("s1", { command: ["true"], cache_policy: "disabled" })]
+});"#;
+    let retry_cas = CasStore::open(retry_dir.path().join("cas")).await.unwrap();
+    let retry_audit = AuditLog::open(retry_dir.path().join("audit.jsonl")).unwrap();
+    let retry_engine = Arc::new(SumexEngine::new(
+        retry_cas,
+        Arc::new(RetryClaimRunner),
+        None,
+        None,
+        retry_audit,
+        None,
+        SecretVault::new(),
+    ));
+    let (ev_tx, mut rx) = tokio::sync::mpsc::channel::<pb::RunEvent>(64);
+    let actor = AuditActor {
+        kind: "AGENT".into(),
+        identity: "bot".into(),
+        model_name: None,
+        model_version: None,
+        session_id: Some("sess-427".into()),
+        origin_ref: None,
+    };
+    let res = retry_engine
+        .execute_patch_with_events(
+            PatchSubmission {
+                repo_id: "org/retry-claim".into(),
+                base_commit: "a".repeat(40),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipe_retry.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor: actor.clone(),
+                target_steps: vec![],
+                stages: vec![sumex_core::Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: false,
+            },
+            Some(ev_tx),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.steps.len(), 1);
+    assert_eq!(res.steps[0].worker_id.as_deref(), Some("worker-2"));
+    assert_eq!(res.steps[0].queue_wait_ms, 175);
+
+    let mut started_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Some(pb::run_event::Payload::StepStarted(s)) = ev.payload {
+            started_events.push((s.worker_id, s.queue_wait_ms));
+        }
+    }
+    assert_eq!(
+        started_events,
+        vec![("worker-1".to_string(), 50), ("worker-2".to_string(), 175)]
+    );
+
+    // Part B (#396): Deferred StepConcurrencyPermit is NOT held while waiting in Pool A queue.
+    let srv_dir = tempfile::tempdir().unwrap();
+    let w_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    std::fs::write(ws_dir.path().join("in.txt"), "ok\n").unwrap();
+    let pipe_deferred = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "deferred-conc-gate",
+  concurrency_limits: { shared: 1 },
+  steps: [step("guarded", { command: ["true"], cache_policy: "disabled", concurrency_group: "shared" })]
+});"#;
+
+    let cas = CasStore::open(srv_dir.path().join("cas")).await.unwrap();
+    let registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+    let reg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_url = format!("http://{}", reg_listener.local_addr().unwrap());
+    let reg_svc = pb::worker_registry_service_server::WorkerRegistryServiceServer::new(
+        WorkerRegistryGrpcService::new(registry.clone()),
+    );
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(reg_listener);
+        let _ = Server::builder()
+            .add_service(reg_svc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let w_l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+    let w_svc = Arc::new(WorkerNodeServiceImpl::new(
+        "w1".into(),
+        Arc::new(LocalIsolatedRunner),
+        w_l1,
+        1,
+    ));
+    let w_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_ep = format!("http://{}", w_listener.local_addr().unwrap());
+    let w_grpc = pb::worker_node_service_server::WorkerNodeServiceServer::from_arc(w_svc);
+    tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(w_listener);
+        let _ = Server::builder()
+            .add_service(w_grpc)
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    registry.register_worker(&pb::RegisterWorkerRequest {
+        worker_id: "w1".into(),
+        endpoint: w_ep,
+        pool: "warm".into(),
+        backend: "local_isolated".into(),
+        max_slots: 1,
+        capacity_vcpus: 2,
+        capacity_memory_mb: 2048,
+        boot_nonce: String::new(),
+    });
+
+    let pool_runner = Arc::new(
+        RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
+            .with_no_worker_timeout(Duration::from_secs(5))
+            .with_queue_timeout(Duration::from_secs(5)),
+    );
+    let audit = AuditLog::open(srv_dir.path().join("audit.jsonl")).unwrap();
+    let engine = Arc::new(
+        SumexEngine::new(
+            cas,
+            pool_runner.clone(),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_step_queue_config(StepQueueConfig {
+            group_limits: std::collections::BTreeMap::from([("shared".into(), 1)]),
+            queue_wait_timeout: Duration::from_secs(5),
+            ..StepQueueConfig::default()
+        }),
+    );
+
+    let blocker = mk_test_step("blocker", vec!["sh", "-c", "sleep 0.25"]);
+    let blocker_ws = ws_dir.path().to_path_buf();
+    let blocker_task =
+        tokio::spawn(async move { pool_runner.execute_step(&blocker_ws, &blocker).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let engine_run = Arc::clone(&engine);
+    let run_task = tokio::spawn(async move {
+        engine_run
+            .execute_patch(PatchSubmission {
+                repo_id: "org/deferred-gate".into(),
+                base_commit: "b".repeat(40),
+                unified_diff: String::new(),
+                extra_files: vec![sumex_core::FileDelta {
+                    path: ".sumex/pipeline.ts".into(),
+                    op: sumex_core::FileDeltaOp::Upsert,
+                    content: pipe_deferred.as_bytes().to_vec(),
+                    mode: None,
+                }],
+                actor,
+                target_steps: vec![],
+                stages: vec![sumex_core::Stage::PrePr],
+                speculative_queue: false,
+                preapplied_diff: false,
+            })
+            .await
+    });
+
+    wait_for_queued_steps(&registry, 1).await;
+    assert_eq!(
+        engine.step_queue.snapshot().total_in_flight,
+        0,
+        "step queued in Pool A must NOT hold the concurrency_group permit"
+    );
+    let free_permit = engine
+        .step_queue
+        .try_acquire("shared", Some(1))
+        .expect("concurrency_group 'shared' must remain acquirable while Pool A waiter is queued");
+    free_permit.release_async().await;
+
+    blocker_task.await.unwrap().unwrap();
+    let deferred_res = run_task.await.unwrap().unwrap();
+    assert_eq!(deferred_res.steps.len(), 1);
+    assert_eq!(deferred_res.steps[0].state, "PASSED");
+    assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
+    assert_eq!(engine.step_queue.snapshot().total_queued, 0);
+}

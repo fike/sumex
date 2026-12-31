@@ -1652,4 +1652,106 @@ async fn issue_373_multi_worker_fast_lane_backfills_while_heavy_waits_to_drain()
         drop(over_w);
         drop(mem_over_head);
     }
+
+    // 6. Intra-tier `tier 0` backfill (#396): smaller tier-0 waiter backfills while larger
+    //    tier-0 head cannot fit yet, bounded by `POOL_A_MAX_SHORT_STEP_BYPASSES`.
+    let reg3 = Arc::new(WorkerRegistry::new(
+        CasStore::open(dir.path().join("t0")).await.unwrap(),
+        30_000,
+    ));
+    for name in ["t0-a", "t0-b"] {
+        reg3.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: name.into(),
+            endpoint: format!("http://127.0.0.1:5300{name}"),
+            pool: "t0".into(),
+            backend: "local_isolated".into(),
+            max_slots: 4,
+            capacity_vcpus: 4,
+            capacity_memory_mb: 4096,
+            boot_nonce: String::new(),
+        });
+    }
+    let _hold_a = reg3
+        .acquire_worker_resources(
+            "t0",
+            "org/ha",
+            StepResourceDemand {
+                vcpus: 3,
+                memory_mb: 512,
+                ..Default::default()
+            },
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+    let _hold_b = reg3
+        .acquire_worker_resources(
+            "t0",
+            "org/hb",
+            StepResourceDemand {
+                vcpus: 3,
+                memory_mb: 512,
+                ..Default::default()
+            },
+            Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+    let t0_head_demand = StepResourceDemand {
+        vcpus: 2,
+        memory_mb: 2048,
+        timeout_ms: 60_000,
+        priority: sumex_core::StepPriority::Normal,
+    };
+    let t0_small_demand = StepResourceDemand {
+        vcpus: 1,
+        memory_mb: 512,
+        timeout_ms: 30_000,
+        priority: sumex_core::StepPriority::Normal,
+    };
+    assert_eq!(t0_head_demand.scheduling_tier(), 0);
+    assert_eq!(t0_small_demand.scheduling_tier(), 0);
+    let t0_head = QueueWaiterGuard::enter(&reg3, "t0", t0_head_demand, &empty_excl);
+    let t0_small = QueueWaiterGuard::enter(&reg3, "t0", t0_small_demand, &empty_excl);
+    assert!(
+        reg3.try_reserve_for_waiter(
+            t0_head.ticket_id,
+            "t0",
+            "org/head",
+            t0_head_demand,
+            &empty_excl,
+        )
+        .is_none()
+    );
+    let bf_t0 = reg3
+        .try_reserve_for_waiter(
+            t0_small.ticket_id,
+            "t0",
+            "org/small",
+            t0_small_demand,
+            &empty_excl,
+        )
+        .expect("smaller tier-0 waiter must backfill onto non-reserved sibling worker");
+    assert_eq!(reg3.wait_queue.lock().unwrap()[0].bypass_count, 1);
+    drop(bf_t0);
+    drop(t0_small);
+
+    // Once head hits POOL_A_MAX_SHORT_STEP_BYPASSES, intra-tier tier-0 backfill must stop.
+    {
+        let mut q = reg3.wait_queue.lock().unwrap();
+        q[0].bypass_count = POOL_A_MAX_SHORT_STEP_BYPASSES;
+    }
+    let t0_small_capped = QueueWaiterGuard::enter(&reg3, "t0", t0_small_demand, &empty_excl);
+    assert!(
+        reg3.try_reserve_for_waiter(
+            t0_small_capped.ticket_id,
+            "t0",
+            "org/capped",
+            t0_small_demand,
+            &empty_excl,
+        )
+        .is_none()
+    );
+    drop(t0_small_capped);
+    drop(t0_head);
 }

@@ -35,6 +35,27 @@ pub(super) fn step_prefers_ephemeral_vm(
     }
 }
 
+async fn delegate_with_gate_fallback(
+    target: &Arc<dyn SandboxRunner>,
+    workspace_root: &Path,
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+) -> Result<StepExecutionOutput, RunnerError> {
+    if !target.supports_deferred_concurrency_gate()
+        && let Some(ref gate) = ctx.concurrency_gate
+    {
+        let _permit = gate.acquire().await?;
+        let mut cleared = ctx.clone();
+        cleared.concurrency_gate = None;
+        return target
+            .execute_step_with_context(workspace_root, step, &cleared)
+            .await;
+    }
+    target
+        .execute_step_with_context(workspace_root, step, ctx)
+        .await
+}
+
 /// Multi-tier router combining Pool A (warm workers) and Pool B (ephemeral Kata/gVisor pods).
 pub struct TieredClusterRunner {
     pub warm_pool: Arc<dyn SandboxRunner>,
@@ -104,6 +125,10 @@ impl SandboxRunner for TieredClusterRunner {
         }
     }
 
+    fn supports_deferred_concurrency_gate(&self) -> bool {
+        true
+    }
+
     fn isolates_workspace(&self) -> bool {
         self.warm_pool.isolates_workspace()
             && self
@@ -133,9 +158,7 @@ impl SandboxRunner for TieredClusterRunner {
             ctx.require_ephemeral_vm,
             ctx.allow_warm_trunk_routing,
         )?;
-        target
-            .execute_step_with_context(workspace_root, step, ctx)
-            .await
+        delegate_with_gate_fallback(target, workspace_root, step, ctx).await
     }
 }
 
@@ -343,6 +366,62 @@ impl HybridSpilloverRunner {
         workspace_root: &Path,
         step: &StepSpec,
         ctx: &StepDispatchContext,
+        initial_permit: LocalPermitGuard,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let Some(ref gate) = ctx.concurrency_gate else {
+            return self
+                .run_local_exec_inner(workspace_root, step, ctx, initial_permit)
+                .await;
+        };
+        let req_vcpus = u32::from(step.resources.vcpus)
+            .max(1)
+            .min(self.local_vcpu_capacity);
+        let mut current_local = Some(initial_permit);
+        let mut held_concurrency_permit: Option<sumex_runner::ConcurrencyPermitGuard> = None;
+        let local_permit = loop {
+            let lp = match current_local.take() {
+                Some(p) => p,
+                None => match held_concurrency_permit.take() {
+                    Some(cp) => match self.local_scheduler.try_acquire_fast(req_vcpus) {
+                        Some(p) => {
+                            held_concurrency_permit = Some(cp);
+                            break p;
+                        }
+                        None => {
+                            // Local capacity became busy while waiting on the concurrency
+                            // group; release the concurrency permit before re-waiting.
+                            drop(cp);
+                            self.local_scheduler.acquire_queued(req_vcpus).await
+                        }
+                    },
+                    None => self.local_scheduler.acquire_queued(req_vcpus).await,
+                },
+            };
+            match gate.try_acquire()? {
+                Some(cp) => {
+                    held_concurrency_permit = Some(cp);
+                    break lp;
+                }
+                None => {
+                    drop(lp);
+                    held_concurrency_permit = Some(gate.acquire().await?);
+                }
+            }
+        };
+        let mut delegated_ctx = ctx.clone();
+        delegated_ctx.concurrency_gate = None;
+        let res = self
+            .run_local_exec_inner(workspace_root, step, &delegated_ctx, local_permit)
+            .await;
+        drop(held_concurrency_permit);
+        res
+    }
+
+    async fn run_local_exec_inner(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
         permit: LocalPermitGuard,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let res = if self.local_runner.backend_name() == "local_isolated"
@@ -401,6 +480,10 @@ impl SandboxRunner for HybridSpilloverRunner {
         "hybrid_local_spillover"
     }
 
+    fn supports_deferred_concurrency_gate(&self) -> bool {
+        true
+    }
+
     fn isolates_workspace(&self) -> bool {
         self.local_runner.isolates_workspace()
             && self.remote_pool_a.isolates_workspace()
@@ -432,20 +515,14 @@ impl SandboxRunner for HybridSpilloverRunner {
                     step.id, step.isolation, ctx.require_ephemeral_vm
                 ))
             })?;
-            return eph
-                .execute_step_with_context(workspace_root, step, ctx)
-                .await;
+            return delegate_with_gate_fallback(eph, workspace_root, step, ctx).await;
         }
         if step_prefers_ephemeral_vm(step, &ctx.risk_level, false, ctx.allow_warm_trunk_routing) {
             if let Some(ref eph) = self.ephemeral_pool_b {
-                return eph
-                    .execute_step_with_context(workspace_root, step, ctx)
-                    .await;
+                return delegate_with_gate_fallback(eph, workspace_root, step, ctx).await;
             }
             if self.has_remote_capacity_path() {
-                return self
-                    .remote_pool_a
-                    .execute_step_with_context(workspace_root, step, ctx)
+                return delegate_with_gate_fallback(&self.remote_pool_a, workspace_root, step, ctx)
                     .await;
             }
         }
@@ -461,9 +538,7 @@ impl SandboxRunner for HybridSpilloverRunner {
         }
 
         if self.has_remote_capacity_path() {
-            return self
-                .remote_pool_a
-                .execute_step_with_context(workspace_root, step, ctx)
+            return delegate_with_gate_fallback(&self.remote_pool_a, workspace_root, step, ctx)
                 .await;
         }
 

@@ -373,6 +373,13 @@ impl SandboxRunner for EnvLocalRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let workdir = resolve_contained_workdir(workspace_root, &step.workdir)?;
+        let claim_t0 = Instant::now();
+        ctx.notify_claimed(crate::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: None,
+            vm_boot_ms: 0,
+            queue_wait_ms: 0,
+        });
         let (mut scoped_env, slot_guard) = scope_extra_env_for_repo(
             &self.extra_env,
             &self.cargo_slots,
@@ -400,12 +407,6 @@ impl SandboxRunner for EnvLocalRunner {
         .await;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
-        ctx.notify_claimed(crate::StepClaimInfo {
-            runner_backend: self.backend_name().to_string(),
-            worker_id: None,
-            vm_boot_ms: 0,
-            queue_wait_ms: 0,
-        });
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
@@ -419,6 +420,7 @@ impl SandboxRunner for EnvLocalRunner {
             },
         )
         .await?;
+        out.duration_ms = out.duration_ms.max(claim_t0.elapsed().as_millis() as u64);
         out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
         let hydration_report = maybe_hydrate_after_step(
             self.cargo_seed_publish.as_ref(),
@@ -583,6 +585,13 @@ impl SandboxRunner for OverlayIsolatedRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let _ = resolve_contained_workdir(workspace_root, &step.workdir)?;
+        let claim_t0 = Instant::now();
+        ctx.notify_claimed(crate::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: None,
+            vm_boot_ms: 0,
+            queue_wait_ms: 0,
+        });
         let ws_root_for_ovl = workspace_root.to_path_buf();
         let overlay =
             tokio::task::spawn_blocking(move || OverlayMount::mount_or_copy(&ws_root_for_ovl))
@@ -593,12 +602,6 @@ impl SandboxRunner for OverlayIsolatedRunner {
             let mut extra_env = BTreeMap::new();
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
-            ctx.notify_claimed(crate::StepClaimInfo {
-                runner_backend: self.backend_name().to_string(),
-                worker_id: None,
-                vm_boot_ms: 0,
-                queue_wait_ms: 0,
-            });
             let (mut out, _report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
@@ -612,6 +615,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
                 },
             )
             .await?;
+            out.duration_ms = out.duration_ms.max(claim_t0.elapsed().as_millis() as u64);
             out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
             Ok::<StepExecutionOutput, RunnerError>(out)
         }
@@ -651,6 +655,13 @@ impl SandboxRunner for EnvOverlayRunner {
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
         let _ = resolve_contained_workdir(workspace_root, &step.workdir)?;
+        let claim_t0 = Instant::now();
+        ctx.notify_claimed(crate::StepClaimInfo {
+            runner_backend: self.backend_name().to_string(),
+            worker_id: None,
+            vm_boot_ms: 0,
+            queue_wait_ms: 0,
+        });
         let ws_root_for_ovl = workspace_root.to_path_buf();
         let overlay =
             tokio::task::spawn_blocking(move || OverlayMount::mount_or_copy(&ws_root_for_ovl))
@@ -685,12 +696,6 @@ impl SandboxRunner for EnvOverlayRunner {
             .await;
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
-            ctx.notify_claimed(crate::StepClaimInfo {
-                runner_backend: self.backend_name().to_string(),
-                worker_id: None,
-                vm_boot_ms: 0,
-                queue_wait_ms: 0,
-            });
             let (mut out, report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
@@ -704,6 +709,7 @@ impl SandboxRunner for EnvOverlayRunner {
                 },
             )
             .await?;
+            out.duration_ms = out.duration_ms.max(claim_t0.elapsed().as_millis() as u64);
             out.mutant_cache_updates = read_mutant_cache_updates(&mutant_cache_guard);
             let hydration_report = maybe_hydrate_after_step(
                 self.cargo_seed_publish.as_ref(),

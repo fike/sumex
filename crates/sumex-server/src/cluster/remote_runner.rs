@@ -315,6 +315,10 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         "remote_worker_pool"
     }
 
+    fn supports_deferred_concurrency_gate(&self) -> bool {
+        true
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -377,10 +381,6 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         let empty_excluded: HashSet<String> = HashSet::new();
         for attempt in 1..=max_attempts {
             let is_last = attempt >= max_attempts;
-            let remaining_queue_wait = self.queue_timeout.saturating_sub(queue_elapsed);
-            if remaining_queue_wait.is_zero() {
-                return Err(self.total_queue_timeout_error());
-            }
             let effective_excluded = if !excluded_workers.is_empty()
                 && self
                     .registry
@@ -390,29 +390,65 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             } else {
                 &empty_excluded
             };
-            let q_start = Instant::now();
-            let lease = match self
-                .registry
-                .acquire_worker_resources_queued_bounded_excluding(
-                    &self.pool,
-                    &ctx.repo_id,
-                    demand,
-                    self.wait_timeout,
-                    Some(remaining_queue_wait),
-                    effective_excluded,
-                )
-                .await
-            {
-                Ok(lease) => {
-                    queue_elapsed = queue_elapsed.saturating_add(q_start.elapsed());
-                    lease
-                }
-                Err(err) => {
-                    if should_convert_to_total_queue_timeout(attempt, queue_elapsed, &err) {
-                        return Err(self.total_queue_timeout_error());
+            let mut held_concurrency_permit: Option<sumex_runner::ConcurrencyPermitGuard> = None;
+            let lease = loop {
+                if let Some(permit) = held_concurrency_permit.take() {
+                    if let Some(reserved) = self.registry.try_reserve_fast_path(
+                        &self.pool,
+                        &ctx.repo_id,
+                        demand,
+                        effective_excluded,
+                    ) {
+                        held_concurrency_permit = Some(permit);
+                        break reserved;
                     }
-                    return Err(err);
+                    // Pool became busy while waiting on the concurrency group; release the
+                    // concurrency permit before re-entering the Pool A queue.
+                    drop(permit);
                 }
+                let remaining_queue_wait = self.queue_timeout.saturating_sub(queue_elapsed);
+                if remaining_queue_wait.is_zero() {
+                    return Err(self.total_queue_timeout_error());
+                }
+                let q_start = Instant::now();
+                let acquired = match self
+                    .registry
+                    .acquire_worker_resources_queued_bounded_excluding(
+                        &self.pool,
+                        &ctx.repo_id,
+                        demand,
+                        self.wait_timeout,
+                        Some(remaining_queue_wait),
+                        effective_excluded,
+                    )
+                    .await
+                {
+                    Ok(lease) => {
+                        queue_elapsed = queue_elapsed.saturating_add(q_start.elapsed());
+                        lease
+                    }
+                    Err(err) => {
+                        if should_convert_to_total_queue_timeout(attempt, queue_elapsed, &err) {
+                            return Err(self.total_queue_timeout_error());
+                        }
+                        return Err(err);
+                    }
+                };
+                if let Some(ref gate) = ctx.concurrency_gate {
+                    match gate.try_acquire()? {
+                        Some(permit) => {
+                            held_concurrency_permit = Some(permit);
+                            break acquired;
+                        }
+                        None => {
+                            // Release worker lease immediately while waiting on concurrency group.
+                            drop(acquired);
+                            held_concurrency_permit = Some(gate.acquire().await?);
+                            continue;
+                        }
+                    }
+                }
+                break acquired;
             };
             self.prune_stale_channels().await;
             ctx.notify_claimed(sumex_runner::StepClaimInfo {
@@ -421,7 +457,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                 vm_boot_ms: 0,
                 queue_wait_ms: queue_elapsed.as_millis() as u64,
             });
-            match self
+            let rpc_res = self
                 .dispatch_once_or_recover_stale(
                     &lease.endpoint,
                     &req,
@@ -432,8 +468,9 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     execute_timeout,
                     allow_post_dispatch_retry,
                 )
-                .await
-            {
+                .await;
+            drop(held_concurrency_permit);
+            match rpc_res {
                 Ok(ok) => {
                     self.registry
                         .reset_worker_transport_failures(&lease.worker_id, lease.generation);
