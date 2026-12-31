@@ -800,3 +800,106 @@ test_configmap_default_mode_0440_passes_and_0400_or_0666_denied if {
 	some msg_666 in res_666
 	contains(msg_666, "world-writable")
 }
+
+test_control_plane_np_empty_pod_selector_denied_and_kata_exclusion_allowed if {
+	res_empty := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-control-plane", "labels": {"app.kubernetes.io/component": "control-plane"}},
+		"spec": {
+			"policyTypes": ["Ingress"],
+			"ingress": [{"from": [{"podSelector": {}}], "ports": [{"protocol": "TCP", "port": 8080}]}],
+		},
+	}
+	some msg in res_empty
+	contains(msg, "empty podSelector")
+
+	res_ns_scoped := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-control-plane", "labels": {"app.kubernetes.io/component": "control-plane"}},
+		"spec": {
+			"policyTypes": ["Ingress"],
+			"ingress": [{"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}, "podSelector": {}}], "ports": [{"protocol": "TCP", "port": 8080}]}],
+		},
+	}
+	count(res_ns_scoped) == 0
+
+	res_ok := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-control-plane", "labels": {"app.kubernetes.io/component": "control-plane"}},
+		"spec": {
+			"policyTypes": ["Ingress"],
+			"ingress": [{"from": [{"podSelector": {"matchExpressions": [{"key": "app.kubernetes.io/component", "operator": "NotIn", "values": ["kata-pool"]}]}}], "ports": [{"protocol": "TCP", "port": 8080}]}],
+		},
+	}
+	count(res_ok) == 0
+}
+
+test_worker_np_egress_imds_and_ip_family_hygiene if {
+	res_v4_missing := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-worker-isolation", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"policyTypes": ["Egress"],
+			"egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["169.254.169.254/32"]}}]}],
+		},
+	}
+	some m1 in res_v4_missing
+	contains(m1, "169.254.0.0/16")
+
+	res_v6_missing := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-worker-isolation", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"policyTypes": ["Egress"],
+			"egress": [{"to": [{"ipBlock": {"cidr": "::/0"}}]}],
+		},
+	}
+	some m2 in res_v6_missing
+	contains(m2, "fd00:ec2::254/128")
+
+	res_mixed := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-worker-isolation", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"policyTypes": ["Egress"],
+			"egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["169.254.0.0/16", "fd00:ec2::254/128"]}}]}],
+		},
+	}
+	some m3 in res_mixed
+	contains(m3, "IPv4")
+
+	res_mixed_v6 := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-worker-isolation", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"policyTypes": ["Egress"],
+			"egress": [{"to": [{"ipBlock": {"cidr": "::/0", "except": ["fd00:ec2::254/128", "169.254.0.0/16"]}}]}],
+		},
+	}
+	some m4 in res_mixed_v6
+	contains(m4, "IPv6")
+
+	res_self_except := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-worker-isolation", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"policyTypes": ["Egress"],
+			"egress": [{"to": [{"ipBlock": {"cidr": "169.254.0.0/16", "except": ["169.254.0.0/16"]}}]}],
+		},
+	}
+	some m5 in res_self_except
+	contains(m5, "must not equal cidr")
+
+	res_ok := deny with input as {
+		"kind": "NetworkPolicy",
+		"metadata": {"name": "sumex-worker-isolation", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"policyTypes": ["Egress"],
+			"egress": [{"to": [
+				{"ipBlock": {"cidr": "0.0.0.0/0", "except": ["169.254.0.0/16"]}},
+				{"ipBlock": {"cidr": "::/0", "except": ["fd00:ec2::254/128"]}},
+			]}],
+		},
+	}
+	count(res_ok) == 0
+}

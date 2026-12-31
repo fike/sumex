@@ -65,10 +65,26 @@ spec:
     {{- end }}
     {{- else }}
     - from:
-        - podSelector: {}
+        - podSelector:
+            matchExpressions:
+              - key: app.kubernetes.io/component
+                operator: NotIn
+                values:
+                  - kata-pool
       ports:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.httpPort }}
+    {{- if and .Values.kataPool.enabled .Values.kataPool.compilerCache.enabled .Values.kataPool.compilerCache.remote.enabled }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: {{ include "sumex.name" . }}
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: kata-pool
+      ports:
+        - protocol: TCP
+          port: {{ .Values.controlPlane.service.httpPort }}
+    {{- end }}
     {{- end }}
   {{- if .Values.networkPolicy.controlPlane.egressEnabled }}
   egress:
@@ -138,7 +154,7 @@ spec:
         - protocol: TCP
           port: 50052
   egress:
-    # Allow DNS resolution only; cloud metadata (169.254.169.254/32) and arbitrary destinations are denied by default.
+    # Allow DNS resolution only; cloud metadata (169.254.0.0/16, fd00:ec2::254/128) and arbitrary destinations are denied by default.
     - to:
         - namespaceSelector:
             matchLabels:
@@ -161,23 +177,58 @@ spec:
         - protocol: TCP
           port: {{ .Values.controlPlane.service.httpPort }}
         {{- end }}
+    {{- $ipv4Deny := list }}
+    {{- $ipv6Deny := list }}
+    {{- range .Values.networkPolicy.workerEgress.denyCidrs }}
+      {{- if contains ":" . }}
+        {{- $ipv6Deny = append $ipv6Deny . }}
+      {{- else }}
+        {{- $ipv4Deny = append $ipv4Deny . }}
+      {{- end }}
+    {{- end }}
     {{- if .Values.networkPolicy.workerEgress.allowPublicEgress }}
     - to:
         - ipBlock:
             cidr: 0.0.0.0/0
-            {{- with .Values.networkPolicy.workerEgress.denyCidrs }}
+            {{- with $ipv4Deny }}
             except:
               {{- toYaml . | nindent 14 }}
             {{- end }}
+        {{- if $ipv6Deny }}
+        - ipBlock:
+            cidr: "::/0"
+            except:
+              {{- toYaml $ipv6Deny | nindent 14 }}
+        {{- end }}
     {{- end }}
     {{- range .Values.networkPolicy.workerEgress.allowCidrs }}
     - to:
         - ipBlock:
             {{- if kindIs "string" . }}
-            cidr: {{ . | quote }}
-            {{- if and (or (eq . "0.0.0.0/0") (eq . "169.254.0.0/16")) $.Values.networkPolicy.workerEgress.denyCidrs }}
+            {{- $cidr := . }}
+            cidr: {{ $cidr | quote }}
+            {{- if contains ":" $cidr }}
+              {{- if eq $cidr "::/0" }}
+                {{- with $ipv6Deny }}
             except:
-              {{- toYaml $.Values.networkPolicy.workerEgress.denyCidrs | nindent 14 }}
+              {{- toYaml . | nindent 14 }}
+                {{- end }}
+              {{- end }}
+            {{- else }}
+              {{- $v4Except := list }}
+              {{- if eq $cidr "0.0.0.0/0" }}
+                {{- $v4Except = $ipv4Deny }}
+              {{- else if eq $cidr "169.254.0.0/16" }}
+                {{- range $ipv4Deny }}
+                  {{- if ne . $cidr }}
+                    {{- $v4Except = append $v4Except . }}
+                  {{- end }}
+                {{- end }}
+              {{- end }}
+              {{- with $v4Except }}
+            except:
+              {{- toYaml . | nindent 14 }}
+              {{- end }}
             {{- end }}
             {{- else }}
             {{- toYaml . | nindent 12 }}

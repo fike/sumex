@@ -102,7 +102,12 @@ tests:
         documentIndex: 1
         contains:
           path: spec.egress[2].to[0].ipBlock.except
-          content: 169.254.169.254/32
+          content: 169.254.0.0/16
+      - template: templates/networkpolicy.yaml
+        documentIndex: 1
+        contains:
+          path: spec.egress[2].to[1].ipBlock.except
+          content: fd00:ec2::254/128
 
   - it: rejects terminationGracePeriodSeconds smaller than drainTimeoutSecs
     templates:
@@ -467,3 +472,115 @@ tests:
                 name: cc-rw
                 key: compiler-cache-rw-token
                 optional: false
+
+  - it: excludes kata-pool from default control-plane HTTP ingress when remote compilerCache is disabled
+    templates:
+      - templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      kataPool.enabled: true
+      kataPool.compilerCache.enabled: false
+      kataPool.compilerCache.remote.enabled: false
+    asserts:
+      - documentIndex: 0
+        lengthEqual:
+          path: spec.ingress
+          count: 2
+      - documentIndex: 0
+        equal:
+          path: spec.ingress[1].from
+          value:
+            - podSelector:
+                matchExpressions:
+                  - key: app.kubernetes.io/component
+                    operator: NotIn
+                    values:
+                      - kata-pool
+
+  - it: adds explicit kata-pool control-plane HTTP ingress when kataPool remote compilerCache is enabled and httpFrom is empty
+    templates:
+      - templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      kataPool.enabled: true
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.remote.enabled: true
+    asserts:
+      - documentIndex: 0
+        lengthEqual:
+          path: spec.ingress
+          count: 3
+      - documentIndex: 0
+        equal:
+          path: spec.ingress[1].from
+          value:
+            - podSelector:
+                matchExpressions:
+                  - key: app.kubernetes.io/component
+                    operator: NotIn
+                    values:
+                      - kata-pool
+      - documentIndex: 0
+        contains:
+          path: spec.ingress[2].from
+          content:
+            podSelector:
+              matchLabels:
+                app.kubernetes.io/name: sumex
+                app.kubernetes.io/instance: sumex
+                app.kubernetes.io/component: kata-pool
+      - documentIndex: 0
+        contains:
+          path: spec.ingress[2].ports
+          content:
+            protocol: TCP
+            port: 8080
+
+  - it: keeps IPv4 and IPv6 denyCidrs separated under workerEgress allowCidrs and omits self-except
+    templates:
+      - templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      networkPolicy.workerEgress.allowCidrs:
+        - "0.0.0.0/0"
+        - "::/0"
+        - "169.254.0.0/16"
+    asserts:
+      - documentIndex: 1
+        equal:
+          path: spec.egress[2].to[0].ipBlock
+          value:
+            cidr: "0.0.0.0/0"
+            except:
+              - 169.254.0.0/16
+      - documentIndex: 1
+        equal:
+          path: spec.egress[3].to[0].ipBlock
+          value:
+            cidr: "::/0"
+            except:
+              - fd00:ec2::254/128
+      - documentIndex: 1
+        equal:
+          path: spec.egress[4].to[0].ipBlock
+          value:
+            cidr: "169.254.0.0/16"
+
+  - it: emits only IPv4 non-self denyCidrs for allowCidrs 169.254.0.0/16 with custom denyCidrs
+    templates:
+      - templates/networkpolicy.yaml
+    set:
+      networkPolicy.enabled: true
+      networkPolicy.workerEgress.denyCidrs:
+        - "169.254.169.254/32"
+        - "fd00:ec2::254/128"
+      networkPolicy.workerEgress.allowCidrs:
+        - "169.254.0.0/16"
+    asserts:
+      - documentIndex: 1
+        equal:
+          path: spec.egress[2].to[0].ipBlock
+          value:
+            cidr: "169.254.0.0/16"
+            except:
+              - 169.254.169.254/32
