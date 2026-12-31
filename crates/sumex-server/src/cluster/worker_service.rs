@@ -307,7 +307,7 @@ impl WorkerNodeServiceImpl {
     pub(super) async fn materialize_workspace(
         &self,
         req: &pb::ExecuteRemoteStepRequest,
-    ) -> Result<(tempfile::TempDir, u64, u64), Status> {
+    ) -> Result<(sumex_runner::WritableTempDir, u64, u64), Status> {
         enum MaterializedEntry {
             File {
                 rel: PathBuf,
@@ -494,6 +494,9 @@ impl WorkerNodeServiceImpl {
                 .prefix("step-")
                 .tempdir_in(&workspaces_root)
                 .map_err(|e| Status::internal(format!("create ephemeral step workspace: {e}")))?;
+            // Do not write `.sumex-owner-pid` inside `workspaces/step-*`; it would pollute
+            // `git status` and `collect_declared_outputs`.
+            let ws_dir = sumex_runner::WritableTempDir::new(ws_dir);
             let mut created_dirs: HashSet<PathBuf> = HashSet::new();
             for item in &sanitized_entries {
                 if let MaterializedEntry::File { rel, hex, mode } = item {
@@ -1201,5 +1204,29 @@ mod tests {
             files.first().map(|f| f.sha256.as_str()),
             files.get(1).map(|f| f.sha256.as_str())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_453_materialize_workspace_uses_writable_drop_without_owner_pid_marker() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let svc = mk_service(dir.path());
+        let (ws_dir, _, _) = svc
+            .materialize_workspace(&pb::ExecuteRemoteStepRequest::default())
+            .await
+            .unwrap();
+        let ws_path = ws_dir.path().to_path_buf();
+        assert!(!ws_path.join(".sumex-owner-pid").exists());
+
+        let ro_sub = ws_path.join("go-mod");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        let ro_file = ro_sub.join("mod.txt");
+        std::fs::write(&ro_file, b"ro").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        drop(ws_dir);
+        assert!(!ws_path.exists());
     }
 }

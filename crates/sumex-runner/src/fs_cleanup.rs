@@ -16,6 +16,9 @@ const STALE_TEMP_PREFIXES: &[&str] = &[
     "sumex-sandbox-tmp-",
     "sumex-svc-snap-",
     "sumex-cargo-home-",
+    "sumex-diff-",
+    "sumex-mutant-seed-",
+    "sumex-mutant-out-",
     "sxsc-",
 ];
 
@@ -87,6 +90,34 @@ pub fn remove_tempdir_writable(dir: tempfile::TempDir) {
             error = %err,
             "failed removing temporary directory"
         );
+    }
+}
+
+/// Wrapper around [`tempfile::TempDir`] whose `Drop` restores owner write bits before removal
+/// so read-only trees (such as Go module caches or Cargo seeds) never leak on exit or unwind.
+#[derive(Debug)]
+pub struct WritableTempDir(Option<tempfile::TempDir>);
+
+impl WritableTempDir {
+    /// Wraps `dir` so it is cleaned up via [`remove_tempdir_writable`] on drop.
+    pub fn new(dir: tempfile::TempDir) -> Self {
+        Self(Some(dir))
+    }
+
+    /// Returns the path to the underlying temporary directory.
+    pub fn path(&self) -> &Path {
+        self.0
+            .as_ref()
+            .expect("WritableTempDir remains populated until Drop")
+            .path()
+    }
+}
+
+impl Drop for WritableTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            remove_tempdir_writable(dir);
+        }
     }
 }
 
@@ -299,7 +330,7 @@ fn parse_tracked_child_record(raw: &str) -> Option<TrackedChildRecord> {
     })
 }
 
-fn default_pid_tracking_dir() -> Option<PathBuf> {
+pub(crate) fn default_pid_tracking_dir() -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -1177,5 +1208,64 @@ mod tests {
         }
         let _ = orphan_child.wait();
         assert!(reaped, "orphaned child pid {orphan_pid} must be reaped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_453_writable_tempdir_and_extra_stale_prefixes_cleanup() {
+        // 1. WritableTempDir removes read-only dirs/files on drop.
+        let td = tempfile::Builder::new()
+            .prefix("sumex-diff-")
+            .tempdir()
+            .unwrap();
+        let td_path = td.path().to_path_buf();
+        let ro_sub = td_path.join("ro");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        let ro_file = ro_sub.join("patch.diff");
+        std::fs::write(&ro_file, b"diff").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let wrapped = WritableTempDir::new(td);
+        assert_eq!(wrapped.path(), td_path.as_path());
+        drop(wrapped);
+        assert!(!td_path.exists());
+
+        // 2. sumex-diff-, sumex-mutant-seed-, sumex-mutant-out- are swept when owner is dead,
+        //    and preserved when owner is live.
+        let base = tempfile::tempdir().unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = exited.id();
+        let _ = exited.wait().unwrap();
+
+        let prefixes = ["sumex-diff-", "sumex-mutant-seed-", "sumex-mutant-out-"];
+        let mut dead_dirs = Vec::new();
+        let mut live_dirs = Vec::new();
+        for pref in prefixes {
+            let dead = base.path().join(format!("{pref}dead"));
+            std::fs::create_dir_all(&dead).unwrap();
+            std::fs::write(
+                dead.join(OWNER_PID_MARKER_FILE),
+                format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+            )
+            .unwrap();
+            dead_dirs.push(dead);
+
+            let live = base.path().join(format!("{pref}live"));
+            std::fs::create_dir_all(&live).unwrap();
+            write_owner_pid_marker(&live);
+            live_dirs.push(live);
+        }
+
+        let mounted = HashSet::new();
+        assert_eq!(
+            sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(3600), &mounted),
+            3
+        );
+        for d in dead_dirs {
+            assert!(!d.exists(), "{} must be swept", d.display());
+        }
+        for l in live_dirs {
+            assert!(l.exists(), "{} must be kept while owner is alive", l.display());
+        }
     }
 }

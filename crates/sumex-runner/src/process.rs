@@ -495,6 +495,12 @@ pub(super) async fn run_single_command_with_timeout(
     let _ = sandbox;
 
     let mut child = spawn_command_retrying_etxtbsy(&mut cmd).await?;
+    // Register the tracking marker BEFORE `ProcessGroupGuard` so reverse Drop order
+    // kills `-pgid` first and removes the `.pid` marker second.
+    #[cfg(unix)]
+    let mut tracked_child = child
+        .id()
+        .and_then(|pid| crate::fs_cleanup::TrackedChildGuard::register("step", pid, true));
     #[cfg(unix)]
     let mut pg_guard = ProcessGroupGuard::new(child.id());
 
@@ -507,7 +513,13 @@ pub(super) async fn run_single_command_with_timeout(
             wait_child_unreaped(pid, sigchld)
         });
         match tokio::time::timeout(timeout, wait_fut).await {
-            Ok(wait_res) => wait_res?,
+            Ok(wait_res) => {
+                let status = wait_res?;
+                if let Some(tc) = tracked_child.take() {
+                    tc.clear();
+                }
+                status
+            }
             Err(_) => {
                 if child.id().is_some() {
                     pg_guard.kill_now();
@@ -516,6 +528,9 @@ pub(super) async fn run_single_command_with_timeout(
                 }
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                if let Some(tc) = tracked_child.take() {
+                    tc.clear();
+                }
                 let partial_stdout =
                     drain_output_task_with_timeout(stdout_task.take(), Duration::from_millis(500))
                         .await;
@@ -687,12 +702,12 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             .prefix("sumex-sandbox-tmp-")
             .tempdir()?;
         crate::fs_cleanup::write_owner_pid_marker(td.path());
-        Some(td)
+        Some(crate::WritableTempDir::new(td))
     } else {
         None
     };
     let _step_tmp_guard = step_tmp;
-    let step_tmp_path = _step_tmp_guard.as_ref().map(tempfile::TempDir::path);
+    let step_tmp_path = _step_tmp_guard.as_ref().map(crate::WritableTempDir::path);
     let services_guard = StepServicesGuard::start_all_with_options(
         workspace_root,
         step,
@@ -1519,5 +1534,136 @@ mod tests {
         let mut utf8_partial = format!("{}🦀yz", "p".repeat(40));
         attach_cgroup_note_to_timeout_output(&mut utf8_partial, short_note, utf8_partial_cap);
         assert_eq!(utf8_partial, "... (truncated) ...\nyz\n[oom]");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_453_step_registers_and_clears_tracked_child_marker_on_exit_and_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_dir = crate::fs_cleanup::default_pid_tracking_dir().unwrap();
+        let my_prefix = format!("step-{}-", std::process::id());
+        let marker_for_child = |child_pid: u32| -> bool {
+            std::fs::read_dir(&pid_dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{my_prefix}{child_pid}-"))
+                })
+        };
+
+        let sandbox = Arc::new(
+            PreparedStepSandbox::prepare(
+                &KernelSandboxConfig::off(),
+                dir.path(),
+                None,
+                &BTreeMap::new(),
+                &sumex_core::ResourceLimits::default(),
+                "track-step",
+            )
+            .unwrap(),
+        );
+        let mut sigchld =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+
+        // 1. Normal exit: marker exists while child runs and is cleared after completion.
+        let pid_file = dir.path().join("child.pid");
+        let argv_ok = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("echo $$ > {}; sleep 0.25", pid_file.display()),
+        ];
+        let empty_env = BTreeMap::new();
+        let pid_file_poll = pid_file.clone();
+        let saw_marker = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_marker_poll = Arc::clone(&saw_marker);
+        let seen_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let seen_pid_poll = Arc::clone(&seen_pid);
+        let (out, ()) = tokio::join!(
+            run_single_command_with_timeout(
+                SingleCommandRequest {
+                    workdir: dir.path(),
+                    step_id: "track-ok",
+                    argv: &argv_ok,
+                    step_env: &empty_env,
+                    sandbox: &sandbox,
+                    timeout: Duration::from_secs(5),
+                },
+                &mut sigchld,
+            ),
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    if let Ok(raw) = std::fs::read_to_string(&pid_file_poll)
+                        && let Ok(pid) = raw.trim().parse::<u32>()
+                    {
+                        seen_pid_poll.store(pid, std::sync::atomic::Ordering::Release);
+                        if std::fs::read_dir(&crate::fs_cleanup::default_pid_tracking_dir().unwrap())
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|e| {
+                                e.file_name().to_string_lossy().starts_with(&format!(
+                                    "step-{}-{pid}-",
+                                    std::process::id()
+                                ))
+                            })
+                        {
+                            saw_marker_poll.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        );
+        assert!(matches!(
+            out.unwrap(),
+            SingleCommandOutcome::Completed { code: 0, .. }
+        ));
+        let ok_pid = seen_pid.load(std::sync::atomic::Ordering::Acquire);
+        assert!(ok_pid > 1);
+        assert!(
+            saw_marker.load(std::sync::atomic::Ordering::Acquire),
+            "expected step TrackedChildGuard marker while child pid {ok_pid} ran"
+        );
+        assert!(
+            !marker_for_child(ok_pid),
+            "step TrackedChildGuard marker must be cleared after completion"
+        );
+
+        // 2. Timeout: marker exists while child runs and is cleared after timeout kill/wait.
+        let pid_file_to = dir.path().join("child_to.pid");
+        let argv_to = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!("echo $$ > {}; sleep 10", pid_file_to.display()),
+        ];
+        let mut sigchld_to =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let to_out = run_single_command_with_timeout(
+            SingleCommandRequest {
+                workdir: dir.path(),
+                step_id: "track-timeout",
+                argv: &argv_to,
+                step_env: &BTreeMap::new(),
+                sandbox: &sandbox,
+                timeout: Duration::from_millis(150),
+            },
+            &mut sigchld_to,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(to_out, SingleCommandOutcome::TimedOut { .. }));
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_to)
+            && let Ok(to_pid) = raw.trim().parse::<u32>()
+        {
+            assert!(
+                !marker_for_child(to_pid),
+                "step TrackedChildGuard marker must be cleared after timeout"
+            );
+        }
     }
 }
