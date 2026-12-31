@@ -284,6 +284,26 @@ impl PreparedStepSandbox {
         resources: &ResourceLimits,
         step_id: &str,
     ) -> Result<Self, RunnerError> {
+        let mut prepared = Self::prepare_with_tmp_path(
+            config,
+            workspace_root,
+            step_tmp.as_ref().map(TempDir::path),
+            step_env,
+            resources,
+            step_id,
+        )?;
+        prepared._step_tmp = step_tmp;
+        Ok(prepared)
+    }
+
+    pub(crate) fn prepare_with_tmp_path(
+        config: &KernelSandboxConfig,
+        workspace_root: &Path,
+        step_tmp_path: Option<&Path>,
+        step_env: &BTreeMap<String, String>,
+        resources: &ResourceLimits,
+        step_id: &str,
+    ) -> Result<Self, RunnerError> {
         if !config.is_enabled() {
             return Ok(Self::disabled());
         }
@@ -330,7 +350,7 @@ impl PreparedStepSandbox {
             let landlock = if config.enable_landlock {
                 let paths = landlock::build_landlock_policy_paths(
                     workspace_root,
-                    step_tmp.as_ref().map(TempDir::path),
+                    step_tmp_path,
                     step_env,
                     &config.extra_ro_paths,
                     &config.extra_rw_paths,
@@ -368,7 +388,7 @@ impl PreparedStepSandbox {
 
             Ok(Self {
                 report,
-                _step_tmp: step_tmp,
+                _step_tmp: None,
                 cgroup,
                 landlock,
                 seccomp,
@@ -378,7 +398,7 @@ impl PreparedStepSandbox {
 
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (workspace_root, step_env, resources);
+            let _ = (workspace_root, step_tmp_path, step_env, resources);
             let mut report = KernelIsolationReport::default();
             if config.enable_cgroups {
                 report.cgroups = handle_layer_error(
@@ -414,7 +434,7 @@ impl PreparedStepSandbox {
             }
             Ok(Self {
                 report,
-                _step_tmp: step_tmp,
+                _step_tmp: None,
             })
         }
     }

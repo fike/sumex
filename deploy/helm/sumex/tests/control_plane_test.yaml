@@ -509,3 +509,31 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: "controlPlane.kernelIsolation must be 'best-effort' or 'strict' when running local steps on the control plane"
+
+  - it: mounts dedicated compiler-cache RW and RO tokens when configured
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
+      controlPlane.auth.compilerCacheRwExistingSecret: cc-rw
+      controlPlane.auth.compilerCacheRoExistingSecret: cc-ro
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_COMPILER_CACHE_RW_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: cc-rw
+                key: compiler-cache-rw-token
+                optional: false
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_COMPILER_CACHE_RO_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: cc-ro
+                key: compiler-cache-ro-token
+                optional: false

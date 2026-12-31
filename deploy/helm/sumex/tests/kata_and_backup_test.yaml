@@ -541,3 +541,44 @@ tests:
       kataPool.compilerCache.existingClaim: sccache-pvc
     asserts:
       - failedTemplate: {}
+
+  - it: enforces dedicated RO compiler-cache secret on kataPool remote cache
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
+      kataPool.auth.existingSecret: sumex-kata-auth
+      controlPlane.auth.compilerCacheRwExistingSecret: cc-rw
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.remote.enabled: true
+      kataPool.compilerCache.remote.existingSecret: cc-rw
+      kataPool.compilerCache.remote.secretKey: compiler-cache-rw-token
+    asserts:
+      - failedTemplate:
+          errorMessage: "kataPool remote compilerCache secret must be separate from controlPlane.auth.compilerCacheRwExistingSecret so Pool B never holds a read-write cache token"
+
+  - it: mounts SUMEX_WORKER_SCCACHE_REMOTE_TOKEN from dedicated RO secret on kataPool
+    templates:
+      - templates/kata-sandbox.yaml
+    set:
+      kataPool.enabled: true
+      controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
+      kataPool.auth.existingSecret: sumex-kata-auth
+      controlPlane.auth.compilerCacheRwExistingSecret: cc-rw
+      controlPlane.auth.compilerCacheRoExistingSecret: cc-ro
+      kataPool.compilerCache.enabled: true
+      kataPool.compilerCache.remote.enabled: true
+    asserts:
+      - documentIndex: 0
+        contains:
+          path: spec.podTemplate.spec.containers[0].env
+          content:
+            name: SUMEX_WORKER_SCCACHE_REMOTE_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: cc-ro
+                key: compiler-cache-ro-token
+                optional: false

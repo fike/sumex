@@ -65,7 +65,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tini \
     && rm -rf /var/lib/apt/lists/* \
     && ldconfig \
-    && git config --system --add safe.directory '*' \
     && groupadd --gid 10001 sumex \
     && useradd --uid 10001 --gid 10001 --home-dir /var/lib/sumex-worker --create-home --shell /bin/bash sumex \
     && mkdir -p /var/lib/sumex-worker/toolchains \

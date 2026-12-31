@@ -23,6 +23,19 @@
 {{- if and .Values.workerPool.compilerCache.enabled (not .Values.workerPool.compilerCache.remote.enabled) .Values.workerPool.compilerCache.readOnly (empty .Values.workerPool.compilerCache.existingClaim) -}}
 {{- fail "workerPool.compilerCache.existingClaim is required when workerPool.compilerCache.readOnly is true" -}}
 {{- end -}}
+{{- $hasCpAuth := or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token -}}
+{{- $hasWorkerAuth := or .Values.controlPlane.auth.workerExistingSecret .Values.controlPlane.auth.workerToken -}}
+{{- if and $hasCpAuth (not $hasWorkerAuth) -}}
+{{- fail "controlPlane.auth.workerExistingSecret (or workerToken) is required when workerPool.enabled and controlPlane auth is configured so workers never fall back to admin SUMEX_AUTH_TOKEN" -}}
+{{- end -}}
+{{- $workerCcSecret := default .Values.controlPlane.auth.compilerCacheRwExistingSecret .Values.workerPool.compilerCache.remote.existingSecret -}}
+{{- $workerCcKey := .Values.workerPool.compilerCache.remote.secretKey -}}
+{{- if and (empty .Values.workerPool.compilerCache.remote.existingSecret) (not (empty .Values.controlPlane.auth.compilerCacheRwExistingSecret)) -}}
+{{- $workerCcKey = .Values.controlPlane.auth.compilerCacheRwSecretKey -}}
+{{- end -}}
+{{- if and .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.remote.enabled $hasWorkerAuth (empty $workerCcSecret) -}}
+{{- fail "workerPool.compilerCache.remote.existingSecret (or controlPlane.auth.compilerCacheRwExistingSecret) is required when workerPool remote compilerCache is enabled with worker auth" -}}
+{{- end -}}
 {{- if .Values.workerPool.cargoTargetSeedPublish.enabled -}}
 {{- if not .Values.workerPool.shareCargoTarget -}}
 {{- fail "workerPool.cargoTargetSeedPublish.enabled requires workerPool.shareCargoTarget=true" -}}
@@ -157,12 +170,13 @@ spec:
                   name: {{ default (printf "%s-worker-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.workerExistingSecret }}
                   key: {{ .Values.controlPlane.auth.workerSecretKey }}
                   optional: false
-            {{- else if or .Values.controlPlane.auth.existingSecret .Values.controlPlane.auth.token }}
-            - name: SUMEX_AUTH_TOKEN
+            {{- end }}
+            {{- if and .Values.workerPool.compilerCache.enabled .Values.workerPool.compilerCache.remote.enabled $workerCcSecret }}
+            - name: SUMEX_WORKER_SCCACHE_REMOTE_TOKEN
               valueFrom:
                 secretKeyRef:
-                  name: {{ default (printf "%s-auth" (include "sumex.fullname" .)) .Values.controlPlane.auth.existingSecret }}
-                  key: {{ .Values.controlPlane.auth.secretKey }}
+                  name: {{ $workerCcSecret }}
+                  key: {{ $workerCcKey }}
                   optional: false
             {{- end }}
             {{- with .Values.workerPool.extraEnv }}

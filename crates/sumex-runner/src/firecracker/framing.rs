@@ -4,28 +4,19 @@ use super::vsock::{MAX_VSOCK_OUTPUT_BYTES, find_bytes};
 use crate::RunnerError;
 use base64::Engine as _;
 use std::path::Path;
-use ulid::Ulid;
 
 pub(super) const MAX_WORKSPACE_TAR_BYTES: usize = 33_554_432;
-pub(super) fn generate_random_nonce_hex() -> String {
+pub(super) fn generate_random_nonce_hex() -> Result<String, RunnerError> {
     let mut bytes = [0u8; 16];
-    #[cfg(unix)]
-    {
-        use std::io::Read as _;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom")
-            && f.read_exact(&mut bytes).is_ok()
-        {
-            return bytes.iter().map(|b| format!("{b:02x}")).collect();
-        }
-    }
-    let a = Ulid::generate().0;
-    let b = Ulid::generate().0;
-    format!("{:032x}", a ^ b.rotate_left(64))
+    getrandom::fill(&mut bytes).map_err(|err| {
+        RunnerError::Firecracker(format!("CSPRNG failed generating framing nonce: {err}"))
+    })?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-pub(super) fn generate_short_nonce_hex() -> String {
-    let hex = generate_random_nonce_hex();
-    hex.get(..12).unwrap_or(&hex).to_string()
+pub(super) fn generate_short_nonce_hex() -> Result<String, RunnerError> {
+    let hex = generate_random_nonce_hex()?;
+    Ok(hex.get(..12).unwrap_or(&hex).to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -50,8 +41,8 @@ impl FramingMarkers {
         }
     }
 
-    pub(super) fn random() -> Self {
-        Self::from_marker_tag(&generate_random_nonce_hex())
+    pub(super) fn try_random() -> Result<Self, RunnerError> {
+        Ok(Self::from_marker_tag(&generate_random_nonce_hex()?))
     }
 }
 

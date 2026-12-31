@@ -752,6 +752,8 @@ pub(super) fn collect_declared_outputs_with_limit(
     }
     let matcher = sumex_core::patch::OutputMatcher::new(outputs)
         .map_err(|e| Status::invalid_argument(e.to_string()))?;
+    let ws_cap_dir = cap_std::fs::Dir::open_ambient_dir(ws_root, cap_std::ambient_authority())
+        .map_err(|e| Status::internal(format!("open workspace root: {e}")))?;
 
     let mut files = Vec::new();
     let mut blobs = Vec::new();
@@ -765,9 +767,6 @@ pub(super) fn collect_declared_outputs_with_limit(
         .filter_entry(|e| !(e.depth() == 1 && e.file_type().is_dir() && e.file_name() == ".git"))
     {
         let entry = entry_res.map_err(|e| Status::internal(format!("walk outputs: {e}")))?;
-        if !entry.file_type().is_file() {
-            continue;
-        }
         let rel = entry
             .path()
             .strip_prefix(ws_root)
@@ -779,9 +778,32 @@ pub(super) fn collect_declared_outputs_with_limit(
             .to_str()
             .ok_or_else(|| Status::invalid_argument("non-UTF-8 output path"))?
             .to_string();
-        let meta = std::fs::symlink_metadata(entry.path())
-            .map_err(|e| Status::internal(format!("stat output {rel_str}: {e}")))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        if entry.file_type().is_symlink() {
+            return Err(Status::invalid_argument(format!(
+                "refusing non-regular output '{rel_str}'"
+            )));
+        }
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let cap_meta = ws_cap_dir
+            .symlink_metadata(rel)
+            .map_err(|e| Status::invalid_argument(format!("stat output '{rel_str}': {e}")))?;
+        if !cap_meta.is_file() {
+            return Err(Status::invalid_argument(format!(
+                "refusing non-regular output '{rel_str}'"
+            )));
+        }
+        let mut opts = cap_std::fs::OpenOptions::new();
+        opts.read(true);
+        let file = ws_cap_dir
+            .open_with(rel, &opts)
+            .map_err(|e| Status::invalid_argument(format!("open output '{rel_str}': {e}")))?;
+        let mut std_file = file.into_std();
+        let meta = std_file
+            .metadata()
+            .map_err(|e| Status::internal(format!("fstat output {rel_str}: {e}")))?;
+        if !meta.file_type().is_file() {
             return Err(Status::invalid_argument(format!(
                 "refusing non-regular output '{rel_str}'"
             )));
@@ -792,10 +814,24 @@ pub(super) fn collect_declared_outputs_with_limit(
                 meta.len()
             )));
         }
-        let data = std::fs::read(entry.path())
+        let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+        use std::io::Read as _;
+        std::io::Read::take(&mut std_file, (max_total_bytes as u64).saturating_add(1))
+            .read_to_end(&mut data)
             .map_err(|e| Status::internal(format!("read output {rel_str}: {e}")))?;
+        if data.len() > max_total_bytes {
+            return Err(Status::resource_exhausted(format!(
+                "declared output '{rel_str}' exceeded remote output limit ({max_total_bytes} bytes)"
+            )));
+        }
         let sha = hex::encode(Sha256::digest(&data));
-        let mode = read_unix_mode(entry.path());
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o777
+        };
+        #[cfg(not(unix))]
+        let mode = 0o644;
         total_bytes =
             total_bytes.saturating_add(rel_str.len().saturating_add(sha.len()).saturating_add(16));
         if seen_hashes.insert(sha.clone()) {
@@ -825,10 +861,11 @@ pub(super) fn collect_declared_outputs_with_limit(
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((files, blobs))
 }
+
 #[cfg(unix)]
 pub(super) fn read_unix_mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
+    std::fs::symlink_metadata(path)
         .map(|m| m.permissions().mode() & 0o777)
         .unwrap_or(0o644)
 }

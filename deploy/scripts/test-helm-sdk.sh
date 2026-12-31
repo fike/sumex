@@ -63,6 +63,7 @@ render_full_yaml() {
       --set networkPolicy.controlPlane.egressEnabled=true \
       --set controlPlane.ingress.enabled=true \
       --set controlPlane.auth.existingSecret=my-auth \
+      --set controlPlane.auth.workerExistingSecret=my-worker-auth \
       --set kataPool.auth.existingSecret=my-kata-auth \
       --set workerPool.pdb.enabled=true)"
   fi

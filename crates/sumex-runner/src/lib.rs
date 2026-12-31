@@ -1445,10 +1445,22 @@ mod tests {
 
     #[test]
     fn issue_165_denies_sumex_grpc_env_vars_and_avoids_cargo_slot_leak_on_dir_error() {
-        // 1. SUMEX_GRPC_* variables must be blocked from allowlist and static env.
+        // 1. SUMEX_GRPC_* and #403 control-plane/config vars must be blocked from allowlist and static env.
         assert!(is_denied_allowlist_env_var("SUMEX_GRPC_TLS_KEY"));
         assert!(is_denied_allowlist_env_var("sumex_grpc_ca_cert"));
         assert!(is_denied_allowlist_env_var("SUMEX_GRPC_TLS_CERT"));
+        assert!(is_denied_allowlist_env_var("KUBECONFIG"));
+        assert!(is_denied_allowlist_env_var("kubeconfig"));
+        assert!(is_denied_allowlist_env_var("SUMEX_CONFIG"));
+        assert!(is_denied_allowlist_env_var("sumex_config"));
+        assert!(is_denied_allowlist_env_var("SUMEX_COMPILER_CACHE_RW_TOKEN"));
+        assert!(is_denied_allowlist_env_var("sumex_compiler_cache_ro_token"));
+        assert!(is_denied_allowlist_env_var(
+            "SUMEX_WORKER_SCCACHE_REMOTE_TOKEN"
+        ));
+        assert!(is_denied_allowlist_env_var(
+            "sumex_worker_sccache_remote_token"
+        ));
         let mut step = mk_step(vec!["true"], 1000);
         step.env_allowlist = vec!["SUMEX_GRPC_TLS_KEY".into()];
         step.env

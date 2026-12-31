@@ -198,16 +198,63 @@ pub fn validate_branch_hook_origin(
     )))
 }
 
-/// Extracts a connection-URI password (at least 4 bytes) for stdout/stderr redaction.
-pub fn extract_url_password(url: &str) -> Option<String> {
+fn percent_decode_utf8(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn extract_raw_url_password(url: &str) -> Option<&str> {
     let (_, after_scheme) = url.split_once("://")?;
     let authority_end = after_scheme
         .find(['/', '?', '#'])
         .unwrap_or(after_scheme.len());
     let authority = after_scheme.get(..authority_end)?;
-    let (userinfo, _) = authority.split_once('@')?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
     let (_, password) = userinfo.split_once(':')?;
-    (password.len() >= 4).then(|| password.to_string())
+    (!password.is_empty()).then_some(password)
+}
+
+/// Extracts a percent-decoded connection-URI password (any non-empty length) for redaction.
+pub fn extract_url_password(url: &str) -> Option<String> {
+    let raw = extract_raw_url_password(url)?;
+    let decoded = percent_decode_utf8(raw);
+    (!decoded.is_empty()).then_some(decoded)
+}
+
+/// Returns deduplicated non-empty raw and percent-decoded password forms for log redaction.
+pub fn extract_url_password_redactions(url: &str) -> Vec<String> {
+    let Some(raw) = extract_raw_url_password(url) else {
+        return Vec::new();
+    };
+    let mut out = vec![raw.to_string()];
+    let decoded = percent_decode_utf8(raw);
+    if !decoded.is_empty() && decoded != raw {
+        out.push(decoded);
+    }
+    out
 }
 
 /// Extracts `(branch_id, optional_connection_uri)` from a Neon create-branch JSON response.
@@ -674,7 +721,27 @@ mod tests {
         );
         assert_eq!(
             extract_url_password("postgres://app:abc@127.0.0.1:5432/db"),
+            Some("abc".into())
+        );
+        assert_eq!(
+            extract_url_password("postgres://app:@127.0.0.1:5432/db"),
             None
+        );
+        assert_eq!(
+            extract_url_password("postgres://app:p%40ss%3A1%25x@127.0.0.1:5432/db"),
+            Some("p@ss:1%x".into())
+        );
+        assert_eq!(
+            extract_url_password_redactions("postgres://app:p%40ss%3A1%25x@127.0.0.1:5432/db"),
+            vec!["p%40ss%3A1%25x".to_string(), "p@ss:1%x".to_string()]
+        );
+        assert_eq!(
+            extract_url_password_redactions("postgres://app:plain@127.0.0.1:5432/db"),
+            vec!["plain".to_string()]
+        );
+        assert_eq!(
+            extract_url_password_redactions("postgres://app:a%zz@127.0.0.1:5432/db"),
+            vec!["a%zz".to_string()]
         );
         assert_eq!(
             extract_url_password("postgres://app@127.0.0.1:5432/db"),
@@ -683,6 +750,10 @@ mod tests {
         assert_eq!(
             extract_url_password("postgres://app:abcd@127.0.0.1:5432/db"),
             Some("abcd".into())
+        );
+        assert_eq!(
+            extract_url_password("postgres://app:pw@with@at@127.0.0.1:5432/db"),
+            Some("pw@with@at".into())
         );
         assert_eq!(extract_url_password("not-a-url"), None);
     }

@@ -127,6 +127,15 @@ fn copy_dir_writable(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+const ALLOWED_CARGO_HOME_ENTRIES: &[&str] = &[
+    "bin",
+    "config",
+    "config.toml",
+    "registry",
+    "git",
+    "advisory-db",
+];
+
 fn ensure_offline_cargo_deny_advisory_db(cargo_home: &Path, advisory_db: &Path) -> Option<PathBuf> {
     let advisory_dbs = cargo_home.join("advisory-dbs");
     std::fs::create_dir_all(&advisory_dbs).ok()?;
@@ -138,18 +147,26 @@ fn ensure_offline_cargo_deny_advisory_db(cargo_home: &Path, advisory_db: &Path) 
         std::fs::remove_file(&deny_dir).ok()?;
     }
     if !deny_dir.is_dir() {
-        let tmp_dir = advisory_dbs.join(format!(
-            ".{CARGO_DENY_DEFAULT_ADVISORY_DB_DIR}.tmp-{}",
-            std::process::id()
-        ));
-        let _ = crate::remove_dir_all_writable(&tmp_dir);
-        if copy_dir_writable(advisory_db, &tmp_dir).is_err() {
-            let _ = crate::remove_dir_all_writable(&tmp_dir);
+        let tmp_dir = tempfile::Builder::new()
+            .prefix(&format!(".{CARGO_DENY_DEFAULT_ADVISORY_DB_DIR}.tmp-"))
+            .tempdir_in(&advisory_dbs)
+            .ok()?;
+        let staging = tmp_dir.path().join("db");
+        if copy_dir_writable(advisory_db, &staging).is_err() {
+            crate::remove_tempdir_writable(tmp_dir);
             return None;
         }
-        if std::fs::rename(&tmp_dir, &deny_dir).is_err() {
-            let _ = crate::remove_dir_all_writable(&tmp_dir);
+        if let Err(err) = std::fs::rename(&staging, &deny_dir)
+            && !matches!(
+                err.kind(),
+                std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+            )
+            && !deny_dir.is_dir()
+        {
+            crate::remove_tempdir_writable(tmp_dir);
+            return None;
         }
+        crate::remove_tempdir_writable(tmp_dir);
     }
     deny_dir.is_dir().then_some(deny_dir)
 }
@@ -158,7 +175,7 @@ pub(crate) struct EphemeralCargoHome {
     pub(crate) temp_dir: Option<tempfile::TempDir>,
     pub(crate) cargo_home: PathBuf,
     pub(crate) advisory_dbs_rw: PathBuf,
-    pub(crate) orig_cargo_home_ro: PathBuf,
+    pub(crate) orig_cargo_home_ro_paths: Vec<PathBuf>,
 }
 
 impl Drop for EphemeralCargoHome {
@@ -190,31 +207,31 @@ pub(crate) fn stage_ephemeral_cargo_home_with_advisory_dbs(
             .tempdir()
             .ok()?;
         crate::fs_cleanup::write_owner_pid_marker(temp_dir.path());
-        let entries = std::fs::read_dir(orig_cargo_home).ok()?;
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let name_str = name.to_string_lossy();
-            if name_str == "advisory-dbs" {
-                continue;
+        let canon_orig = std::fs::canonicalize(orig_cargo_home)
+            .unwrap_or_else(|_| orig_cargo_home.to_path_buf());
+        let mut orig_cargo_home_ro_paths = Vec::new();
+        for entry_name in ALLOWED_CARGO_HOME_ENTRIES {
+            let src = orig_cargo_home.join(entry_name);
+            if src.symlink_metadata().is_ok() {
+                let dst = temp_dir.path().join(entry_name);
+                std::os::unix::fs::symlink(&src, &dst).ok()?;
+                let ro_target =
+                    std::fs::canonicalize(&src).unwrap_or_else(|_| canon_orig.join(entry_name));
+                orig_cargo_home_ro_paths.push(ro_target);
             }
-            let dst = temp_dir.path().join(&name);
-            if name_str == ".package-cache" || name_str == ".package-cache-mutate" {
-                std::fs::File::create(&dst).ok()?;
-            } else {
-                std::os::unix::fs::symlink(entry.path(), &dst).ok()?;
-            }
+        }
+        for cache_file in [".package-cache", ".package-cache-mutate"] {
+            std::fs::File::create(temp_dir.path().join(cache_file)).ok()?;
         }
         let advisory_dbs_rw = temp_dir.path().join("advisory-dbs");
         let deny_dir = advisory_dbs_rw.join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR);
         copy_dir_writable(&source_db, &deny_dir).ok()?;
-        let orig_cargo_home_ro = std::fs::canonicalize(orig_cargo_home)
-            .unwrap_or_else(|_| orig_cargo_home.to_path_buf());
         let cargo_home = temp_dir.path().to_path_buf();
         Some(EphemeralCargoHome {
             temp_dir: Some(temp_dir),
             cargo_home,
             advisory_dbs_rw,
-            orig_cargo_home_ro,
+            orig_cargo_home_ro_paths,
         })
     }
     #[cfg(not(unix))]
@@ -845,15 +862,40 @@ mod tests {
         std::fs::write(orig.join("config.toml"), "[net]\noffline = true\n").unwrap();
         std::fs::write(orig.join(".package-cache"), "orig-cache").unwrap();
         std::fs::write(orig.join(".package-cache-mutate"), "orig-mutate").unwrap();
+        std::fs::write(orig.join("credentials"), "secret-old").unwrap();
+        std::fs::write(orig.join("credentials.toml"), "secret-new").unwrap();
+        std::fs::write(orig.join("token"), "secret-tok").unwrap();
 
         let eph = stage_ephemeral_cargo_home_with_advisory_dbs(&orig)
             .expect("expected ephemeral CARGO_HOME");
         let eph_path = eph.cargo_home.clone();
         assert_eq!(eph.advisory_dbs_rw, eph_path.join("advisory-dbs"));
-        assert_eq!(
-            eph.orig_cargo_home_ro,
-            std::fs::canonicalize(&orig).unwrap()
+        let canon_orig = std::fs::canonicalize(&orig).unwrap();
+        assert!(
+            eph.orig_cargo_home_ro_paths
+                .contains(&canon_orig.join("config.toml"))
         );
+        assert!(
+            eph.orig_cargo_home_ro_paths
+                .contains(&canon_orig.join("registry"))
+        );
+        assert!(
+            eph.orig_cargo_home_ro_paths
+                .contains(&canon_orig.join("advisory-db"))
+        );
+        assert!(!eph.orig_cargo_home_ro_paths.contains(&canon_orig));
+        for forbidden in ["credentials", "credentials.toml", "token"] {
+            assert!(
+                !eph_path.join(forbidden).exists()
+                    && eph_path.join(forbidden).symlink_metadata().is_err(),
+                "must not symlink {forbidden} into ephemeral CARGO_HOME"
+            );
+            assert!(
+                !eph.orig_cargo_home_ro_paths
+                    .contains(&canon_orig.join(forbidden)),
+                "must not grant Landlock RO to {forbidden}"
+            );
+        }
         assert!(
             eph.advisory_dbs_rw
                 .join(CARGO_DENY_DEFAULT_ADVISORY_DB_DIR)

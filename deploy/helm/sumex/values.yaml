@@ -52,6 +52,11 @@ controlPlane:
     workerExistingSecret: ""
     workerSecretKey: worker-auth-token
     workerToken: ""
+    # Dedicated scoped secrets for remote WebDAV compiler_cache (`/cache/sccache`):
+    compilerCacheRwExistingSecret: ""
+    compilerCacheRwSecretKey: compiler-cache-rw-token
+    compilerCacheRoExistingSecret: ""
+    compilerCacheRoSecretKey: compiler-cache-ro-token
     # Optional host/suffix/CIDR allowlist for RegisterWorker endpoints.
     allowedWorkerHosts: []
     # Optional Host allowlist for non-/healthz HTTP/MCP/metrics DNS-rebinding protection
@@ -251,6 +256,9 @@ workerPool:
       enabled: false
       endpoint: ""
       keyPrefix: ""
+      # Optional dedicated Secret for SUMEX_WORKER_SCCACHE_REMOTE_TOKEN (falls back to controlPlane.auth.compilerCacheRwExistingSecret when set; never shares worker/admin tokens).
+      existingSecret: ""
+      secretKey: compiler-cache-rw-token
   # Opt-in automatic post-merge CARGO_TARGET_DIR seed hydration (requires shareCargoTarget=true and existingClaim).
   cargoTargetSeedPublish:
     enabled: false
@@ -419,6 +427,9 @@ kataPool:
       enabled: false
       endpoint: ""
       keyPrefix: ""
+      # Optional dedicated read-only Secret for SUMEX_WORKER_SCCACHE_REMOTE_TOKEN (falls back to controlPlane.auth.compilerCacheRoExistingSecret when set; never shares RW/worker/admin tokens).
+      existingSecret: ""
+      secretKey: compiler-cache-ro-token
   extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []
@@ -431,6 +442,7 @@ kataPool:
       memory: 4Gi
 
 networkPolicy:
+  # Keep false by default for local dev/clusters without NetworkPolicy CNI; set true in production.
   enabled: false
   controlPlane:
     extraGrpcFrom: []

@@ -162,9 +162,10 @@ for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
     assert worker_ctr.get(probe, {}).get("tcpSocket", {}).get("port") == "worker-grpc", (
         f"worker missing {probe} tcpSocket on worker-grpc"
     )
-worker_auth = env_map(worker_ctr).get("SUMEX_AUTH_TOKEN", {}).get("valueFrom", {}).get("secretKeyRef", {})
-assert worker_auth.get("name") == "my-auth" and worker_auth.get("key") == "auth-token", (
-    f"worker SUMEX_AUTH_TOKEN mismatch: {worker_auth}"
+assert "SUMEX_AUTH_TOKEN" not in env_map(worker_ctr), "worker must not mount admin SUMEX_AUTH_TOKEN"
+worker_auth = env_map(worker_ctr).get("SUMEX_WORKER_AUTH_TOKEN", {}).get("valueFrom", {}).get("secretKeyRef", {})
+assert worker_auth.get("name") == "my-worker-auth" and worker_auth.get("key") == "worker-auth-token", (
+    f"worker SUMEX_WORKER_AUTH_TOKEN mismatch: {worker_auth}"
 )
 
 kata = find_doc(full_docs, "SandboxTemplate", "sumex-kata-template")

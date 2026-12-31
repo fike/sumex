@@ -29,4 +29,23 @@ fn collect_declared_outputs_includes_explicit_target_and_node_modules_and_propag
 
     // Unreadable/missing workspace root should return Err instead of silently skipping.
     assert!(collect_declared_outputs(&ws.join("missing"), &["target/**".to_string()]).is_err());
+
+    // Issue #403: symlinked and oversized declared outputs must be rejected without following links.
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"do-not-read").unwrap();
+        std::os::unix::fs::symlink(&secret, ws.join("target/release/evil-link")).unwrap();
+        let sym_err =
+            collect_declared_outputs(ws, &["target/release/evil-link".to_string()]).unwrap_err();
+        assert_eq!(sym_err.code(), tonic::Code::InvalidArgument);
+    }
+    let big_err = super::worker_service::collect_declared_outputs_with_limit(
+        ws,
+        &["target/release/app".to_string()],
+        2,
+    )
+    .unwrap_err();
+    assert_eq!(big_err.code(), tonic::Code::ResourceExhausted);
 }

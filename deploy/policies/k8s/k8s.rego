@@ -571,3 +571,12 @@ deny contains msg if {
 	e.name == "SUMEX_AUTH_TOKEN"
 	msg := sprintf("SandboxTemplate '%s' container '%s': must not mount admin SUMEX_AUTH_TOKEN; use a dedicated SUMEX_WORKER_AUTH_TOKEN secret", [input.metadata.name, ctr.name])
 }
+
+deny contains msg if {
+	input.kind == "Deployment"
+	object.get(object.get(input.metadata, "labels", {}), "app.kubernetes.io/component", "") == "worker-pool"
+	some ctr in containers
+	some e in object.get(ctr, "env", [])
+	e.name == "SUMEX_AUTH_TOKEN"
+	msg := sprintf("Deployment '%s' container '%s': worker-pool must not mount admin SUMEX_AUTH_TOKEN; use a dedicated SUMEX_WORKER_AUTH_TOKEN secret", [input.metadata.name, ctr.name])
+}

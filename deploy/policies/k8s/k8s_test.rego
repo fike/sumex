@@ -726,3 +726,25 @@ test_sandbox_template_rejects_admin_auth_token if {
 	}
 	count(res_ok) == 0
 }
+
+test_worker_pool_admin_auth_token_denied if {
+	res := deny with input as {
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-worker-warm", "labels": {"app.kubernetes.io/component": "worker-pool"}},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-worker",
+					"env": [{"name": "SUMEX_AUTH_TOKEN", "valueFrom": {"secretKeyRef": {"name": "sumex-auth", "key": "auth-token"}}}],
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+			}},
+		},
+	}
+	some msg in res
+	contains(msg, "SUMEX_AUTH_TOKEN")
+}

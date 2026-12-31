@@ -10,6 +10,7 @@ use super::remote_runner::format_queue_timeout_error;
 use crate::engine::pb;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -331,6 +332,45 @@ pub fn compute_effective_slots(
     .0
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerPeerIdentity {
+    pub(crate) tls_cert_sha256: Option<[u8; 32]>,
+    pub(crate) remote_ip: Option<std::net::IpAddr>,
+}
+
+impl WorkerPeerIdentity {
+    pub(crate) fn from_request<T>(req: &Request<T>) -> Option<Self> {
+        let tls_cert_sha256 = req.peer_certs().and_then(|certs| {
+            certs.first().map(|c| {
+                let mut h = Sha256::new();
+                h.update(c.as_ref());
+                h.finalize().into()
+            })
+        });
+        let remote_ip = req.remote_addr().map(|addr| addr.ip().to_canonical());
+        (tls_cert_sha256.is_some() || remote_ip.is_some()).then_some(Self {
+            tls_cert_sha256,
+            remote_ip,
+        })
+    }
+
+    pub(crate) fn matches(&self, caller: Option<&Self>) -> bool {
+        let Some(caller) = caller else {
+            return self.tls_cert_sha256.is_none();
+        };
+        if self.tls_cert_sha256.is_some() || caller.tls_cert_sha256.is_some() {
+            return self.tls_cert_sha256 == caller.tls_cert_sha256;
+        }
+        if let (Some(stored_ip), Some(caller_ip)) = (self.remote_ip, caller.remote_ip)
+            && !stored_ip.is_loopback()
+            && !caller_ip.is_loopback()
+        {
+            return stored_ip == caller_ip;
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkerInfo {
     pub worker_id: String,
@@ -349,6 +389,7 @@ pub struct WorkerInfo {
     pub pressure: Option<WorkerPressureSnapshot>,
     pub pressure_tier: PressureTier,
     pub last_seen_unix_ms: u64,
+    pub(super) peer_identity: Option<WorkerPeerIdentity>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -506,7 +547,16 @@ impl WorkerRegistry {
     }
 
     pub fn register_worker(&self, req: &pb::RegisterWorkerRequest) {
+        let _ = self.register_worker_with_peer(req, None);
+    }
+
+    pub(crate) fn register_worker_with_peer(
+        &self,
+        req: &pb::RegisterWorkerRequest,
+        peer: Option<WorkerPeerIdentity>,
+    ) -> Result<(), Status> {
         let now = unix_now_ms();
+        let ttl = self.heartbeat_ttl_ms;
         let pool = if req.pool.trim().is_empty() {
             "warm".to_string()
         } else {
@@ -529,6 +579,17 @@ impl WorkerRegistry {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.prune_expired(now, ttl) {
+                topology_changed = true;
+            }
+            if let Some(existing) = state.workers.get(&req.worker_id)
+                && let Some(ref existing_peer) = existing.peer_identity
+                && !existing_peer.matches(peer.as_ref())
+            {
+                return Err(Status::permission_denied(
+                    "worker_id is already registered by a different peer identity",
+                ));
+            }
             let prev_available = state
                 .workers
                 .get(&req.worker_id)
@@ -614,6 +675,7 @@ impl WorkerRegistry {
                 pressure: preserved_pressure.clone(),
                 pressure_tier,
                 last_seen_unix_ms: now,
+                peer_identity: peer,
             };
             state.workers.insert(req.worker_id.clone(), info);
             state.worker_generations.insert(
@@ -637,9 +699,18 @@ impl WorkerRegistry {
         if should_notify {
             self.slot_notify.notify_waiters();
         }
+        Ok(())
     }
 
     pub fn heartbeat(&self, req: &pb::HeartbeatRequest) -> bool {
+        self.heartbeat_with_peer(req, None).unwrap_or(false)
+    }
+
+    pub(crate) fn heartbeat_with_peer(
+        &self,
+        req: &pb::HeartbeatRequest,
+        peer: Option<WorkerPeerIdentity>,
+    ) -> Result<bool, Status> {
         let now = unix_now_ms();
         let ttl = self.heartbeat_ttl_ms;
         let (found, capacity_increased) = {
@@ -651,6 +722,13 @@ impl WorkerRegistry {
                 self.topology_version.fetch_add(1, Ordering::Release);
             }
             if let Some(w) = state.workers.get_mut(&req.worker_id) {
+                if let Some(ref existing_peer) = w.peer_identity
+                    && !existing_peer.matches(peer.as_ref())
+                {
+                    return Err(Status::permission_denied(
+                        "heartbeat peer identity does not match registered worker",
+                    ));
+                }
                 let prev_available = w
                     .effective_slots
                     .saturating_sub(w.in_flight.max(w.reported_active_slots));
@@ -687,7 +765,7 @@ impl WorkerRegistry {
         if found && capacity_increased {
             self.slot_notify.notify_waiters();
         }
-        found
+        Ok(found)
     }
 
     /// Records a transient transport failure for `(worker_id, generation)` and evicts the worker
@@ -754,6 +832,35 @@ impl WorkerRegistry {
 
     pub fn deregister_worker(&self, worker_id: &str) -> bool {
         self.deregister_worker_with_guard(worker_id, None)
+    }
+
+    pub(crate) fn deregister_worker_with_peer(
+        &self,
+        worker_id: &str,
+        peer: Option<WorkerPeerIdentity>,
+    ) -> Result<bool, Status> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = state.workers.get(worker_id)
+            && let Some(ref existing_peer) = existing.peer_identity
+            && !existing_peer.matches(peer.as_ref())
+        {
+            return Err(Status::permission_denied(
+                "deregister peer identity does not match registered worker",
+            ));
+        }
+        let removed = state.workers.remove(worker_id).is_some();
+        if removed {
+            state.prune_idle_generations();
+        }
+        drop(state);
+        if removed {
+            self.topology_version.fetch_add(1, Ordering::Release);
+            self.slot_notify.notify_waiters();
+        }
+        Ok(removed)
     }
 
     /// Deregisters `worker_id` only if its active registration generation matches `generation`,
@@ -1678,11 +1785,47 @@ fn ip_in_cidr(ip: std::net::IpAddr, cidr: &str) -> bool {
     }
 }
 
-/// Checks whether a worker gRPC endpoint host matches an optional host/suffix/CIDR allowlist.
-pub(crate) fn worker_endpoint_host_allowed(endpoint: &str, allowed_hosts: &[String]) -> bool {
-    if allowed_hosts.is_empty() {
+/// Returns `true` for cloud metadata endpoints and link-local addresses that worker
+/// registration must never accept by default.
+pub(crate) fn is_metadata_or_link_local_host(host: &str) -> bool {
+    let normalized = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "metadata.google.internal" | "metadata.goog"
+    ) {
         return true;
     }
+    match normalized.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_link_local(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            if v6
+                .to_ipv4_mapped()
+                .is_some_and(|mapped| mapped.is_link_local())
+            {
+                return true;
+            }
+            let first = v6.segments()[0];
+            (first & 0xffc0) == 0xfe80
+                || v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Checks whether a worker gRPC endpoint host matches an optional host/suffix/CIDR allowlist.
+#[cfg(test)]
+pub(crate) fn worker_endpoint_host_allowed(endpoint: &str, allowed_hosts: &[String]) -> bool {
+    worker_endpoint_host_allowed_with_policy(endpoint, allowed_hosts, false)
+}
+
+/// Checks whether a worker gRPC endpoint host is allowed under the active allowlist and TLS policy.
+/// When `allowed_hosts` is empty, metadata/link-local targets are always rejected and TLS mode
+/// fails closed (requiring `--allowed-worker-hosts`).
+pub(crate) fn worker_endpoint_host_allowed_with_policy(
+    endpoint: &str,
+    allowed_hosts: &[String],
+    require_tls: bool,
+) -> bool {
     let Ok(parsed) = reqwest::Url::parse(endpoint) else {
         return false;
     };
@@ -1694,6 +1837,12 @@ pub(crate) fn worker_endpoint_host_allowed(endpoint: &str, allowed_hosts: &[Stri
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(raw_host)
         .to_ascii_lowercase();
+    if allowed_hosts.is_empty() {
+        if require_tls || is_metadata_or_link_local_host(&host) {
+            return false;
+        }
+        return true;
+    }
     let parsed_ip = host.parse::<std::net::IpAddr>().ok();
     for entry in allowed_hosts {
         let pat = entry.trim().to_ascii_lowercase();
@@ -1795,6 +1944,7 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         request: Request<pb::RegisterWorkerRequest>,
     ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
         self.check_auth(&request)?;
+        let peer = WorkerPeerIdentity::from_request(&request);
         let req = request.into_inner();
         if req.worker_id.trim().is_empty() || req.endpoint.trim().is_empty() {
             return Err(Status::invalid_argument(
@@ -1803,12 +1953,16 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         }
         validate_grpc_endpoint_url(&req.endpoint, self.require_tls)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        if !worker_endpoint_host_allowed(&req.endpoint, &self.allowed_worker_hosts) {
+        if !worker_endpoint_host_allowed_with_policy(
+            &req.endpoint,
+            &self.allowed_worker_hosts,
+            self.require_tls,
+        ) {
             return Err(Status::permission_denied(
-                "worker endpoint host is not in --allowed-worker-hosts allowlist",
+                "worker endpoint host is not allowed (configure --allowed-worker-hosts for TLS deployments and avoid metadata/link-local targets)",
             ));
         }
-        self.registry.register_worker(&req);
+        self.registry.register_worker_with_peer(&req, peer)?;
         info!(
             worker_id = %req.worker_id,
             endpoint = %req.endpoint,
@@ -1828,8 +1982,9 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         request: Request<pb::HeartbeatRequest>,
     ) -> Result<Response<pb::HeartbeatResponse>, Status> {
         self.check_auth(&request)?;
+        let peer = WorkerPeerIdentity::from_request(&request);
         let req = request.into_inner();
-        let ok = self.registry.heartbeat(&req);
+        let ok = self.registry.heartbeat_with_peer(&req, peer)?;
         Ok(Response::new(pb::HeartbeatResponse { ok }))
     }
 
@@ -1838,8 +1993,11 @@ impl pb::worker_registry_service_server::WorkerRegistryService for WorkerRegistr
         request: Request<pb::DeregisterWorkerRequest>,
     ) -> Result<Response<pb::DeregisterWorkerResponse>, Status> {
         self.check_auth(&request)?;
+        let peer = WorkerPeerIdentity::from_request(&request);
         let req = request.into_inner();
-        let ok = self.registry.deregister_worker(&req.worker_id);
+        let ok = self
+            .registry
+            .deregister_worker_with_peer(&req.worker_id, peer)?;
         info!(worker_id = %req.worker_id, existed = ok, "deregistered remote worker");
         Ok(Response::new(pb::DeregisterWorkerResponse { ok }))
     }

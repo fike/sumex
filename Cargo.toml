@@ -59,6 +59,7 @@ sha2 = "0.11"
 hex = "0.4"
 ulid = "3.0"
 zeroize = "1.9"
+getrandom = "0.4"
 
 # DSL (TypeScript -> JS -> Sandbox)
 oxc_allocator = "=0.164.0"
