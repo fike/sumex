@@ -135,7 +135,7 @@ pub(super) fn parse_jest_vitest_text(
     workspace_root: Option<&Path>,
 ) -> Vec<DistilledDiagnostic> {
     static FAIL_HEADER_RE: LazyLock<Regex> =
-        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^FAIL\s+(?:\[[^\]]+\]\s+)?(\S.*)$"));
+        LazyLock::new(|| sumex_diff::compile_static_regex!(r"^FAIL +(?:\[[^\]]+\] +)?(\S.*)$"));
     static AT_PAREN_RE: LazyLock<Regex> = LazyLock::new(|| {
         sumex_diff::compile_static_regex!(r"^\s*at\s+(.+?)\s+\(([^()]+):(\d+):(\d+)\)\s*$")
     });
@@ -149,15 +149,18 @@ pub(super) fn parse_jest_vitest_text(
     let mut diags = Vec::new();
     let mut current_suite_file: Option<String> = None;
     let mut current_title: Option<String> = None;
+    let mut suite_error_open = false;
     let mut body: Vec<String> = Vec::new();
     let mut frames: Vec<StackFrame> = Vec::new();
 
     let flush = |title: &mut Option<String>,
+                 suite_open: &mut bool,
                  suite: &Option<String>,
                  body: &mut Vec<String>,
                  frames: &mut Vec<StackFrame>,
                  diags: &mut Vec<DistilledDiagnostic>| {
         if let Some(t) = title.take() {
+            *suite_open = false;
             finalize_jest_block(
                 t,
                 suite.as_deref(),
@@ -167,6 +170,21 @@ pub(super) fn parse_jest_vitest_text(
                 diags,
             );
             body.clear();
+        } else if *suite_open {
+            *suite_open = false;
+            let has_content = !frames.is_empty() || body.iter().any(|l| !l.trim().is_empty());
+            if has_content {
+                finalize_jest_block(
+                    "Test suite failed to run".to_string(),
+                    suite.as_deref(),
+                    body,
+                    std::mem::take(frames),
+                    workspace_root,
+                    diags,
+                );
+            }
+            body.clear();
+            frames.clear();
         }
     };
 
@@ -175,13 +193,20 @@ pub(super) fn parse_jest_vitest_text(
         let trimmed = line.trim();
 
         if let Some(rest) = trimmed.strip_prefix("● ") {
-            flush(
-                &mut current_title,
-                &current_suite_file,
-                &mut body,
-                &mut frames,
-                &mut diags,
-            );
+            if current_title.is_some() {
+                flush(
+                    &mut current_title,
+                    &mut suite_error_open,
+                    &current_suite_file,
+                    &mut body,
+                    &mut frames,
+                    &mut diags,
+                );
+            } else if suite_error_open {
+                suite_error_open = false;
+                body.clear();
+                frames.clear();
+            }
             current_title = Some(rest.trim().to_string());
             continue;
         }
@@ -189,6 +214,7 @@ pub(super) fn parse_jest_vitest_text(
         if let Some(cap) = FAIL_HEADER_RE.captures(trimmed) {
             flush(
                 &mut current_title,
+                &mut suite_error_open,
                 &current_suite_file,
                 &mut body,
                 &mut frames,
@@ -198,8 +224,12 @@ pub(super) fn parse_jest_vitest_text(
             if let Some((path_part, test_part)) = spec.split_once(" > ") {
                 current_suite_file = Some(path_part.trim().to_string());
                 current_title = Some(test_part.trim().to_string());
+                suite_error_open = false;
             } else {
-                current_suite_file = Some(spec.to_string());
+                let suite_name = spec.split_once(" [ ").map_or(spec, |(p, _)| p.trim());
+                current_suite_file = Some(suite_name.to_string());
+                current_title = None;
+                suite_error_open = true;
             }
             continue;
         }
@@ -211,6 +241,7 @@ pub(super) fn parse_jest_vitest_text(
         {
             flush(
                 &mut current_title,
+                &mut suite_error_open,
                 &current_suite_file,
                 &mut body,
                 &mut frames,
@@ -219,7 +250,7 @@ pub(super) fn parse_jest_vitest_text(
             continue;
         }
 
-        if current_title.is_none() {
+        if current_title.is_none() && !suite_error_open {
             continue;
         }
 
@@ -255,6 +286,7 @@ pub(super) fn parse_jest_vitest_text(
 
     flush(
         &mut current_title,
+        &mut suite_error_open,
         &current_suite_file,
         &mut body,
         &mut frames,
