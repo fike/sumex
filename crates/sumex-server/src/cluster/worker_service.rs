@@ -27,6 +27,18 @@ use tracing::{info, warn};
 use walkdir::WalkDir;
 
 pub(super) const FETCH_BATCH_SIZE: usize = 128;
+
+pub(super) fn is_retryable_fetch_blobs_code(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Unavailable
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::ResourceExhausted
+            | tonic::Code::Aborted
+            | tonic::Code::Internal
+    )
+}
+
 /// gRPC server executed inside each `sumex-worker` pod/VM.
 pub struct WorkerNodeServiceImpl {
     pub(super) worker_id: String,
@@ -390,6 +402,9 @@ impl WorkerNodeServiceImpl {
                     fetch_req.set_timeout(FETCH_BLOBS_RPC_TIMEOUT);
                     let resp = match client.fetch_blobs(fetch_req).await {
                         Ok(r) => r.into_inner(),
+                        Err(err) if !is_retryable_fetch_blobs_code(err.code()) => {
+                            return Err(err);
+                        }
                         Err(_) => {
                             self.control_plane_clients
                                 .lock()
@@ -409,10 +424,12 @@ impl WorkerNodeServiceImpl {
                             match retry_client.fetch_blobs(retry_req).await {
                                 Ok(r) => r.into_inner(),
                                 Err(err) => {
-                                    self.control_plane_clients
-                                        .lock()
-                                        .await
-                                        .remove(&req.control_plane_endpoint);
+                                    if is_retryable_fetch_blobs_code(err.code()) {
+                                        self.control_plane_clients
+                                            .lock()
+                                            .await
+                                            .remove(&req.control_plane_endpoint);
+                                    }
                                     return Err(err);
                                 }
                             }

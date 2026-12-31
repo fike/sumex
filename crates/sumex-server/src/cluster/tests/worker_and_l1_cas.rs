@@ -1802,3 +1802,129 @@ fn issue_405_l1_cas_eviction_never_unlinks_concurrently_pinned_blob() {
     );
     assert_eq!(report.entries_removed, 1);
 }
+
+#[tokio::test]
+async fn issue_406_fetch_blobs_does_not_evict_or_retry_non_retryable_grpc_codes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CodeFetchRegistry {
+        calls: Arc<AtomicUsize>,
+        code: Arc<std::sync::Mutex<tonic::Code>>,
+    }
+    #[tonic::async_trait]
+    impl pb::worker_registry_service_server::WorkerRegistryService for CodeFetchRegistry {
+        async fn register_worker(
+            &self,
+            _: Request<pb::RegisterWorkerRequest>,
+        ) -> Result<Response<pb::RegisterWorkerResponse>, Status> {
+            unreachable!()
+        }
+        async fn heartbeat(
+            &self,
+            _: Request<pb::HeartbeatRequest>,
+        ) -> Result<Response<pb::HeartbeatResponse>, Status> {
+            unreachable!()
+        }
+        async fn deregister_worker(
+            &self,
+            _: Request<pb::DeregisterWorkerRequest>,
+        ) -> Result<Response<pb::DeregisterWorkerResponse>, Status> {
+            unreachable!()
+        }
+        async fn fetch_blobs(
+            &self,
+            _: Request<pb::FetchBlobsRequest>,
+        ) -> Result<Response<pb::FetchBlobsResponse>, Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let code = *self.code.lock().unwrap();
+            Err(Status::new(code, "injected fetch_blobs error"))
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let code = Arc::new(std::sync::Mutex::new(tonic::Code::InvalidArgument));
+    let reg = CodeFetchRegistry {
+        calls: Arc::clone(&calls),
+        code: Arc::clone(&code),
+    };
+    let cp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cp_url = format!("http://{}", cp_listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let incoming = tokio_stream::wrappers::TcpListenerStream::new(cp_listener);
+        let _ = Server::builder()
+            .add_service(pb::worker_registry_service_server::WorkerRegistryServiceServer::new(reg))
+            .serve_with_incoming(incoming)
+            .await;
+    });
+
+    let w_dir = tempfile::tempdir().unwrap();
+    let l1 = Arc::new(L1CasStore::open(w_dir.path()).unwrap());
+    let w_svc =
+        WorkerNodeServiceImpl::new("code-filter-w".into(), Arc::new(LocalIsolatedRunner), l1, 1);
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let mk_req = || pb::ExecuteRemoteStepRequest {
+        run_id: "r".into(),
+        workspace_token: "t".into(),
+        control_plane_endpoint: cp_url.clone(),
+        files: vec![pb::WorkspaceFileEntry {
+            path: "missing.bin".into(),
+            sha256: digest.clone(),
+            mode: 0o644,
+            symlink_target: String::new(),
+        }],
+        step_spec_json: serde_json::to_string(&mk_test_step("s", vec!["true"])).unwrap(),
+        ..Default::default()
+    };
+
+    for non_retryable in [
+        tonic::Code::InvalidArgument,
+        tonic::Code::PermissionDenied,
+        tonic::Code::NotFound,
+        tonic::Code::Unauthenticated,
+    ] {
+        calls.store(0, Ordering::SeqCst);
+        *code.lock().unwrap() = non_retryable;
+        let err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+            &w_svc,
+            Request::new(mk_req()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), non_retryable);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "non-retryable code {non_retryable:?} must not retry"
+        );
+        assert!(
+            w_svc
+                .control_plane_clients
+                .lock()
+                .await
+                .contains_key(&cp_url),
+            "non-retryable code {non_retryable:?} must not evict pooled channel"
+        );
+    }
+
+    // Transient `Unavailable` must evict and retry once (2 calls total).
+    calls.store(0, Ordering::SeqCst);
+    *code.lock().unwrap() = tonic::Code::Unavailable;
+    let err = pb::worker_node_service_server::WorkerNodeService::execute_remote_step(
+        &w_svc,
+        Request::new(mk_req()),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::Unavailable);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        !w_svc
+            .control_plane_clients
+            .lock()
+            .await
+            .contains_key(&cp_url),
+        "retryable Unavailable must evict pooled channel"
+    );
+
+    server.abort();
+}

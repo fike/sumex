@@ -187,6 +187,12 @@ impl GitHubPoller {
                 warn!(error = %err, "failed to configure GitHub reqwest client; requests will fail closed");
                 err.to_string()
             });
+        if let Some(p) = config.state_path.as_deref() {
+            let _ = crate::http_util::sweep_stale_state_tmp_files(
+                p,
+                crate::http_util::DEFAULT_STALE_STATE_TMP_AGE,
+            );
+        }
         let loaded_cursors = match config.state_path.as_deref() {
             Some(p) if p.exists() => match std::fs::read(p) {
                 Ok(bytes) => match serde_json::from_slice::<PollerCursorState>(&bytes) {

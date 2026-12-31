@@ -666,6 +666,7 @@ pub(super) struct LeaseSlotGuard {
     _permit: Option<OwnedSemaphorePermit>,
     _in_flight: Option<InFlightStepGuard>,
     lease: Arc<RunSandboxLease>,
+    evict_target: Option<(Arc<ActiveRunClaim>, ClaimCleanupTaskList)>,
     notify_on_drop: bool,
 }
 
@@ -679,8 +680,18 @@ impl LeaseSlotGuard {
             _permit: permit,
             _in_flight: Some(in_flight),
             lease,
+            evict_target: None,
             notify_on_drop: true,
         }
+    }
+
+    pub(super) fn with_idle_eviction(
+        mut self,
+        active: Arc<ActiveRunClaim>,
+        cleanup_tasks: ClaimCleanupTaskList,
+    ) -> Self {
+        self.evict_target = Some((active, cleanup_tasks));
+        self
     }
 
     pub(super) fn suppress_notify(&mut self) {
@@ -692,7 +703,41 @@ impl Drop for LeaseSlotGuard {
     fn drop(&mut self) {
         drop(self._permit.take());
         drop(self._in_flight.take());
-        if self.notify_on_drop {
+        let mut evicted_idle: Option<(Arc<ActiveRunClaim>, ClaimCleanupTaskList)> = None;
+        if let Some((active, cleanup_tasks)) = self.evict_target.take()
+            && active.evict_when_idle.load(Ordering::Acquire)
+            && active.in_flight_steps.load(Ordering::Acquire) == 0
+        {
+            let evicted = {
+                let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
+                if active.in_flight_steps.load(Ordering::Acquire) == 0 {
+                    let removed = inner
+                        .active
+                        .iter()
+                        .position(|cur| Arc::ptr_eq(cur, &active))
+                        .map(|pos| inner.active.swap_remove(pos));
+                    if removed.is_some() {
+                        inner.progress_epoch = inner.progress_epoch.saturating_add(1);
+                    }
+                    removed
+                } else {
+                    None
+                }
+            };
+            if let Some(ev) = evicted {
+                if let Some(ref sem) = ev.dispatch_slots {
+                    sem.close();
+                }
+                evicted_idle = Some((ev, cleanup_tasks));
+            }
+        }
+        if let Some((ev, cleanup_tasks)) = evicted_idle {
+            self.lease.notify.notify_waiters();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let task = handle.spawn(cleanup_active_claim_arc(ev));
+                register_cleanup_task(&cleanup_tasks, task);
+            }
+        } else if self.notify_on_drop {
             {
                 let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 inner.progress_epoch = inner.progress_epoch.saturating_add(1);
@@ -857,7 +902,7 @@ pub(super) fn update_surplus_claim_drain_state(
         .count();
     if should_drain_surplus_claim(other_non_draining, in_flight, waiters) {
         current.draining_for_yield.store(true, Ordering::Release);
-    } else if waiters == 0 {
+    } else if waiters == 0 && !current.evict_when_idle.load(Ordering::Acquire) {
         current.draining_for_yield.store(false, Ordering::Release);
     }
 }
@@ -899,6 +944,7 @@ pub(super) struct ActiveRunClaim {
     pub(super) dispatch_slots: Option<Arc<Semaphore>>,
     pub(super) in_flight_steps: Arc<AtomicUsize>,
     pub(super) draining_for_yield: AtomicBool,
+    pub(super) evict_when_idle: AtomicBool,
     pub(super) in_flight_guard: std::sync::Mutex<Option<ClaimsInFlightGuard>>,
     pub(super) guard: std::sync::Mutex<Option<SandboxClaimGuard>>,
 }
@@ -1779,6 +1825,25 @@ impl K8sSandboxPoolRunner {
                             .map_err(|e| RunnerError::Remote(self.tokens.redact(&e.to_string())))?;
                         return Ok((sb_name, parsed_ip.to_string()));
                     }
+                } else {
+                    if let Some(detail) = detect_terminal_claim_failure(&doc) {
+                        return Err(RunnerError::Remote(format!(
+                            "SandboxClaim {claim_name} failed scheduling: {}",
+                            self.tokens.redact(&detail)
+                        )));
+                    }
+                    if let Some(sb_name) = doc
+                        .pointer("/status/sandbox/name")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        && validate_k8s_dns_label(sb_name, "sandbox.name").is_ok()
+                        && let Some(detail) = self.fetch_pod_terminal_failure(sb_name).await
+                    {
+                        return Err(RunnerError::Remote(format!(
+                            "SandboxClaim {claim_name} pod '{sb_name}' failed scheduling: {}",
+                            self.tokens.redact(&detail)
+                        )));
+                    }
                 }
             } else if is_non_retryable_k8s_poll_status(status) {
                 let text = self.tokens.redact(
@@ -1896,6 +1961,23 @@ impl K8sSandboxPoolRunner {
             }
             None => Ok(None),
         }
+    }
+
+    pub(super) async fn fetch_pod_terminal_failure(&self, pod_name: &str) -> Option<String> {
+        let url = self.pod_item_url(pod_name);
+        let resp = send_k8s_auth_request(&self.tokens, pod_name, |tok| {
+            self.client.get(&url).bearer_auth(tok)
+        })
+        .await
+        .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let doc: Value =
+            crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                .await
+                .ok()?;
+        detect_terminal_claim_failure(&doc)
     }
 
     #[cfg(test)]
@@ -2084,6 +2166,8 @@ impl K8sSandboxPoolRunner {
                 let msg = err.to_string();
                 let reason = if msg.contains("unreconciled") {
                     "unreconciled"
+                } else if msg.contains("failed scheduling") {
+                    "unschedulable"
                 } else if msg.contains("did not become Ready") {
                     "timeout"
                 } else {
@@ -2132,6 +2216,7 @@ impl K8sSandboxPoolRunner {
                 dispatch_slots,
                 in_flight_steps: Arc::new(AtomicUsize::new(0)),
                 draining_for_yield: AtomicBool::new(false),
+                evict_when_idle: AtomicBool::new(false),
                 in_flight_guard: std::sync::Mutex::new(Some(in_flight_guard)),
                 guard: std::sync::Mutex::new(Some(claim_guard)),
             },
@@ -2143,7 +2228,7 @@ impl K8sSandboxPoolRunner {
         &self,
         mut client: pb::worker_node_service_client::WorkerNodeServiceClient<Channel>,
         args: RemoteStepRpcArgs<'_>,
-    ) -> Result<StepExecutionOutput, RunnerError> {
+    ) -> Result<StepExecutionOutput, ExecuteRpcError> {
         let RemoteStepRpcArgs {
             sandbox_name,
             workspace_root,
@@ -2154,10 +2239,20 @@ impl K8sSandboxPoolRunner {
             vm_boot_ms,
             execute_timeout,
         } = args;
-        let step_json = serde_json::to_string(step)
-            .map_err(|e| RunnerError::Remote(format!("serialize StepSpec: {e}")))?;
-        let (unified_diff, has_unified_diff) = encode_step_diff_for_rpc(step, ctx)?;
-        let (mutant_cache_seed, has_mutant_cache) = encode_mutant_cache_seed_for_rpc(step, ctx)?;
+        let step_json = serde_json::to_string(step).map_err(|e| ExecuteRpcError {
+            err: RunnerError::Remote(format!("serialize StepSpec: {e}")),
+            fatal_pod_loss: false,
+        })?;
+        let (unified_diff, has_unified_diff) =
+            encode_step_diff_for_rpc(step, ctx).map_err(|err| ExecuteRpcError {
+                err,
+                fatal_pod_loss: false,
+            })?;
+        let (mutant_cache_seed, has_mutant_cache) = encode_mutant_cache_seed_for_rpc(step, ctx)
+            .map_err(|err| ExecuteRpcError {
+                err,
+                fatal_pod_loss: false,
+            })?;
         let req_run_id = ctx
             .run_id
             .as_deref()
@@ -2184,20 +2279,24 @@ impl K8sSandboxPoolRunner {
             },
             self.cfg.worker_auth_token.as_deref(),
         )
-        .map_err(|e| RunnerError::Remote(e.to_string()))?;
+        .map_err(|e| ExecuteRpcError {
+            err: RunnerError::Remote(e.to_string()),
+            fatal_pod_loss: false,
+        })?;
         rpc_req.set_timeout(execute_timeout);
         let resp = client
             .execute_remote_step(rpc_req)
             .await
-            .map_err(|e| {
-                format_remote_step_rpc_error(
+            .map_err(|e| ExecuteRpcError {
+                fatal_pod_loss: is_fatal_pod_loss_status(&e),
+                err: format_remote_step_rpc_error(
                     "pool_b",
                     sandbox_name,
                     &step.id,
                     step.resources.timeout_ms,
                     execute_timeout,
                     &e,
-                )
+                ),
             })?
             .into_inner();
 
@@ -2207,7 +2306,11 @@ impl K8sSandboxPoolRunner {
             resp.exit_code,
             &resp.output_files,
             &resp.output_blobs,
-        )?;
+        )
+        .map_err(|err| ExecuteRpcError {
+            err,
+            fatal_pod_loss: false,
+        })?;
 
         let worker_label = if resp.worker_id.is_empty() {
             sandbox_name.to_string()
@@ -2332,8 +2435,9 @@ impl K8sSandboxPoolRunner {
                     );
                     (
                         AcquireAction::ProbeExisting {
-                            candidate,
-                            slot_guard: LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease)),
+                            candidate: Arc::clone(&candidate),
+                            slot_guard: LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease))
+                                .with_idle_eviction(candidate, Arc::clone(&self.cleanup_tasks)),
                             active_long_guard,
                         },
                         has_more,
@@ -2483,7 +2587,8 @@ impl K8sSandboxPoolRunner {
                     };
                     let step_guard = InFlightStepGuard::enter(Arc::clone(&arc.in_flight_steps));
                     let mut slot_guard =
-                        LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease));
+                        LeaseSlotGuard::new(permit, step_guard, Arc::clone(&lease))
+                            .with_idle_eviction(Arc::clone(&arc), Arc::clone(&self.cleanup_tasks));
                     let (released, active_long_guard) = {
                         let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                         inner.pending_claims = inner.pending_claims.saturating_sub(1);
@@ -2591,11 +2696,13 @@ impl K8sSandboxPoolRunner {
         drop(waiter_ticket);
 
         // Guard against mid-RPC future cancellation so a cancelled step never leaves a dirty
-        // claim pinned inside `lease.state.active`.
+        // claim pinned inside `lease.state.active` while preserving live sibling steps on a
+        // shared multi-slot claim until the last active sibling finishes.
         struct ActiveClaimRpcGuard {
             lease: Arc<RunSandboxLease>,
             active: Arc<ActiveRunClaim>,
             cleanup_tasks: ClaimCleanupTaskList,
+            shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
             armed: bool,
         }
         impl Drop for ActiveClaimRpcGuard {
@@ -2603,23 +2710,35 @@ impl K8sSandboxPoolRunner {
                 if !self.armed {
                     return;
                 }
+                let shutdown = self.shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow());
                 let evicted = {
                     let mut inner = self.lease.state.lock().unwrap_or_else(|p| p.into_inner());
-                    inner
-                        .active
-                        .iter()
-                        .position(|cur| Arc::ptr_eq(cur, &self.active))
-                        .map(|pos| inner.active.swap_remove(pos))
+                    self.active
+                        .draining_for_yield
+                        .store(true, Ordering::Release);
+                    self.active.evict_when_idle.store(true, Ordering::Release);
+                    let in_flight = self.active.in_flight_steps.load(Ordering::Acquire);
+                    if in_flight <= 1 || inner.released || shutdown {
+                        inner
+                            .active
+                            .iter()
+                            .position(|cur| Arc::ptr_eq(cur, &self.active))
+                            .map(|pos| inner.active.swap_remove(pos))
+                    } else {
+                        None
+                    }
                 };
-                if let Some(ref sem) = self.active.dispatch_slots {
-                    sem.close();
-                }
-                self.lease.notify.notify_waiters();
-                if let Some(evicted) = evicted
-                    && let Ok(handle) = tokio::runtime::Handle::try_current()
-                {
-                    let task = handle.spawn(cleanup_active_claim_arc(evicted));
-                    register_cleanup_task(&self.cleanup_tasks, task);
+                if let Some(evicted) = evicted {
+                    if let Some(ref sem) = evicted.dispatch_slots {
+                        sem.close();
+                    }
+                    self.lease.notify.notify_waiters();
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        let task = handle.spawn(cleanup_active_claim_arc(evicted));
+                        register_cleanup_task(&self.cleanup_tasks, task);
+                    }
+                } else {
+                    self.lease.notify.notify_waiters();
                 }
             }
         }
@@ -2627,6 +2746,7 @@ impl K8sSandboxPoolRunner {
             lease: Arc::clone(&lease),
             active: Arc::clone(&active),
             cleanup_tasks: Arc::clone(&self.cleanup_tasks),
+            shutdown_rx: self.shutdown_rx.clone(),
             armed: true,
         };
 
@@ -2661,36 +2781,48 @@ impl K8sSandboxPoolRunner {
         drop(_active_long_guard);
         rpc_cancel_guard.armed = false;
         drop(rpc_cancel_guard);
-        if exec_res.is_err() {
+        if let Err(ref rpc_err) = exec_res {
             let evicted = {
                 let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
-                inner
-                    .active
-                    .iter()
-                    .position(|cur| Arc::ptr_eq(cur, &active))
-                    .map(|pos| inner.active.swap_remove(pos))
+                active.draining_for_yield.store(true, Ordering::Release);
+                active.evict_when_idle.store(true, Ordering::Release);
+                let in_flight = active.in_flight_steps.load(Ordering::Acquire);
+                if rpc_err.fatal_pod_loss || in_flight <= 1 || inner.released {
+                    inner
+                        .active
+                        .iter()
+                        .position(|cur| Arc::ptr_eq(cur, &active))
+                        .map(|pos| inner.active.swap_remove(pos))
+                } else {
+                    None
+                }
             };
-            if let Some(ref sem) = active.dispatch_slots {
-                sem.close();
-            }
-            slot_guard.suppress_notify();
-            drop(slot_guard);
-            drop(active);
             if let Some(evicted) = evicted {
+                if let Some(ref sem) = evicted.dispatch_slots {
+                    sem.close();
+                }
+                slot_guard.suppress_notify();
+                drop(slot_guard);
+                drop(active);
                 cleanup_active_claim_arc(evicted).await;
+                lease.notify.notify_waiters();
+            } else {
+                drop(slot_guard);
+                drop(active);
             }
-            lease.notify.notify_waiters();
         } else {
             let yielded = {
                 let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
                 let waiters = self.claim_waiters.load(Ordering::Acquire);
                 let in_flight = active.in_flight_steps.load(Ordering::Acquire);
-                if should_yield_surplus_claim(
-                    inner.active.len(),
-                    in_flight,
-                    waiters,
-                    inner.waiter_queue.is_empty(),
-                ) {
+                if (active.evict_when_idle.load(Ordering::Acquire) && in_flight <= 1)
+                    || should_yield_surplus_claim(
+                        inner.active.len(),
+                        in_flight,
+                        waiters,
+                        inner.waiter_queue.is_empty(),
+                    )
+                {
                     inner
                         .active
                         .iter()
@@ -2714,7 +2846,7 @@ impl K8sSandboxPoolRunner {
                 drop(slot_guard);
             }
         }
-        exec_res
+        exec_res.map_err(|e| e.err)
     }
 }
 
@@ -2743,6 +2875,11 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        super::endpoint::validate_remote_step_timeout(
+            &step.id,
+            step.resources.timeout_ms,
+            self.rpc_timeout_overhead,
+        )?;
         if step_allows_run_scoped_lease(step, ctx, self.run_scoped_leases_enabled)
             && let Some(rid) = ctx
                 .run_id
@@ -2852,6 +2989,86 @@ impl SandboxRunner for K8sSandboxPoolRunner {
             .await;
         drop(held_concurrency_permit);
         active.cleanup().await;
-        exec_res
+        exec_res.map_err(|e| e.err)
     }
+}
+
+pub(super) struct ExecuteRpcError {
+    pub(super) err: RunnerError,
+    pub(super) fatal_pod_loss: bool,
+}
+
+pub(super) fn is_fatal_pod_loss_status(status: &tonic::Status) -> bool {
+    if status.code() == tonic::Code::Unavailable {
+        return true;
+    }
+    let lower = status.message().to_ascii_lowercase();
+    [
+        "oomkilled",
+        "connection closed",
+        "broken pipe",
+        "connection reset",
+        "transport error",
+        "h2 protocol error",
+        "unexpected eof",
+        "channel closed",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+pub(super) fn detect_terminal_claim_failure(doc: &Value) -> Option<String> {
+    if doc.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Failed") {
+        let reason = doc
+            .pointer("/status/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Failed");
+        let message = doc
+            .pointer("/status/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("phase Failed");
+        return Some(format!("{reason}: {message}"));
+    }
+    let conds = doc.pointer("/status/conditions")?.as_array()?;
+    for cond in conds {
+        if cond.get("status").and_then(|v| v.as_str()) != Some("False") {
+            continue;
+        }
+        let reason = cond.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        let message = cond.get("message").and_then(|v| v.as_str()).unwrap_or("");
+        let reason_lower = reason.to_ascii_lowercase();
+        let msg_lower = message.to_ascii_lowercase();
+        let terminal_reason = matches!(
+            reason_lower.as_str(),
+            "unschedulable"
+                | "podunschedulable"
+                | "invalidruntimeclass"
+                | "runtimeclassnotfound"
+                | "sandboxtemplatenotfound"
+                | "warmpoolnotfound"
+                | "failedcreate"
+                | "createcontainerconfigerror"
+                | "invalidimagename"
+                | "errimageneverpull"
+        );
+        let terminal_msg = [
+            "unschedulable",
+            "runtimeclass",
+            "runtime class",
+            "nodes are available",
+            "insufficient cpu",
+            "insufficient memory",
+        ]
+        .iter()
+        .any(|marker| msg_lower.contains(marker));
+        if terminal_reason || terminal_msg {
+            let label = if reason.is_empty() {
+                "SchedulingFailed"
+            } else {
+                reason
+            };
+            return Some(format!("{label}: {message}"));
+        }
+    }
+    None
 }

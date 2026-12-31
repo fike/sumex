@@ -85,6 +85,7 @@ export interface FlakinessConfig {
 export interface ResourceLimits {
   vcpus?: number;
   memory_mb?: number;
+  /** Per-step timeout in ms (max `86_400_000` / 24h locally; remote Pool A/B gRPC runners cap at `3_600_000` / 1h). */
   timeout_ms?: number;
 }
 

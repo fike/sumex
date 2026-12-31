@@ -291,6 +291,10 @@ impl PipelineScheduler {
 
     /// Configures atomic persistence of scheduler watermarks (`last_tick_unix_secs`, cron, interval).
     pub fn with_state_path(mut self, path: PathBuf) -> Self {
+        let _ = crate::http_util::sweep_stale_state_tmp_files(
+            &path,
+            crate::http_util::DEFAULT_STALE_STATE_TMP_AGE,
+        );
         if path.exists() {
             match std::fs::read(&path) {
                 Ok(bytes) => match serde_json::from_slice::<SchedulerPersistedState>(&bytes) {

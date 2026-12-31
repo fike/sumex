@@ -335,6 +335,11 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        super::endpoint::validate_remote_step_timeout(
+            &step.id,
+            step.resources.timeout_ms,
+            self.rpc_timeout_overhead,
+        )?;
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard =

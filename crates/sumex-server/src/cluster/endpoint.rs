@@ -20,6 +20,8 @@ pub(super) const FETCH_BLOBS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const PING_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) const DEFAULT_EXECUTE_RPC_OVERHEAD: Duration = Duration::from_secs(90);
 pub(super) const MAX_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_secs(3690);
+/// Maximum remote step `timeout_ms` accepted by Pool A / Pool B gRPC runners (`3_600_000 ms` = 1h).
+pub const MAX_REMOTE_STEP_TIMEOUT_MS: u64 = 3_600_000;
 pub const GRPC_SERVER_RPC_TIMEOUT: Duration = Duration::from_secs(3780);
 pub(super) const MIN_EXECUTE_RPC_TIMEOUT: Duration = Duration::from_millis(50);
 pub const DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS: u64 = 600;
@@ -201,6 +203,22 @@ pub(super) fn compute_execute_rpc_timeout(step_timeout_ms: u64, overhead: Durati
     step_dur
         .saturating_add(overhead)
         .clamp(MIN_EXECUTE_RPC_TIMEOUT, MAX_EXECUTE_RPC_TIMEOUT)
+}
+
+/// Fails fast when a step requests a `timeout_ms` beyond the remote gRPC RPC ceiling.
+pub(super) fn validate_remote_step_timeout(
+    step_id: &str,
+    timeout_ms: u64,
+    overhead: Duration,
+) -> std::result::Result<(), sumex_runner::RunnerError> {
+    let max_ms = u64::try_from(MAX_EXECUTE_RPC_TIMEOUT.saturating_sub(overhead).as_millis())
+        .unwrap_or(u64::MAX);
+    if timeout_ms > max_ms {
+        return Err(sumex_runner::RunnerError::Remote(format!(
+            "step '{step_id}' timeout_ms ({timeout_ms}ms) exceeds maximum remote gRPC step timeout ({max_ms}ms); reduce resources.timeout_ms or run on a local/overlay/firecracker runner"
+        )));
+    }
+    Ok(())
 }
 
 pub(super) fn format_remote_step_rpc_error(

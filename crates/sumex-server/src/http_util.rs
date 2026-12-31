@@ -4,9 +4,70 @@ use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
+use tracing::warn;
+
+/// Minimum age before an orphaned `<state_file>.<suffix>.tmp` file is swept on startup (60s).
+pub const DEFAULT_STALE_STATE_TMP_AGE: Duration = Duration::from_secs(60);
+
+/// Sweeps stale `<file_name>.<non_empty>.tmp` sibling files older than `min_age` using
+/// `symlink_metadata` so symlinks, `.corrupt.*` backups, unrelated `*.tmp` files, and recent
+/// in-flight temp writes are never removed. Best-effort: logs warnings instead of failing startup.
+pub fn sweep_stale_state_tmp_files(state_path: &Path, min_age: Duration) -> usize {
+    let Some(base_name) = state_path.file_name().and_then(|n| n.to_str()) else {
+        return 0;
+    };
+    let parent = state_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let prefix = format!("{base_name}.");
+    let entries = match std::fs::read_dir(parent) {
+        Ok(rd) => rd,
+        Err(err) => {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                warn!(path = %parent.display(), error = %err, "failed scanning dir for stale state tmp files");
+            }
+            return 0;
+        }
+    };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name_str
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".tmp"))
+        else {
+            continue;
+        };
+        if suffix.is_empty() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= min_age)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
+}
 
 static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -226,5 +287,53 @@ mod tests {
             );
         }
         assert!(seen.len() > 1, "expected non-constant jitter spread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_406_sweep_stale_state_tmp_files_removes_only_old_matching_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("scheduler_state.json");
+        let old_tmp = dir.path().join("scheduler_state.json.01ABC.tmp");
+        let recent_tmp = dir.path().join("scheduler_state.json.01NEW.tmp");
+        let empty_suffix_tmp = dir.path().join("scheduler_state.json..tmp");
+        let corrupt = dir.path().join("scheduler_state.json.corrupt.123");
+        let other_tmp = dir.path().join("other.tmp");
+        let sym_target = dir.path().join("target.txt");
+        let sym_tmp = dir.path().join("scheduler_state.json.sym.tmp");
+
+        for p in [
+            &old_tmp,
+            &recent_tmp,
+            &empty_suffix_tmp,
+            &corrupt,
+            &other_tmp,
+            &sym_target,
+        ] {
+            std::fs::write(p, b"data").unwrap();
+        }
+        std::os::unix::fs::symlink(&sym_target, &sym_tmp).unwrap();
+
+        // Wait briefly so old_tmp passes a short min_age check after recent_tmp is rewritten.
+        std::thread::sleep(Duration::from_millis(80));
+        std::fs::write(&recent_tmp, b"fresh").unwrap();
+
+        // Zero-age sweep removes matching regular files when we instead set old mtime via touch?
+        // Use file `touch` / `set_modified` (available on File in std since Rust 1.75!).
+        let past = SystemTime::now() - Duration::from_secs(120);
+        for p in [&old_tmp, &empty_suffix_tmp, &corrupt, &other_tmp] {
+            let f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+            f.set_modified(past).unwrap();
+        }
+
+        let removed = sweep_stale_state_tmp_files(&state_path, DEFAULT_STALE_STATE_TMP_AGE);
+        assert_eq!(removed, 1);
+        assert!(!old_tmp.exists());
+        assert!(recent_tmp.exists());
+        assert!(empty_suffix_tmp.exists());
+        assert!(corrupt.exists());
+        assert!(other_tmp.exists());
+        assert!(std::fs::symlink_metadata(&sym_tmp).is_ok());
+        assert!(sym_target.exists());
     }
 }

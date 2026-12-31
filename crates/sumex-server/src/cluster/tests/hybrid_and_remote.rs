@@ -2010,3 +2010,64 @@ export default definePipeline({
     assert_eq!(engine.step_queue.snapshot().total_in_flight, 0);
     assert_eq!(engine.step_queue.snapshot().total_queued, 0);
 }
+
+#[tokio::test]
+async fn issue_406_remote_step_timeout_exceeding_grpc_ceiling_fails_fast() {
+    assert_eq!(
+        MAX_REMOTE_STEP_TIMEOUT_MS,
+        u64::try_from(
+            MAX_EXECUTE_RPC_TIMEOUT
+                .saturating_sub(DEFAULT_EXECUTE_RPC_OVERHEAD)
+                .as_millis()
+        )
+        .unwrap()
+    );
+    assert!(
+        validate_remote_step_timeout(
+            "ok",
+            MAX_REMOTE_STEP_TIMEOUT_MS,
+            DEFAULT_EXECUTE_RPC_OVERHEAD
+        )
+        .is_ok()
+    );
+    let err = validate_remote_step_timeout(
+        "too-long",
+        MAX_REMOTE_STEP_TIMEOUT_MS + 1,
+        DEFAULT_EXECUTE_RPC_OVERHEAD,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("exceeds maximum remote gRPC step timeout")
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(tmp.path()).await.unwrap();
+    let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let pool_a =
+        RemoteWorkerPoolRunner::new(Arc::clone(&registry), "default", "http://127.0.0.1:1");
+    let ws = tempfile::tempdir().unwrap();
+    let mut step = mk_test_step("too-long-a", vec!["true"]);
+    step.resources.timeout_ms = MAX_REMOTE_STEP_TIMEOUT_MS + 1;
+    let err_a = pool_a.execute_step(ws.path(), &step).await.unwrap_err();
+    assert!(err_a.to_string().contains("3600000ms"));
+
+    let pool_b = K8sSandboxPoolRunner::new(
+        K8sSandboxConfig {
+            api_url: "http://127.0.0.1:1".into(),
+            namespace: "ns".into(),
+            warm_pool: "kata".into(),
+            bearer_token: "tok".into(),
+            token_file: None,
+            ca_cert_pem: None,
+            worker_port: 50052,
+            control_plane_advertise_url: "http://127.0.0.1:1".into(),
+            claim_timeout: Duration::from_secs(2),
+            worker_auth_token: None,
+        },
+        registry,
+    )
+    .unwrap();
+    let err_b = pool_b.execute_step(ws.path(), &step).await.unwrap_err();
+    assert!(err_b.to_string().contains("3600000ms"));
+}
