@@ -179,6 +179,13 @@ pub struct MetricsRegistry {
     remote_cc_pool_b_puts: AtomicU64,
     remote_cc_pool_b_bytes_served: AtomicU64,
     remote_cc_pool_b_bytes_stored: AtomicU64,
+    l2_cas_objects_bytes: AtomicU64,
+    remote_cc_distinct_bytes: AtomicU64,
+    l2_cas_quota_bytes: AtomicU64,
+    remote_cc_quota_bytes: AtomicU64,
+    l2_cas_quota_evictions_total: AtomicU64,
+    l2_cas_quota_evicted_bytes_total: AtomicU64,
+    l2_cas_watermark_gc_triggers_total: AtomicU64,
     pool_b_compile_cache_seed: Mutex<BTreeMap<String, u64>>,
     cargo_target_seed_hydration: Mutex<BTreeMap<String, u64>>,
     pool_b_claim_errors: Mutex<BTreeMap<String, u64>>,
@@ -196,6 +203,9 @@ pub struct MetricsRegistry {
     otel_remote_cc_puts_total: Counter<u64>,
     otel_remote_cc_bytes_served_total: Counter<u64>,
     otel_remote_cc_bytes_stored_total: Counter<u64>,
+    otel_l2_cas_quota_evictions_total: Counter<u64>,
+    otel_l2_cas_quota_evicted_bytes_total: Counter<u64>,
+    otel_l2_cas_watermark_gc_triggers_total: Counter<u64>,
     otel_pool_b_compile_cache_seed: Counter<u64>,
     otel_cargo_target_seed_hydration: Counter<u64>,
     otel_pool_b_claim_errors: Counter<u64>,
@@ -267,6 +277,18 @@ impl MetricsRegistry {
                 "Total bytes stored into remote L2 CAS compiler cache partitioned by pool",
             )
             .build();
+        let otel_l2_cas_quota_evictions_total = meter
+            .u64_counter("sumex.l2_cas.quota_evictions")
+            .with_description("Total L2 CAS and compiler_cache entries evicted by LRU byte quotas")
+            .build();
+        let otel_l2_cas_quota_evicted_bytes_total = meter
+            .u64_counter("sumex.l2_cas.quota_evicted_bytes")
+            .with_description("Total deduplicated bytes targeted for L2 CAS LRU quota eviction")
+            .build();
+        let otel_l2_cas_watermark_gc_triggers_total = meter
+            .u64_counter("sumex.l2_cas.watermark_gc_triggers")
+            .with_description("Total debounced L2 CAS high-watermark GC wakeups triggered")
+            .build();
         let otel_pool_b_compile_cache_seed = meter
             .u64_counter("sumex.pool_b.compile_cache_seed_total")
             .with_description(
@@ -320,6 +342,13 @@ impl MetricsRegistry {
             remote_cc_pool_b_puts: AtomicU64::new(0),
             remote_cc_pool_b_bytes_served: AtomicU64::new(0),
             remote_cc_pool_b_bytes_stored: AtomicU64::new(0),
+            l2_cas_objects_bytes: AtomicU64::new(0),
+            remote_cc_distinct_bytes: AtomicU64::new(0),
+            l2_cas_quota_bytes: AtomicU64::new(0),
+            remote_cc_quota_bytes: AtomicU64::new(0),
+            l2_cas_quota_evictions_total: AtomicU64::new(0),
+            l2_cas_quota_evicted_bytes_total: AtomicU64::new(0),
+            l2_cas_watermark_gc_triggers_total: AtomicU64::new(0),
             pool_b_compile_cache_seed: Mutex::new(BTreeMap::new()),
             cargo_target_seed_hydration: Mutex::new(BTreeMap::new()),
             pool_b_claim_errors: Mutex::new(BTreeMap::new()),
@@ -337,6 +366,9 @@ impl MetricsRegistry {
             otel_remote_cc_puts_total,
             otel_remote_cc_bytes_served_total,
             otel_remote_cc_bytes_stored_total,
+            otel_l2_cas_quota_evictions_total,
+            otel_l2_cas_quota_evicted_bytes_total,
+            otel_l2_cas_watermark_gc_triggers_total,
             otel_pool_b_compile_cache_seed,
             otel_cargo_target_seed_hydration,
             otel_pool_b_claim_errors,
@@ -519,6 +551,46 @@ impl MetricsRegistry {
         self.otel_remote_cc_puts_total.add(1, &attrs);
         self.otel_remote_cc_bytes_stored_total
             .add(bytes_stored, &attrs);
+    }
+
+    pub fn set_l2_cas_quotas(
+        &self,
+        compiler_cache_max_bytes: Option<u64>,
+        gc_max_bytes: Option<u64>,
+    ) {
+        self.remote_cc_quota_bytes
+            .store(compiler_cache_max_bytes.unwrap_or(0), Ordering::Relaxed);
+        self.l2_cas_quota_bytes
+            .store(gc_max_bytes.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub fn set_l2_cas_usage(&self, cas_objects_bytes: u64, compiler_cache_distinct_bytes: u64) {
+        self.l2_cas_objects_bytes
+            .store(cas_objects_bytes, Ordering::Relaxed);
+        self.remote_cc_distinct_bytes
+            .store(compiler_cache_distinct_bytes, Ordering::Relaxed);
+    }
+
+    pub fn record_l2_cas_gc(&self, stats: &sumex_core::GcStats) {
+        self.set_l2_cas_usage(stats.cas_objects_bytes, stats.compiler_cache_distinct_bytes);
+        if stats.quota_evicted_entries > 0 {
+            self.l2_cas_quota_evictions_total
+                .fetch_add(stats.quota_evicted_entries, Ordering::Relaxed);
+            self.otel_l2_cas_quota_evictions_total
+                .add(stats.quota_evicted_entries, &[]);
+        }
+        if stats.quota_evicted_bytes > 0 {
+            self.l2_cas_quota_evicted_bytes_total
+                .fetch_add(stats.quota_evicted_bytes, Ordering::Relaxed);
+            self.otel_l2_cas_quota_evicted_bytes_total
+                .add(stats.quota_evicted_bytes, &[]);
+        }
+    }
+
+    pub fn record_l2_cas_watermark_trigger(&self) {
+        self.l2_cas_watermark_gc_triggers_total
+            .fetch_add(1, Ordering::Relaxed);
+        self.otel_l2_cas_watermark_gc_triggers_total.add(1, &[]);
     }
 
     pub fn enrich_compiler_cache_finops(
@@ -1350,6 +1422,72 @@ impl MetricsRegistry {
             "Total logical bytes indexed in Control Plane L2 compiler_cache.",
             finops.compiler_cache.stored_bytes,
         );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_remote_compiler_cache_distinct_bytes",
+            "Deduplicated bytes across distinct cas_hash blobs in Control Plane L2 compiler_cache.",
+            self.remote_cc_distinct_bytes.load(Ordering::Relaxed),
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_l2_cas_objects_bytes",
+            "Total published blob bytes stored in Control Plane L2 cas/objects.",
+            self.l2_cas_objects_bytes.load(Ordering::Relaxed),
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_l2_cas_quota_bytes",
+            "Configured total L2 CAS disk byte cap (0 disables).",
+            self.l2_cas_quota_bytes.load(Ordering::Relaxed),
+        );
+        render_scalar_gauge(
+            &mut out,
+            "sumex_remote_compiler_cache_quota_bytes",
+            "Configured deduplicated L2 compiler_cache byte cap (0 disables).",
+            self.remote_cc_quota_bytes.load(Ordering::Relaxed),
+        );
+        writeln!(
+            out,
+            "# HELP sumex_l2_cas_quota_evictions_total Total L2 CAS and compiler_cache entries evicted by LRU byte quotas."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_l2_cas_quota_evictions_total counter").ok();
+        writeln!(
+            out,
+            "sumex_l2_cas_quota_evictions_total {}",
+            self.l2_cas_quota_evictions_total.load(Ordering::Relaxed)
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_l2_cas_quota_evicted_bytes_total Total deduplicated bytes targeted for L2 CAS LRU quota eviction."
+        )
+        .ok();
+        writeln!(out, "# TYPE sumex_l2_cas_quota_evicted_bytes_total counter").ok();
+        writeln!(
+            out,
+            "sumex_l2_cas_quota_evicted_bytes_total {}",
+            self.l2_cas_quota_evicted_bytes_total
+                .load(Ordering::Relaxed)
+        )
+        .ok();
+        writeln!(
+            out,
+            "# HELP sumex_l2_cas_watermark_gc_triggers_total Total debounced L2 CAS high-watermark GC wakeups triggered."
+        )
+        .ok();
+        writeln!(
+            out,
+            "# TYPE sumex_l2_cas_watermark_gc_triggers_total counter"
+        )
+        .ok();
+        writeln!(
+            out,
+            "sumex_l2_cas_watermark_gc_triggers_total {}",
+            self.l2_cas_watermark_gc_triggers_total
+                .load(Ordering::Relaxed)
+        )
+        .ok();
 
         let hydration_outcomes = self
             .cargo_target_seed_hydration

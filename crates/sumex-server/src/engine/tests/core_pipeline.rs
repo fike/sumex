@@ -91,6 +91,70 @@ async fn run_gc_cycle_prunes_orphan_blobs_and_preserves_live_cache() {
 }
 
 #[tokio::test]
+async fn issue_418_watermark_gc_triggers_on_quota_and_updates_metrics() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+
+    let engine = Arc::new(
+        SumexEngine::new(
+            cas.clone(),
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        )
+        .with_gc_compiler_cache_max_bytes(Some(100))
+        .with_gc_max_bytes(Some(200))
+        .with_gc_watermark_debounce_ms(0),
+    );
+    assert_eq!(engine.gc_compiler_cache_max_bytes(), Some(100));
+    assert_eq!(engine.gc_max_bytes(), Some(200));
+    engine.seed_metrics_from_cas().await.unwrap();
+
+    // Even with interval_secs == 0, configured quotas spawn the watermark listener.
+    let gc_handle = engine
+        .spawn_periodic_gc_with_shutdown(0, 3600, Some(shutdown_rx))
+        .expect("quota must spawn watermark GC task");
+
+    let k1 = "1".repeat(64);
+    let k2 = "2".repeat(64);
+    cas.put_compiler_cache_entry(&k1, &[b'a'; 80])
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    cas.put_compiler_cache_entry(&k2, &[b'b'; 80])
+        .await
+        .unwrap();
+
+    // Crossing the 95% threshold (95 bytes) triggers the debounced async GC wakeup.
+    engine.note_cas_write_bytes(160);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while cas.head_compiler_cache_entry(&k1).await.unwrap().is_some() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("watermark GC must evict oldest entry k1");
+    assert!(cas.head_compiler_cache_entry(&k2).await.unwrap().is_some());
+
+    let _ = shutdown_tx.send(true);
+    let _ = gc_handle.await;
+
+    let finops = engine.finops_summary(None, None).await.unwrap();
+    let prom = engine.metrics.render_prometheus(&finops);
+    assert!(prom.contains("sumex_remote_compiler_cache_quota_bytes 100"));
+    assert!(prom.contains("sumex_l2_cas_quota_bytes 200"));
+    assert!(prom.contains("sumex_remote_compiler_cache_distinct_bytes 80"));
+    assert!(prom.contains("sumex_l2_cas_objects_bytes 80"));
+    assert!(prom.contains("sumex_l2_cas_quota_evictions_total 1"));
+    assert!(prom.contains("sumex_l2_cas_watermark_gc_triggers_total 1"));
+}
+
+#[tokio::test]
 async fn resolve_repo_path_matches_owner_slash_repo_under_root() {
     let outer = tempfile::tempdir().unwrap();
     let outside_dir = outer.path().join("outside");

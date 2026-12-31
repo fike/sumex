@@ -238,6 +238,7 @@ async fn handle_compiler_cache(state: HttpState, raw_path: &str, request: Reques
                         .engine
                         .metrics
                         .record_remote_compiler_cache_put(auth_ctx.pool, body.len() as u64);
+                    state.engine.note_cas_write_bytes(body.len() as u64);
                     let mut resp = StatusCode::CREATED.into_response();
                     if let Ok(etag_val) = HeaderValue::from_str(&format_etag(&meta.cas_hash)) {
                         resp.headers_mut().insert(header::ETAG, etag_val);

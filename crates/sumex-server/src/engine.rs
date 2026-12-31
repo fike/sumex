@@ -53,6 +53,7 @@ use session_cache::{SESSION_ATTEMPTS_TTL_MS, SessionAttemptsCache};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{CasStore, SpeculativeMergeQueue};
@@ -104,6 +105,10 @@ pub struct SumexEngine {
     pub(in crate::engine) gc_max_age_secs: u64,
     pub(in crate::engine) gc_min_blob_age_secs: u64,
     pub(in crate::engine) gc_runs_max_age_secs: Option<u64>,
+    pub(in crate::engine) gc_compiler_cache_max_bytes: Option<u64>,
+    pub(in crate::engine) gc_max_bytes: Option<u64>,
+    pub(in crate::engine) gc_lock: tokio::sync::Mutex<()>,
+    pub(in crate::engine) gc_watermark: Arc<GcWatermarkState>,
     pub(in crate::engine) session_attempts: Mutex<SessionAttemptsCache>,
     pub(in crate::engine) events:
         std::sync::RwLock<HashMap<String, broadcast::Sender<pb::RunEvent>>>,
@@ -118,6 +123,101 @@ pub struct SumexEngine {
     pub(in crate::engine) patch_to_feedback_hist: Histogram<f64>,
     pub(in crate::engine) compression_ratio_hist: Histogram<f64>,
     pub(in crate::engine) convergence_loops_hist: Histogram<f64>,
+}
+
+pub(in crate::engine) const DEFAULT_GC_WATERMARK_DEBOUNCE_MS: u64 = 30_000;
+
+/// Returns `true` when approximate L2 CAS usage reaches 95% of the active byte cap
+/// and the debounce window has elapsed since the previous watermark wakeup.
+pub(in crate::engine) fn should_trigger_watermark_gc(
+    approx_bytes: u64,
+    compiler_cap: Option<u64>,
+    total_cap: Option<u64>,
+    last_trigger_ms: u64,
+    now_ms: u64,
+    debounce_ms: u64,
+) -> bool {
+    let active_cap = [compiler_cap, total_cap]
+        .into_iter()
+        .flatten()
+        .filter(|&c| c > 0)
+        .min();
+    let Some(cap) = active_cap else {
+        return false;
+    };
+    let threshold = ((u128::from(cap) * 95) / 100).max(1) as u64;
+    approx_bytes >= threshold && now_ms.saturating_sub(last_trigger_ms) >= debounce_ms
+}
+
+pub(in crate::engine) struct GcWatermarkState {
+    compiler_cache_max_bytes: AtomicU64,
+    max_bytes: AtomicU64,
+    approx_cas_bytes: AtomicU64,
+    last_trigger_ms: AtomicU64,
+    debounce_ms: AtomicU64,
+    pub(in crate::engine) wakeup: Arc<tokio::sync::Notify>,
+    metrics: Arc<MetricsRegistry>,
+}
+
+impl GcWatermarkState {
+    fn new(metrics: Arc<MetricsRegistry>) -> Self {
+        Self {
+            compiler_cache_max_bytes: AtomicU64::new(0),
+            max_bytes: AtomicU64::new(0),
+            approx_cas_bytes: AtomicU64::new(0),
+            last_trigger_ms: AtomicU64::new(0),
+            debounce_ms: AtomicU64::new(DEFAULT_GC_WATERMARK_DEBOUNCE_MS),
+            wakeup: Arc::new(tokio::sync::Notify::new()),
+            metrics,
+        }
+    }
+
+    fn set_quotas(&self, compiler_cache_max_bytes: Option<u64>, max_bytes: Option<u64>) {
+        self.compiler_cache_max_bytes
+            .store(compiler_cache_max_bytes.unwrap_or(0), Ordering::Relaxed);
+        self.max_bytes
+            .store(max_bytes.unwrap_or(0), Ordering::Relaxed);
+        self.metrics
+            .set_l2_cas_quotas(compiler_cache_max_bytes, max_bytes);
+    }
+
+    fn set_approx_bytes(&self, bytes: u64) {
+        self.approx_cas_bytes.store(bytes, Ordering::Relaxed);
+    }
+
+    fn set_debounce_ms(&self, debounce_ms: u64) {
+        self.debounce_ms.store(debounce_ms, Ordering::Relaxed);
+    }
+
+    pub(in crate::engine) fn note_write(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let approx = self
+            .approx_cas_bytes
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes);
+        let cc_cap = match self.compiler_cache_max_bytes.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v),
+        };
+        let total_cap = match self.max_bytes.load(Ordering::Relaxed) {
+            0 => None,
+            v => Some(v),
+        };
+        let debounce_ms = self.debounce_ms.load(Ordering::Relaxed);
+        let now_ms = unix_now_ms();
+        let last = self.last_trigger_ms.load(Ordering::Relaxed);
+        if should_trigger_watermark_gc(approx, cc_cap, total_cap, last, now_ms, debounce_ms)
+            && self
+                .last_trigger_ms
+                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.metrics.record_l2_cas_watermark_trigger();
+            self.wakeup.notify_one();
+        }
+    }
 }
 
 pub(in crate::engine) fn cache_entry_is_fresh(elapsed: Duration, ttl: Duration) -> bool {
@@ -153,6 +253,8 @@ impl SumexEngine {
             StepQueueConfig::default(),
             Arc::new(SqliteStepQueueStore(cas.clone())),
         ));
+        let metrics = Arc::new(MetricsRegistry::new());
+        let gc_watermark = Arc::new(GcWatermarkState::new(Arc::clone(&metrics)));
         Self {
             cas,
             runner,
@@ -176,10 +278,14 @@ impl SumexEngine {
             k8s_pool_b: None,
             step_queue,
             provenance_signing: crate::provenance::ProvenanceSigningConfig::default(),
-            metrics: Arc::new(MetricsRegistry::new()),
+            metrics,
             gc_max_age_secs: 7 * 24 * 3600,
             gc_min_blob_age_secs: sumex_core::DEFAULT_GC_MIN_BLOB_AGE_SECS,
             gc_runs_max_age_secs: Some(DEFAULT_GC_RUNS_MAX_AGE_SECS),
+            gc_compiler_cache_max_bytes: None,
+            gc_max_bytes: None,
+            gc_lock: tokio::sync::Mutex::new(()),
+            gc_watermark,
             session_attempts: Mutex::new(SessionAttemptsCache::default()),
             events: std::sync::RwLock::new(HashMap::new()),
             active_cancellations: std::sync::RwLock::new(HashMap::new()),
@@ -334,6 +440,38 @@ impl SumexEngine {
         self.gc_runs_max_age_secs
     }
 
+    pub fn with_gc_compiler_cache_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        let normalized = max_bytes.filter(|&v| v > 0);
+        self.gc_compiler_cache_max_bytes = normalized;
+        self.gc_watermark.set_quotas(normalized, self.gc_max_bytes);
+        self
+    }
+
+    pub fn gc_compiler_cache_max_bytes(&self) -> Option<u64> {
+        self.gc_compiler_cache_max_bytes
+    }
+
+    pub fn with_gc_max_bytes(mut self, max_bytes: Option<u64>) -> Self {
+        let normalized = max_bytes.filter(|&v| v > 0);
+        self.gc_max_bytes = normalized;
+        self.gc_watermark
+            .set_quotas(self.gc_compiler_cache_max_bytes, normalized);
+        self
+    }
+
+    pub fn gc_max_bytes(&self) -> Option<u64> {
+        self.gc_max_bytes
+    }
+
+    pub fn with_gc_watermark_debounce_ms(self, debounce_ms: u64) -> Self {
+        self.gc_watermark.set_debounce_ms(debounce_ms);
+        self
+    }
+
+    pub fn note_cas_write_bytes(&self, bytes: u64) {
+        self.gc_watermark.note_write(bytes);
+    }
+
     /// Returns the most recently cached non-converged attempt number for `session_id`, if fresh.
     pub async fn cached_session_attempt(&self, session_id: &str) -> Option<u64> {
         self.session_attempts.lock().await.get_attempt(
@@ -343,21 +481,30 @@ impl SumexEngine {
         )
     }
 
-    /// Runs one CAS & action cache garbage collection pass.
+    /// Runs one serialized CAS & action cache garbage collection pass.
     pub async fn run_gc_cycle(&self, max_age_secs: u64) -> Result<sumex_core::GcStats> {
+        let _gc_guard = self.gc_lock.lock().await;
         let stats = self
             .cas
             .gc_with_options(sumex_core::GcOptions {
                 max_age_secs,
                 min_blob_age_secs: self.gc_min_blob_age_secs,
                 runs_max_age_secs: self.gc_runs_max_age_secs,
+                compiler_cache_max_bytes: self.gc_compiler_cache_max_bytes,
+                gc_max_bytes: self.gc_max_bytes,
             })
             .await?;
+        self.gc_watermark.set_approx_bytes(stats.cas_objects_bytes);
+        self.metrics.record_l2_cas_gc(&stats);
         info!(
             removed_cache_entries = stats.removed_cache_entries,
             removed_runs = stats.removed_runs,
             removed_blobs = stats.removed_blobs,
             freed_bytes = stats.freed_bytes,
+            quota_evicted_entries = stats.quota_evicted_entries,
+            quota_evicted_bytes = stats.quota_evicted_bytes,
+            compiler_cache_distinct_bytes = stats.compiler_cache_distinct_bytes,
+            cas_objects_bytes = stats.cas_objects_bytes,
             "completed periodic CAS garbage collection"
         );
         Ok(stats)
@@ -369,23 +516,46 @@ impl SumexEngine {
             self.spawn_periodic_gc_with_shutdown(interval_secs, max_age_secs, self.shutdown_rx());
     }
 
-    /// Spawns a shutdown-aware background periodic CAS garbage collector (no-op when `interval_secs == 0`).
+    /// Spawns a shutdown-aware background periodic and high-watermark CAS garbage collector
+    /// (no-op when `interval_secs == 0` and no byte quotas are configured).
     pub fn spawn_periodic_gc_with_shutdown(
         self: &Arc<Self>,
         interval_secs: u64,
         max_age_secs: u64,
         mut shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if interval_secs == 0 {
+        let has_quota = self.gc_compiler_cache_max_bytes.is_some() || self.gc_max_bytes.is_some();
+        if interval_secs == 0 && !has_quota {
             return None;
         }
         let engine = Arc::clone(self);
         Some(tokio::spawn(async move {
+            let wakeup = Arc::clone(&engine.gc_watermark.wakeup);
+            if interval_secs == 0 {
+                loop {
+                    tokio::select! {
+                        () = wakeup.notified() => {
+                            if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                                let redacted = engine.redact_str(&format!("{e:#}"));
+                                warn!(error = %redacted, "watermark CAS garbage collection failed");
+                            }
+                        }
+                        () = wait_for_shutdown(&mut shutdown_rx) => break,
+                    }
+                }
+                return;
+            }
             let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at process startup.
             tokio::select! {
                 _ = ticker.tick() => {}
+                () = wakeup.notified() => {
+                    if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                        let redacted = engine.redact_str(&format!("{e:#}"));
+                        warn!(error = %redacted, "watermark CAS garbage collection failed");
+                    }
+                }
                 () = wait_for_shutdown(&mut shutdown_rx) => return,
             }
             loop {
@@ -394,6 +564,12 @@ impl SumexEngine {
                         if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
                             let redacted = engine.redact_str(&format!("{e:#}"));
                             warn!(error = %redacted, "periodic CAS garbage collection failed");
+                        }
+                    }
+                    () = wakeup.notified() => {
+                        if let Err(e) = engine.run_gc_cycle(max_age_secs).await {
+                            let redacted = engine.redact_str(&format!("{e:#}"));
+                            warn!(error = %redacted, "watermark CAS garbage collection failed");
                         }
                     }
                     () = wait_for_shutdown(&mut shutdown_rx) => break,
@@ -696,7 +872,14 @@ impl SumexEngine {
 
     pub async fn seed_metrics_from_cas(&self) -> Result<()> {
         let finops = self.cas.finops_summary(None, None).await?;
+        let cas_objects_bytes = self.cas.cas_objects_disk_bytes().await?;
+        let cc_distinct_bytes = self.cas.compiler_cache_distinct_bytes().await?;
         self.metrics.seed_from_finops(&finops);
+        self.gc_watermark.set_approx_bytes(cas_objects_bytes);
+        self.metrics
+            .set_l2_cas_usage(cas_objects_bytes, cc_distinct_bytes);
+        self.metrics
+            .set_l2_cas_quotas(self.gc_compiler_cache_max_bytes, self.gc_max_bytes);
         *self.metrics_finops_cache.lock().await = Some((std::time::Instant::now(), finops));
         Ok(())
     }
