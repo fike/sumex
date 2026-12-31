@@ -149,6 +149,8 @@ pub(super) fn build_guest_script_with_uid(
     };
     Ok(format!(
         "mount -t tmpfs tmpfs /tmp 2>/dev/null || true\n\
+         umask 077\n\
+         cat <<'{}' > /tmp/_step.sh\n\
          mkdir -p /tmp/ws && cd /tmp/ws\n\
          base64 -d <<'{}' | tar -xf -\n\
          {tar_b64}\n\
@@ -168,8 +170,19 @@ pub(super) fn build_guest_script_with_uid(
          echo '{}'\n\
          cat /tmp/_serr\n\
          {outputs_block}\
-         echo \"{}$EC\"\n",
-        markers.tar_eof, markers.tar_eof, markers.out_start, markers.err_start, markers.exit_prefix
+         echo \"{}$EC\"\n\
+         {}\n\
+         chmod 0600 /tmp/_step.sh\n\
+         /bin/sh /tmp/_step.sh </dev/null\n\
+         rm -f /tmp/_step.sh\n\
+         exit\n",
+        markers.script_eof,
+        markers.tar_eof,
+        markers.tar_eof,
+        markers.out_start,
+        markers.err_start,
+        markers.exit_prefix,
+        markers.script_eof,
     ))
 }
 

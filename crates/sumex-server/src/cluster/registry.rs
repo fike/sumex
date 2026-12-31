@@ -1134,6 +1134,7 @@ impl WorkerRegistry {
         let selected_head = q.iter().find(|w| w.ticket_id == selected_ticket)?;
         let head_pool = selected_head.pool.clone();
         let head_demand = selected_head.demand;
+        let head_bypass_count = selected_head.bypass_count;
         let head_excluded = selected_head.excluded_workers.clone();
 
         let now = unix_now_ms();
@@ -1204,8 +1205,14 @@ impl WorkerRegistry {
         let head_can_fit_now = head_pool_workers
             .iter()
             .any(|w| Self::evaluate_worker_fit(w, head_demand).is_some());
-        let allow_fast_lane_backfill =
-            demand.scheduling_tier() < head_demand.scheduling_tier() && !head_can_fit_now;
+        let allow_intra_tier0_backfill = demand.scheduling_tier() == 0
+            && head_demand.scheduling_tier() == 0
+            && head_bypass_count < POOL_A_MAX_SHORT_STEP_BYPASSES
+            && !head_can_fit_now
+            && (req_vcpus < head_vcpus || req_mem < head_mem);
+        let allow_fast_lane_backfill = (demand.scheduling_tier() < head_demand.scheduling_tier()
+            && !head_can_fit_now)
+            || allow_intra_tier0_backfill;
         if !(head_is_oversized && waiter_fits_somewhere) && !allow_fast_lane_backfill {
             return None;
         }

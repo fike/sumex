@@ -253,6 +253,14 @@ impl StepQueueStore for InMemoryStepQueueStore {
 /// Pluggable scheduler interface for step concurrency admission.
 #[async_trait]
 pub trait ConcurrencyScheduler: Send + Sync {
+    fn try_acquire(
+        self: &Arc<Self>,
+        _group: &str,
+        _pipeline_limit: Option<u32>,
+    ) -> Option<StepConcurrencyPermit> {
+        None
+    }
+
     async fn acquire(
         self: &Arc<Self>,
         req: StepQueueRequest,
@@ -587,6 +595,34 @@ async fn wait_for_cancel(cancel_rx: &mut Option<watch::Receiver<bool>>) {
 
 #[async_trait]
 impl ConcurrencyScheduler for StepConcurrencyQueue {
+    fn try_acquire(
+        self: &Arc<Self>,
+        group: &str,
+        pipeline_limit: Option<u32>,
+    ) -> Option<StepConcurrencyPermit> {
+        let effective_limit = self.resolve_effective_limit(group, pipeline_limit);
+        let default_limit = self.resolve_effective_limit(group, None);
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let g = state
+            .groups
+            .entry(group.to_string())
+            .or_insert_with(|| GroupState::new(default_limit));
+        g.configured_limit = default_limit;
+        if g.in_flight < effective_limit && g.queued_count() == 0 {
+            g.in_flight = g.in_flight.saturating_add(1);
+            state.total_in_flight = state.total_in_flight.saturating_add(1);
+            let ticket_id = format!("sq_{}", Ulid::generate());
+            return Some(StepConcurrencyPermit::new(
+                Arc::clone(self),
+                ticket_id,
+                group.to_string(),
+                0,
+                false,
+            ));
+        }
+        None
+    }
+
     async fn acquire(
         self: &Arc<Self>,
         req: StepQueueRequest,
@@ -1373,6 +1409,54 @@ mod tests {
         );
         p2.release_async().await;
         assert!(!q2.state.lock().unwrap().groups.contains_key("grp-2"));
+    }
+
+    #[tokio::test]
+    async fn issue_427_step_concurrency_queue_try_acquire_respects_limit_and_waiters() {
+        let q = Arc::new(StepConcurrencyQueue::new(
+            StepQueueConfig {
+                group_limits: BTreeMap::from([("shared".into(), 1)]),
+                queue_wait_timeout: Duration::from_secs(2),
+                ..StepQueueConfig::default()
+            },
+            Arc::new(InMemoryStepQueueStore::default()),
+        ));
+
+        let p1 = q
+            .try_acquire("shared", Some(1))
+            .expect("free slot must succeed immediately");
+        assert_eq!(q.snapshot().total_in_flight, 1);
+        assert!(
+            q.try_acquire("shared", Some(1)).is_none(),
+            "full group must return None"
+        );
+
+        let q_wait = Arc::clone(&q);
+        let waiter = tokio::spawn(async move {
+            q_wait
+                .acquire(mk_req("repo-2", "pr#2", "r2", "shared"), None, &|_| {})
+                .await
+                .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(q.snapshot().total_queued, 1);
+        assert!(
+            q.try_acquire("shared", Some(2)).is_none(),
+            "queued waiter ahead must block try_acquire even with higher pipeline limit"
+        );
+
+        p1.release_async().await;
+        let p2 = waiter.await.unwrap();
+        assert_eq!(q.snapshot().total_in_flight, 1);
+        assert_eq!(q.snapshot().total_queued, 0);
+        p2.release_async().await;
+        assert_eq!(q.snapshot().total_in_flight, 0);
+
+        let p3 = q
+            .try_acquire("shared", Some(1))
+            .expect("releasing last holder must restore immediate try_acquire");
+        p3.release_async().await;
+        assert_eq!(q.snapshot().total_in_flight, 0);
     }
 
     #[test]

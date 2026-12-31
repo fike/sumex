@@ -68,18 +68,77 @@ fn has_broad_default_inputs(step: &StepSpec) -> bool {
     })
 }
 
+fn prog_basename(tok: &str) -> &str {
+    tok.rsplit(['/', '\\']).next().unwrap_or(tok)
+}
+
 fn is_vitest_command(step: &StepSpec) -> bool {
     step.effective_commands().iter().any(|argv| {
         argv.iter().any(|tok| {
-            let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
-            matches!(base, "vitest" | "vitest.cmd" | "vitest.js" | "vitest.mjs")
+            matches!(
+                prog_basename(tok),
+                "vitest" | "vitest.cmd" | "vitest.js" | "vitest.mjs"
+            )
         })
     })
 }
 
+fn is_bun_test_command(step: &StepSpec) -> bool {
+    step.effective_commands().iter().any(|argv| {
+        let Some((first, rest)) = argv.split_first() else {
+            return false;
+        };
+        if !matches!(prog_basename(first), "bun" | "bun.exe") {
+            return false;
+        }
+        let mut cur = rest;
+        while let Some((tok, tail)) = cur.split_first() {
+            if tok == "--" {
+                cur = tail;
+                break;
+            }
+            if matches!(
+                tok.as_str(),
+                "--cwd" | "--config" | "-c" | "--env-file" | "--preload" | "-r"
+            ) {
+                cur = tail.split_first().map_or(&[], |(_, after)| after);
+                continue;
+            }
+            if tok.starts_with('-') {
+                cur = tail;
+                continue;
+            }
+            break;
+        }
+        cur.first().is_some_and(|tok| tok == "test")
+    })
+}
+
 fn is_jest_prog_basename(tok: &str) -> bool {
-    let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
-    matches!(base, "jest" | "jest.cmd" | "jest.js")
+    matches!(prog_basename(tok), "jest" | "jest.cmd" | "jest.js")
+}
+
+fn skip_wrapper_flags<'a>(
+    rest: &'a [String],
+    value_flags: &[&str],
+    skip_subcmds: &[&str],
+) -> Option<&'a String> {
+    let mut cur = rest;
+    while let Some((tok, tail)) = cur.split_first() {
+        if tok == "--" {
+            return tail.first();
+        }
+        if value_flags.contains(&tok.as_str()) {
+            cur = tail.split_first().map_or(&[], |(_, after)| after);
+            continue;
+        }
+        if tok.starts_with('-') || skip_subcmds.contains(&tok.as_str()) {
+            cur = tail;
+            continue;
+        }
+        return Some(tok);
+    }
+    None
 }
 
 fn is_jest_command_argv(argv: &[String]) -> bool {
@@ -89,27 +148,162 @@ fn is_jest_command_argv(argv: &[String]) -> bool {
     if is_jest_prog_basename(first) {
         return true;
     }
-    let prog = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    if matches!(
-        prog,
-        "npx" | "npx.cmd" | "pnpm" | "pnpm.cmd" | "yarn" | "yarn.cmd" | "bunx"
-    ) {
-        return rest
-            .iter()
-            .filter(|tok| !tok.starts_with('-') && !matches!(tok.as_str(), "exec" | "dlx" | "run"))
-            .take(1)
-            .any(|tok| is_jest_prog_basename(tok));
+    match prog_basename(first) {
+        "npx" | "npx.cmd" | "bunx" => {
+            const NPX_VALUE_FLAGS: &[&str] = &[
+                "-p",
+                "--package",
+                "-c",
+                "--call",
+                "--cache",
+                "--prefix",
+                "--userconfig",
+                "--node-options",
+            ];
+            skip_wrapper_flags(rest, NPX_VALUE_FLAGS, &[])
+                .is_some_and(|tok| is_jest_prog_basename(tok))
+        }
+        "pnpm" | "pnpm.cmd" => {
+            const PNPM_VALUE_FLAGS: &[&str] =
+                &["-C", "--dir", "-F", "--filter", "--prefix", "--package"];
+            skip_wrapper_flags(rest, PNPM_VALUE_FLAGS, &["exec", "dlx", "run"])
+                .is_some_and(|tok| is_jest_prog_basename(tok))
+        }
+        "yarn" | "yarn.cmd" => {
+            const YARN_VALUE_FLAGS: &[&str] = &["--cwd", "--mode"];
+            skip_wrapper_flags(rest, YARN_VALUE_FLAGS, &["exec", "dlx", "run"])
+                .is_some_and(|tok| is_jest_prog_basename(tok))
+        }
+        "node" | "node.exe" => {
+            const NODE_VALUE_FLAGS: &[&str] = &[
+                "-r",
+                "--require",
+                "--import",
+                "--loader",
+                "--experimental-loader",
+                "--max-old-space-size",
+                "--conditions",
+                "-C",
+            ];
+            skip_wrapper_flags(rest, NODE_VALUE_FLAGS, &[])
+                .is_some_and(|tok| is_jest_prog_basename(tok))
+        }
+        _ => false,
     }
-    false
 }
 
-fn is_jest_step(step: &StepSpec) -> bool {
-    !is_vitest_command(step)
-        && (step.distiller == DistillerKind::Jest
-            || step
-                .effective_commands()
-                .iter()
-                .any(|argv| is_jest_command_argv(argv)))
+fn extract_pm_script_name(argv: &[String]) -> Option<String> {
+    let (first, rest) = argv.split_first()?;
+    let prog = prog_basename(first);
+    if !matches!(
+        prog,
+        "npm" | "npm.cmd" | "pnpm" | "pnpm.cmd" | "yarn" | "yarn.cmd" | "bun" | "bun.exe"
+    ) {
+        return None;
+    }
+    let mut cur = rest;
+    while let Some((tok, tail)) = cur.split_first() {
+        if tok == "--" {
+            return None;
+        }
+        if matches!(
+            tok.as_str(),
+            "-C" | "--dir" | "--cwd" | "--prefix" | "-F" | "--filter"
+        ) {
+            cur = tail.split_first().map_or(&[], |(_, after)| after);
+            continue;
+        }
+        if tok.starts_with('-') {
+            cur = tail;
+            continue;
+        }
+        break;
+    }
+    let (cmd, after_cmd) = cur.split_first()?;
+    match cmd.as_str() {
+        "test" if !matches!(prog, "bun" | "bun.exe") => Some("test".to_string()),
+        "t" if matches!(prog, "npm" | "npm.cmd") => Some("test".to_string()),
+        "run" | "run-script" => {
+            let script = after_cmd.first()?;
+            (!script.starts_with('-') && !script.is_empty()).then(|| script.clone())
+        }
+        _ => None,
+    }
+}
+
+fn script_text_uses_non_jest_runner(script: &str) -> bool {
+    let tokens: Vec<&str> = script
+        .split(|c: char| c.is_whitespace() || matches!(c, '&' | '|' | ';' | '(' | ')' | '\'' | '"'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mentions_jest = tokens.iter().any(|t| is_jest_prog_basename(t));
+    if mentions_jest {
+        return false;
+    }
+    let mentions_vitest = tokens.iter().any(|t| {
+        matches!(
+            prog_basename(t),
+            "vitest" | "vitest.cmd" | "vitest.js" | "vitest.mjs"
+        )
+    });
+    let mentions_bun_test = tokens.windows(2).any(|w| {
+        w.first()
+            .is_some_and(|a| matches!(prog_basename(a), "bun" | "bun.exe"))
+            && w.get(1) == Some(&"test")
+    });
+    mentions_vitest || mentions_bun_test
+}
+
+fn package_json_script_is_non_jest_runner(step: &StepSpec, repo_root: Option<&Path>) -> bool {
+    let Some(root) = repo_root else {
+        return false;
+    };
+    let pkg_path = root.join(step.workdir.trim()).join("package.json");
+    let Ok(meta) = std::fs::symlink_metadata(&pkg_path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    let (Ok(canon_root), Ok(canon_pkg)) = (
+        std::fs::canonicalize(root),
+        std::fs::canonicalize(&pkg_path),
+    ) else {
+        return false;
+    };
+    if !canon_pkg.starts_with(&canon_root) {
+        return false;
+    }
+    let Ok(raw) = std::fs::read_to_string(&canon_pkg) else {
+        return false;
+    };
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(scripts) = json.get("scripts").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    step.effective_commands().iter().any(|argv| {
+        extract_pm_script_name(argv)
+            .and_then(|name| scripts.get(&name))
+            .and_then(|v| v.as_str())
+            .is_some_and(script_text_uses_non_jest_runner)
+    })
+}
+
+fn is_jest_step(step: &StepSpec, repo_root: Option<&Path>) -> bool {
+    if is_vitest_command(step) || is_bun_test_command(step) {
+        return false;
+    }
+    let explicit_jest_cmd = step
+        .effective_commands()
+        .iter()
+        .any(|argv| is_jest_command_argv(argv));
+    if explicit_jest_cmd {
+        return true;
+    }
+    step.distiller == DistillerKind::Jest
+        && !package_json_script_is_non_jest_runner(step, repo_root)
 }
 
 fn has_jest_worker_bound(step: &StepSpec) -> bool {
@@ -128,7 +322,7 @@ fn has_jest_worker_bound(step: &StepSpec) -> bool {
     })
 }
 
-pub(crate) fn lint_dag(dag: &DagSpec) -> Vec<ValidateFinding> {
+pub(crate) fn lint_dag_in_repo(dag: &DagSpec, repo_root: Option<&Path>) -> Vec<ValidateFinding> {
     let mut findings = Vec::new();
     for step in &dag.steps {
         if step.ast_early_cutoff.enabled && has_broad_default_inputs(step) {
@@ -159,7 +353,7 @@ pub(crate) fn lint_dag(dag: &DagSpec) -> Vec<ValidateFinding> {
                     .to_string(),
             });
         }
-        if is_jest_step(step) && !has_jest_worker_bound(step) {
+        if is_jest_step(step, repo_root) && !has_jest_worker_bound(step) {
             let vcpus = step.resources.vcpus.max(1);
             findings.push(ValidateFinding {
                 code: "UNBOUNDED_JEST_WORKERS",
@@ -285,7 +479,7 @@ pub(crate) fn validate_pipeline_file(path: &Path, repo_root: &Path) -> ValidateR
         }
     };
 
-    let findings = lint_dag(&dag);
+    let findings = lint_dag_in_repo(&dag, Some(repo_root));
     let ok = !findings
         .iter()
         .any(|f| f.severity == ValidateSeverity::Error);
@@ -522,5 +716,175 @@ export default definePipeline({
         );
         assert!(report.findings[0].hint.contains("--maxWorkers=4"));
         assert!(report.findings[1].hint.contains("--maxWorkers=2"));
+    }
+
+    #[test]
+    fn issue_427_validate_jest_wrapper_flags_and_package_json_vitest_bun_detection() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".sumex")).unwrap();
+        std::fs::create_dir_all(root.join("apps/vitest")).unwrap();
+        std::fs::create_dir_all(root.join("apps/bun")).unwrap();
+        std::fs::create_dir_all(root.join("apps/jest")).unwrap();
+        std::fs::write(
+            root.join("apps/vitest/package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/bun/package.json"),
+            r#"{"scripts":{"test":"bun test"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("apps/jest/package.json"),
+            r#"{"scripts":{"test":"jest --ci","unit":"vitest run && jest"}}"#,
+        )
+        .unwrap();
+
+        let ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "jest-wrapper-edge-cases",
+  steps: [
+    step("npx-short-p", { command: ["npx", "-p", "@jest/core", "jest", "--ci"] }),
+    step("npx-long-pkg", { command: ["npx", "--package", "jest-cli", "jest"] }),
+    step("pnpm-dir-exec", { command: ["pnpm", "--dir", "web", "exec", "jest"] }),
+    step("yarn-cwd-jest", { command: ["yarn", "--cwd", "app", "jest"] }),
+    step("bunx-pkg-jest", { command: ["bunx", "-p", "@jest/core", "jest"] }),
+    step("node-jest-bin", { command: ["node", "-r", "dotenv/config", "./node_modules/.bin/jest"] }),
+    step("bun-test-direct", { command: ["bun", "test"], distiller: "jest" }),
+    step("npm-vitest-pkg", { command: ["npm", "test"], workdir: "apps/vitest", distiller: "jest" }),
+    step("pnpm-bun-pkg", { command: ["pnpm", "test"], workdir: "apps/bun", distiller: "jest" }),
+    step("npm-jest-pkg", { command: ["npm", "test"], workdir: "apps/jest", distiller: "jest" }),
+    step("npm-mixed-pkg", { command: ["npm", "run", "unit"], workdir: "apps/jest", distiller: "jest" })
+  ]
+});"#;
+        std::fs::write(root.join(".sumex/pipeline.ts"), ts).unwrap();
+        let report = validate_pipeline_file(Path::new(".sumex/pipeline.ts"), root);
+        assert!(report.ok, "{report:?}");
+        let jest_warnings: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "UNBOUNDED_JEST_WORKERS")
+            .filter_map(|f| f.step_id.as_deref())
+            .collect();
+        assert_eq!(
+            jest_warnings,
+            vec![
+                "npx-short-p",
+                "npx-long-pkg",
+                "pnpm-dir-exec",
+                "yarn-cwd-jest",
+                "bunx-pkg-jest",
+                "node-jest-bin",
+                "npm-jest-pkg",
+                "npm-mixed-pkg",
+            ]
+        );
+
+        // Additional boundary cases killing all validate.rs diff mutants.
+        assert_eq!(extract_pm_script_name(&["bun".into(), "test".into()]), None);
+        assert_eq!(
+            extract_pm_script_name(&["npm".into(), "t".into()]).as_deref(),
+            Some("test")
+        );
+        assert_eq!(extract_pm_script_name(&["pnpm".into(), "t".into()]), None);
+        assert_eq!(
+            extract_pm_script_name(&[
+                "pnpm".into(),
+                "--dir".into(),
+                "apps/vitest".into(),
+                "test".into()
+            ])
+            .as_deref(),
+            Some("test")
+        );
+        assert_eq!(
+            extract_pm_script_name(&["npm".into(), "--silent".into(), "test".into()]).as_deref(),
+            Some("test")
+        );
+        assert_eq!(
+            extract_pm_script_name(&["npm".into(), "run".into(), "--silent".into()]),
+            None
+        );
+        assert_eq!(
+            extract_pm_script_name(&["npm".into(), "run".into(), String::new()]),
+            None
+        );
+        assert_eq!(
+            extract_pm_script_name(&["npm".into(), "run-script".into(), "unit".into()]).as_deref(),
+            Some("unit")
+        );
+        assert_eq!(
+            extract_pm_script_name(&["bun".into(), "run".into(), "test".into()]).as_deref(),
+            Some("test")
+        );
+        assert_eq!(
+            extract_pm_script_name(&["npm".into(), "--".into(), "test".into()]),
+            None
+        );
+        assert!(!script_text_uses_non_jest_runner("bun lint && echo test"));
+
+        // Root-level package.json, symlinked package.json, dir named package.json, npx --, bun flags.
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"scripts":{"test":"vitest run"}}"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(root.join("apps/dir-pkg/package.json")).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(root.join("apps/sym-pkg")).unwrap();
+            std::os::unix::fs::symlink(
+                root.join("apps/vitest/package.json"),
+                root.join("apps/sym-pkg/package.json"),
+            )
+            .unwrap();
+        }
+        let extra_ts = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "jest-extra-boundaries",
+  steps: [
+    step("npx-dash-dash-jest", { command: ["npx", "--", "jest"] }),
+    step("bun-cwd-test", { command: ["bun", "--cwd", "apps/bun", "test"], distiller: "jest" }),
+    step("bun-watch-test", { command: ["bun", "--watch", "test"], distiller: "jest" }),
+    step("bun-dash-dash-test", { command: ["bun", "--", "test"], distiller: "jest" }),
+    step("npm-t-vitest", { command: ["npm", "t"], workdir: "apps/vitest", distiller: "jest" }),
+    step("pnpm-t-vitest", { command: ["pnpm", "t"], workdir: "apps/vitest", distiller: "jest" }),
+    step("npm-silent-vitest", { command: ["npm", "--silent", "test"], workdir: "apps/vitest", distiller: "jest" }),
+    step("npm-run-flag", { command: ["npm", "run", "--silent"], workdir: "apps/vitest", distiller: "jest" }),
+    step("bun-run-vitest", { command: ["bun", "run", "test"], workdir: "apps/vitest", distiller: "jest" }),
+    step("root-dot-vitest", { command: ["npm", "test"], workdir: ".", distiller: "jest" }),
+    step("root-empty-vitest", { command: ["npm", "test"], workdir: "", distiller: "jest" }),
+    step("dir-pkg-warns", { command: ["npm", "test"], workdir: "apps/dir-pkg", distiller: "jest" }),
+    step("sym-pkg-warns", { command: ["npm", "test"], workdir: "apps/sym-pkg", distiller: "jest" })
+  ]
+});"#;
+        std::fs::write(root.join(".sumex/extra.ts"), extra_ts).unwrap();
+        let extra_report = validate_pipeline_file(Path::new(".sumex/extra.ts"), root);
+        assert!(extra_report.ok, "{extra_report:?}");
+        let extra_warns: Vec<&str> = extra_report
+            .findings
+            .iter()
+            .filter(|f| f.code == "UNBOUNDED_JEST_WORKERS")
+            .filter_map(|f| f.step_id.as_deref())
+            .collect();
+        let expected_extra = if cfg!(unix) {
+            vec![
+                "npx-dash-dash-jest",
+                "pnpm-t-vitest",
+                "npm-run-flag",
+                "dir-pkg-warns",
+                "sym-pkg-warns",
+            ]
+        } else {
+            vec![
+                "npx-dash-dash-jest",
+                "pnpm-t-vitest",
+                "npm-run-flag",
+                "dir-pkg-warns",
+            ]
+        };
+        assert_eq!(extra_warns, expected_extra);
     }
 }

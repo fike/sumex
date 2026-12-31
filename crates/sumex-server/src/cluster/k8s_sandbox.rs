@@ -1990,6 +1990,7 @@ impl K8sSandboxPoolRunner {
         false
     }
 
+    #[cfg(test)]
     pub(super) async fn acquire_new_active_claim(
         &self,
         probe_slots: bool,
@@ -2278,6 +2279,8 @@ impl K8sSandboxPoolRunner {
             .progress_epoch;
         let mut waiter_ticket = LeaseWaiterTicketGuard::new(Arc::clone(&lease));
 
+        let mut held_concurrency_permit: Option<sumex_runner::ConcurrencyPermitGuard> = None;
+        let mut gate_wait_elapsed = Duration::ZERO;
         let (active, vm_boot_ms, mut slot_guard, _active_long_guard) = loop {
             let lease_notified = lease.notify.notified();
             tokio::pin!(lease_notified);
@@ -2401,9 +2404,28 @@ impl K8sSandboxPoolRunner {
                     active_long_guard,
                 } => {
                     if self.probe_existing_claim_ping(&candidate).await {
+                        if let Some(ref gate) = ctx.concurrency_gate
+                            && held_concurrency_permit.is_none()
+                        {
+                            match gate.try_acquire()? {
+                                Some(p) => held_concurrency_permit = Some(p),
+                                None => {
+                                    drop(active_long_guard);
+                                    drop(slot_guard);
+                                    drop(candidate);
+                                    let g_start = Instant::now();
+                                    let p = gate.acquire().await?;
+                                    gate_wait_elapsed =
+                                        gate_wait_elapsed.saturating_add(g_start.elapsed());
+                                    held_concurrency_permit = Some(p);
+                                    continue;
+                                }
+                            }
+                        }
                         self.record_lease_reuse();
                         break (candidate, 0u64, slot_guard, active_long_guard);
                     }
+                    drop(held_concurrency_permit.take());
                     drop(active_long_guard);
                     let evicted = {
                         let mut inner = lease.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2428,6 +2450,8 @@ impl K8sSandboxPoolRunner {
                     pre_acquired_permit,
                     mut pending_guard,
                 } => {
+                    // Never hold a concurrency group permit idle during a Kata VM boot.
+                    drop(held_concurrency_permit.take());
                     let (fresh, boot_ms) = self
                         .acquire_new_active_claim_with_permit(true, pre_acquired_permit)
                         .await?;
@@ -2482,12 +2506,29 @@ impl K8sSandboxPoolRunner {
                             "Pool B run-scoped lease for run '{run_id}' was already released"
                         )));
                     };
+                    if let Some(ref gate) = ctx.concurrency_gate {
+                        match gate.try_acquire()? {
+                            Some(p) => held_concurrency_permit = Some(p),
+                            None => {
+                                drop(active_long_guard);
+                                drop(slot_guard);
+                                drop(arc);
+                                let g_start = Instant::now();
+                                let p = gate.acquire().await?;
+                                gate_wait_elapsed =
+                                    gate_wait_elapsed.saturating_add(g_start.elapsed());
+                                held_concurrency_permit = Some(p);
+                                continue;
+                            }
+                        }
+                    }
                     break (arc, boot_ms, slot_guard, active_long_guard);
                 }
                 AcquireAction::Wait {
                     listen_global,
                     soonest_active,
                 } => {
+                    drop(held_concurrency_permit.take());
                     let mut shutdown_rx = self.shutdown_rx.clone();
                     if shutdown_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
                         return Err(RunnerError::Remote(format!(
@@ -2584,7 +2625,10 @@ impl K8sSandboxPoolRunner {
             runner_backend: self.backend_name().to_string(),
             worker_id: Some(active.sandbox_name.clone()),
             vm_boot_ms,
-            queue_wait_ms: wait_start.elapsed().as_millis() as u64,
+            queue_wait_ms: wait_start
+                .elapsed()
+                .saturating_sub(gate_wait_elapsed)
+                .as_millis() as u64,
         });
         let exec_res = self
             .execute_rpc_on_client(
@@ -2601,6 +2645,7 @@ impl K8sSandboxPoolRunner {
                 },
             )
             .await;
+        drop(held_concurrency_permit);
         drop(_active_long_guard);
         rpc_cancel_guard.armed = false;
         drop(rpc_cancel_guard);
@@ -2667,6 +2712,10 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         "k8s_agent_sandbox_kata"
     }
 
+    fn supports_deferred_concurrency_gate(&self) -> bool {
+        true
+    }
+
     async fn execute_step(
         &self,
         workspace_root: &Path,
@@ -2729,12 +2778,50 @@ impl SandboxRunner for K8sSandboxPoolRunner {
         let execute_timeout =
             compute_execute_rpc_timeout(step.resources.timeout_ms, self.rpc_timeout_overhead);
         let claim_wait_start = Instant::now();
-        let (active, vm_boot_ms) = self.acquire_new_active_claim(false).await?;
+        let mut held_concurrency_permit: Option<sumex_runner::ConcurrencyPermitGuard> = None;
+        let mut gate_wait_elapsed = Duration::ZERO;
+        let claim_permit = loop {
+            if let Some(permit) = held_concurrency_permit.take() {
+                if let Ok(cp) = Arc::clone(&self.claim_semaphore).try_acquire_owned() {
+                    held_concurrency_permit = Some(permit);
+                    break cp;
+                }
+                drop(permit);
+            }
+            if let Err((failures, remaining)) = self.circuit_breaker.check_open(Instant::now()) {
+                return Err(self.circuit_open_err(failures, remaining));
+            }
+            let cp = self.acquire_claim_permit().await?;
+            if let Some(ref gate) = ctx.concurrency_gate {
+                match gate.try_acquire()? {
+                    Some(permit) => {
+                        held_concurrency_permit = Some(permit);
+                        break cp;
+                    }
+                    None => {
+                        drop(cp);
+                        self.global_permit_notify.notify_waiters();
+                        let g_start = Instant::now();
+                        let p = gate.acquire().await?;
+                        gate_wait_elapsed = gate_wait_elapsed.saturating_add(g_start.elapsed());
+                        held_concurrency_permit = Some(p);
+                        continue;
+                    }
+                }
+            }
+            break cp;
+        };
+        let (active, vm_boot_ms) = self
+            .acquire_new_active_claim_with_permit(false, Some(claim_permit))
+            .await?;
         ctx.notify_claimed(sumex_runner::StepClaimInfo {
             runner_backend: self.backend_name().to_string(),
             worker_id: Some(active.sandbox_name.clone()),
             vm_boot_ms,
-            queue_wait_ms: claim_wait_start.elapsed().as_millis() as u64,
+            queue_wait_ms: claim_wait_start
+                .elapsed()
+                .saturating_sub(gate_wait_elapsed)
+                .as_millis() as u64,
         });
         let exec_res = self
             .execute_rpc_on_client(
@@ -2751,6 +2838,7 @@ impl SandboxRunner for K8sSandboxPoolRunner {
                 },
             )
             .await;
+        drop(held_concurrency_permit);
         active.cleanup().await;
         exec_res
     }

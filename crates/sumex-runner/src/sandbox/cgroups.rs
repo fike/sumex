@@ -161,6 +161,46 @@ pub fn format_cgroup_oom_note(stats: &CgroupV2Stats, vcpus: u8, memory_mb: u32) 
     ))
 }
 
+/// Formats an actionable diagnostic note for a timed-out step that experienced cgroup v2 OOM
+/// kills and/or heavy CFS CPU quota throttling.
+pub fn format_cgroup_timeout_note(
+    stats: &CgroupV2Stats,
+    vcpus: u8,
+    memory_mb: u32,
+) -> Option<String> {
+    let eff_vcpus = vcpus.max(1);
+    let eff_mem = memory_mb.max(16);
+    let peak_part = stats
+        .memory_peak_bytes
+        .map(|b| format!(", memory_peak_mb={}", b / (1024 * 1024)))
+        .unwrap_or_default();
+    if stats.had_oom_kill() {
+        let mut note = format!(
+            "\n[sumex: step killed by cgroup v2 OOM (memory_mb={eff_mem}, oom_kill={}, oom_group_kill={}{peak_part}",
+            stats.oom_kill, stats.oom_group_kill
+        );
+        if stats.is_heavily_throttled() {
+            note.push_str(&format!(
+                ", nr_throttled={}, throttled_ms={}",
+                stats.nr_throttled,
+                stats.throttled_usec / 1_000
+            ));
+        }
+        note.push_str(&format!(
+            "); bound test worker concurrency (e.g. Jest --maxWorkers={eff_vcpus}) or increase resources.memory_mb]\n"
+        ));
+        return Some(note);
+    }
+    if stats.is_heavily_throttled() {
+        return Some(format!(
+            "\n[sumex: step hit heavy cgroup v2 CPU throttling before timeout (vcpus={eff_vcpus}, nr_throttled={}, throttled_ms={}{peak_part}); bound test worker concurrency (e.g. Jest --maxWorkers={eff_vcpus}) or increase resources.vcpus]\n",
+            stats.nr_throttled,
+            stats.throttled_usec / 1_000
+        ));
+    }
+    None
+}
+
 /// Sanitizes a step ID into a safe cgroup directory name segment (`[a-zA-Z0-9_-]`, max 40 chars).
 pub fn sanitize_cgroup_step_component(step_id: &str) -> String {
     let mut out = String::with_capacity(step_id.len().min(40));

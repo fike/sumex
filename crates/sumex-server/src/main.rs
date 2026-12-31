@@ -254,6 +254,14 @@ struct Args {
     #[arg(long, env = "SUMEX_FC_SLOTS", default_value_t = 4)]
     fc_slots: usize,
 
+    /// Unprivileged UID/GID used inside Firecracker guest microVMs (`0` disables privilege drop)
+    #[arg(
+        long,
+        env = "SUMEX_FC_GUEST_UID",
+        default_value_t = sumex_runner::firecracker::DEFAULT_GUEST_UNPRIVILEGED_UID
+    )]
+    fc_guest_uid: u32,
+
     /// Optional OpenAI-compatible base URL for LLM-as-a-Judge evals (e.g. local vLLM/Ollama)
     #[arg(long, env = "SUMEX_EVAL_ENDPOINT")]
     eval_endpoint: Option<String>,
@@ -1391,6 +1399,7 @@ async fn run_server_with_shutdown(
                 rootfs_path: args.fc_rootfs.clone(),
                 snapshot_dir: args.fc_snapshot_dir.clone(),
                 pool_slots: args.fc_slots,
+                guest_unprivileged_uid: (args.fc_guest_uid != 0).then_some(args.fc_guest_uid),
                 ..FirecrackerConfig::default()
             };
             let swept_snaps = sumex_runner::firecracker::sweep_stale_snapshot_temps(

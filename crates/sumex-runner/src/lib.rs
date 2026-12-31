@@ -215,6 +215,43 @@ impl std::fmt::Debug for StepClaimCallback {
     }
 }
 
+/// Opaque RAII permit returned by [`StepConcurrencyGate`] and dropped once step execution ends.
+pub type ConcurrencyPermitGuard = Box<dyn std::any::Any + Send + Sync>;
+
+/// Deferred cross-run `concurrency_group` admission gate invoked only after a worker pool slot
+/// has been acquired so waiting in Pool A/B queues never stalls free concurrency slots.
+#[async_trait]
+pub trait StepConcurrencyGate: Send + Sync {
+    /// Non-blocking admission attempt; returns `Ok(None)` when the concurrency group is busy.
+    fn try_acquire(&self) -> Result<Option<ConcurrencyPermitGuard>, RunnerError>;
+    /// Waits until a concurrency group slot becomes available (or run cancellation triggers).
+    async fn acquire(&self) -> Result<ConcurrencyPermitGuard, RunnerError>;
+}
+
+/// Cloneable debug-printable wrapper around a [`StepConcurrencyGate`].
+#[derive(Clone)]
+pub struct StepConcurrencyGateHandle(std::sync::Arc<dyn StepConcurrencyGate>);
+
+impl StepConcurrencyGateHandle {
+    pub fn new(gate: std::sync::Arc<dyn StepConcurrencyGate>) -> Self {
+        Self(gate)
+    }
+
+    pub fn try_acquire(&self) -> Result<Option<ConcurrencyPermitGuard>, RunnerError> {
+        self.0.try_acquire()
+    }
+
+    pub async fn acquire(&self) -> Result<ConcurrencyPermitGuard, RunnerError> {
+        self.0.acquire().await
+    }
+}
+
+impl std::fmt::Debug for StepConcurrencyGateHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepConcurrencyGateHandle(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct StepDispatchContext {
     pub run_id: Option<String>,
@@ -230,6 +267,7 @@ pub struct StepDispatchContext {
     pub hydrate_cargo_target_seed: bool,
     pub allow_warm_trunk_routing: bool,
     pub on_claimed: Option<StepClaimCallback>,
+    pub concurrency_gate: Option<StepConcurrencyGateHandle>,
 }
 
 impl StepDispatchContext {
@@ -296,6 +334,12 @@ pub trait SandboxRunner: Send + Sync {
     /// teardown failed and the caller must skip removing `slot_dir`.
     fn release_cargo_target_slot(&self, _slot_dir: &Path) -> bool {
         true
+    }
+
+    /// Returns `true` when this runner acquires `ctx.concurrency_gate` only after securing an
+    /// underlying worker/sandbox execution slot (preventing cross-run permit stalls while queued).
+    fn supports_deferred_concurrency_gate(&self) -> bool {
+        false
     }
 }
 
@@ -2636,5 +2680,85 @@ mod tests {
         };
         ctx.notify_claimed(info.clone());
         assert_eq!(*seen.lock().unwrap(), vec![info.clone(), info]);
+    }
+
+    #[tokio::test]
+    async fn issue_427_overlay_runners_notify_claimed_before_setup_and_skip_invalid_workdir() {
+        let ws = tempfile::tempdir().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_cb = Arc::clone(&seen);
+        let ctx = StepDispatchContext {
+            on_claimed: Some(StepClaimCallback::new(move |info| {
+                seen_cb.lock().unwrap().push(info);
+            })),
+            ..StepDispatchContext::default()
+        };
+
+        let bad_step = mk_step(vec!["true"], 5_000);
+        let mut escaped_step = bad_step.clone();
+        escaped_step.workdir = "../escape".into();
+        let ov = OverlayIsolatedRunner;
+        assert!(
+            ov.execute_step_with_context(ws.path(), &escaped_step, &ctx)
+                .await
+                .is_err()
+        );
+        assert!(seen.lock().unwrap().is_empty());
+
+        let ok_out = ov
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(vec!["sh", "-c", "sleep 0.02"], 5_000),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_out.exit_code, 0);
+        assert!(ok_out.duration_ms >= 15);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap()[0].runner_backend, "overlay_isolated");
+
+        let env_ov = OverlayIsolatedRunner::with_extra_env(BTreeMap::new());
+        assert!(
+            env_ov
+                .execute_step_with_context(ws.path(), &escaped_step, &ctx)
+                .await
+                .is_err()
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let ok_env_out = env_ov
+            .execute_step_with_context(
+                ws.path(),
+                &mk_step(vec!["sh", "-c", "sleep 0.02"], 5_000),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_env_out.exit_code, 0);
+        assert!(ok_env_out.duration_ms >= 15);
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn issue_427_step_concurrency_gate_handle_and_default_runner_flag() {
+        struct DummyGate;
+        #[async_trait]
+        impl StepConcurrencyGate for DummyGate {
+            fn try_acquire(&self) -> Result<Option<ConcurrencyPermitGuard>, RunnerError> {
+                Ok(Some(Box::new(42u32)))
+            }
+            async fn acquire(&self) -> Result<ConcurrencyPermitGuard, RunnerError> {
+                Ok(Box::new(99u32))
+            }
+        }
+        assert!(!LocalIsolatedRunner.supports_deferred_concurrency_gate());
+        assert!(!OverlayIsolatedRunner.supports_deferred_concurrency_gate());
+
+        let handle = StepConcurrencyGateHandle::new(Arc::new(DummyGate));
+        assert_eq!(format!("{handle:?}"), "StepConcurrencyGateHandle(..)");
+        let try_p = handle.try_acquire().unwrap().unwrap();
+        assert_eq!(*try_p.downcast::<u32>().unwrap(), 42);
+        let acq_p = handle.acquire().await.unwrap();
+        assert_eq!(*acq_p.downcast::<u32>().unwrap(), 99);
     }
 }

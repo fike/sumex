@@ -30,6 +30,8 @@ use sumex_core::StepSpec;
 use tracing::{debug, info};
 use vsock::{vsock_exec, vsock_exec_bytes_for_step};
 
+pub const DEFAULT_GUEST_UNPRIVILEGED_UID: u32 = 10001;
+
 #[derive(Debug, Clone)]
 pub struct FirecrackerConfig {
     pub firecracker_bin: PathBuf,
@@ -56,7 +58,7 @@ impl Default for FirecrackerConfig {
             vsock_port: 5000,
             pool_slots: 4,
             enable_uffd_lazy_paging: false,
-            guest_unprivileged_uid: None,
+            guest_unprivileged_uid: Some(DEFAULT_GUEST_UNPRIVILEGED_UID),
         }
     }
 }
@@ -598,6 +600,81 @@ mod tests {
             PathBuf::from("/var/lib/sumex/fc/rootfs.ext4")
         );
         assert_eq!(cfg.snapshot_dir, PathBuf::from("/var/lib/sumex/fc-snaps"));
+        assert_eq!(
+            cfg.guest_unprivileged_uid,
+            Some(DEFAULT_GUEST_UNPRIVILEGED_UID)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_402_guest_script_stages_0600_and_closes_stdin_against_trailing_nonces() {
+        let step = StepSpec {
+            id: "stdin-cat".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["cat".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![],
+            env: Default::default(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            concurrency: None,
+            priority: sumex_core::StepPriority::Normal,
+            cancel_on_wave_failure: false,
+            blocking: true,
+            on_demand: false,
+            services: vec![],
+            schedule: None,
+        };
+        let markers = FramingMarkers::random();
+        let script = build_guest_script("", &step, &markers).unwrap();
+        assert!(script.contains("umask 077"));
+        assert!(script.contains("chmod 0600 /tmp/_step.sh"));
+        assert!(script.contains("/bin/sh /tmp/_step.sh </dev/null"));
+        assert!(script.contains("rm -f /tmp/_step.sh"));
+        assert!(script.contains("'cat' </dev/null >>/tmp/_sout 2>>/tmp/_serr"));
+
+        // Execute the inner script logic in an isolated temp dir with decoy trailing stdin
+        // bytes to prove `cat` returns immediately with empty stdout and cannot read them.
+        let sandbox = tempfile::tempdir().unwrap();
+        let step_sh = sandbox.path().join("_step.sh");
+        let sout = sandbox.path().join("_sout");
+        let ser = sandbox.path().join("_serr");
+        let outer = format!(
+            "umask 077\n: > '{}'\n: > '{}'\ncd -- '{}' || exit 1\n'cat' </dev/null >>'{}' 2>>'{}'\nEC=$?\nprintf '%s\\n' \"$EC\"\n",
+            sout.display(),
+            ser.display(),
+            sandbox.path().display(),
+            sout.display(),
+            ser.display()
+        );
+        std::fs::write(&step_sh, outer).unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&step_sh)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"SECRET_TRAILING_NONCE_MARKER\n");
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0");
+        assert!(std::fs::read(&sout).unwrap().is_empty());
+        assert!(std::fs::read(&ser).unwrap().is_empty());
     }
 
     #[tokio::test]

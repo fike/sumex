@@ -13,7 +13,8 @@ use super::pipeline_io::{
 };
 use super::proto_conv::{policy_to_pb, run_result_to_completed_event, step_to_pb};
 use super::queue::{
-    ConcurrencyScheduler, RunCancelledError, StepQueueRequest, is_run_cancelled_error,
+    ConcurrencyScheduler, QueueFullError, RunCancelledError, StepQueueRequest,
+    is_run_cancelled_error,
 };
 use super::session_cache::{MAX_SESSION_ATTEMPTS_CACHE, SESSION_ATTEMPTS_TTL_MS};
 use super::types::{
@@ -41,6 +42,144 @@ use sumex_runner::{SandboxRunner, StepDispatchContext};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 use ulid::Ulid;
+
+enum EngineGateOutcome {
+    WaveCancelled,
+    Cancelled(String),
+    QueueFull { group: String, max_depth: usize },
+}
+
+struct EngineConcurrencyGate {
+    step_queue: Arc<super::queue::StepConcurrencyQueue>,
+    run_id: String,
+    repo_id: String,
+    pr_key: String,
+    step_id: String,
+    group: String,
+    pipeline_limit: Option<u32>,
+    cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    wave_fail_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    tx: broadcast::Sender<pb::RunEvent>,
+    observer: Option<mpsc::Sender<pb::RunEvent>>,
+    metrics: Arc<crate::metrics::MetricsRegistry>,
+    concurrency_wait_ms: Arc<std::sync::atomic::AtomicU64>,
+    outcome: Arc<std::sync::Mutex<Option<EngineGateOutcome>>>,
+}
+
+impl EngineConcurrencyGate {
+    fn set_outcome(&self, outcome: EngineGateOutcome) {
+        *self.outcome.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+    }
+
+    fn take_outcome(&self) -> Option<EngineGateOutcome> {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+}
+
+#[async_trait::async_trait]
+impl sumex_runner::StepConcurrencyGate for EngineConcurrencyGate {
+    fn try_acquire(
+        &self,
+    ) -> std::result::Result<Option<sumex_runner::ConcurrencyPermitGuard>, sumex_runner::RunnerError>
+    {
+        if self.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let reason = format!(
+                "run cancelled before acquiring concurrency group '{}'",
+                self.group
+            );
+            self.set_outcome(EngineGateOutcome::Cancelled(reason.clone()));
+            return Err(sumex_runner::RunnerError::ConcurrencyQueueTimedOut(reason));
+        }
+        if self.wave_fail_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            self.set_outcome(EngineGateOutcome::WaveCancelled);
+            return Err(sumex_runner::RunnerError::ConcurrencyQueueTimedOut(
+                format!("step '{}' cancelled on wave failure", self.step_id),
+            ));
+        }
+        Ok(self
+            .step_queue
+            .try_acquire(&self.group, self.pipeline_limit)
+            .map(|p| Box::new(p) as sumex_runner::ConcurrencyPermitGuard))
+    }
+
+    async fn acquire(
+        &self,
+    ) -> std::result::Result<sumex_runner::ConcurrencyPermitGuard, sumex_runner::RunnerError> {
+        if self.wave_fail_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+            self.set_outcome(EngineGateOutcome::WaveCancelled);
+            return Err(sumex_runner::RunnerError::ConcurrencyQueueTimedOut(
+                format!("step '{}' cancelled on wave failure", self.step_id),
+            ));
+        }
+        let tx_q = self.tx.clone();
+        let obs_q = self.observer.clone();
+        let run_id_q = self.run_id.clone();
+        let mut wave_fail_q = self.wave_fail_rx.clone();
+        let on_queued = |info: crate::engine::StepQueuedInfo| {
+            emit_run_event(
+                &tx_q,
+                obs_q.as_ref(),
+                pb::RunEvent {
+                    run_id: run_id_q.clone(),
+                    timestamp_unix_ms: unix_now_ms(),
+                    payload: Some(pb::run_event::Payload::StepQueued(pb::StepQueuedEvent {
+                        step_id: info.step_id,
+                        concurrency_group: info.group,
+                        queue_position: info.queue_position,
+                        reason: info.reason,
+                    })),
+                },
+            );
+        };
+        let acquire_fut = self.step_queue.acquire(
+            StepQueueRequest {
+                run_id: self.run_id.clone(),
+                repo_id: self.repo_id.clone(),
+                pr_key: self.pr_key.clone(),
+                step_id: self.step_id.clone(),
+                group: self.group.clone(),
+                pipeline_limit: self.pipeline_limit,
+                queue_timeout: None,
+            },
+            self.cancel_rx.clone(),
+            &on_queued,
+        );
+        let res = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut wave_fail_q) => {
+                self.set_outcome(EngineGateOutcome::WaveCancelled);
+                return Err(sumex_runner::RunnerError::ConcurrencyQueueTimedOut(
+                    format!("step '{}' cancelled on wave failure", self.step_id),
+                ));
+            }
+            res = acquire_fut => res,
+        };
+        match res {
+            Ok(permit) => {
+                let waited = permit.waited_ms();
+                self.metrics.record_queue_wait_ms(waited);
+                self.concurrency_wait_ms
+                    .fetch_add(waited, std::sync::atomic::Ordering::SeqCst);
+                Ok(Box::new(permit) as sumex_runner::ConcurrencyPermitGuard)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(cancel) = err.downcast_ref::<RunCancelledError>() {
+                    self.set_outcome(EngineGateOutcome::Cancelled(cancel.reason.clone()));
+                } else if let Some(full) = err.downcast_ref::<QueueFullError>() {
+                    self.set_outcome(EngineGateOutcome::QueueFull {
+                        group: full.group.clone(),
+                        max_depth: full.max_depth,
+                    });
+                }
+                Err(sumex_runner::RunnerError::ConcurrencyQueueTimedOut(msg))
+            }
+        }
+    }
+}
 
 pub(crate) const DEFAULT_STEP_STORED_MAX_DIAGNOSTICS: usize = 50;
 
@@ -2597,6 +2736,7 @@ impl SumexEngine {
                             hydrate_cargo_target_seed,
                             allow_warm_trunk_routing,
                             on_claimed: None,
+                            concurrency_gate: None,
                         };
                         let wave_fail_rx_step = step
                             .cancel_on_wave_failure
@@ -2605,7 +2745,40 @@ impl SumexEngine {
                         in_flight.spawn(async move {
                     let step_spawned_at = Instant::now();
                     let step_is_advisory = !step.blocking;
-                    let _concurrency_permit = if let Some(ref group) = effective_concurrency_group {
+                    let concurrency_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let prior_attempt_queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let current_attempt_queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let claimed_queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
+                    let last_emitted_claim: Arc<std::sync::Mutex<Option<(String, String, u64)>>> =
+                        Arc::new(std::sync::Mutex::new(None));
+
+                    let use_deferred_gate = effective_concurrency_group.is_some()
+                        && runner.supports_deferred_concurrency_gate();
+                    let deferred_gate: Option<Arc<EngineConcurrencyGate>> =
+                        if use_deferred_gate && let Some(ref group) = effective_concurrency_group {
+                            Some(Arc::new(EngineConcurrencyGate {
+                                step_queue: step_queue.clone(),
+                                run_id: run_id_c.clone(),
+                                repo_id: repo_id_step.clone(),
+                                pr_key: pr_key_step.clone(),
+                                step_id: step.id.clone(),
+                                group: group.clone(),
+                                pipeline_limit: pipeline_group_limit,
+                                cancel_rx: cancel_rx_step.clone(),
+                                wave_fail_rx: wave_fail_rx_step.clone(),
+                                tx: tx_c.clone(),
+                                observer: observer_c.clone(),
+                                metrics: metrics_step.clone(),
+                                concurrency_wait_ms: Arc::clone(&concurrency_wait_ms),
+                                outcome: Arc::new(std::sync::Mutex::new(None)),
+                            }))
+                        } else {
+                            None
+                        };
+
+                    let _concurrency_permit = if !use_deferred_gate
+                        && let Some(ref group) = effective_concurrency_group
+                    {
                         let tx_q = tx_c.clone();
                         let obs_q = observer_c.clone();
                         let run_id_q = run_id_c.clone();
@@ -2657,7 +2830,9 @@ impl SumexEngine {
                             }
                             res = acquire_fut => res?,
                         };
-                        metrics_step.record_queue_wait_ms(permit.waited_ms());
+                        let waited = permit.waited_ms();
+                        metrics_step.record_queue_wait_ms(waited);
+                        concurrency_wait_ms.store(waited, std::sync::atomic::Ordering::SeqCst);
                         Some(permit)
                     } else {
                         None
@@ -2681,26 +2856,59 @@ impl SumexEngine {
                         }).await);
                     }
 
-                    let claimed_emitted = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                    let claimed_queue_wait_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
                     let mut dispatch_ctx = dispatch_ctx;
+                    if let Some(ref gate) = deferred_gate {
+                        dispatch_ctx.concurrency_gate = Some(
+                            sumex_runner::StepConcurrencyGateHandle::new(gate.clone()),
+                        );
+                    }
                     {
-                        let claimed_emitted_cb = Arc::clone(&claimed_emitted);
+                        let concurrency_wait_cb = Arc::clone(&concurrency_wait_ms);
+                        let prior_wait_cb = Arc::clone(&prior_attempt_queue_wait_ms);
+                        let current_wait_cb = Arc::clone(&current_attempt_queue_wait_ms);
                         let claimed_wait_cb = Arc::clone(&claimed_queue_wait_ms);
+                        let last_claim_cb = Arc::clone(&last_emitted_claim);
                         let tx_claim = tx_c.clone();
                         let obs_claim = observer_c.clone();
                         let run_id_claim = run_id_c.clone();
                         let step_id_claim = step.id.clone();
                         dispatch_ctx.on_claimed =
                             Some(sumex_runner::StepClaimCallback::new(move |info| {
-                                if !claimed_emitted_cb
-                                    .swap(true, std::sync::atomic::Ordering::SeqCst)
-                                {
-                                    let total_wait_ms = (step_spawned_at.elapsed().as_millis()
-                                        as u64)
-                                        .max(info.queue_wait_ms);
-                                    claimed_wait_cb
-                                        .store(total_wait_ms, std::sync::atomic::Ordering::SeqCst);
+                                current_wait_cb.store(
+                                    info.queue_wait_ms,
+                                    std::sync::atomic::Ordering::SeqCst,
+                                );
+                                let runner_wait_ms = prior_wait_cb
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    .saturating_add(info.queue_wait_ms);
+                                let total_wait_ms = concurrency_wait_cb
+                                    .load(std::sync::atomic::Ordering::SeqCst)
+                                    .saturating_add(runner_wait_ms);
+                                claimed_wait_cb
+                                    .store(total_wait_ms, std::sync::atomic::Ordering::SeqCst);
+                                let worker_id = info.worker_id.unwrap_or_default();
+                                let should_emit = {
+                                    let mut prev = last_claim_cb
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    let emit = match prev.as_ref() {
+                                        None => true,
+                                        Some((prev_backend, prev_worker, prev_wait)) => {
+                                            prev_backend != &info.runner_backend
+                                                || prev_worker != &worker_id
+                                                || total_wait_ms > *prev_wait
+                                        }
+                                    };
+                                    if emit {
+                                        *prev = Some((
+                                            info.runner_backend.clone(),
+                                            worker_id.clone(),
+                                            total_wait_ms,
+                                        ));
+                                    }
+                                    emit
+                                };
+                                if should_emit {
                                     emit_run_event(
                                         &tx_claim,
                                         obs_claim.as_ref(),
@@ -2712,7 +2920,7 @@ impl SumexEngine {
                                                     step_id: step_id_claim.clone(),
                                                     runner_backend: info.runner_backend,
                                                     vm_boot_ms: info.vm_boot_ms,
-                                                    worker_id: info.worker_id.unwrap_or_default(),
+                                                    worker_id,
                                                     queue_wait_ms: total_wait_ms,
                                                 },
                                             )),
@@ -2740,6 +2948,7 @@ impl SumexEngine {
                             ws_root: &'a Path,
                             step: &'a sumex_core::StepSpec,
                             dispatch_ctx: &'a StepDispatchContext,
+                            deferred_gate: Option<&'a Arc<EngineConcurrencyGate>>,
                             cancel_rx: Option<tokio::sync::watch::Receiver<bool>>,
                             wave_fail_rx: Option<tokio::sync::watch::Receiver<bool>>,
                             secrets: &'a sumex_policy::SecretVault,
@@ -2787,6 +2996,31 @@ impl SumexEngine {
                                             if let Some(ov) = overlay {
                                                 let _ = ov.unmount_async().await;
                                             }
+                                            if let Some(gate_out) = ctx
+                                                .deferred_gate
+                                                .and_then(|g| g.take_outcome())
+                                            {
+                                                match gate_out {
+                                                    EngineGateOutcome::WaveCancelled => {
+                                                        return Ok(
+                                                            IsolatedAttemptOutcome::WaveCancelled,
+                                                        );
+                                                    }
+                                                    EngineGateOutcome::Cancelled(reason) => {
+                                                        return Err(anyhow::Error::new(
+                                                            RunCancelledError { reason },
+                                                        ));
+                                                    }
+                                                    EngineGateOutcome::QueueFull {
+                                                        group,
+                                                        max_depth,
+                                                    } => {
+                                                        return Err(anyhow::Error::new(
+                                                            QueueFullError { group, max_depth },
+                                                        ));
+                                                    }
+                                                }
+                                            }
                                             return Err(anyhow::anyhow!(
                                                 "{}",
                                                 redact_str_dual(
@@ -2829,6 +3063,7 @@ impl SumexEngine {
                                 ws_root: &ws_root,
                                 step: &step,
                                 dispatch_ctx: &dispatch_ctx,
+                                deferred_gate: deferred_gate.as_ref(),
                                 cancel_rx: cancel_rx_step.clone(),
                                 wave_fail_rx: wave_fail_rx_step.clone(),
                                 secrets: &secrets,
@@ -2876,6 +3111,10 @@ impl SumexEngine {
 
                         if chosen_exec.exit_code != 0 {
                             for retry_idx in 1..=step.flakiness.max_retries {
+                                let prev_wait = current_attempt_queue_wait_ms
+                                    .swap(0, std::sync::atomic::Ordering::SeqCst);
+                                prior_attempt_queue_wait_ms
+                                    .fetch_add(prev_wait, std::sync::atomic::Ordering::SeqCst);
                                 reexecutions = reexecutions.saturating_add(1);
                                 let (retry_exec, retry_outputs) =
                                     match run_isolated_attempt(IsolatedAttemptCtx {
@@ -2883,6 +3122,7 @@ impl SumexEngine {
                                         ws_root: &ws_root,
                                         step: &step,
                                         dispatch_ctx: &dispatch_ctx,
+                                        deferred_gate: deferred_gate.as_ref(),
                                         cancel_rx: cancel_rx_step.clone(),
                                         wave_fail_rx: wave_fail_rx_step.clone(),
                                         secrets: &secrets,
@@ -2976,7 +3216,57 @@ impl SumexEngine {
                                 }).await);
                             }
                             res = runner.execute_step_with_context(&ws_root, &step, &dispatch_ctx) => {
-                                res.map_err(|e| anyhow::anyhow!("{}", redact_str_dual(&secrets, &runtime_secrets, &e.to_string())))?
+                                match res {
+                                    Ok(out) => out,
+                                    Err(e) => {
+                                        if let Some(gate_out) = deferred_gate
+                                            .as_ref()
+                                            .and_then(|g| g.take_outcome())
+                                        {
+                                            match gate_out {
+                                                EngineGateOutcome::WaveCancelled => {
+                                                    return Ok(emit_wave_cancelled_step(
+                                                        WaveCancelNotice {
+                                                            cas: &cas,
+                                                            tx: &tx_c,
+                                                            observer: observer_c.as_ref(),
+                                                            run_id: &run_id_c,
+                                                            step_id: &step.id,
+                                                            runner_backend: runner.backend_name(),
+                                                            duration_ms: step_spawned_at
+                                                                .elapsed()
+                                                                .as_millis()
+                                                                as u64,
+                                                            advisory: step_is_advisory,
+                                                        },
+                                                    )
+                                                    .await);
+                                                }
+                                                EngineGateOutcome::Cancelled(reason) => {
+                                                    return Err(anyhow::Error::new(
+                                                        RunCancelledError { reason },
+                                                    ));
+                                                }
+                                                EngineGateOutcome::QueueFull {
+                                                    group,
+                                                    max_depth,
+                                                } => {
+                                                    return Err(anyhow::Error::new(
+                                                        QueueFullError { group, max_depth },
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        return Err(anyhow::anyhow!(
+                                            "{}",
+                                            redact_str_dual(
+                                                &secrets,
+                                                &runtime_secrets,
+                                                &e.to_string()
+                                            )
+                                        ));
+                                    }
+                                }
                             }
                         };
                         // Redact any Control Plane secrets or token patterns BEFORE storing in CAS or distilling

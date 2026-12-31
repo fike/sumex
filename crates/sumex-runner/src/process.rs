@@ -165,15 +165,25 @@ where
     status
 }
 
+fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
+    (0..=max_len)
+        .rev()
+        .find(|&i| buf.get(i).is_none_or(|b| (b & 0b1100_0000) != 0b1000_0000))
+        .unwrap_or(0)
+}
+
+fn utf8_safe_suffix_start(buf: &[u8], max_keep: usize) -> usize {
+    let min_start = buf.len().saturating_sub(max_keep);
+    (min_start..=buf.len())
+        .find(|&i| buf.get(i).is_none_or(|b| (b & 0b1100_0000) != 0b1000_0000))
+        .unwrap_or(buf.len())
+}
+
 pub(super) fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
     let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
     let marker_bytes = marker.as_bytes();
     if max_bytes >= marker_bytes.len() {
-        let keep = max_bytes - marker_bytes.len();
-        let keep = (0..=keep)
-            .rev()
-            .find(|&i| buf.get(i).is_none_or(|b| (b & 0b1100_0000) != 0b1000_0000))
-            .unwrap_or(0);
+        let keep = utf8_safe_prefix_len(buf, max_bytes - marker_bytes.len());
         buf.truncate(keep);
         buf.extend_from_slice(marker_bytes);
     } else {
@@ -262,12 +272,41 @@ pub(super) fn append_capped_output(
     *truncated = true;
 }
 
-pub(super) fn append_cgroup_oom_note_if_needed(
+/// Appends a diagnostic note even when `acc` has already hit `max_bytes`, replacing the tail
+/// on a UTF-8 boundary so cgroup OOM diagnostics are never silently dropped.
+pub(super) fn append_diagnostic_note_forcing_tail(
+    acc: &mut Vec<u8>,
+    truncated: &mut bool,
+    note: &[u8],
+    max_bytes: usize,
+) {
+    if note.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if acc.len().saturating_add(note.len()) <= max_bytes {
+        acc.extend_from_slice(note);
+        return;
+    }
+    if note.len() >= max_bytes {
+        let start = utf8_safe_suffix_start(note, max_bytes);
+        let tail = note.get(start..).unwrap_or_default().to_vec();
+        *acc = tail;
+        *truncated = true;
+        return;
+    }
+    let keep = utf8_safe_prefix_len(acc, max_bytes - note.len());
+    acc.truncate(keep);
+    acc.extend_from_slice(note);
+    *truncated = true;
+}
+
+pub(super) fn append_cgroup_oom_note_with_limit(
     stderr_acc: &mut Vec<u8>,
     stderr_truncated: &mut bool,
     exit_code: i32,
     stats: Option<&super::sandbox::cgroups::CgroupV2Stats>,
     resources: &sumex_core::ResourceLimits,
+    max_bytes: usize,
 ) {
     if exit_code == 0 {
         return;
@@ -275,13 +314,79 @@ pub(super) fn append_cgroup_oom_note_if_needed(
     if let Some(note) = stats.and_then(|s| {
         super::sandbox::cgroups::format_cgroup_oom_note(s, resources.vcpus, resources.memory_mb)
     }) {
-        append_capped_output(
+        append_diagnostic_note_forcing_tail(
             stderr_acc,
-            note.as_bytes(),
             stderr_truncated,
-            MAX_STEP_OUTPUT_BYTES,
+            note.as_bytes(),
+            max_bytes,
         );
     }
+}
+
+pub(super) fn append_cgroup_oom_note_if_needed(
+    stderr_acc: &mut Vec<u8>,
+    stderr_truncated: &mut bool,
+    exit_code: i32,
+    stats: Option<&super::sandbox::cgroups::CgroupV2Stats>,
+    resources: &sumex_core::ResourceLimits,
+) {
+    append_cgroup_oom_note_with_limit(
+        stderr_acc,
+        stderr_truncated,
+        exit_code,
+        stats,
+        resources,
+        MAX_STEP_OUTPUT_BYTES,
+    );
+}
+
+pub(super) fn attach_cgroup_note_to_timeout_output(
+    partial_output: &mut String,
+    note: &str,
+    max_bytes: usize,
+) {
+    const TRUNC_PREFIX: &str = "... (truncated) ...\n";
+    let trimmed = note.trim();
+    if trimmed.is_empty() || max_bytes == 0 {
+        return;
+    }
+    if partial_output.trim().is_empty() {
+        let start = utf8_safe_suffix_start(trimmed.as_bytes(), max_bytes);
+        *partial_output = trimmed.get(start..).unwrap_or("").to_string();
+        return;
+    }
+    if partial_output
+        .len()
+        .saturating_add(1)
+        .saturating_add(trimmed.len())
+        <= max_bytes
+    {
+        partial_output.push('\n');
+        partial_output.push_str(trimmed);
+        return;
+    }
+    if trimmed.len() >= max_bytes {
+        let start = utf8_safe_suffix_start(trimmed.as_bytes(), max_bytes);
+        *partial_output = trimmed.get(start..).unwrap_or("").to_string();
+        return;
+    }
+    let body_budget = max_bytes - trimmed.len() - 1;
+    let body = if body_budget > TRUNC_PREFIX.len() {
+        let keep = body_budget - TRUNC_PREFIX.len();
+        let start = utf8_safe_suffix_start(partial_output.as_bytes(), keep);
+        format!(
+            "{TRUNC_PREFIX}{}",
+            partial_output.get(start..).unwrap_or("")
+        )
+    } else {
+        let start = utf8_safe_suffix_start(partial_output.as_bytes(), body_budget);
+        partial_output.get(start..).unwrap_or("").to_string()
+    };
+    *partial_output = if body.is_empty() {
+        trimmed.to_string()
+    } else {
+        format!("{body}\n{trimmed}")
+    };
 }
 
 pub(super) const ETXTBSY_MAX_SPAWN_ATTEMPTS: usize = 8;
@@ -686,7 +791,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
     let mut stdout_truncated = false;
     let mut stderr_truncated = false;
 
-    let exec_res: Result<i32, RunnerError> = async {
+    let mut exec_res: Result<i32, RunnerError> = async {
         let mut last_exit_code = 0;
         let redactions = redaction_secrets.as_slice();
         for argv in commands {
@@ -803,14 +908,30 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
                 "step hit heavy cgroup v2 CPU quota throttling; consider bounding worker concurrency (e.g. --maxWorkers) to match resources.vcpus"
             );
         }
-        if let Ok(code) = exec_res {
-            append_cgroup_oom_note_if_needed(
-                &mut stderr_acc,
-                &mut stderr_truncated,
-                code,
-                Some(stats),
-                &step.resources,
-            );
+        match &mut exec_res {
+            Ok(code) => {
+                append_cgroup_oom_note_if_needed(
+                    &mut stderr_acc,
+                    &mut stderr_truncated,
+                    *code,
+                    Some(stats),
+                    &step.resources,
+                );
+            }
+            Err(RunnerError::TimedOut { partial_output, .. }) => {
+                if let Some(note) = super::sandbox::cgroups::format_cgroup_timeout_note(
+                    stats,
+                    step.resources.vcpus,
+                    step.resources.memory_mb,
+                ) {
+                    attach_cgroup_note_to_timeout_output(
+                        partial_output,
+                        &note,
+                        MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+                    );
+                }
+            }
+            Err(_) => {}
         }
     }
     let _ = sandbox.cleanup().await;
@@ -1201,5 +1322,166 @@ mod tests {
         assert!(text.starts_with("killed\n[sumex: step killed by cgroup v2 OOM"));
         assert!(text.contains("--maxWorkers=4"));
         assert!(text.contains("memory_mb=2048"));
+    }
+
+    #[test]
+    fn issue_427_cgroup_oom_note_surfaces_on_truncated_stderr_and_timeout() {
+        let resources = sumex_core::ResourceLimits {
+            vcpus: 2,
+            memory_mb: 1024,
+            timeout_ms: 60_000,
+        };
+        let oom = crate::sandbox::cgroups::CgroupV2Stats {
+            oom_kill: 1,
+            oom_group_kill: 1,
+            nr_throttled: 12,
+            throttled_usec: 15_000_000,
+            memory_peak_bytes: Some(1024 * 1024 * 1024),
+        };
+        let expected_note = crate::sandbox::cgroups::format_cgroup_oom_note(&oom, 2, 1024).unwrap();
+
+        // Already-truncated stderr (simulating 16 MiB cap) MUST still surface full OOM note.
+        let max_bytes = expected_note.len() + 24;
+        let mut truncated_err = format!("{}🦀", "e".repeat(max_bytes)).into_bytes();
+        let mut truncated_flag = true;
+        append_cgroup_oom_note_with_limit(
+            &mut truncated_err,
+            &mut truncated_flag,
+            137,
+            Some(&oom),
+            &resources,
+            max_bytes,
+        );
+        assert!(truncated_flag);
+        assert!(truncated_err.len() <= max_bytes);
+        let text = String::from_utf8(truncated_err).unwrap();
+        assert!(text.ends_with(&expected_note), "got: {text:?}");
+
+        // Non-truncated stderr that overflows when adding the note replaces the tail cleanly.
+        let mut near_full = vec![b'z'; max_bytes - 4];
+        let mut near_trunc = false;
+        append_cgroup_oom_note_with_limit(
+            &mut near_full,
+            &mut near_trunc,
+            -1,
+            Some(&oom),
+            &resources,
+            max_bytes,
+        );
+        assert!(near_trunc);
+        assert!(near_full.len() <= max_bytes);
+        assert!(
+            String::from_utf8(near_full)
+                .unwrap()
+                .ends_with(&expected_note)
+        );
+
+        // TimedOut partial_output keeps full OOM/throttle note within MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES.
+        let to_note = crate::sandbox::cgroups::format_cgroup_timeout_note(&oom, 2, 1024).unwrap();
+        assert!(to_note.contains("oom_kill=1"));
+        assert!(to_note.contains("throttled_ms=15000"));
+        assert!(to_note.contains("memory_peak_mb=1024"));
+
+        let mut empty_partial = String::new();
+        attach_cgroup_note_to_timeout_output(
+            &mut empty_partial,
+            &to_note,
+            MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+        );
+        assert_eq!(empty_partial, to_note.trim());
+
+        let mut long_partial = "x".repeat(MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES);
+        attach_cgroup_note_to_timeout_output(
+            &mut long_partial,
+            &to_note,
+            MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+        );
+        assert!(long_partial.len() <= MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES);
+        assert!(long_partial.ends_with(to_note.trim()));
+        assert!(long_partial.starts_with("... (truncated) ...\n"));
+
+        let throttled_only = crate::sandbox::cgroups::CgroupV2Stats {
+            nr_throttled: 5,
+            throttled_usec: 12_500_000,
+            memory_peak_bytes: Some(512 * 1024 * 1024),
+            ..Default::default()
+        };
+        let throttle_note =
+            crate::sandbox::cgroups::format_cgroup_timeout_note(&throttled_only, 2, 1024).unwrap();
+        assert!(throttle_note.contains("CPU throttling before timeout"));
+        assert!(throttle_note.contains("throttled_ms=12500"));
+        assert!(
+            crate::sandbox::cgroups::format_cgroup_timeout_note(
+                &crate::sandbox::cgroups::CgroupV2Stats::default(),
+                2,
+                1024
+            )
+            .is_none()
+        );
+
+        // Exact boundary checks killing remaining process.rs diff mutants.
+        let mut empty_note_buf = b"keep".to_vec();
+        let mut empty_note_trunc = false;
+        append_diagnostic_note_forcing_tail(&mut empty_note_buf, &mut empty_note_trunc, b"", 16);
+        assert_eq!(empty_note_buf, b"keep");
+        assert!(!empty_note_trunc);
+
+        let mut zero_cap_buf = b"keep".to_vec();
+        let mut zero_cap_trunc = false;
+        append_diagnostic_note_forcing_tail(&mut zero_cap_buf, &mut zero_cap_trunc, b"note", 0);
+        assert_eq!(zero_cap_buf, b"keep");
+        assert!(!zero_cap_trunc);
+
+        let mut exact_note_buf = b"old".to_vec();
+        let mut exact_note_trunc = false;
+        append_diagnostic_note_forcing_tail(&mut exact_note_buf, &mut exact_note_trunc, b"1234", 4);
+        assert_eq!(exact_note_buf, b"1234");
+        assert!(exact_note_trunc);
+
+        let mut utf8_note_buf = b"old".to_vec();
+        let mut utf8_note_trunc = false;
+        append_diagnostic_note_forcing_tail(
+            &mut utf8_note_buf,
+            &mut utf8_note_trunc,
+            "a🦀bc".as_bytes(),
+            4,
+        );
+        assert_eq!(String::from_utf8(utf8_note_buf).unwrap(), "bc");
+        assert!(utf8_note_trunc);
+
+        // Distinguish `max_bytes - note.len()` (4) from `max_bytes / note.len()` (3).
+        let mut exact_keep_buf = b"abcdef".to_vec();
+        let mut exact_keep_trunc = false;
+        append_diagnostic_note_forcing_tail(&mut exact_keep_buf, &mut exact_keep_trunc, b"XY", 6);
+        assert_eq!(exact_keep_buf, b"abcdXY");
+        assert!(exact_keep_trunc);
+
+        // attach_cgroup_note_to_timeout_output boundary checks.
+        let mut ws_note_partial = "keep".to_string();
+        attach_cgroup_note_to_timeout_output(&mut ws_note_partial, "   ", 32);
+        assert_eq!(ws_note_partial, "keep");
+
+        let mut zero_timeout_partial = "keep".to_string();
+        attach_cgroup_note_to_timeout_output(&mut zero_timeout_partial, "note", 0);
+        assert_eq!(zero_timeout_partial, "keep");
+
+        // body_budget == TRUNC_PREFIX.len() must NOT emit an empty truncation prefix.
+        let short_note = "[oom]";
+        let exact_prefix_cap = short_note.len() + 1 + "... (truncated) ...\n".len();
+        let mut exact_prefix_partial = "abcdefghijklmnopqrstuvwxyz".to_string();
+        attach_cgroup_note_to_timeout_output(
+            &mut exact_prefix_partial,
+            short_note,
+            exact_prefix_cap,
+        );
+        assert!(!exact_prefix_partial.starts_with("... (truncated) ...\n"));
+        assert!(exact_prefix_partial.ends_with("\n[oom]"));
+        assert_eq!(exact_prefix_partial.len(), exact_prefix_cap);
+
+        // body_budget == TRUNC_PREFIX.len() + 5 keeps UTF-8-safe tail of partial_output.
+        let utf8_partial_cap = exact_prefix_cap + 5;
+        let mut utf8_partial = format!("{}🦀yz", "p".repeat(40));
+        attach_cgroup_note_to_timeout_output(&mut utf8_partial, short_note, utf8_partial_cap);
+        assert_eq!(utf8_partial, "... (truncated) ...\nyz\n[oom]");
     }
 }

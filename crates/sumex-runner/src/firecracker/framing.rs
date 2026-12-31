@@ -30,6 +30,7 @@ pub(super) fn generate_short_nonce_hex() -> String {
 
 #[derive(Debug, Clone)]
 pub struct FramingMarkers {
+    pub script_eof: String,
     pub tar_eof: String,
     pub out_start: String,
     pub err_start: String,
@@ -40,6 +41,7 @@ pub struct FramingMarkers {
 impl FramingMarkers {
     pub fn from_marker_tag(tag: &str) -> Self {
         Self {
+            script_eof: format!("__SUMEX_SCRIPT_EOF_{tag}__"),
             tar_eof: format!("__SUMEX_TAR_{tag}__"),
             out_start: format!("__SUMEX_OUT_{tag}__"),
             err_start: format!("__SUMEX_ERR_{tag}__"),

@@ -126,6 +126,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Guest ext4 root filesystem image for Firecracker |
 | `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/var/lib/sumex/fc-snaps` | Snapshot directory for warm microVM restores |
 | `--fc-slots` | `SUMEX_FC_SLOTS` | `4` | Concurrent Firecracker microVM slot pool size |
+| `--fc-guest-uid` | `SUMEX_FC_GUEST_UID` | `10001` | Unprivileged UID/GID used inside Firecracker guest microVMs (`0` disables privilege drop) |
 | `--local-slots` | `SUMEX_LOCAL_SLOTS` | `4` | Concurrent local host execution slots before spilling over when `--runner hybrid` |
 | `--local-vcpus` | `SUMEX_LOCAL_VCPUS` | OS parallelism | Local vCPU budget before spilling over when `--runner hybrid` |
 | `--hybrid-local-backend` | `SUMEX_HYBRID_LOCAL_BACKEND` | `overlay` | Local fast-path backend used by `--runner hybrid` (`overlay` or `local`) |
@@ -257,6 +258,7 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 | `--fc-rootfs` | `SUMEX_FC_ROOTFS` | `/var/lib/sumex/fc/rootfs.ext4` | Guest ext4 root filesystem image for Firecracker |
 | `--fc-snapshot-dir` | `SUMEX_FC_SNAPSHOT_DIR` | `/var/lib/sumex/fc-snaps` | Snapshot directory for warm Firecracker restores |
 | `--fc-slots` | `SUMEX_FC_SLOTS` | `4` | Concurrent Firecracker microVM slot pool size |
+| `--fc-guest-uid` | `SUMEX_FC_GUEST_UID` | `10001` | Unprivileged UID/GID used inside Firecracker guest microVMs (`0` disables privilege drop) |
 
 ## 4. Control Plane HTTP, MCP & gRPC Endpoints
 
