@@ -29,6 +29,12 @@ const DEFAULT_STALE_TMP_AGE_SECS: u64 = 3_600;
 /// Keyset page size used while snapshotting live blob references during GC.
 const GC_PAGE_SIZE: i64 = 1_024;
 
+/// Batch size for LRU quota row deletions to keep SQLite write-lock holds short.
+const GC_LRU_DELETE_BATCH_SIZE: usize = 1_000;
+
+/// Minimum interval between `action_cache.last_accessed_at` refreshes on cache hits.
+const ACTION_CACHE_TOUCH_INTERVAL_MS: i64 = COMPILER_CACHE_TOUCH_INTERVAL_MS;
+
 #[derive(Debug, thiserror::Error)]
 pub enum CasError {
     #[error("CAS blob {label} exceeds maximum allowed size ({max_bytes} bytes)")]
@@ -295,6 +301,8 @@ pub struct GcOptions {
     pub max_age_secs: u64,
     pub min_blob_age_secs: u64,
     pub runs_max_age_secs: Option<u64>,
+    pub compiler_cache_max_bytes: Option<u64>,
+    pub gc_max_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -304,6 +312,14 @@ pub struct GcStats {
     pub removed_runs: u64,
     pub removed_blobs: u64,
     pub freed_bytes: u64,
+    #[serde(default)]
+    pub quota_evicted_entries: u64,
+    #[serde(default)]
+    pub quota_evicted_bytes: u64,
+    #[serde(default)]
+    pub compiler_cache_distinct_bytes: u64,
+    #[serde(default)]
+    pub cas_objects_bytes: u64,
 }
 
 #[derive(Default)]
@@ -624,14 +640,16 @@ impl CasStore {
 
     pub async fn get_action_cache(&self, action_key: &str) -> Result<Option<ActionCacheEntry>> {
         let row = sqlx::query(
-            "SELECT action_key, exit_code, raw_log_cas_hash, distilled_json, duration_ms, outputs_json FROM action_cache WHERE action_key = ?",
+            "SELECT action_key, exit_code, raw_log_cas_hash, distilled_json, duration_ms, outputs_json, last_accessed_at FROM action_cache WHERE action_key = ?",
         )
         .bind(action_key)
         .fetch_optional(&self.pool)
         .await?;
 
+        let mut last_accessed_at = 0i64;
         let entry = row
             .map(|r| {
+                last_accessed_at = r.get("last_accessed_at");
                 let outputs_raw: Option<String> = r.get("outputs_json");
                 let outputs = outputs_raw
                     .as_deref()
@@ -650,17 +668,27 @@ impl CasStore {
             .transpose()?;
 
         if let Some(ref hit) = entry {
-            let mut guard = self
-                .active_runs
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Ok(digest) = Sha256Digest::parse(&hit.raw_log_cas_hash) {
-                guard.pin_for_active_runs(digest.hex());
-            }
-            for out in &hit.outputs {
-                if let Ok(digest) = Sha256Digest::parse(&out.cas_hash) {
+            {
+                let mut guard = self
+                    .active_runs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Ok(digest) = Sha256Digest::parse(&hit.raw_log_cas_hash) {
                     guard.pin_for_active_runs(digest.hex());
                 }
+                for out in &hit.outputs {
+                    if let Ok(digest) = Sha256Digest::parse(&out.cas_hash) {
+                        guard.pin_for_active_runs(digest.hex());
+                    }
+                }
+            }
+            let now_ms = i64::try_from(unix_now_ms()).unwrap_or(i64::MAX);
+            if now_ms.saturating_sub(last_accessed_at) >= ACTION_CACHE_TOUCH_INTERVAL_MS {
+                sqlx::query("UPDATE action_cache SET last_accessed_at = ? WHERE action_key = ?")
+                    .bind(now_ms)
+                    .bind(action_key)
+                    .execute(&self.pool)
+                    .await?;
             }
         }
         Ok(entry)
@@ -676,15 +704,16 @@ impl CasStore {
         sqlx::query(
             r#"
             INSERT INTO action_cache
-                (action_key, exit_code, raw_log_cas_hash, distilled_json, duration_ms, outputs_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+                (action_key, exit_code, raw_log_cas_hash, distilled_json, duration_ms, outputs_json, created_at, last_accessed_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(action_key) DO UPDATE SET
                 exit_code = excluded.exit_code,
                 raw_log_cas_hash = excluded.raw_log_cas_hash,
                 distilled_json = excluded.distilled_json,
                 duration_ms = excluded.duration_ms,
                 outputs_json = excluded.outputs_json,
-                created_at = excluded.created_at
+                created_at = excluded.created_at,
+                last_accessed_at = excluded.last_accessed_at
             "#,
         )
         .bind(&entry.action_key)
@@ -693,6 +722,7 @@ impl CasStore {
         .bind(&entry.distilled_json)
         .bind(entry.duration_ms as i64)
         .bind(&outputs_raw)
+        .bind(now)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -1612,6 +1642,274 @@ impl CasStore {
         Ok((count, stored_bytes))
     }
 
+    /// Returns deduplicated byte total across distinct `cas_hash` values in `compiler_cache`.
+    pub async fn compiler_cache_distinct_bytes(&self) -> Result<u64> {
+        let row = sqlx::query(
+            "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM (SELECT cas_hash, MAX(size_bytes) AS size_bytes FROM compiler_cache GROUP BY cas_hash)",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row.get::<i64, _>("total_bytes").max(0) as u64)
+    }
+
+    /// Walks `cas/objects` and returns total bytes of published (non-`.`-prefixed) blob files.
+    pub async fn cas_objects_disk_bytes(&self) -> Result<u64> {
+        let objects_dir = self.objects_dir.clone();
+        tokio::task::spawn_blocking(move || -> Result<u64> {
+            let mut total = 0u64;
+            for entry_res in walkdir::WalkDir::new(&objects_dir) {
+                let entry = entry_res.map_err(|e| anyhow::anyhow!("walk CAS objects: {e}"))?;
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                let Some(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if name.starts_with('.') {
+                    continue;
+                }
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+            Ok(total)
+        })
+        .await?
+    }
+
+    fn snapshot_pinned_hashes(&self) -> HashSet<String> {
+        self.active_runs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pinned_counts
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    async fn evict_compiler_cache_to_quota(
+        &self,
+        max_bytes: u64,
+        pinned_hashes: &HashSet<String>,
+        batch_size: usize,
+    ) -> Result<(u64, u64, HashSet<String>)> {
+        let agg_rows = sqlx::query(
+            "SELECT cas_hash, COUNT(*) AS cnt, MAX(size_bytes) AS sz FROM compiler_cache GROUP BY cas_hash",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut ref_counts: HashMap<String, u64> = HashMap::new();
+        let mut hash_sizes: HashMap<String, u64> = HashMap::new();
+        for row in agg_rows {
+            let raw_hash: String = row.get("cas_hash");
+            let cnt = row.get::<i64, _>("cnt").max(0) as u64;
+            let sz = row.get::<i64, _>("sz").max(0) as u64;
+            let key =
+                validate_sha256_hex(&raw_hash).unwrap_or_else(|_| raw_hash.to_ascii_lowercase());
+            *ref_counts.entry(key.clone()).or_insert(0) += cnt;
+            let entry_sz = hash_sizes.entry(key).or_insert(0);
+            *entry_sz = (*entry_sz).max(sz);
+        }
+        let mut distinct_bytes: u64 = hash_sizes.values().copied().fold(0u64, u64::saturating_add);
+        if distinct_bytes <= max_bytes {
+            return Ok((0, 0, HashSet::new()));
+        }
+
+        let mut to_delete: Vec<i64> = Vec::new();
+        let mut evicted_hashes: HashSet<String> = HashSet::new();
+        let mut evicted_bytes = 0u64;
+        let mut last_ts = i64::MIN;
+        let mut last_rowid = 0i64;
+        'outer: loop {
+            let rows = sqlx::query(
+                "SELECT rowid, last_accessed_at, cas_hash FROM compiler_cache \
+                 WHERE (last_accessed_at > ?) OR (last_accessed_at = ? AND rowid > ?) \
+                 ORDER BY last_accessed_at ASC, rowid ASC LIMIT ?",
+            )
+            .bind(last_ts)
+            .bind(last_ts)
+            .bind(last_rowid)
+            .bind(GC_PAGE_SIZE)
+            .fetch_all(&self.pool)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                let rowid: i64 = row.get("rowid");
+                let ts: i64 = row.get("last_accessed_at");
+                let raw_hash: String = row.get("cas_hash");
+                last_ts = ts;
+                last_rowid = rowid;
+                let key = validate_sha256_hex(&raw_hash)
+                    .unwrap_or_else(|_| raw_hash.to_ascii_lowercase());
+                if pinned_hashes.contains(&key) {
+                    continue;
+                }
+                to_delete.push(rowid);
+                if let Some(rc) = ref_counts.get_mut(&key) {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 {
+                        let sz = hash_sizes.get(&key).copied().unwrap_or(0);
+                        distinct_bytes = distinct_bytes.saturating_sub(sz);
+                        evicted_bytes = evicted_bytes.saturating_add(sz);
+                        evicted_hashes.insert(key);
+                    }
+                }
+                if distinct_bytes <= max_bytes {
+                    break 'outer;
+                }
+            }
+        }
+        let deleted =
+            delete_rowids_in_batches(&self.pool, "compiler_cache", &to_delete, batch_size).await?;
+        Ok((deleted, evicted_bytes, evicted_hashes))
+    }
+
+    async fn evict_all_caches_to_disk_quota(
+        &self,
+        max_bytes: u64,
+        current_disk_bytes: u64,
+        blob_sizes: &HashMap<String, u64>,
+        pinned_hashes: &HashSet<String>,
+        batch_size: usize,
+    ) -> Result<Option<(u64, u64, HashSet<String>)>> {
+        if current_disk_bytes <= max_bytes {
+            return Ok(None);
+        }
+        struct QuotaCandidate {
+            ts: i64,
+            is_compiler: bool,
+            rowid: i64,
+            hashes: Vec<String>,
+        }
+
+        let mut read_tx = self.pool.begin().await?;
+        let mut protected_hashes = gc_collect_run_hashes_paged(&mut read_tx, GC_PAGE_SIZE).await?;
+        protected_hashes.extend(pinned_hashes.iter().cloned());
+
+        let mut ref_counts: HashMap<String, u64> = HashMap::new();
+        let mut candidates: Vec<QuotaCandidate> = Vec::new();
+
+        let mut last_cc_rowid = 0i64;
+        loop {
+            let rows = sqlx::query(
+                "SELECT rowid, last_accessed_at, cas_hash FROM compiler_cache WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            )
+            .bind(last_cc_rowid)
+            .bind(GC_PAGE_SIZE)
+            .fetch_all(&mut *read_tx)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                last_cc_rowid = row.get("rowid");
+                let ts: i64 = row.get("last_accessed_at");
+                let raw_hash: String = row.get("cas_hash");
+                let mut hashes = Vec::new();
+                if let Ok(hex) = validate_sha256_hex(&raw_hash) {
+                    *ref_counts.entry(hex.clone()).or_insert(0) += 1;
+                    hashes.push(hex);
+                }
+                candidates.push(QuotaCandidate {
+                    ts,
+                    is_compiler: true,
+                    rowid: last_cc_rowid,
+                    hashes,
+                });
+            }
+        }
+
+        let mut last_ac_rowid = 0i64;
+        loop {
+            let rows = sqlx::query(
+                "SELECT rowid, COALESCE(NULLIF(last_accessed_at, 0), created_at) AS effective_ts, raw_log_cas_hash, outputs_json \
+                 FROM action_cache WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+            )
+            .bind(last_ac_rowid)
+            .bind(GC_PAGE_SIZE)
+            .fetch_all(&mut *read_tx)
+            .await?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                last_ac_rowid = row.get("rowid");
+                let ts: i64 = row.get("effective_ts");
+                let mut hash_set: HashSet<String> = HashSet::new();
+                let raw_log: String = row.get("raw_log_cas_hash");
+                if let Ok(hex) = validate_sha256_hex(&raw_log) {
+                    hash_set.insert(hex);
+                }
+                let outputs_json: Option<String> = row.get("outputs_json");
+                if let Some(oj) = outputs_json {
+                    extract_sha256_digests(&oj, &mut hash_set);
+                }
+                let hashes: Vec<String> = hash_set.into_iter().collect();
+                for h in &hashes {
+                    *ref_counts.entry(h.clone()).or_insert(0) += 1;
+                }
+                candidates.push(QuotaCandidate {
+                    ts,
+                    is_compiler: false,
+                    rowid: last_ac_rowid,
+                    hashes,
+                });
+            }
+        }
+        read_tx.commit().await?;
+
+        candidates.sort_by_key(|c| (c.ts, c.is_compiler, c.rowid));
+
+        let mut remaining_bytes = current_disk_bytes;
+        let mut cc_rowids: Vec<i64> = Vec::new();
+        let mut ac_rowids: Vec<i64> = Vec::new();
+        let mut evicted_hashes: HashSet<String> = HashSet::new();
+        let mut evicted_bytes = 0u64;
+
+        for c in candidates {
+            if remaining_bytes <= max_bytes {
+                break;
+            }
+            if c.hashes.iter().any(|h| pinned_hashes.contains(h)) {
+                continue;
+            }
+            if c.hashes.iter().all(|h| protected_hashes.contains(h)) {
+                continue;
+            }
+            if c.is_compiler {
+                cc_rowids.push(c.rowid);
+            } else {
+                ac_rowids.push(c.rowid);
+            }
+            for h in c.hashes {
+                if let Some(rc) = ref_counts.get_mut(&h) {
+                    *rc = rc.saturating_sub(1);
+                    if *rc == 0 && !protected_hashes.contains(&h) {
+                        let sz = blob_sizes.get(&h).copied().unwrap_or(0);
+                        remaining_bytes = remaining_bytes.saturating_sub(sz);
+                        evicted_bytes = evicted_bytes.saturating_add(sz);
+                        evicted_hashes.insert(h);
+                    }
+                }
+            }
+        }
+
+        if cc_rowids.is_empty() && ac_rowids.is_empty() {
+            return Ok(None);
+        }
+        let deleted_cc =
+            delete_rowids_in_batches(&self.pool, "compiler_cache", &cc_rowids, batch_size).await?;
+        let deleted_ac =
+            delete_rowids_in_batches(&self.pool, "action_cache", &ac_rowids, batch_size).await?;
+        Ok(Some((
+            deleted_cc.saturating_add(deleted_ac),
+            evicted_bytes,
+            evicted_hashes,
+        )))
+    }
+
     /// Prunes action_cache entries older than `max_age_secs` and removes unreferenced CAS blobs
     /// (protecting any blobs created or referenced during active in-flight runs).
     pub async fn gc(&self, max_age_secs: u64) -> Result<GcStats> {
@@ -1629,6 +1927,8 @@ impl CasStore {
             max_age_secs,
             min_blob_age_secs,
             runs_max_age_secs: None,
+            compiler_cache_max_bytes: None,
+            gc_max_bytes: None,
         })
         .await
     }
@@ -1693,6 +1993,19 @@ impl CasStore {
         };
         tx.commit().await?;
 
+        let mut quota_evicted_entries = 0u64;
+        let mut quota_evicted_bytes = 0u64;
+        let mut quota_evicted_hashes: HashSet<String> = HashSet::new();
+        let pinned_hashes = self.snapshot_pinned_hashes();
+        if let Some(cc_cap) = opts.compiler_cache_max_bytes {
+            let (ev_cnt, ev_bytes, ev_hashes) = self
+                .evict_compiler_cache_to_quota(cc_cap, &pinned_hashes, GC_LRU_DELETE_BATCH_SIZE)
+                .await?;
+            quota_evicted_entries = quota_evicted_entries.saturating_add(ev_cnt);
+            quota_evicted_bytes = quota_evicted_bytes.saturating_add(ev_bytes);
+            quota_evicted_hashes.extend(ev_hashes);
+        }
+
         let mut read_tx = self.pool.begin().await?;
         let live_hashes = gc_collect_live_hashes_paged(&mut read_tx, GC_PAGE_SIZE).await?;
         read_tx.commit().await?;
@@ -1710,85 +2023,201 @@ impl CasStore {
                 .saturating_mul(1_000),
         );
 
-        let objects_dir = self.objects_dir.clone();
-        let active_runs = Arc::clone(&self.active_runs);
-        let (removed_blobs, freed_bytes) =
-            tokio::task::spawn_blocking(move || -> Result<(u64, u64)> {
-                let mut removed = 0u64;
-                let mut freed = 0u64;
-                for entry_res in walkdir::WalkDir::new(&objects_dir) {
-                    let entry = entry_res.map_err(|e| anyhow::anyhow!("walk CAS objects: {e}"))?;
-                    if !entry.file_type().is_file() {
-                        continue;
-                    }
-                    let Some(name) = entry.file_name().to_str() else {
-                        continue;
-                    };
-                    if name.starts_with('.') {
-                        if !name.contains(".tmp.") {
-                            continue;
-                        }
-                        let Ok(meta) = entry.metadata() else {
-                            continue;
-                        };
-                        let mtime_ms = system_time_ms(meta.modified().ok());
-                        let guard = active_runs
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        let preserve = match (
-                            mtime_ms,
-                            guard.protect_after_ms(Some(tmp_cutoff_ms), start_epoch, now_ms),
-                        ) {
-                            (Some(m), Some(cutoff)) => m >= cutoff,
-                            _ => true,
-                        };
-                        if preserve {
-                            continue;
-                        }
-                        if std::fs::remove_file(entry.path()).is_ok() {
-                            removed += 1;
-                            freed += meta.len();
-                        }
-                        continue;
-                    }
-                    let key = name.to_ascii_lowercase();
-                    if live_hashes.contains(&key) {
-                        continue;
-                    }
-                    let Ok(meta) = entry.metadata() else {
-                        continue;
-                    };
-                    let mtime_ms = system_time_ms(meta.modified().ok());
-                    // Hold `active_runs` lock across pin/grace verification and unlink so
-                    // concurrent `put_blob` deduplication cannot race with `remove_file`.
-                    let guard = active_runs
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if guard.should_preserve_blob(
-                        &key,
-                        mtime_ms,
-                        explicit_grace,
-                        start_epoch,
-                        now_ms,
-                    ) {
-                        continue;
-                    }
-                    if std::fs::remove_file(entry.path()).is_ok() {
-                        removed += 1;
-                        freed += meta.len();
-                    }
-                }
-                Ok((removed, freed))
-            })
-            .await??;
+        let collect_sizes = opts.gc_max_bytes.is_some();
+        let (mut removed_blobs, mut freed_bytes, mut cas_objects_bytes, blob_sizes) =
+            sweep_cas_objects(
+                self.objects_dir.clone(),
+                Arc::clone(&self.active_runs),
+                live_hashes,
+                quota_evicted_hashes.clone(),
+                explicit_grace,
+                Some(tmp_cutoff_ms),
+                start_epoch,
+                now_ms,
+                collect_sizes,
+            )
+            .await?;
+
+        if let Some(total_cap) = opts.gc_max_bytes {
+            let pinned_now = self.snapshot_pinned_hashes();
+            if let Some((ev_cnt, ev_bytes, ev_hashes)) = self
+                .evict_all_caches_to_disk_quota(
+                    total_cap,
+                    cas_objects_bytes,
+                    &blob_sizes,
+                    &pinned_now,
+                    GC_LRU_DELETE_BATCH_SIZE,
+                )
+                .await?
+            {
+                quota_evicted_entries = quota_evicted_entries.saturating_add(ev_cnt);
+                quota_evicted_bytes = quota_evicted_bytes.saturating_add(ev_bytes);
+                quota_evicted_hashes.extend(ev_hashes);
+                let mut read_tx2 = self.pool.begin().await?;
+                let live_after = gc_collect_live_hashes_paged(&mut read_tx2, GC_PAGE_SIZE).await?;
+                read_tx2.commit().await?;
+                let (rm2, freed2, disk2, _) = sweep_cas_objects(
+                    self.objects_dir.clone(),
+                    Arc::clone(&self.active_runs),
+                    live_after,
+                    quota_evicted_hashes,
+                    explicit_grace,
+                    None,
+                    start_epoch,
+                    now_ms,
+                    false,
+                )
+                .await?;
+                removed_blobs = removed_blobs.saturating_add(rm2);
+                freed_bytes = freed_bytes.saturating_add(freed2);
+                cas_objects_bytes = disk2;
+            }
+        }
+
+        let compiler_cache_distinct_bytes = self.compiler_cache_distinct_bytes().await?;
 
         Ok(GcStats {
             removed_cache_entries,
             removed_runs,
             removed_blobs,
             freed_bytes,
+            quota_evicted_entries,
+            quota_evicted_bytes,
+            compiler_cache_distinct_bytes,
+            cas_objects_bytes,
         })
     }
+}
+
+async fn delete_rowids_in_batches(
+    pool: &SqlitePool,
+    table: &str,
+    rowids: &[i64],
+    batch_size: usize,
+) -> Result<u64> {
+    if rowids.is_empty() {
+        return Ok(0);
+    }
+    let prefix = match table {
+        "compiler_cache" => "DELETE FROM compiler_cache WHERE rowid IN (",
+        "action_cache" => "DELETE FROM action_cache WHERE rowid IN (",
+        other => anyhow::bail!("unsupported table for batched delete: {other}"),
+    };
+    let step = batch_size.max(1);
+    let mut total = 0u64;
+    for chunk in rowids.chunks(step) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::Sqlite>::new(prefix);
+        let mut separated = qb.separated(",");
+        for &rowid in chunk {
+            separated.push_bind(rowid);
+        }
+        separated.push_unseparated(")");
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        total = total.saturating_add(qb.build().execute(&mut *tx).await?.rows_affected());
+        tx.commit().await?;
+    }
+    Ok(total)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sweep_cas_objects(
+    objects_dir: PathBuf,
+    active_runs: Arc<Mutex<ActiveRunsState>>,
+    live_hashes: HashSet<String>,
+    quota_evicted_hashes: HashSet<String>,
+    explicit_grace: Option<u64>,
+    tmp_cutoff_ms: Option<u64>,
+    start_epoch: u64,
+    now_ms: u64,
+    collect_sizes: bool,
+) -> Result<(u64, u64, u64, HashMap<String, u64>)> {
+    tokio::task::spawn_blocking(move || -> Result<(u64, u64, u64, HashMap<String, u64>)> {
+        let mut removed = 0u64;
+        let mut freed = 0u64;
+        let mut remaining_bytes = 0u64;
+        let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+        for entry_res in walkdir::WalkDir::new(&objects_dir) {
+            let entry = entry_res.map_err(|e| anyhow::anyhow!("walk CAS objects: {e}"))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if name.starts_with('.') {
+                if !name.contains(".tmp.") {
+                    continue;
+                }
+                let Some(cutoff_base) = tmp_cutoff_ms else {
+                    continue;
+                };
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let mtime_ms = system_time_ms(meta.modified().ok());
+                let guard = active_runs
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let preserve = match (
+                    mtime_ms,
+                    guard.protect_after_ms(Some(cutoff_base), start_epoch, now_ms),
+                ) {
+                    (Some(m), Some(cutoff)) => m >= cutoff,
+                    _ => true,
+                };
+                if preserve {
+                    continue;
+                }
+                if std::fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                    freed += meta.len();
+                }
+                continue;
+            }
+            let key = name.to_ascii_lowercase();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            let file_len = meta.len();
+            if live_hashes.contains(&key) {
+                remaining_bytes = remaining_bytes.saturating_add(file_len);
+                if collect_sizes {
+                    blob_sizes.insert(key, file_len);
+                }
+                continue;
+            }
+            let mtime_ms = system_time_ms(meta.modified().ok());
+            let grace = if quota_evicted_hashes.contains(&key) {
+                None
+            } else {
+                explicit_grace
+            };
+            // Hold `active_runs` lock across pin/grace verification and unlink so
+            // concurrent `put_blob` deduplication cannot race with `remove_file`.
+            let guard = active_runs
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.should_preserve_blob(&key, mtime_ms, grace, start_epoch, now_ms) {
+                drop(guard);
+                remaining_bytes = remaining_bytes.saturating_add(file_len);
+                if collect_sizes {
+                    blob_sizes.insert(key, file_len);
+                }
+                continue;
+            }
+            if std::fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+                freed += file_len;
+            } else {
+                remaining_bytes = remaining_bytes.saturating_add(file_len);
+                if collect_sizes {
+                    blob_sizes.insert(key, file_len);
+                }
+            }
+        }
+        Ok((removed, freed, remaining_bytes, blob_sizes))
+    })
+    .await?
 }
 
 fn existing_blob_matches(
@@ -1951,36 +2380,11 @@ where
     Ok(())
 }
 
-async fn gc_collect_live_hashes_paged(
+async fn gc_collect_run_hashes_paged(
     conn: &mut sqlx::SqliteConnection,
     page_size: i64,
 ) -> Result<HashSet<String>> {
     let mut live_hashes: HashSet<String> = HashSet::new();
-    let mut last_cache_rowid = 0i64;
-    loop {
-        let rows = sqlx::query(
-            "SELECT rowid, raw_log_cas_hash, outputs_json FROM action_cache WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
-        )
-        .bind(last_cache_rowid)
-        .bind(page_size)
-        .fetch_all(&mut *conn)
-        .await?;
-        if rows.is_empty() {
-            break;
-        }
-        for r in &rows {
-            last_cache_rowid = r.get("rowid");
-            let h: String = r.get("raw_log_cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&h) {
-                live_hashes.insert(hex);
-            }
-            let outputs_json: Option<String> = r.get("outputs_json");
-            if let Some(oj) = outputs_json {
-                extract_sha256_digests(&oj, &mut live_hashes);
-            }
-        }
-    }
-
     let mut last_run_rowid = 0i64;
     loop {
         let rows = sqlx::query(
@@ -2004,6 +2408,38 @@ async fn gc_collect_live_hashes_paged(
             let prov_bundle: String = r.get("provenance_bundle_cas_hash");
             if let Ok(hex) = validate_sha256_hex(&prov_bundle) {
                 live_hashes.insert(hex);
+            }
+        }
+    }
+    Ok(live_hashes)
+}
+
+async fn gc_collect_live_hashes_paged(
+    conn: &mut sqlx::SqliteConnection,
+    page_size: i64,
+) -> Result<HashSet<String>> {
+    let mut live_hashes = gc_collect_run_hashes_paged(&mut *conn, page_size).await?;
+    let mut last_cache_rowid = 0i64;
+    loop {
+        let rows = sqlx::query(
+            "SELECT rowid, raw_log_cas_hash, outputs_json FROM action_cache WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+        )
+        .bind(last_cache_rowid)
+        .bind(page_size)
+        .fetch_all(&mut *conn)
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        for r in &rows {
+            last_cache_rowid = r.get("rowid");
+            let h: String = r.get("raw_log_cas_hash");
+            if let Ok(hex) = validate_sha256_hex(&h) {
+                live_hashes.insert(hex);
+            }
+            let outputs_json: Option<String> = r.get("outputs_json");
+            if let Some(oj) = outputs_json {
+                extract_sha256_digests(&oj, &mut live_hashes);
             }
         }
     }
@@ -2240,6 +2676,33 @@ async fn apply_schema_migrations(pool: &SqlitePool) -> Result<()> {
         .execute(&mut *tx)
         .await?;
         record_migration(&mut tx, 8, "v8_mutant_cache", now).await?;
+    }
+
+    if !applied.contains(&9) {
+        let cols = sqlx::query("PRAGMA table_info(action_cache);")
+            .fetch_all(&mut *tx)
+            .await?;
+        if !cols
+            .iter()
+            .any(|row| row.get::<String, _>("name") == "last_accessed_at")
+        {
+            sqlx::query(
+                "ALTER TABLE action_cache ADD COLUMN last_accessed_at INTEGER NOT NULL DEFAULT 0;",
+            )
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query(
+                "UPDATE action_cache SET last_accessed_at = created_at WHERE last_accessed_at = 0;",
+            )
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_action_cache_last_accessed ON action_cache(last_accessed_at);",
+        )
+        .execute(&mut *tx)
+        .await?;
+        record_migration(&mut tx, 9, "v9_action_cache_last_accessed", now).await?;
     }
 
     tx.commit().await?;
@@ -3500,6 +3963,7 @@ mod tests {
                     max_age_secs: 0,
                     min_blob_age_secs: 0,
                     runs_max_age_secs: None,
+                    ..Default::default()
                 },
                 async move {
                     let h = cas_for_hook.put_blob(b"mid-sweep-fresh-201").await.unwrap();
@@ -3649,10 +4113,10 @@ mod tests {
                 .unwrap();
         assert_eq!(
             mig_rows.iter().map(|(v, _)| *v).collect::<Vec<_>>(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
         );
         let idx_names: Vec<String> = sqlx::query_scalar(
-            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_mutant_cache_created_at', 'idx_mutant_cache_repo_created', 'idx_runs_repo_state_created', 'idx_runs_state_created') ORDER BY name",
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_action_cache_created_at', 'idx_action_cache_last_accessed', 'idx_mutant_cache_created_at', 'idx_mutant_cache_repo_created', 'idx_runs_repo_state_created', 'idx_runs_state_created') ORDER BY name",
         )
         .fetch_all(&cas.pool)
         .await
@@ -3661,6 +4125,7 @@ mod tests {
             idx_names,
             vec![
                 "idx_action_cache_created_at",
+                "idx_action_cache_last_accessed",
                 "idx_mutant_cache_created_at",
                 "idx_mutant_cache_repo_created",
                 "idx_runs_repo_state_created",
@@ -3863,6 +4328,7 @@ mod tests {
                 max_age_secs: 3600,
                 min_blob_age_secs: 60,
                 runs_max_age_secs: Some(3_600),
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4404,6 +4870,7 @@ mod tests {
                 max_age_secs: 0,
                 min_blob_age_secs: 0,
                 runs_max_age_secs: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4584,6 +5051,7 @@ mod tests {
                 max_age_secs: 3600,
                 min_blob_age_secs: 0,
                 runs_max_age_secs: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4640,6 +5108,7 @@ mod tests {
                 max_age_secs: 0,
                 min_blob_age_secs: 0,
                 runs_max_age_secs: None,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -4905,6 +5374,7 @@ mod tests {
             max_age_secs: 60,
             min_blob_age_secs: 300,
             runs_max_age_secs: None,
+            ..Default::default()
         })
         .await
         .unwrap();
@@ -5110,6 +5580,7 @@ mod tests {
                         max_age_secs: 0,
                         min_blob_age_secs: 0,
                         runs_max_age_secs: None,
+                        ..Default::default()
                     })
                     .await
                     .unwrap();
@@ -5156,6 +5627,7 @@ mod tests {
                         max_age_secs: 3600,
                         min_blob_age_secs: 3600,
                         runs_max_age_secs: None,
+                        ..Default::default()
                     })
                     .await
                     .unwrap();
@@ -5279,6 +5751,7 @@ mod tests {
                 max_age_secs: 3600,
                 min_blob_age_secs: 0,
                 runs_max_age_secs: None,
+                ..Default::default()
             }),
         )
         .await
@@ -5386,5 +5859,598 @@ mod tests {
         assert_eq!(stats.removed_cache_entries, 0);
         assert_eq!(cas.get_blob(&blob2).await.unwrap(), b"log-two");
         assert!(cas.get_blob(&blob1).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn issue_418_migration_v9_action_cache_lru_and_distinct_compiler_cache_quota() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+
+        // Simulate a pre-v9 action_cache table lacking last_accessed_at and ensure v9 backfills it.
+        let legacy_dir = tempfile::tempdir().unwrap();
+        let legacy_db = legacy_dir.path().join("sumex.db");
+        std::fs::create_dir_all(legacy_dir.path().join("cas/objects")).unwrap();
+        let legacy_pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(&legacy_db)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at INTEGER NOT NULL)",
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        for v in 1..=8 {
+            sqlx::query(
+                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, 1)",
+            )
+            .bind(v)
+            .bind(format!("v{v}"))
+            .execute(&legacy_pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "CREATE TABLE action_cache (action_key TEXT PRIMARY KEY, exit_code INTEGER NOT NULL, raw_log_cas_hash TEXT NOT NULL, distilled_json TEXT, duration_ms INTEGER NOT NULL, outputs_json TEXT, created_at INTEGER NOT NULL)",
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO action_cache (action_key, exit_code, raw_log_cas_hash, distilled_json, duration_ms, outputs_json, created_at) VALUES ('old', 0, 'sha256:00', NULL, 1, NULL, 12345)",
+        )
+        .execute(&legacy_pool)
+        .await
+        .unwrap();
+        legacy_pool.close().await;
+
+        let migrated = CasStore::open(legacy_dir.path()).await.unwrap();
+        let backfilled: i64 = sqlx::query_scalar(
+            "SELECT last_accessed_at FROM action_cache WHERE action_key = 'old'",
+        )
+        .fetch_one(&migrated.pool)
+        .await
+        .unwrap();
+        assert_eq!(backfilled, 12345);
+        // Re-opening is idempotent.
+        let _reopened = CasStore::open(legacy_dir.path()).await.unwrap();
+
+        // Action cache hit refreshes last_accessed_at only after ACTION_CACHE_TOUCH_INTERVAL_MS.
+        let log_h = cas.put_blob(b"act-log").await.unwrap();
+        cas.put_action_cache(&ActionCacheEntry {
+            action_key: "touch".into(),
+            exit_code: 0,
+            raw_log_cas_hash: log_h,
+            distilled_json: None,
+            duration_ms: 5,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+        let now_ms = unix_now_ms() as i64;
+        let recent_ts = now_ms - (ACTION_CACHE_TOUCH_INTERVAL_MS / 2);
+        sqlx::query("UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'touch'")
+            .bind(recent_ts)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        assert!(cas.get_action_cache("touch").await.unwrap().is_some());
+        let after_throttled: i64 = sqlx::query_scalar(
+            "SELECT last_accessed_at FROM action_cache WHERE action_key = 'touch'",
+        )
+        .fetch_one(&cas.pool)
+        .await
+        .unwrap();
+        assert_eq!(after_throttled, recent_ts);
+
+        let stale_ts = now_ms - ACTION_CACHE_TOUCH_INTERVAL_MS - 1_000;
+        sqlx::query("UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'touch'")
+            .bind(stale_ts)
+            .execute(&cas.pool)
+            .await
+            .unwrap();
+        assert!(cas.get_action_cache("touch").await.unwrap().is_some());
+        let after_touch: i64 = sqlx::query_scalar(
+            "SELECT last_accessed_at FROM action_cache WHERE action_key = 'touch'",
+        )
+        .fetch_one(&cas.pool)
+        .await
+        .unwrap();
+        assert!(after_touch > stale_ts);
+
+        // Deduplicated compiler_cache quota: two keys sharing a 103-byte blob + one hot 107-byte blob.
+        let cc_dir = tempfile::tempdir().unwrap();
+        let cc_cas = CasStore::open(cc_dir.path()).await.unwrap();
+        let shared = vec![b'a'; 103];
+        let hot = vec![b'b'; 107];
+        let k_dup1 = "a".repeat(64);
+        let k_dup2 = "b".repeat(64);
+        let k_hot = "c".repeat(64);
+        let m1 = cc_cas
+            .put_compiler_cache_entry(&k_dup1, &shared)
+            .await
+            .unwrap();
+        let _m2 = cc_cas
+            .put_compiler_cache_entry(&k_dup2, &shared)
+            .await
+            .unwrap();
+        let mh = cc_cas.put_compiler_cache_entry(&k_hot, &hot).await.unwrap();
+        std::fs::write(cc_cas.objects_dir.join(".tmp.ignored"), b"1234567890").unwrap();
+
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 30_000)
+            .bind(&k_dup1)
+            .execute(&cc_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 20_000)
+            .bind(&k_dup2)
+            .execute(&cc_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 10_000)
+            .bind(&k_hot)
+            .execute(&cc_cas.pool)
+            .await
+            .unwrap();
+
+        assert_eq!(cc_cas.compiler_cache_stats().await.unwrap(), (3, 313));
+        assert_eq!(cc_cas.compiler_cache_distinct_bytes().await.unwrap(), 210);
+        assert_eq!(cc_cas.cas_objects_disk_bytes().await.unwrap(), 210);
+
+        // Cap of 210 triggers zero evictions because distinct bytes == 210 (even though SUM == 313).
+        let noop_stats = cc_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: Some(210),
+                gc_max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(noop_stats.quota_evicted_entries, 0);
+        assert_eq!(noop_stats.quota_evicted_bytes, 0);
+        assert_eq!(noop_stats.compiler_cache_distinct_bytes, 210);
+        assert_eq!(noop_stats.cas_objects_bytes, 210);
+
+        // Cap of 107 must evict BOTH duplicate keys sharing `shared` before distinct bytes <= 107,
+        // reclaiming the blob immediately despite min_blob_age_secs = 300 while keeping `hot`.
+        let ev_stats = cc_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: Some(107),
+                gc_max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ev_stats.quota_evicted_entries, 2);
+        assert_eq!(ev_stats.quota_evicted_bytes, 103);
+        assert_eq!(ev_stats.compiler_cache_distinct_bytes, 107);
+        assert_eq!(ev_stats.cas_objects_bytes, 107);
+        assert!(
+            cc_cas
+                .head_compiler_cache_entry(&k_dup1)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cc_cas
+                .head_compiler_cache_entry(&k_dup2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            cc_cas
+                .head_compiler_cache_entry(&k_hot)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(cc_cas.get_blob(&m1.cas_hash).await.is_err());
+        assert!(cc_cas.get_blob(&mh.cas_hash).await.is_ok());
+
+        // Pinning protects oldest entry while newer unpinned entry is evicted.
+        let pin_dir = tempfile::tempdir().unwrap();
+        let pin_cas = CasStore::open(pin_dir.path()).await.unwrap();
+        let p_old_bytes = vec![b'p'; 80];
+        let p_new_bytes = vec![b'q'; 80];
+        let k_old = "d".repeat(64);
+        let k_new = "e".repeat(64);
+        let mo = pin_cas
+            .put_compiler_cache_entry(&k_old, &p_old_bytes)
+            .await
+            .unwrap();
+        let mn = pin_cas
+            .put_compiler_cache_entry(&k_new, &p_new_bytes)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 20_000)
+            .bind(&k_old)
+            .execute(&pin_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 10_000)
+            .bind(&k_new)
+            .execute(&pin_cas.pool)
+            .await
+            .unwrap();
+        // Backdate both blobs past the 5s active-run mtime grace window so only explicit pinning protects mo.
+        let ten_secs_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10);
+        for hash in [&mo.cas_hash, &mn.cas_hash] {
+            let p = pin_cas
+                .objects_dir
+                .join(Sha256Digest::parse(hash).unwrap().relative_object_path());
+            std::fs::File::open(&p)
+                .unwrap()
+                .set_modified(ten_secs_ago)
+                .unwrap();
+        }
+        let active = pin_cas.enter_active_run();
+        {
+            let mut guard = pin_cas.active_runs.lock().unwrap();
+            let d = Sha256Digest::parse(&mo.cas_hash).unwrap();
+            guard.pin_for_active_runs(d.hex());
+        }
+        let pin_stats = pin_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: Some(80),
+                gc_max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(pin_stats.quota_evicted_entries, 1);
+        assert_eq!(pin_stats.quota_evicted_bytes, 80);
+        assert!(
+            pin_cas
+                .head_compiler_cache_entry(&k_old)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            pin_cas
+                .head_compiler_cache_entry(&k_new)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(pin_cas.get_blob(&mo.cas_hash).await.is_ok());
+        assert!(pin_cas.get_blob(&mn.cas_hash).await.is_err());
+        drop(active);
+
+        // Combined gc_max_bytes evicts across compiler_cache and action_cache (with outputs),
+        // tracks shared refcounts accurately, skips runs-rooted blobs, and converges disk <= cap.
+        let disk_dir = tempfile::tempdir().unwrap();
+        let disk_cas = CasStore::open(disk_dir.path()).await.unwrap();
+        let run_blob = disk_cas.put_blob(&[b'r'; 60]).await.unwrap();
+        let run_blob2 = disk_cas.put_blob(&[b'x'; 60]).await.unwrap();
+        let ac_log = disk_cas.put_blob(&[b'l'; 50]).await.unwrap();
+        let ac_out = disk_cas.put_blob(&[b'o'; 50]).await.unwrap();
+        let cc_drop_key = "1".repeat(64);
+        let cc_blob_key = "f".repeat(64);
+        let _cc_drop_meta = disk_cas
+            .put_compiler_cache_entry(&cc_drop_key, &[b'c'; 100])
+            .await
+            .unwrap();
+        let cc_meta = disk_cas
+            .put_compiler_cache_entry(&cc_blob_key, &[b'c'; 100])
+            .await
+            .unwrap();
+        disk_cas
+            .upsert_run(&StoredRun {
+                run_id: "r1".into(),
+                repo_id: "org/r".into(),
+                base_commit: "abc".into(),
+                virtual_tree_hash: "sha256:v".into(),
+                state: "PASSED".into(),
+                patch_to_feedback_ms: 1,
+                policy_json: "{}".into(),
+                steps_json: "[]".into(),
+                diagnostics_json: "[]".into(),
+                provenance_cas_hash: run_blob.clone(),
+                provenance_bundle_cas_hash: run_blob2.clone(),
+                actor_json: "{}".into(),
+                actor_id: "a".into(),
+                actor_kind: "HUMAN".into(),
+                model_name: None,
+                session_id: None,
+                attempt_number: 0,
+                tokens_saved: 0,
+                compute_vcpu_ms: 0,
+                cache_hits_exact: 0,
+                cache_hits_ast: 0,
+                cache_misses: 0,
+                eval_verdicts_json: "[]".into(),
+            })
+            .await
+            .unwrap();
+        disk_cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: "ac-run-rooted".into(),
+                exit_code: 0,
+                raw_log_cas_hash: run_blob.clone(),
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![],
+            })
+            .await
+            .unwrap();
+        disk_cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: "ac-shared-drop".into(),
+                exit_code: 0,
+                raw_log_cas_hash: ac_log.clone(),
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![],
+            })
+            .await
+            .unwrap();
+        disk_cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: "ac-shared-keep".into(),
+                exit_code: 0,
+                raw_log_cas_hash: ac_log.clone(),
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![],
+            })
+            .await
+            .unwrap();
+        disk_cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: "ac-evict".into(),
+                exit_code: 0,
+                raw_log_cas_hash: run_blob2.clone(),
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![CachedOutputFile {
+                    path: "out.bin".into(),
+                    cas_hash: ac_out.clone(),
+                    mode: 0o644,
+                }],
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'ac-run-rooted'",
+        )
+        .bind(now_ms - 50_000)
+        .execute(&disk_cas.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'ac-shared-drop'",
+        )
+        .bind(now_ms - 40_000)
+        .execute(&disk_cas.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 35_000)
+            .bind(&cc_drop_key)
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'ac-evict'")
+            .bind(now_ms - 30_000)
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'ac-shared-keep'",
+        )
+        .bind(now_ms - 15_000)
+        .execute(&disk_cas.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE compiler_cache SET last_accessed_at = ? WHERE cache_key = ?")
+            .bind(now_ms - 10_000)
+            .bind(&cc_blob_key)
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+
+        let disk_stats = disk_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: None,
+                gc_max_bytes: Some(270),
+            })
+            .await
+            .unwrap();
+        assert_eq!(disk_stats.quota_evicted_entries, 3);
+        assert_eq!(disk_stats.quota_evicted_bytes, 50);
+        assert_eq!(disk_stats.cas_objects_bytes, 270);
+        assert!(
+            disk_cas
+                .get_action_cache("ac-run-rooted")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            disk_cas
+                .get_action_cache("ac-shared-drop")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            disk_cas
+                .get_action_cache("ac-shared-keep")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            disk_cas
+                .head_compiler_cache_entry(&cc_drop_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            disk_cas
+                .head_compiler_cache_entry(&cc_blob_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            disk_cas
+                .get_action_cache("ac-evict")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(disk_cas.get_blob(&ac_log).await.is_ok());
+        assert!(disk_cas.get_blob(&ac_out).await.is_err());
+        assert!(disk_cas.get_blob(&run_blob2).await.is_ok());
+        assert!(disk_cas.get_blob(&cc_meta.cas_hash).await.is_ok());
+
+        // Under-quota gc_max_bytes does zero evictions.
+        let disk_noop = disk_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: None,
+                gc_max_bytes: Some(270),
+            })
+            .await
+            .unwrap();
+        assert_eq!(disk_noop.quota_evicted_entries, 0);
+        assert_eq!(disk_noop.cas_objects_bytes, 270);
+
+        // Pinned action_cache blob skips eviction under gc_max_bytes while evicting compiler_cache.
+        let active_disk = disk_cas.enter_active_run();
+        let ac_hot_log = disk_cas.put_blob(&[b'h'; 40]).await.unwrap();
+        disk_cas
+            .put_action_cache(&ActionCacheEntry {
+                action_key: "ac-pinned".into(),
+                exit_code: 0,
+                raw_log_cas_hash: ac_hot_log.clone(),
+                distilled_json: None,
+                duration_ms: 1,
+                outputs: vec![],
+            })
+            .await
+            .unwrap();
+        sqlx::query("UPDATE action_cache SET last_accessed_at = ? WHERE action_key = 'ac-pinned'")
+            .bind(now_ms - 60_000)
+            .execute(&disk_cas.pool)
+            .await
+            .unwrap();
+        assert!(
+            disk_cas
+                .get_action_cache("ac-pinned")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let pin_disk_stats = disk_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: None,
+                gc_max_bytes: Some(210),
+            })
+            .await
+            .unwrap();
+        assert_eq!(pin_disk_stats.quota_evicted_entries, 2);
+        assert_eq!(pin_disk_stats.quota_evicted_bytes, 150);
+        // Active run safety window (5s) still shields freshly created blobs from unlink until active_disk drops.
+        assert_eq!(pin_disk_stats.cas_objects_bytes, 310);
+        assert!(
+            disk_cas
+                .head_compiler_cache_entry(&cc_blob_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            disk_cas
+                .get_action_cache("ac-pinned")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(disk_cas.get_blob(&ac_hot_log).await.is_ok());
+        drop(active_disk);
+
+        // Single-table eviction under gc_max_bytes (non-empty compiler_cache, empty action_cache).
+        let cc_only_dir = tempfile::tempdir().unwrap();
+        let cc_only_cas = CasStore::open(cc_only_dir.path()).await.unwrap();
+        let cc_only_key = "2".repeat(64);
+        cc_only_cas
+            .put_compiler_cache_entry(&cc_only_key, &[b'z'; 90])
+            .await
+            .unwrap();
+        let cc_only_stats = cc_only_cas
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 300,
+                runs_max_age_secs: None,
+                compiler_cache_max_bytes: None,
+                gc_max_bytes: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cc_only_stats.quota_evicted_entries, 1);
+        assert_eq!(cc_only_stats.quota_evicted_bytes, 90);
+        assert_eq!(cc_only_stats.cas_objects_bytes, 0);
+
+        // Direct test of delete_rowids_in_batches (multiple chunks + invalid table).
+        let b_dir = tempfile::tempdir().unwrap();
+        let b_cas = CasStore::open(b_dir.path()).await.unwrap();
+        assert_eq!(
+            delete_rowids_in_batches(&b_cas.pool, "compiler_cache", &[], 2)
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(
+            delete_rowids_in_batches(&b_cas.pool, "invalid_table", &[1], 2)
+                .await
+                .is_err()
+        );
+        let mut rowids = Vec::new();
+        for i in 0..5u8 {
+            let k = format!("{:064x}", i + 1);
+            b_cas.put_compiler_cache_entry(&k, &[i]).await.unwrap();
+            let rid: i64 =
+                sqlx::query_scalar("SELECT rowid FROM compiler_cache WHERE cache_key = ?")
+                    .bind(&k)
+                    .fetch_one(&b_cas.pool)
+                    .await
+                    .unwrap();
+            rowids.push(rid);
+        }
+        assert_eq!(
+            delete_rowids_in_batches(&b_cas.pool, "compiler_cache", &rowids, 2)
+                .await
+                .unwrap(),
+            5
+        );
+        assert_eq!(b_cas.compiler_cache_stats().await.unwrap().0, 0);
     }
 }

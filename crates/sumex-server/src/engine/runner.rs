@@ -6,9 +6,10 @@ use super::merge_queue_exec::{
     PromotedLayer, evaluate_combined_stack_policy, promoted_layer_from_meta,
 };
 use super::pipeline_io::{
-    collect_and_store_outputs, eval_should_run, is_single_normal_component,
-    normalize_rel_path_for_check, overwrite_trusted_pipeline_ts, read_confined_pipeline_ts,
-    redact_bytes_dual, redact_diagnostics_with, redact_str_dual, restore_cached_outputs,
+    collect_and_store_outputs, collect_and_store_outputs_with_bytes, eval_should_run,
+    is_single_normal_component, normalize_rel_path_for_check, overwrite_trusted_pipeline_ts,
+    read_confined_pipeline_ts, redact_bytes_dual, redact_diagnostics_with, redact_str_dual,
+    restore_cached_outputs,
 };
 use super::proto_conv::{policy_to_pb, run_result_to_completed_event, step_to_pb};
 use super::queue::{
@@ -2548,6 +2549,7 @@ impl SumexEngine {
                         let runtime_secrets = self.runtime_secrets.clone();
                         let step_queue = self.step_queue.clone();
                         let metrics_step = self.metrics.clone();
+                        let gc_watermark_step = Arc::clone(&self.gc_watermark);
                         let cancel_rx_step = options.clone();
                         let repo_id_step = sub.repo_id.clone();
                         let pr_key_step = step_pr_key.clone();
@@ -3015,6 +3017,7 @@ impl SumexEngine {
                         }
                         buf
                     };
+                    let raw_log_len = raw_combined.len() as u64;
                     let raw_log_hash = cas.put_blob(&raw_combined).await?;
 
                     let passed = exec.exit_code == 0;
@@ -3088,8 +3091,9 @@ impl SumexEngine {
                             && step.cache_policy == CachePolicy::ReadWrite
                             && !flaky_detected
                         {
-                            let cached_outputs =
-                                collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?;
+                            let (cached_outputs, output_bytes) =
+                                collect_and_store_outputs_with_bytes(&cas, &ws_root, &step.outputs)
+                                    .await?;
                             let entry = ActionCacheEntry {
                                 action_key,
                                 exit_code: exec.exit_code,
@@ -3105,6 +3109,9 @@ impl SumexEngine {
                                     error = %err,
                                     "failed persisting exact action cache entry"
                                 );
+                            } else {
+                                gc_watermark_step
+                                    .note_write(raw_log_len.saturating_add(output_bytes));
                             }
 
                             if let Some(ast_key) = ast_action_key {

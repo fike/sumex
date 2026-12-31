@@ -419,6 +419,14 @@ struct Args {
     #[arg(long, env = "SUMEX_GC_RUNS_MAX_AGE_SECS", default_value_t = 2_592_000)]
     gc_runs_max_age_secs: u64,
 
+    /// Optional deduplicated byte cap for L2 `compiler_cache` LRU eviction (0 disables)
+    #[arg(long, env = "SUMEX_COMPILER_CACHE_MAX_BYTES", default_value_t = 0)]
+    compiler_cache_max_bytes: u64,
+
+    /// Optional total L2 CAS `cas/objects` disk byte cap across caches (0 disables)
+    #[arg(long, env = "SUMEX_GC_MAX_BYTES", default_value_t = 0)]
+    gc_max_bytes: u64,
+
     /// Pipeline cron/interval scheduler tick period in seconds (0 disables)
     #[arg(long, env = "SUMEX_SCHEDULER_TICK_SECS", default_value_t = 30)]
     scheduler_tick_secs: u64,
@@ -1583,6 +1591,10 @@ async fn run_server_with_shutdown(
     .with_gc_max_age_secs(args.gc_max_age_secs)
     .with_gc_min_blob_age_secs(args.gc_min_blob_age_secs)
     .with_gc_runs_max_age_secs((args.gc_runs_max_age_secs > 0).then_some(args.gc_runs_max_age_secs))
+    .with_gc_compiler_cache_max_bytes(
+        (args.compiler_cache_max_bytes > 0).then_some(args.compiler_cache_max_bytes),
+    )
+    .with_gc_max_bytes((args.gc_max_bytes > 0).then_some(args.gc_max_bytes))
     .with_max_concurrent_runs(args.max_concurrent_runs)
     .with_step_queue_config(step_queue_config)
     .with_provenance_signing(provenance_signing)
@@ -2318,6 +2330,8 @@ mod tests {
         assert!(defaults.github_recheck_comments);
         assert_eq!(defaults.gc_min_blob_age_secs, 300);
         assert_eq!(defaults.gc_runs_max_age_secs, 2_592_000);
+        assert_eq!(defaults.compiler_cache_max_bytes, 0);
+        assert_eq!(defaults.gc_max_bytes, 0);
 
         let custom = Args::try_parse_from([
             "sumex-server",
@@ -2338,11 +2352,17 @@ mod tests {
             "60",
             "--gc-runs-max-age-secs",
             "0",
+            "--compiler-cache-max-bytes",
+            "53687091200",
+            "--gc-max-bytes",
+            "107374182400",
         ])
         .unwrap();
         assert!(!custom.github_recheck_comments);
         assert_eq!(custom.gc_min_blob_age_secs, 60);
         assert_eq!(custom.gc_runs_max_age_secs, 0);
+        assert_eq!(custom.compiler_cache_max_bytes, 53_687_091_200);
+        assert_eq!(custom.gc_max_bytes, 107_374_182_400);
         let policy = build_policy_engine(&custom);
         assert!(policy.require_tests_on_src_change);
         assert!(!policy.block_pipeline_edits_by_agent);

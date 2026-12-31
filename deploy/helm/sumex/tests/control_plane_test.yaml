@@ -306,6 +306,8 @@ tests:
       controlPlane.sandboxCgroupParent: /sys/fs/cgroup/sumex
       controlPlane.gc.minBlobAgeSecs: 600
       controlPlane.gc.runsMaxAgeSecs: 1209600
+      controlPlane.gc.compilerCacheMaxBytes: 53687091200
+      controlPlane.gc.maxBytes: 107374182400
       controlPlane.auth.allowedWorkerHosts:
         - 10.0.0.0/8
         - .sumex-system.svc.cluster.local
@@ -371,6 +373,12 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--gc-runs-max-age-secs=1209600"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--compiler-cache-max-bytes=53687091200"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--gc-max-bytes=107374182400"
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--allowed-worker-hosts=10.0.0.0/8,.sumex-system.svc.cluster.local"

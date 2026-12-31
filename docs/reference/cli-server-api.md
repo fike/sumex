@@ -109,6 +109,8 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--gc-max-age-secs` | `SUMEX_GC_MAX_AGE_SECS` | `604800` | Retention window before periodic GC prunes unreferenced artifacts (7 days) |
 | `--gc-min-blob-age-secs` | `SUMEX_GC_MIN_BLOB_AGE_SECS` | `300` | Minimum age grace window before GC may unlink unreferenced CAS blobs (5 minutes) |
 | `--gc-runs-max-age-secs` | `SUMEX_GC_RUNS_MAX_AGE_SECS` | `2592000` | Retention window before GC prunes terminal `runs` rows (30 days; `0` disables) |
+| `--compiler-cache-max-bytes` | `SUMEX_COMPILER_CACHE_MAX_BYTES` | `0` | Optional deduplicated byte cap for L2 `compiler_cache` LRU eviction across distinct `cas_hash` blobs (`0` disables) |
+| `--gc-max-bytes` | `SUMEX_GC_MAX_BYTES` | `0` | Optional total L2 CAS `cas/objects` disk byte cap enforced via LRU eviction across `compiler_cache` and `action_cache` (`0` disables); crossing 95% of either active cap wakes GC asynchronously (debounced) |
 | `--scheduler-tick-secs` | `SUMEX_SCHEDULER_TICK_SECS` | `30` | Pipeline cron/interval scheduler tick period in seconds (`0` disables) |
 
 ### 2.2 Runners, Firecracker MicroVMs & Hybrid Spillover
@@ -280,7 +282,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | `/runs/{run_id}/logs` | `GET` | Yes | Secret-redacted, UTF-8-safe tail slice of a step's raw CAS log (`?step=<STEP_ID>&tail_bytes=<N>`, default `65536`, max `1048576`; defaults to the first failing step or first step) |
 | `/runs/{run_id}/events` | `GET` | Yes | Live or completed SSE stream of run and step lifecycle events (`step_queued`, `step_started` with `worker_id` and `queue_wait_ms`, `step_finished`, `diagnostics_ready`, `policy_evaluated`, `run_completed` with optional `provenance_bundle_cas_hash`, `log_chunk`). GitHub per-step Check Runs remain `queued` until worker claim, when `step_started` transitions them to `in_progress` with `started_at` and completed summaries report both `Queue Wait` and `Execution Duration`. |
 | `/ui`, `/ui/runs/{run_id}`, `/ui/app.css`, `/ui/app.js` | `GET` | No (data-free shell) | Embedded zero-dependency, read-only Web Run Inspector shell served with Host/Origin checks, rate/concurrency guards, strict CSP/Trusted Types, `nosniff`, `DENY`, `no-referrer`, `CORP`/`COOP: same-origin`, `Permissions-Policy`, and `no-store` ([Glossary](./glossary.md#browser-security-headers-csp-trusted-types-corp-coop)). All JSON/SSE fetches require in-memory Bearer auth. |
-| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), and `--gc-runs-max-age-secs` (`2592000 s`) |
+| `/admin/gc` | `POST` | Yes | Triggers an immediate CAS garbage collection (GC) pass using configured `--gc-max-age-secs` (default 7 days / `604800 s`), `--gc-min-blob-age-secs` (`300 s`), `--gc-runs-max-age-secs` (`2592000 s`), `--compiler-cache-max-bytes` (`0`), and `--gc-max-bytes` (`0`) |
 | `/admin/github/rerun` | `POST` | Yes | Clears circuit-breaker/seen state and queues an immediate manual PR re-run for `{ "repo": "owner/repo", "pr_number": 42, "head_sha"?: "<sha>" }` (`202 Accepted`, `400` invalid input, `404` unmonitored repo, `503` poller disabled) |
 
 #### Prometheus Metric Groups (`GET /metrics`)
@@ -290,7 +292,7 @@ When `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, protec
 | **Runs, Cache & Persistent FinOps** | Counters seeded monotonically from SQLite on startup (including `sumex_steps_executed_total` / OTel `sumex.steps_executed_total`), run/token/vCPU/latency/compression/convergence series, `sumex_finops_steps_total`, `sumex_finops_github_prs_distinct{repo}`, `sumex_finops_github_pr_runs{repo,state}`, `sumex_finops_runs_by_trigger{trigger,state}` (no unbounded `pr_number` label) |
 | **Cluster, Queue & Runner Errors** | Pool A & step concurrency queue gauges, `sumex_queue_wait_ms`, `sumex_runner_errors_total` |
 | **Worker Pressure** | `sumex_worker_effective_slots`, `sumex_worker_psi_{cpu,io}_some10`, `sumex_worker_mem_available_bytes`, `sumex_worker_disk_used_ratio`, `sumex_worker_cargo_target_bytes` |
-| **Pool B & Compiler Caches** | `sumex_pool_b_{claims_in_flight,claim_ready_ms,lease_reuses_total,claim_errors_total,circuit_breaker_open}`, `sumex_pool_b_compile_cache_seed_{total{outcome},ms}`, `sumex_compiler_cache_{hits_total,misses_total,hit_ratio}`, `sumex_remote_compiler_cache_{hits,misses,puts,bytes_served,bytes_stored}_total{pool}`, `sumex_remote_compiler_cache_{hit_ratio,entries,stored_bytes}`, `sumex_cargo_target_seed_hydration_{total{outcome},ms}` |
+| **Pool B & Compiler Caches** | `sumex_pool_b_{claims_in_flight,claim_ready_ms,lease_reuses_total,claim_errors_total,circuit_breaker_open}`, `sumex_pool_b_compile_cache_seed_{total{outcome},ms}`, `sumex_compiler_cache_{hits_total,misses_total,hit_ratio}`, `sumex_remote_compiler_cache_{hits,misses,puts,bytes_served,bytes_stored}_total{pool}`, `sumex_remote_compiler_cache_{hit_ratio,entries,stored_bytes,distinct_bytes,quota_bytes}`, `sumex_l2_cas_{objects_bytes,quota_bytes,quota_evictions_total,quota_evicted_bytes_total,watermark_gc_triggers_total}`, `sumex_cargo_target_seed_hydration_{total{outcome},ms}` |
 
 ### 4.2 Exposed MCP Tools (`POST /mcp`)
 

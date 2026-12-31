@@ -198,8 +198,8 @@ Because CAS blobs are shared across concurrent runs and remote workers, Sumex en
 - **End-to-end digest verification & size bounds:** Single blobs are capped at `64 MiB` by default (`DEFAULT_MAX_BLOB_BYTES`). `CasStore::get_blob` recomputes SHA-256 on read and rejects corrupted blobs; `L1CasStore::put_verified` verifies SHA-256 *before* persisting any blob received over gRPC `FetchBlobs`.
 - **Zero-copy worker materialization safety:** When staging a step workspace from `L1CasStore`, `materialize_blob_file` uses zero-copy `hard_link` only when the blob's mode matches and the target is read-only or placed in a read-only OverlayFS `lowerdir`; writable files are copied so a running step can never mutate an immutable L1 blob in place.
 - **Concurrent mark-and-sweep Garbage Collection (`/admin/gc` & periodic GC):** Inspired by CAS backup stores such as Restic, GC runs in two phases without blocking live pipelines:
-  1. **Transactional root snapshot:** Deletes expired `action_cache` rows (older than `--gc-max-age-secs`) and optional old terminal `runs` rows in SQLite, then pages through all remaining live blob references (`action_cache` logs/outputs + `runs` logs/provenance).
-  2. **Lease-protected filesystem sweep:** Walks `cas/objects/` and deletes unreferenced blobs older than the grace window (`300 s` default, `DEFAULT_GC_MIN_BLOB_AGE_SECS`) plus orphaned `.tmp.` crash files (`>= 1 h`), while strictly preserving every blob pinned by an active run (`ActiveRunGuard`) or created/deduplicated during the sweep.
+  1. **Transactional root snapshot & batched LRU quotas:** Deletes expired `action_cache` rows (older than `--gc-max-age-secs`), `compiler_cache` rows (by `last_accessed_at`), and optional old terminal `runs` rows in SQLite, then optionally enforces `--compiler-cache-max-bytes` (deduplicated across distinct `cas_hash` blobs) and `--gc-max-bytes` (total `cas/objects` disk bytes across `compiler_cache` and `action_cache` via throttled `last_accessed_at` tracking, batched in `1,000`-row transactions) while skipping pinned and `runs`-rooted blobs. Crossing 95% of either active quota triggers a debounced async GC wakeup.
+  2. **Lease-protected filesystem sweep:** Walks `cas/objects/` and deletes unreferenced blobs older than the grace window (`300 s` default, `DEFAULT_GC_MIN_BLOB_AGE_SECS`) — or immediately for quota-evicted blobs — plus orphaned `.tmp.` crash files (`>= 1 h`), while strictly preserving every blob pinned by an active run (`ActiveRunGuard`) or created/deduplicated during the sweep.
 
 ---
 
@@ -207,7 +207,7 @@ Because CAS blobs are shared across concurrent runs and remote workers, Sumex en
 
 | Storage Layer | Owner & Location | Shared Across Runs? | Cleaned by `/admin/gc`? | Isolation Model |
 | :--- | :--- | :---: | :---: | :--- |
-| **L2 CAS & Action Cache** | `sumex-server` (`--data-dir`) | Yes (by SHA-256) | Yes (`--gc-max-age-secs`) | Immutable blobs + SQLite WAL (`EXACT_CAS` + `AST_EARLY_CUTOFF` keys) |
+| **L2 CAS & Action Cache** | `sumex-server` (`--data-dir`) | Yes (by SHA-256) | Yes (`--gc-max-age-secs`, `--compiler-cache-max-bytes`, `--gc-max-bytes`) | Immutable blobs + SQLite WAL (`EXACT_CAS` + `AST_EARLY_CUTOFF` keys) |
 | **L1 CAS (`L1CasStore`)** | Remote `sumex-worker` (`--data-dir`) | Yes (per worker Pod) | No (worker Pod lifecycle) | SHA-256 verified on write + isolated step workspace hardlink/CoW |
 | **`ToolchainCacheLayout`** | `sumex-worker` (`--toolchains-dir`), standalone `--runner overlay` & `hybrid` Tier 0 | Yes (Go/Maven/npm/Bun/`uv`/pip/Playwright default; Cargo opt-in) | No | Shared compiler caches; working directory stays isolated per step |
 | **`kataPool.offlineCache`** | Kubernetes Pool B PVC / OCI `ImageVolume` | Read-only shared | No | Read-only mount + writable unpack on ephemeral Pod `emptyDir` |

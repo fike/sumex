@@ -741,6 +741,34 @@ fn issue_309_exports_remote_compiler_cache_metrics_and_finops() {
     ] {
         assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
     }
+
+    reg.set_l2_cas_quotas(Some(1024), Some(2048));
+    reg.record_l2_cas_gc(&sumex_core::GcStats {
+        removed_cache_entries: 0,
+        removed_runs: 0,
+        removed_blobs: 2,
+        freed_bytes: 512,
+        quota_evicted_entries: 3,
+        quota_evicted_bytes: 512,
+        compiler_cache_distinct_bytes: 768,
+        cas_objects_bytes: 1536,
+    });
+    reg.record_l2_cas_watermark_trigger();
+    let quota_text = reg.render_prometheus(&finops);
+    for expected in [
+        "sumex_remote_compiler_cache_distinct_bytes 768",
+        "sumex_l2_cas_objects_bytes 1536",
+        "sumex_l2_cas_quota_bytes 2048",
+        "sumex_remote_compiler_cache_quota_bytes 1024",
+        "sumex_l2_cas_quota_evictions_total 3",
+        "sumex_l2_cas_quota_evicted_bytes_total 512",
+        "sumex_l2_cas_watermark_gc_triggers_total 1",
+    ] {
+        assert!(
+            quota_text.contains(expected),
+            "missing {expected:?} in:\n{quota_text}"
+        );
+    }
 }
 
 #[test]
