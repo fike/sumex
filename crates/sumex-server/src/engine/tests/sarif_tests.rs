@@ -2813,7 +2813,7 @@ async fn issue_309_verify_compiler_cache_bearer_requires_auth_when_any_token_con
     );
 
     let combined = SumexEngine::new(
-        cas,
+        cas.clone(),
         Arc::new(LocalIsolatedRunner),
         None,
         Some("adm".into()),
@@ -2840,6 +2840,105 @@ async fn issue_309_verify_compiler_cache_bearer_requires_auth_when_any_token_con
         combined.verify_compiler_cache_bearer(Some("Bearer adm")),
         None
     );
+
+    // Issue #455 (SEC-4): admin auth_token must be rejected even if duplicated into worker/kata/cache tokens.
+    let dup_legacy = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some("shared-adm".into()),
+        AuditLog::open(dir.path().join("a5.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_worker_auth_tokens(Some("shared-adm".into()), Some("shared-adm".into()));
+    assert_eq!(
+        dup_legacy.verify_compiler_cache_bearer(Some("Bearer shared-adm")),
+        None
+    );
+
+    let dup_dedicated = SumexEngine::new(
+        cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some("shared-adm".into()),
+        AuditLog::open(dir.path().join("a6.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some("shared-adm".into()), Some("shared-adm".into()));
+    assert_eq!(
+        dup_dedicated.verify_compiler_cache_bearer(Some("Bearer shared-adm")),
+        None
+    );
+    let distinct_dedicated = SumexEngine::new(
+        cas,
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some("adm-only".into()),
+        AuditLog::open(dir.path().join("a7.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some("cc-rw".into()), Some("cc-ro".into()));
+    assert_eq!(
+        distinct_dedicated.verify_compiler_cache_bearer(Some("Bearer adm-only")),
+        None
+    );
+    assert_eq!(
+        distinct_dedicated.verify_compiler_cache_bearer(Some("Bearer cc-rw")),
+        Some(CompilerCacheAuthContext {
+            access: CompilerCacheAccess::ReadWrite,
+            pool: "pool_a",
+        })
+    );
+    assert_eq!(
+        distinct_dedicated.verify_compiler_cache_bearer(Some("Bearer cc-ro")),
+        Some(CompilerCacheAuthContext {
+            access: CompilerCacheAccess::ReadOnly,
+            pool: "pool_b",
+        })
+    );
+
+    // Issue #455 (SEC-5): has_compiler_cache_auth checks all 5 token fields for non-blank values.
+    assert!(!all_none.has_compiler_cache_auth());
+    assert!(admin_only.has_compiler_cache_auth());
+    assert!(pool_a_only.has_compiler_cache_auth());
+    assert!(pool_b_only.has_compiler_cache_auth());
+    let cc_rw_only = SumexEngine::new(
+        all_none.cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("a8.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(Some("rw".into()), None);
+    assert!(cc_rw_only.has_compiler_cache_auth());
+    let cc_ro_only = SumexEngine::new(
+        all_none.cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        None,
+        AuditLog::open(dir.path().join("a9.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_compiler_cache_auth_tokens(None, Some("ro".into()));
+    assert!(cc_ro_only.has_compiler_cache_auth());
+    let ws_only = SumexEngine::new(
+        all_none.cas.clone(),
+        Arc::new(LocalIsolatedRunner),
+        None,
+        Some("   ".into()),
+        AuditLog::open(dir.path().join("a10.jsonl")).unwrap(),
+        None,
+        SecretVault::new(),
+    )
+    .with_worker_auth_tokens(Some("  ".into()), Some("\t".into()))
+    .with_compiler_cache_auth_tokens(Some("".into()), Some(" \n ".into()));
+    assert!(!ws_only.has_compiler_cache_auth());
 }
 
 #[test]

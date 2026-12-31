@@ -580,3 +580,77 @@ deny contains msg if {
 	e.name == "SUMEX_AUTH_TOKEN"
 	msg := sprintf("Deployment '%s' container '%s': worker-pool must not mount admin SUMEX_AUTH_TOKEN; use a dedicated SUMEX_WORKER_AUTH_TOKEN secret", [input.metadata.name, ctr.name])
 }
+
+# 18. Control-plane NetworkPolicy must not grant unrestricted same-namespace podSelector: {}
+#     ingress (which would expose HTTP port 8080 to untrusted kata-pool pods by default).
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "control-plane"
+	some rule in object.get(input.spec, "ingress", [])
+	some peer in object.get(rule, "from", [])
+	ps := object.get(peer, "podSelector", null)
+	is_object(ps)
+	count(object.get(ps, "matchLabels", {})) == 0
+	count(object.get(ps, "matchExpressions", [])) == 0
+	not peer.namespaceSelector
+	msg := sprintf("NetworkPolicy '%s': control-plane ingress must not use empty podSelector {} (exclude kata-pool via matchExpressions NotIn or explicit httpFrom)", [input.metadata.name])
+}
+
+# 19. Worker-pool NetworkPolicy egress ipBlocks must block IPv4/IPv6 cloud metadata CIDRs,
+#     never mix IPv4/IPv6 in except, and never emit an except entry equal to cidr.
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "worker-pool"
+	some rule in object.get(input.spec, "egress", [])
+	some peer in object.get(rule, "to", [])
+	blk := peer.ipBlock
+	blk.cidr == "0.0.0.0/0"
+	not ("169.254.0.0/16" in object.get(blk, "except", []))
+	msg := sprintf("NetworkPolicy '%s': worker-pool egress 0.0.0.0/0 must exclude 169.254.0.0/16", [input.metadata.name])
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "worker-pool"
+	some rule in object.get(input.spec, "egress", [])
+	some peer in object.get(rule, "to", [])
+	blk := peer.ipBlock
+	blk.cidr == "::/0"
+	not ("fd00:ec2::254/128" in object.get(blk, "except", []))
+	msg := sprintf("NetworkPolicy '%s': worker-pool egress ::/0 must exclude fd00:ec2::254/128", [input.metadata.name])
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "worker-pool"
+	some rule in object.get(input.spec, "egress", [])
+	some peer in object.get(rule, "to", [])
+	blk := peer.ipBlock
+	not contains(blk.cidr, ":")
+	some ex in object.get(blk, "except", [])
+	contains(ex, ":")
+	msg := sprintf("NetworkPolicy '%s': IPv4 ipBlock '%s' must not contain IPv6 except '%s'", [input.metadata.name, blk.cidr, ex])
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "worker-pool"
+	some rule in object.get(input.spec, "egress", [])
+	some peer in object.get(rule, "to", [])
+	blk := peer.ipBlock
+	contains(blk.cidr, ":")
+	some ex in object.get(blk, "except", [])
+	not contains(ex, ":")
+	msg := sprintf("NetworkPolicy '%s': IPv6 ipBlock '%s' must not contain IPv4 except '%s'", [input.metadata.name, blk.cidr, ex])
+}
+
+deny contains msg if {
+	input.kind == "NetworkPolicy"
+	object.get(input.metadata, ["labels", "app.kubernetes.io/component"], "") == "worker-pool"
+	some rule in object.get(input.spec, "egress", [])
+	some peer in object.get(rule, "to", [])
+	blk := peer.ipBlock
+	some ex in object.get(blk, "except", [])
+	ex == blk.cidr
+	msg := sprintf("NetworkPolicy '%s': ipBlock except '%s' must not equal cidr", [input.metadata.name, ex])
+}

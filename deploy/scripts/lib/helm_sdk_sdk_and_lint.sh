@@ -228,8 +228,17 @@ http_rules = [
     rule for rule in cp_np["spec"].get("ingress", [])
     if any(p.get("port") == 8080 for p in rule.get("ports", []))
 ]
-assert http_rules and http_rules[0].get("from") == [{"podSelector": {}}], (
-    f"control-plane HTTP NetworkPolicy must default to same-namespace podSelector: {http_rules}"
+expected_http_from = [{
+    "podSelector": {
+        "matchExpressions": [{
+            "key": "app.kubernetes.io/component",
+            "operator": "NotIn",
+            "values": ["kata-pool"],
+        }]
+    }
+}]
+assert http_rules and http_rules[0].get("from") == expected_http_from, (
+    f"control-plane HTTP NetworkPolicy must exclude kata-pool by default: {http_rules}"
 )
 grpc_sources = cp_np["spec"]["ingress"][0].get("from", [])
 grpc_components = {
@@ -291,8 +300,17 @@ public_ip_blocks = [
     for peer in rule.get("to", [])
     if "ipBlock" in peer
 ]
-assert any("169.254.169.254/32" in blk.get("except", []) for blk in public_ip_blocks), (
-    f"expected 169.254.169.254/32 in except when allowPublicEgress=true: {public_ip_blocks}"
+assert any(
+    blk.get("cidr") == "0.0.0.0/0" and "169.254.0.0/16" in blk.get("except", [])
+    for blk in public_ip_blocks
+), (
+    f"expected 169.254.0.0/16 in IPv4 except when allowPublicEgress=true: {public_ip_blocks}"
+)
+assert any(
+    blk.get("cidr") == "::/0" and "fd00:ec2::254/128" in blk.get("except", [])
+    for blk in public_ip_blocks
+), (
+    f"expected fd00:ec2::254/128 in IPv6 except when allowPublicEgress=true: {public_ip_blocks}"
 )
 assert not any(d.get("kind") == "TriggerAuthentication" for d in custom_docs), (
     "TriggerAuthentication must not render when controlPlane auth is disabled"

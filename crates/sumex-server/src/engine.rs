@@ -631,6 +631,20 @@ impl SumexEngine {
         verify_bearer_token(self.auth_token.as_deref(), header_val)
     }
 
+    /// Returns `true` if any credential capable of gating `/cache/sccache` is configured and non-blank.
+    pub fn has_compiler_cache_auth(&self) -> bool {
+        [
+            self.compiler_cache_rw_token.as_deref(),
+            self.compiler_cache_ro_token.as_deref(),
+            self.worker_auth_token.as_deref(),
+            self.kata_worker_auth_token.as_deref(),
+            self.auth_token.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|t| !t.trim().is_empty())
+    }
+
     /// Authenticates requests to `/cache/sccache` using strictly scoped tokens.
     /// When dedicated compiler-cache tokens are configured, only those tokens are accepted
     /// (decoupling `SCCACHE_WEBDAV_TOKEN` from worker/admin credentials). Read-only is checked
@@ -653,6 +667,11 @@ impl SumexEngine {
         }
         let token = header_val.and_then(|v| v.strip_prefix("Bearer "))?;
         if token.trim().is_empty() {
+            return None;
+        }
+        if let Some(admin_tok) = self.auth_token.as_deref()
+            && constant_time_eq(token.as_bytes(), admin_tok.as_bytes())
+        {
             return None;
         }
         let (ro_candidate, rw_candidate) = if dedicated_mode {

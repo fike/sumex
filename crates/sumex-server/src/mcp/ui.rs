@@ -1075,8 +1075,8 @@ mod tests {
             .with_http_security(crate::engine::HttpSecurityConfig {
                 strict_loopback_host: false,
                 allowed_hosts: vec![],
-                rate_limit_per_sec: 1,
-                rate_limit_burst: 1,
+                ui_rate_limit_per_sec: 1,
+                ui_rate_limit_burst: 1,
                 ..crate::engine::HttpSecurityConfig::default()
             }),
         );
@@ -1092,6 +1092,7 @@ mod tests {
             .await
             .unwrap();
         let second = app_rl
+            .clone()
             .oneshot(
                 Request::get("/ui")
                     .header("host", "custom.example:8080")
@@ -1102,6 +1103,133 @@ mod tests {
             .unwrap();
         assert_eq!(first.status(), StatusCode::OK);
         assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Authenticated control-plane routes must not be starved when /ui returns 429.
+        let runs_ok = app_rl
+            .clone()
+            .oneshot(
+                Request::get("/runs")
+                    .header("host", "custom.example:8080")
+                    .header("authorization", "Bearer tok-rl")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(runs_ok.status(), StatusCode::OK);
+
+        let metrics_ok = app_rl
+            .clone()
+            .oneshot(
+                Request::get("/metrics")
+                    .header("host", "custom.example:8080")
+                    .header("authorization", "Bearer tok-rl")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_ok.status(), StatusCode::OK);
+
+        let mcp_ok = app_rl
+            .clone()
+            .oneshot(
+                Request::post("/mcp")
+                    .header("host", "custom.example:8080")
+                    .header("authorization", "Bearer tok-rl")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mcp_ok.status(), StatusCode::OK);
+
+        let run_html_rl = app_rl
+            .clone()
+            .oneshot(
+                Request::get("/runs/run_missing")
+                    .header("host", "custom.example:8080")
+                    .header("accept", "text/html")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_html_rl.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let run_json_ok = app_rl
+            .oneshot(
+                Request::get("/runs/run_missing")
+                    .header("host", "custom.example:8080")
+                    .header("authorization", "Bearer tok-rl")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_json_ok.status(), StatusCode::NOT_FOUND);
+
+        // UI concurrency semaphore saturation (503) must not affect authenticated /runs/{id} JSON requests.
+        let conc_dir = tempfile::tempdir().unwrap();
+        let conc_cas = CasStore::open(conc_dir.path().join("cas")).await.unwrap();
+        let conc_audit = AuditLog::open(conc_dir.path().join("audit.jsonl")).unwrap();
+        let conc_eng = Arc::new(SumexEngine::new(
+            conc_cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            Some("tok-conc".into()),
+            conc_audit,
+            None,
+            SecretVault::new(),
+        ));
+        let conc_state = super::super::HttpState {
+            engine: conc_eng,
+            github_poller: None,
+            scheduler: None,
+            rate_limiter: super::super::HttpRateLimiter::new(100, 100),
+            compiler_cache_rate_limiter: super::super::HttpRateLimiter::new(100, 100),
+            ui_rate_limiter: super::super::HttpRateLimiter::new(100, 100),
+            http_concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            ui_concurrency: Arc::new(tokio::sync::Semaphore::new(0)),
+            compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(1)),
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(1)),
+            sse_idle_timeout: std::time::Duration::from_secs(5),
+        };
+        let conc_app = axum::Router::new()
+            .route("/ui", axum::routing::get(|| async { StatusCode::OK }))
+            .route(
+                "/runs/{run_id}",
+                axum::routing::get(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                conc_state,
+                super::super::ui_public_guard_middleware,
+            ));
+        let ui_503 = conc_app
+            .clone()
+            .oneshot(
+                Request::get("/ui")
+                    .header("host", "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let run_api_ok = conc_app
+            .oneshot(
+                Request::get("/runs/run_1")
+                    .header("host", "127.0.0.1:8080")
+                    .header("authorization", "Bearer tok-conc")
+                    .header("accept", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_api_ok.status(), StatusCode::OK);
 
         // HTML/CSS/JS asset assertions for #364.
         assert!(INDEX_HTML.contains(r#"<form id="auth-form" class="auth-controls""#));

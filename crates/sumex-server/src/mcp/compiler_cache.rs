@@ -135,6 +135,14 @@ pub(super) async fn require_compiler_cache_auth_middleware(
     if request.headers().contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
+    super::validate_origin_and_host_for_request(
+        request.headers(),
+        state.engine.http_security(),
+        state.engine.has_compiler_cache_auth(),
+    )?;
+    if !state.compiler_cache_rate_limiter.allow() {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
     let _permit = state
         .compiler_cache_concurrency
         .clone()
@@ -469,6 +477,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer admin-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -483,6 +492,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .header(header::ORIGIN, "https://evil.example")
                     .body(Body::empty())
@@ -499,6 +509,7 @@ mod tests {
                 Request::builder()
                     .method(propfind.clone())
                     .uri("/cache/sccache")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -517,6 +528,7 @@ mod tests {
                 Request::builder()
                     .method(propfind.clone())
                     .uri("/cache/sccache/")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -537,6 +549,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -553,6 +566,7 @@ mod tests {
                     Request::builder()
                         .method(method)
                         .uri("/cache/sccache/a/b/obj")
+                        .header(header::HOST, "127.0.0.1:8080")
                         .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                         .body(Body::empty())
                         .unwrap(),
@@ -569,6 +583,7 @@ mod tests {
                 Request::builder()
                     .method(mkcol.clone())
                     .uri("/cache/sccache/a/b/")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -583,6 +598,7 @@ mod tests {
                 Request::builder()
                     .method(mkcol)
                     .uri("/cache/sccache/a/b/")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -598,6 +614,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::from(payload.as_slice()))
                     .unwrap(),
@@ -612,6 +629,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/a/b/")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from(&b"x"[..]))
                     .unwrap(),
@@ -626,6 +644,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from(payload.as_slice()))
                     .unwrap(),
@@ -647,6 +666,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -688,6 +708,7 @@ mod tests {
                 Request::builder()
                     .method(Method::HEAD)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -717,6 +738,7 @@ mod tests {
                 Request::builder()
                     .method(Method::HEAD)
                     .uri("/cache/sccache/a/b/")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -732,6 +754,7 @@ mod tests {
                 Request::builder()
                     .method(propfind.clone())
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -750,6 +773,7 @@ mod tests {
                 Request::builder()
                     .method(propfind)
                     .uri("/cache/sccache/a/b/")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -769,6 +793,7 @@ mod tests {
                 Request::builder()
                     .method(Method::DELETE)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -783,6 +808,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache//.sccache_check")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from(&b"ok"[..]))
                     .unwrap(),
@@ -797,6 +823,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache//.sccache_check")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -813,6 +840,7 @@ mod tests {
                 Request::builder()
                     .method(Method::from_bytes(b"PROPFIND").unwrap())
                     .uri("/cache/sccache//")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -827,6 +855,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache///a")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -841,6 +870,7 @@ mod tests {
                 Request::builder()
                     .method(Method::DELETE)
                     .uri("/cache/sccache/a/b/obj")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -857,6 +887,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/repo-x/ab/immut")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from("orig-obj"))
                     .unwrap(),
@@ -870,6 +901,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/repo-x/ab/immut")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from("poison-obj"))
                     .unwrap(),
@@ -883,6 +915,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache/repo-x/ab/immut")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -901,6 +934,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/repo-x/.sccache_check")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from("p1"))
                     .unwrap(),
@@ -914,6 +948,7 @@ mod tests {
                 Request::builder()
                     .method(Method::PUT)
                     .uri("/cache/sccache/repo-x/.sccache_check")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                     .body(Body::from("p2"))
                     .unwrap(),
@@ -926,6 +961,7 @@ mod tests {
                 Request::builder()
                     .method(Method::GET)
                     .uri("/cache/sccache/repo-x/.sccache_check")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .header(header::AUTHORIZATION, "Bearer pool-b-tok")
                     .body(Body::empty())
                     .unwrap(),
@@ -982,6 +1018,7 @@ mod tests {
                     Request::builder()
                         .method(Method::PUT)
                         .uri("/cache/sccache/repo-x/ab/dup")
+                        .header(header::HOST, "127.0.0.1:8080")
                         .header(header::AUTHORIZATION, "Bearer pool-a-tok")
                         .body(Body::from(payload.clone()))
                         .unwrap(),
@@ -1001,5 +1038,230 @@ mod tests {
             prom.contains("sumex_l2_cas_watermark_gc_triggers_total 0"),
             "5 identical 60B PUTs under 100B cap must not trigger watermark GC, got:\n{prom}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_455_compiler_cache_rejects_spoofed_or_missing_host_and_origin() {
+        use axum::body::Body;
+        use axum::http::Method;
+        use std::sync::Arc;
+        use sumex_core::CasStore;
+        use sumex_policy::{AuditLog, SecretVault};
+        use sumex_runner::LocalIsolatedRunner;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let pool_a_tok = format!("pa_{}", "a".repeat(20));
+        let pool_b_tok = format!("pb_{}", "b".repeat(20));
+        let engine = Arc::new(
+            crate::engine::SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_worker_auth_tokens(Some(pool_a_tok.clone()), Some(pool_b_tok.clone())),
+        );
+        let app = super::super::build_http_router(engine, None, None);
+
+        // Missing Host header -> 403
+        let missing_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/probe/k1")
+                    .header(header::AUTHORIZATION, format!("Bearer {pool_a_tok}"))
+                    .body(Body::from("x"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_host.status(), StatusCode::FORBIDDEN);
+
+        // Spoofed Host header without Origin -> 403 on PUT and GET
+        for (method, tok) in [(Method::PUT, &pool_a_tok), (Method::GET, &pool_b_tok)] {
+            let spoofed = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/cache/sccache/probe/k1")
+                        .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                        .header(header::HOST, "evil.rebind.example:8080")
+                        .body(Body::from("x"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(spoofed.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Same-origin Origin header is still rejected on machine plane -> 403
+        let same_origin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/probe/k1")
+                    .header(header::AUTHORIZATION, format!("Bearer {pool_b_tok}"))
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::ORIGIN, "http://127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(same_origin.status(), StatusCode::FORBIDDEN);
+
+        // Valid loopback Host succeeds
+        let ok_put = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/probe/k1")
+                    .header(header::AUTHORIZATION, format!("Bearer {pool_a_tok}"))
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::from("ok"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_put.status(), StatusCode::CREATED);
+
+        let ok_get = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/probe/k1")
+                    .header(header::AUTHORIZATION, format!("Bearer {pool_b_tok}"))
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_get.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn issue_455_compiler_cache_rate_limiter_and_unauth_strict_host() {
+        use axum::body::Body;
+        use axum::http::Method;
+        use std::sync::Arc;
+        use sumex_core::CasStore;
+        use sumex_policy::{AuditLog, SecretVault};
+        use sumex_runner::LocalIsolatedRunner;
+        use tower::ServiceExt;
+
+        // 1. Dedicated compiler-cache rate limiter isolates /cache/sccache from /runs.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let admin_tok = format!("adm_{}", "a".repeat(20));
+        let pool_a_tok = format!("pa_{}", "p".repeat(20));
+        let engine = Arc::new(
+            crate::engine::SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some(admin_tok.clone()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_worker_auth_tokens(Some(pool_a_tok.clone()), None)
+            .with_http_security(crate::engine::HttpSecurityConfig {
+                compiler_cache_rate_limit_per_sec: 1,
+                compiler_cache_rate_limit_burst: 1,
+                ..crate::engine::HttpSecurityConfig::default()
+            }),
+        );
+        let app = super::super::build_http_router(engine, None, None);
+
+        let first = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::PUT)
+                    .uri("/cache/sccache/probe/rl1")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::AUTHORIZATION, format!("Bearer {pool_a_tok}"))
+                    .body(Body::from("v1"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+
+        let second = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/probe/rl1")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::AUTHORIZATION, format!("Bearer {pool_a_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let runs_ok = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/runs")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_tok}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(runs_ok.status(), StatusCode::OK);
+
+        // 2. When no compiler-cache auth token is configured, strict loopback Host is enforced
+        // even if strict_loopback_host=false and allowed_hosts is empty.
+        let dir2 = tempfile::tempdir().unwrap();
+        let cas2 = CasStore::open(dir2.path().join("data")).await.unwrap();
+        let audit2 = AuditLog::open(dir2.path().join("data/audit.jsonl")).unwrap();
+        let unauth_eng = Arc::new(
+            crate::engine::SumexEngine::new(
+                cas2,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                audit2,
+                None,
+                SecretVault::new(),
+            )
+            .with_http_security(crate::engine::HttpSecurityConfig {
+                strict_loopback_host: false,
+                allowed_hosts: vec![],
+                ..crate::engine::HttpSecurityConfig::default()
+            }),
+        );
+        let unauth_app = super::super::build_http_router(unauth_eng, None, None);
+        let rebind_resp = unauth_app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/cache/sccache/probe/rl1")
+                    .header(header::HOST, "evil.rebind.example:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebind_resp.status(), StatusCode::FORBIDDEN);
     }
 }

@@ -1035,7 +1035,7 @@ async fn compiler_cache_webdav_auth_and_rw_ro_isolation_matrix() {
         }
     }
 
-    // 2. Origin header must be rejected (403) even with a valid worker token.
+    // 2. Origin header and spoofed Host header must be rejected (403) even with a valid worker token.
     let origin_resp = client
         .get(format!("{base_url}/cache/sccache/a/b/k1"))
         .header("authorization", format!("Bearer {pool_a_tok}"))
@@ -1044,6 +1044,21 @@ async fn compiler_cache_webdav_auth_and_rw_ro_isolation_matrix() {
         .await
         .unwrap();
     assert_eq!(origin_resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+    for (method, tok) in [
+        (reqwest::Method::PUT, &pool_a_tok),
+        (reqwest::Method::GET, &pool_b_tok),
+    ] {
+        let spoof_host_resp = client
+            .request(method, format!("{base_url}/cache/sccache/a/b/k1"))
+            .header("authorization", format!("Bearer {tok}"))
+            .header("host", "evil.rebind.example:8080")
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof_host_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    }
 
     // 3. Cross-plane isolation: worker tokens cannot access control/admin HTTP routes.
     for path in ["/mcp", "/admin/gc", "/metrics", "/finops"] {
