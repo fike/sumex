@@ -533,7 +533,25 @@ pub(super) async fn get_run_http(
             if want_html {
                 ui::ui_index_response(StatusCode::OK, true)
             } else {
-                let mut resp = (StatusCode::OK, Json(json!(run))).into_response();
+                let mut payload = json!(run);
+                if let Ok(Some(stored)) = state.engine.cas.get_run(&run_id).await
+                    && let Some(obj) = payload.as_object_mut()
+                {
+                    obj.insert("actor_id".to_string(), json!(stored.actor_id));
+                    obj.insert("actor_kind".to_string(), json!(stored.actor_kind));
+                    obj.insert("model_name".to_string(), json!(stored.model_name));
+                    obj.insert("session_id".to_string(), json!(stored.session_id));
+                    obj.insert("attempt_number".to_string(), json!(stored.attempt_number));
+                    obj.insert("tokens_saved".to_string(), json!(stored.tokens_saved));
+                    obj.insert("compute_vcpu_ms".to_string(), json!(stored.compute_vcpu_ms));
+                    obj.insert(
+                        "cache_hits_exact".to_string(),
+                        json!(stored.cache_hits_exact),
+                    );
+                    obj.insert("cache_hits_ast".to_string(), json!(stored.cache_hits_ast));
+                    obj.insert("cache_misses".to_string(), json!(stored.cache_misses));
+                }
+                let mut resp = (StatusCode::OK, Json(payload)).into_response();
                 resp.headers_mut().insert(
                     axum::http::header::VARY,
                     axum::http::HeaderValue::from_static("Accept"),
