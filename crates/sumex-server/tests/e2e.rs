@@ -493,6 +493,126 @@ async fn server_mcp_and_control_plane_e2e() {
                 .any(|c| c["id"] == "server_http_healthz" && c["status"] == "pass")
         );
 
+        // 8c. Issue #457: global `--http-url` before subcommand, no silent `:8080` fallback,
+        // and compact single-line NDJSON emission from `sumex watch --json`.
+        let cli_doc_global = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--http-url",
+                &http_url,
+                "--token",
+                token,
+                "doctor",
+                "--json",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex --http-url doctor --json");
+        assert!(
+            cli_doc_global.status.success(),
+            "global --http-url doctor failed: stderr={}",
+            String::from_utf8_lossy(&cli_doc_global.stderr)
+        );
+        let doc_global_val: serde_json::Value =
+            serde_json::from_slice(&cli_doc_global.stdout).expect("parse global doctor --json");
+        assert_eq!(doc_global_val["ok"], true);
+        assert_eq!(doc_global_val["server_http_url"], http_url);
+
+        let cli_runs_global = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--http-url",
+                &http_url,
+                "--token",
+                token,
+                "runs",
+                "--limit",
+                "5",
+                "--json",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex --http-url runs --json");
+        assert!(
+            cli_runs_global.status.success(),
+            "global --http-url runs failed: stderr={}",
+            String::from_utf8_lossy(&cli_runs_global.stderr)
+        );
+        let runs_val: serde_json::Value =
+            serde_json::from_slice(&cli_runs_global.stdout).expect("parse runs --json");
+        assert!(runs_val["runs"].is_array());
+
+        let cli_runs_missing_http = Command::new(&sumex_cli_bin)
+            .args([
+                "--server", &grpc_url, "--token", token, "runs", "--limit", "5", "--json",
+            ])
+            .current_dir(repo_dir.path())
+            .output()
+            .expect("run sumex runs without --http-url on non-default port");
+        assert!(!cli_runs_missing_http.status.success());
+        let missing_err = String::from_utf8_lossy(&cli_runs_missing_http.stderr);
+        assert!(missing_err.contains("--http-url"), "got: {missing_err}");
+        assert!(missing_err.contains("SUMEX_HTTP_URL"), "got: {missing_err}");
+
+        let mut watch_child = Command::new(&sumex_cli_bin)
+            .args([
+                "--server",
+                &grpc_url,
+                "--token",
+                token,
+                "watch",
+                "--repo-id",
+                repo_id,
+                "--stage",
+                "pre_pr",
+                "--interval-ms",
+                "200",
+                "--debounce-ms",
+                "50",
+                "--json",
+            ])
+            .current_dir(repo_dir.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sumex watch --json");
+        let watch_stdout = watch_child.stdout.take().expect("watch stdout pipe");
+        let (line_tx, line_rx) = std::sync::mpsc::channel();
+        let reader_handle = std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            let mut reader = std::io::BufReader::new(watch_stdout);
+            let mut line = String::new();
+            let res = reader.read_line(&mut line).map(|_| line);
+            let _ = line_tx.send(res);
+        });
+        let first_line = line_rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("timed out waiting for NDJSON line from sumex watch --json")
+            .expect("read line from watch stdout");
+        let _ = watch_child.kill();
+        let _ = watch_child.wait();
+        let _ = reader_handle.join();
+        assert!(
+            first_line.ends_with('\n'),
+            "expected newline-terminated NDJSON line, got: {first_line:?}"
+        );
+        let ndjson_trimmed = first_line.trim_end_matches('\n');
+        assert!(
+            ndjson_trimmed.starts_with('{') && ndjson_trimmed.ends_with('}'),
+            "expected single-line JSON object, got: {ndjson_trimmed:?}"
+        );
+        assert!(
+            !ndjson_trimmed.contains('\n'),
+            "expected single-line NDJSON, got: {ndjson_trimmed:?}"
+        );
+        let watch_val: serde_json::Value =
+            serde_json::from_str(ndjson_trimmed).expect("parse watch NDJSON line");
+        assert!(watch_val["run_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(watch_val["state"], "PASSED");
+        assert!(watch_val["steps"].is_array());
+
         // 9. `sumex run` collects non-ignored untracked files and PolicyEngine blocks secrets inside them
         let fake_gh = format!("{}{}", "ghp_", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8");
         std::fs::write(

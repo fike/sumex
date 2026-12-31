@@ -227,12 +227,12 @@ pub(crate) fn format_run_json(resp: &pb::SubmitPatchResponse) -> Result<String> 
     format_run_json_with_truncation(resp, None)
 }
 
-pub(crate) fn format_run_json_with_truncation(
+fn build_json_run_output(
     resp: &pb::SubmitPatchResponse,
     truncation: Option<&UntrackedTruncation>,
-) -> Result<String> {
+) -> JsonRunOutput {
     let inline_diagnostics = parse_inline_diagnostics(&resp.distilled_diagnostics_json);
-    let out = JsonRunOutput {
+    JsonRunOutput {
         run_id: resp.run_id.clone(),
         state: run_state_str(resp.state),
         virtual_tree_hash: resp.virtual_tree_hash.clone(),
@@ -250,8 +250,23 @@ pub(crate) fn format_run_json_with_truncation(
         diagnostics_available: !inline_diagnostics.is_empty(),
         inline_diagnostics,
         untracked_truncation: truncation.filter(|t| t.is_truncated()).cloned(),
-    };
+    }
+}
+
+pub(crate) fn format_run_json_with_truncation(
+    resp: &pb::SubmitPatchResponse,
+    truncation: Option<&UntrackedTruncation>,
+) -> Result<String> {
+    let out = build_json_run_output(resp, truncation);
     Ok(format!("{}\n", serde_json::to_string_pretty(&out)?))
+}
+
+pub(crate) fn format_run_ndjson_with_truncation(
+    resp: &pb::SubmitPatchResponse,
+    truncation: Option<&UntrackedTruncation>,
+) -> Result<String> {
+    let out = build_json_run_output(resp, truncation);
+    Ok(format!("{}\n", serde_json::to_string(&out)?))
 }
 
 pub(crate) fn format_cancel_json(resp: &pb::CancelRunResponse) -> Result<String> {
@@ -1173,5 +1188,53 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("---\n{\"error\":\"E0001\"}"), "{out}");
+    }
+
+    #[test]
+    fn issue_457_format_run_ndjson_emits_single_compact_line_matching_pretty_json() {
+        let resp = pb::SubmitPatchResponse {
+            run_id: "run_ndjson".into(),
+            virtual_tree_hash: "sha256:ndjson".into(),
+            state: pb::RunState::Failed as i32,
+            policy: Some(pb::PolicySummary {
+                risk_level: "LOW".into(),
+                decision: "AUTO_MERGE".into(),
+                violations: vec![],
+                blast_radius_score: 0.1,
+                blast_radius_contributors: vec![],
+            }),
+            accepted_at_unix_ms: 100,
+            patch_to_feedback_ms: 17,
+            steps: vec![sample_step("w1")],
+            distilled_diagnostics_json: vec![r#"{"msg":"line1\nline2"}"#.into()],
+            provenance_cas_hash: "sha256:prov".into(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
+        };
+        let trunc = UntrackedTruncation {
+            skipped_file_limit: 2,
+            skipped_oversized: vec!["big.bin".into()],
+            skipped_total_budget: vec![],
+        };
+
+        let pretty = format_run_json_with_truncation(&resp, Some(&trunc)).unwrap();
+        let ndjson = format_run_ndjson_with_truncation(&resp, Some(&trunc)).unwrap();
+
+        assert!(pretty.lines().count() > 1);
+        assert!(ndjson.ends_with('\n'));
+        let line = ndjson.trim_end_matches('\n');
+        assert!(
+            !line.contains('\n'),
+            "expected single-line NDJSON: {ndjson}"
+        );
+        assert!(line.starts_with('{') && line.ends_with('}'));
+
+        let pretty_val: Value = serde_json::from_str(&pretty).unwrap();
+        let ndjson_val: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(ndjson_val, pretty_val);
+
+        let no_trunc = format_run_ndjson_with_truncation(&resp, None).unwrap();
+        let no_trunc_val: Value = serde_json::from_str(no_trunc.trim_end_matches('\n')).unwrap();
+        assert!(no_trunc_val.get("untracked_truncation").is_none());
     }
 }

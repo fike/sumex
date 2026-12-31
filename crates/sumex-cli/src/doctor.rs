@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tonic::Request;
 
+const DEFAULT_GRPC_PORT: u16 = 50051;
 const DEFAULT_HTTP_PORT: u16 = 8080;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024;
@@ -94,12 +95,16 @@ fn fail(
     }
 }
 
-fn extract_host_from_url(raw: &str) -> Option<String> {
+fn extract_host_and_port_from_url(raw: &str) -> Option<(String, Option<u16>)> {
     let trimmed = raw.trim();
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or(trimmed);
+    let lower = trimmed.to_ascii_lowercase();
+    let without_scheme = if lower.starts_with("http://") {
+        trimmed.get(7..).unwrap_or("")
+    } else if lower.starts_with("https://") {
+        trimmed.get(8..).unwrap_or("")
+    } else {
+        trimmed
+    };
     let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
     let authority = authority
         .rsplit_once('@')
@@ -108,17 +113,44 @@ fn extract_host_from_url(raw: &str) -> Option<String> {
         return None;
     }
     if let Some(after_open) = authority.strip_prefix('[') {
-        let (ipv6, _) = after_open.split_once(']')?;
+        let (ipv6, tail) = after_open.split_once(']')?;
         if ipv6.is_empty() {
             return None;
         }
-        return Some(format!("[{ipv6}]"));
+        let port = if tail.is_empty() {
+            None
+        } else {
+            let port_str = tail.strip_prefix(':')?;
+            if port_str.is_empty() {
+                None
+            } else {
+                Some(port_str.parse::<u16>().ok()?)
+            }
+        };
+        return Some((format!("[{ipv6}]"), port));
     }
-    let host = authority
-        .split_once(':')
-        .map_or(authority, |(h, _)| h)
-        .trim();
-    (!host.is_empty()).then(|| host.to_string())
+    match authority.split_once(':') {
+        Some((h, p)) => {
+            let host = h.trim();
+            if host.is_empty() {
+                return None;
+            }
+            let port = if p.is_empty() {
+                None
+            } else {
+                Some(p.parse::<u16>().ok()?)
+            };
+            Some((host.to_string(), port))
+        }
+        None => {
+            let host = authority.trim();
+            (!host.is_empty()).then(|| (host.to_string(), None))
+        }
+    }
+}
+
+fn extract_host_from_url(raw: &str) -> Option<String> {
+    extract_host_and_port_from_url(raw).map(|(host, _)| host)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -133,9 +165,21 @@ fn is_loopback_host(host: &str) -> bool {
     bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-pub(crate) fn derive_http_url(grpc_server: &str, override_http_url: Option<&str>) -> String {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum HttpUrlResolution {
+    Resolved(String),
+    RequiresExplicitHttpUrl {
+        grpc_server: String,
+        grpc_port: Option<u16>,
+    },
+}
+
+pub(crate) fn resolve_http_url(
+    grpc_server: &str,
+    override_http_url: Option<&str>,
+) -> HttpUrlResolution {
     if let Some(ov) = override_http_url.map(str::trim).filter(|s| !s.is_empty()) {
-        return ov.trim_end_matches('/').to_string();
+        return HttpUrlResolution::Resolved(ov.trim_end_matches('/').to_string());
     }
     let scheme = if grpc_server
         .trim()
@@ -146,8 +190,40 @@ pub(crate) fn derive_http_url(grpc_server: &str, override_http_url: Option<&str>
     } else {
         "http"
     };
-    let host = extract_host_from_url(grpc_server).unwrap_or_else(|| "127.0.0.1".to_string());
-    format!("{scheme}://{host}:{DEFAULT_HTTP_PORT}")
+    match extract_host_and_port_from_url(grpc_server) {
+        Some((host, Some(DEFAULT_GRPC_PORT))) => {
+            HttpUrlResolution::Resolved(format!("{scheme}://{host}:{DEFAULT_HTTP_PORT}"))
+        }
+        Some((_, grpc_port)) => HttpUrlResolution::RequiresExplicitHttpUrl {
+            grpc_server: grpc_server.trim().to_string(),
+            grpc_port,
+        },
+        None => HttpUrlResolution::RequiresExplicitHttpUrl {
+            grpc_server: grpc_server.trim().to_string(),
+            grpc_port: None,
+        },
+    }
+}
+
+pub(crate) fn require_http_url(
+    grpc_server: &str,
+    override_http_url: Option<&str>,
+) -> Result<String> {
+    match resolve_http_url(grpc_server, override_http_url) {
+        HttpUrlResolution::Resolved(url) => Ok(url),
+        HttpUrlResolution::RequiresExplicitHttpUrl {
+            grpc_server,
+            grpc_port,
+        } => {
+            let detail = match grpc_port {
+                Some(port) => format!("port {port} (not default {DEFAULT_GRPC_PORT})"),
+                None => format!("no explicit port (default gRPC port is {DEFAULT_GRPC_PORT})"),
+            };
+            anyhow::bail!(
+                "cannot infer HTTP/MCP URL from gRPC server '{grpc_server}' because it uses {detail}; pass `--http-url <URL>` or set `SUMEX_HTTP_URL`"
+            );
+        }
+    }
 }
 
 fn parse_host_port_base(url: &str, default_port: u16) -> Option<(String, u16, String)> {
@@ -948,7 +1024,7 @@ pub(crate) async fn run_doctor(
     token: Option<&str>,
     tls_opts: &CliGrpcTlsOptions,
 ) -> DoctorReport {
-    let resolved_http = derive_http_url(server, http_url);
+    let http_resolution = resolve_http_url(server, http_url);
     let mut checks = Vec::new();
     checks.push(check_git_binary().await);
 
@@ -975,13 +1051,36 @@ pub(crate) async fn run_doctor(
     let grpc_passed = grpc_check.status == CheckStatus::Pass;
     checks.push(grpc_check);
 
-    let mut http_check = probe_http_healthz(&resolved_http, PROBE_TIMEOUT).await;
-    if grpc_passed && http_check.status == CheckStatus::Fail {
-        http_check.status = CheckStatus::Warn;
-        http_check.hint = Some(
-            "gRPC succeeded; if `sumex-server` uses a custom HTTP port, pass `--http-url` or set `SUMEX_HTTP_URL`".to_string(),
-        );
-    }
+    let (resolved_http, http_check) = match http_resolution {
+        HttpUrlResolution::Resolved(url) => {
+            let mut chk = probe_http_healthz(&url, PROBE_TIMEOUT).await;
+            if grpc_passed && chk.status == CheckStatus::Fail {
+                chk.status = CheckStatus::Warn;
+                chk.hint = Some(
+                    "gRPC succeeded; if `sumex-server` uses a custom HTTP port, pass `--http-url` or set `SUMEX_HTTP_URL`".to_string(),
+                );
+            }
+            (url, chk)
+        }
+        HttpUrlResolution::RequiresExplicitHttpUrl {
+            grpc_server,
+            grpc_port,
+        } => {
+            let detail = match grpc_port {
+                Some(port) => format!("port {port}"),
+                None => "no explicit port".to_string(),
+            };
+            let chk = warn(
+                "server_http_healthz",
+                "server",
+                format!(
+                    "skipped HTTP /healthz probe: gRPC server '{grpc_server}' uses {detail} (not default {DEFAULT_GRPC_PORT}); not assuming :{DEFAULT_HTTP_PORT}"
+                ),
+                "pass `--http-url <URL>` or set `SUMEX_HTTP_URL` to probe HTTP/MCP `/healthz`",
+            );
+            (String::new(), chk)
+        }
+    };
     checks.push(http_check);
 
     checks.push(check_kernel_sandbox());
@@ -1005,10 +1104,15 @@ pub(crate) async fn run_doctor(
 
 pub(crate) fn format_doctor_text(report: &DoctorReport) -> String {
     let mut out = String::new();
+    let http_label = if report.server_http_url.is_empty() {
+        "unset (pass --http-url)"
+    } else {
+        report.server_http_url.as_str()
+    };
     let _ = writeln!(
         out,
         "Sumex Doctor (gRPC: {} | HTTP: {})",
-        report.server_grpc_url, report.server_http_url
+        report.server_grpc_url, http_label
     );
     for check in &report.checks {
         let _ = writeln!(
@@ -1069,20 +1173,88 @@ mod tests {
     #[test]
     fn derives_http_url_and_parses_host_ports() {
         assert_eq!(
-            derive_http_url("http://127.0.0.1:50051", None),
+            resolve_http_url("http://127.0.0.1:50051", None),
+            HttpUrlResolution::Resolved("http://127.0.0.1:8080".into())
+        );
+        assert_eq!(
+            resolve_http_url("https://ci.example:50051", None),
+            HttpUrlResolution::Resolved("https://ci.example:8080".into())
+        );
+        assert_eq!(
+            resolve_http_url("http://[::1]:50051", None),
+            HttpUrlResolution::Resolved("http://[::1]:8080".into())
+        );
+        assert_eq!(
+            resolve_http_url("HTTPS://user:pass@ci.example:50051/grpc?x=1#frag", None),
+            HttpUrlResolution::Resolved("https://ci.example:8080".into())
+        );
+        assert_eq!(
+            resolve_http_url("http://127.0.0.1:50051", Some(" https://custom:9000/ ")),
+            HttpUrlResolution::Resolved("https://custom:9000".into())
+        );
+        assert_eq!(
+            resolve_http_url("http://127.0.0.1:55051", Some("http://127.0.0.1:9090/")),
+            HttpUrlResolution::Resolved("http://127.0.0.1:9090".into())
+        );
+        assert_eq!(
+            resolve_http_url("http://127.0.0.1:55051", None),
+            HttpUrlResolution::RequiresExplicitHttpUrl {
+                grpc_server: "http://127.0.0.1:55051".into(),
+                grpc_port: Some(55051),
+            }
+        );
+        assert_eq!(
+            resolve_http_url("https://ci.example", None),
+            HttpUrlResolution::RequiresExplicitHttpUrl {
+                grpc_server: "https://ci.example".into(),
+                grpc_port: None,
+            }
+        );
+        assert_eq!(
+            resolve_http_url("http://[::1]:60000/path", None),
+            HttpUrlResolution::RequiresExplicitHttpUrl {
+                grpc_server: "http://[::1]:60000/path".into(),
+                grpc_port: Some(60000),
+            }
+        );
+        assert_eq!(
+            resolve_http_url("http://ci.example:notaport", None),
+            HttpUrlResolution::RequiresExplicitHttpUrl {
+                grpc_server: "http://ci.example:notaport".into(),
+                grpc_port: None,
+            }
+        );
+        assert_eq!(
+            extract_host_and_port_from_url("http://user:pw@[::1]:50051/base"),
+            Some(("[::1]".into(), Some(50051)))
+        );
+        assert_eq!(
+            extract_host_and_port_from_url("http://[::1]/base"),
+            Some(("[::1]".into(), None))
+        );
+        assert_eq!(
+            extract_host_and_port_from_url("http://example.com:/base"),
+            Some(("example.com".into(), None))
+        );
+        assert_eq!(
+            extract_host_and_port_from_url("http://[::1]:/base"),
+            Some(("[::1]".into(), None))
+        );
+        assert_eq!(extract_host_and_port_from_url("http://[]"), None);
+        assert_eq!(extract_host_and_port_from_url("http://:50051"), None);
+        let req_err = require_http_url("http://127.0.0.1:55051", None)
+            .unwrap_err()
+            .to_string();
+        assert!(req_err.contains("--http-url"), "{req_err}");
+        assert!(req_err.contains("SUMEX_HTTP_URL"), "{req_err}");
+        assert!(req_err.contains("55051"), "{req_err}");
+        let req_no_port = require_http_url("https://ci.example", None)
+            .unwrap_err()
+            .to_string();
+        assert!(req_no_port.contains("no explicit port"), "{req_no_port}");
+        assert_eq!(
+            require_http_url("http://127.0.0.1:50051", None).unwrap(),
             "http://127.0.0.1:8080"
-        );
-        assert_eq!(
-            derive_http_url("https://ci.example:50051", None),
-            "https://ci.example:8080"
-        );
-        assert_eq!(
-            derive_http_url("http://[::1]:50051", None),
-            "http://[::1]:8080"
-        );
-        assert_eq!(
-            derive_http_url("http://127.0.0.1:50051", Some(" https://custom:9000/ ")),
-            "https://custom:9000"
         );
         assert_eq!(
             parse_host_port_base("http://[::1]:8081/prefix/", 8080),
@@ -1096,6 +1268,32 @@ mod tests {
         assert!(is_loopback_host("localhost"));
         assert!(is_loopback_host("[::1]"));
         assert!(!is_loopback_host("ci.example"));
+    }
+
+    #[tokio::test]
+    async fn issue_457_run_doctor_skips_http_probe_on_non_default_grpc_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let grpc_url = format!("http://127.0.0.1:{port}");
+        let no_tls = CliGrpcTlsOptions::default();
+
+        let report = run_doctor(dir.path(), &grpc_url, None, None, &no_tls).await;
+        assert_eq!(report.server_http_url, "");
+        let http_chk = report
+            .checks
+            .iter()
+            .find(|c| c.id == "server_http_healthz")
+            .unwrap();
+        assert_eq!(http_chk.status, CheckStatus::Warn);
+        assert!(
+            http_chk.summary.contains("not assuming :8080"),
+            "{}",
+            http_chk.summary
+        );
+        let text = format_doctor_text(&report);
+        assert!(text.contains("HTTP: unset (pass --http-url)"), "{text}");
     }
 
     #[tokio::test]
