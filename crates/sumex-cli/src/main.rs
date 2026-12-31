@@ -3365,10 +3365,7 @@ mod tests {
         }
 
         // 3. stream_run_updates caps consecutive status poll errors at 10 without hanging.
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        let channel = Endpoint::from_shared("http://127.0.0.1:1")
             .unwrap()
             .connect_lazy();
         let client = pb::control_plane_client::ControlPlaneClient::new(channel);

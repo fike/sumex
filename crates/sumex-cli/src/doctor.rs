@@ -1273,13 +1273,10 @@ mod tests {
     #[tokio::test]
     async fn issue_457_run_doctor_skips_http_probe_on_non_default_grpc_port() {
         let dir = tempfile::tempdir().unwrap();
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
-        let grpc_url = format!("http://127.0.0.1:{port}");
+        let grpc_url = "http://127.0.0.1:1";
         let no_tls = CliGrpcTlsOptions::default();
 
-        let report = run_doctor(dir.path(), &grpc_url, None, None, &no_tls).await;
+        let report = run_doctor(dir.path(), grpc_url, None, None, &no_tls).await;
         assert_eq!(report.server_http_url, "");
         let http_chk = report
             .checks
@@ -1338,11 +1335,8 @@ mod tests {
         assert_eq!(https_check.status, CheckStatus::Warn);
         assert!(https_check.summary.contains("skipped"));
 
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = closed.local_addr().unwrap().port();
-        drop(closed);
         assert_eq!(
-            probe_http_healthz(&format!("http://127.0.0.1:{port}"), Duration::from_secs(1))
+            probe_http_healthz("http://127.0.0.1:1", Duration::from_secs(1))
                 .await
                 .status,
             CheckStatus::Fail

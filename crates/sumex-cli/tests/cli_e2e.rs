@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::TcpListener;
 use std::process::Command;
 
 #[test]
@@ -105,11 +104,8 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
     assert!(help_watch.status.success());
     assert!(String::from_utf8_lossy(&help_watch.stdout).contains("--stage"));
 
-    // 4. `run` and `status` fail cleanly with connection context against an unused port
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let unused_port = l.local_addr().unwrap().port();
-    drop(l);
-    let dead_url = format!("http://127.0.0.1:{unused_port}");
+    // 4. `run` and `status` fail cleanly with connection context against reserved closed port
+    let dead_url = "http://127.0.0.1:1".to_string();
 
     let bad_run = Command::new(bin)
         .args(["--server", &dead_url, "run", "--stage", "post_merge"])

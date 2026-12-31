@@ -131,10 +131,8 @@ async fn graceful_drain_finishes_inflight_and_failover_routes_to_healthy_peer() 
     let (w1_id, w1_ep, w1_svc) = spawn_live_worker("worker-1", w1_dir.path()).await;
     let (w2_id, w2_ep, _w2_svc) = spawn_live_worker("worker-2", w2_dir.path()).await;
 
-    // Bind and immediately drop a port so TCP connect to worker-dead fails deterministically
-    let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_ep = format!("http://{}", dead_listener.local_addr().unwrap());
-    drop(dead_listener);
+    // Use reserved closed port so TCP connect to worker-dead fails deterministically
+    let dead_ep = "http://127.0.0.1:1".to_string();
 
     let repo_for_dead = {
         let ring = ConsistentHashRing::rebuild(&["worker-dead".into(), w2_id.clone()]);
