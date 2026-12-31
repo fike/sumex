@@ -544,4 +544,116 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
         .output()
         .unwrap();
     assert!(!runs_bad.status.success());
+
+    // 15. Issue #457: global `--http-url` before subcommands and real release workflows import + validate cleanly.
+    let global_doc = Command::new(bin)
+        .args([
+            "--server",
+            &dead_url,
+            "--http-url",
+            &dead_url,
+            "doctor",
+            "--json",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!global_doc.status.success());
+    let global_doc_err = String::from_utf8_lossy(&global_doc.stderr);
+    assert!(
+        !global_doc_err.contains("unexpected argument '--http-url'"),
+        "got: {global_doc_err}"
+    );
+    let global_doc_json: serde_json::Value = serde_json::from_slice(&global_doc.stdout).unwrap();
+    assert_eq!(global_doc_json["server_http_url"], dead_url);
+
+    let non_default_runs = Command::new(bin)
+        .args(["--server", &dead_url, "runs", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!non_default_runs.status.success());
+    let nd_err = String::from_utf8_lossy(&non_default_runs.stderr);
+    assert!(nd_err.contains("--http-url"), "got: {nd_err}");
+    assert!(nd_err.contains("SUMEX_HTTP_URL"), "got: {nd_err}");
+
+    let non_default_doc = Command::new(bin)
+        .args(["--server", &dead_url, "doctor", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let nd_doc_json: serde_json::Value = serde_json::from_slice(&non_default_doc.stdout).unwrap();
+    assert_eq!(nd_doc_json["server_http_url"], "");
+    let nd_checks = nd_doc_json["checks"].as_array().unwrap();
+    assert!(nd_checks.iter().any(|c| {
+        c["id"] == "server_http_healthz"
+            && c["status"] == "warn"
+            && c["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("not assuming :8080"))
+    }));
+
+    let real_wf_dir =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
+    for wf_name in [
+        "macos-smoke.yml",
+        "release-binaries.yml",
+        "release-containers.yml",
+    ] {
+        let wf_path = real_wf_dir.join(wf_name);
+        let out_rel = format!(".sumex/imported-{}.ts", wf_name.trim_end_matches(".yml"));
+        let imp_real = Command::new(bin)
+            .args([
+                "import-gha",
+                "--workflow",
+                wf_path.to_str().unwrap(),
+                "--out",
+                &out_rel,
+                "--force",
+            ])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            imp_real.status.success(),
+            "import-gha failed for {wf_name}: stderr={}",
+            String::from_utf8_lossy(&imp_real.stderr)
+        );
+        let val_real = Command::new(bin)
+            .args(["validate", "--file", &out_rel, "--json"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            val_real.status.success(),
+            "validate failed for {wf_name}: stdout={} stderr={}",
+            String::from_utf8_lossy(&val_real.stdout),
+            String::from_utf8_lossy(&val_real.stderr)
+        );
+        let val_json: serde_json::Value = serde_json::from_slice(&val_real.stdout).unwrap();
+        assert_eq!(val_json["ok"], true, "for {wf_name}: {val_json}");
+
+        let generated = std::fs::read_to_string(repo.path().join(&out_rel)).unwrap();
+        assert!(
+            generated.contains("stage: \"release\""),
+            "for {wf_name}:\n{generated}"
+        );
+        for line in generated.lines() {
+            if let Some(rest) = line.trim().strip_prefix("step(\"")
+                && let Some((id, _)) = rest.split_once('"')
+            {
+                assert!(
+                    id.len() <= 128,
+                    "step ID > 128 bytes ({}) in {wf_name}: {id}",
+                    id.len()
+                );
+            }
+            if line.trim().starts_with("env_allowlist:") {
+                assert!(
+                    !line.contains("\"GITHUB_TOKEN\"") && !line.contains("\"NPM_TOKEN\""),
+                    "stripped secret in env_allowlist for {wf_name}: {line}"
+                );
+            }
+        }
+    }
 }
