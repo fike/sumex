@@ -28,6 +28,7 @@ const RO_DIR_MASK: u64 = 0x000D;
 const RO_FILE_MASK: u64 = 0x0005;
 const RW_DEVICE_DENY_MASK: u64 = 0x0840;
 const RW_FILE_BASE_MASK: u64 = 0x0007;
+const RW_SOCKET_FILE_MASK: u64 = 0x0006;
 
 #[cfg(target_os = "linux")]
 const LANDLOCK_CREATE_RULESET_VERSION: u32 = 1;
@@ -596,7 +597,7 @@ impl PreparedLandlock {
             }
         }
 
-        let sock_rw_file = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+        let sock_rw_file = RW_SOCKET_FILE_MASK;
         for p in &paths.rw_file_paths {
             // SAFETY: `fd` is valid and owned by `probe_ruleset_fd`; grants file-only RW without
             // directory mutation rights (used for existing `sccache` Unix domain sockets).
@@ -773,6 +774,10 @@ mod tests {
             LANDLOCK_ACCESS_FS_EXECUTE
                 | LANDLOCK_ACCESS_FS_READ_FILE
                 | LANDLOCK_ACCESS_FS_WRITE_FILE
+        );
+        assert_eq!(
+            RW_SOCKET_FILE_MASK,
+            LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE
         );
         #[cfg(target_os = "linux")]
         assert_eq!(OPEN_PATH_CLOEXEC, libc::O_PATH | libc::O_CLOEXEC);
