@@ -740,7 +740,10 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
               const trig = document.querySelector(".sumex-chart-trigger");
               if (!trig) return { hasTrigger: false };
               trig.click();
-              const titleTag = document.getElementById("sumex-zoom-title").tagName;
+              const titleEl = document.getElementById("sumex-zoom-title");
+              const titleTag = titleEl.tagName;
+              const titleLen = titleEl.textContent.trim().length;
+              const zoomAltLen = (document.querySelector(".sumex-zoom-img")?.getAttribute("alt") || "").trim().length;
               const open = Boolean(document.querySelector(".sumex-zoom-dialog[open]"));
               return {
                 hasTrigger: true,
@@ -748,6 +751,8 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
                 figureCount,
                 maxCap: Math.max(0, ...caps),
                 titleTag,
+                titleLen,
+                zoomAltLen,
                 open,
                 overflowX: document.documentElement.scrollWidth - window.innerWidth,
               };
@@ -758,6 +763,8 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
         assert lb["figureCount"] == 3, f"expected 3 benchmark SVG figures, got {lb['figureCount']}"
         assert lb["maxCap"] <= 100, f"mdBook caption too verbose: maxCap={lb['maxCap']}"
         assert lb["titleTag"] == "H2", f"mdBook zoom dialog title must be H2, got {lb['titleTag']}"
+        assert lb["titleLen"] <= 96, f"mdBook zoom dialog title not summarized: titleLen={lb['titleLen']}"
+        assert lb["zoomAltLen"] >= lb["titleLen"], f"mdBook zoom img lost full alt text: {lb}"
         assert lb["overflowX"] <= 1, f"mdBook mobile lightbox overflowX={lb['overflowX']}"
         dispatch_key(cdp, sid, "Escape", "Escape", 27)
         mob_open_after_esc = eval_js(cdp, sid, "Boolean(document.querySelector('.sumex-zoom-dialog')?.open)")
@@ -809,11 +816,15 @@ def run_checks(dist_dir: str, base_url: str, shots_dir: str | None) -> None:
                 dlgRect: dlg ? dlg.getBoundingClientRect().toJSON() : null,
                 zoomImgRect: img ? img.getBoundingClientRect().toJSON() : null,
                 titleRect: title ? title.getBoundingClientRect().toJSON() : null,
+                titleLen: title ? title.textContent.trim().length : 0,
+                zoomAltLen: img ? (img.getAttribute("alt") || "").trim().length : 0,
                 closeBtnRect: closeBtn ? closeBtn.getBoundingClientRect().toJSON() : null,
               };
             })()""",
         )
         assert opened_d["open"], "clicking diagram image did not open mdBook lightbox"
+        assert opened_d["titleLen"] <= 96, f"mdBook desktop zoom title not summarized: {opened_d['titleLen']}"
+        assert opened_d["zoomAltLen"] >= opened_d["titleLen"], f"mdBook desktop zoom img lost full alt: {opened_d}"
         assert opened_d["dlgRect"]["width"] >= 1440 * 0.90, f"mdBook lightbox width < 90% viewport: {opened_d['dlgRect']}"
         assert opened_d["dlgRect"]["height"] >= 900 * 0.90, f"mdBook lightbox height < 90% viewport: {opened_d['dlgRect']}"
         assert opened_d["zoomImgRect"]["width"] > ir["width"] * 1.4, (

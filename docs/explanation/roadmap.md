@@ -12,10 +12,11 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 
 | Stage | Focus | Status / Tracking |
 | :--- | :--- | :--- |
-| **Shipped (`v0.2.0` — Current)** | Sound upstream `AST_EARLY_CUTOFF`, polyglot `.scm` packs & distillers; stacked `SpeculativeMergeQueue` & auto-merge (`#67`, `#303`); Linux kernel confinement & `services`; signed SLSA/DSSE & review synthesis; async MCP (`#301`), `/ui` (`#324`), remote `sccache` (`#309`), ready-queue (`#342`), schedules/`/test`/advisory (`#333`–`#337`), mutant CAS/ratchet (`#320`, `#344`), OTel, mTLS, offline caches & hardening (`#200`–`#378`). | [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md) |
-| **Next (`v0.3.0` — Planned)** | Embedded **Cedar Runtime PEP (Policy Enforcement Point, `cedar-policy` 4.x)** in `sumex-policy` (`sumex.cedarschema`, `default-deny.cedar`, `--policy-dir`), RBAC/ABAC & SPIFFE (workload identity)/mTLS control-plane identity, `sumex policy check\|eval` CLI + fuzz target, and optional CI IaC consolidation into `uirapia` | [`#188`](https://github.com/fike/sumex/issues/188) |
-| **Planned (`v0.4.0`)** | **Pluggable S3/OCI L2 CAS object storage**, Granular Test Impact Analysis (TIA), warm headless browser pool + DOM/A11y E2E distiller, lazy VFS sparse workspace materialization (`>100k`-file monorepos), and experimental `--runner ibitus` (`IbitusOS` integration) | Monorepo Scale, E2E & Ecosystem |
-| **Target (`v1.0.0` — GA)** | SemVer & schema freeze, pluggable **HA Control Plane metadata & coordination** (PostgreSQL for `replicas > 1`, building on `v0.4.0` S3/OCI L2 CAS while keeping SQLite default), pluggable `ForgeProvider` (GitLab / Forgejo / Gitea), reproducible builds (`SOURCE_DATE_EPOCH`), signed SLSA L3 + SBOM/OpenVEX, 24h soak & OpenSSF Gold | Production GA & Stability Freeze |
+| **Shipped (`v0.2.0`)** | Sound upstream `AST_EARLY_CUTOFF`, polyglot `.scm` packs & distillers; stacked `SpeculativeMergeQueue` & auto-merge (`#67`, `#303`); Linux kernel confinement & `services`; signed SLSA/DSSE & review synthesis; async MCP (`#301`), `/ui` (`#324`), remote `sccache` (`#309`), ready-queue (`#342`), schedules/`/test`/advisory (`#333`–`#337`), mutant cache/ratchet (`#320`, `#344`), OTel, mTLS, offline caches & hardening (`#200`–`#378`). | [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md) |
+| **Next (`v0.3.0` — Hardening)** | Declarative TOML `--config` (`#412`), `/ui` WCAG 2.1 AA & operator views (`#407`–`#408`, `#428`), CLI/TUI & `import-gha`/distill polish (`#410`, `#422`–`#424`), L2 CAS/Pool B resilience & quotas (`#405`–`#406`, `#418`–`#421`), security/AST *Test Integrity* (`#402`–`#404`, `#425`, `#427`), performance & modularization (`#413`, `#426`). | [Milestone `v0.3.0`](https://github.com/fike/sumex/milestone/2) |
+| **Planned (`v0.4.0`)** | Embedded **Cedar Runtime PEP (`cedar-policy` 4.x)** in `sumex-policy` (`sumex.cedarschema`, `default-deny.cedar`, `--policy-dir`), RBAC/ABAC & SPIFFE/mTLS control-plane identity, `sumex policy check\|eval` CLI + fuzz target, and air-gapped Pool B locked dependency pre-fetching. | [`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349) |
+| **Planned (`v0.5.0`)** | **Pluggable S3/OCI L2 CAS object storage**, Granular Test Impact Analysis (TIA), warm headless browser pool + DOM/A11y E2E distiller, lazy VFS sparse workspace materialization (`>100k`-file monorepos), and experimental `--runner ibitus` (`IbitusOS` integration). | Monorepo Scale, E2E & Ecosystem |
+| **Target (`v1.0.0` — GA)** | SemVer & schema freeze, pluggable **HA Control Plane** (PostgreSQL for `replicas > 1`, building on `v0.5.0` S3/OCI L2 CAS while keeping SQLite default), pluggable `ForgeProvider` (GitLab / Forgejo / Gitea), reproducible SLSA L3 + SBOM/OpenVEX, 24h soak & OpenSSF Gold. | Production GA & Stability Freeze |
 
 ---
 
@@ -35,20 +36,31 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 
 ---
 
-## 3. Planned: `v0.3.0` — Cedar Runtime PEP, Identity & Policy-as-Code ([`#188`](https://github.com/fike/sumex/issues/188))
+## 3. Next: `v0.3.0` — Hardening, Declarative Config, `/ui` & Modularization
 
-- **Embedded Cedar Runtime PEP (`sumex-policy`):**
-  Adopt `cedar-policy` 4.x (pure Rust, Apache-2.0, zero `sumex-cli` binary bloat since `sumex-cli` does not depend on `sumex-policy`), sharing the default-deny, strict-schema PEP architecture proven in `IbitusOS` (`quatiara`). Rust signal extractors (`sumex-policy` / `sumex-core`) continue computing deterministic diff signals (`has_secret_leak`, `touches_sumex_dir`, `assertions_removed`, `blast_radius_milli: Long`, `public_api_breaking`, `sarif_critical_count`), while `sumex.cedarschema`, embedded `default-deny.cedar`, and operator `--policy-dir` rules (`ValidationMode::Strict`) drive allow/review/deny decisions and log exact determining `policy_id`s to `audit.jsonl` and `Sumex Policy` Check Runs.
-- **Control Plane Identity & RBAC/ABAC:**
-  Evolve beyond a single static `--auth-token` to scoped tokens and mTLS / SPIFFE X.509-SVID principals authorizing `/mcp`, `/admin/gc`, `/finops`, `release` pipelines, Pool A vs. Pool B selection, and `SpeculativeMergeQueue` auto-merges.
-- **Policy Tooling & Fuzzing:**
-  Add `sumex policy check` and `sumex policy eval` CLI subcommands to validate and dry-run `.cedar` bundles against sample patches before deployment, paired with a dedicated `cargo-fuzz` target for schema/policy evaluation.
-- **CI IaC Gate Consolidation (Optional):**
-  Evaluate migrating static Kubernetes/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest`, following the Trivy-to-Uirapia migration) into native `uirapia` rules to eliminate external Go/OPA tooling from CI without altering runtime boundaries.
+- **Configuration, `/ui` & CLI/TUI Polish (`#407`, `#408`, `#410`, `#412`, `#422`–`#424`, `#428`, `#429`):**
+  Adds declarative TOML `--config`, WCAG 2.1 AA `/ui` accessibility and operator telemetry views (Poller, Scheduler, on-demand Audit), CLI/TUI parity, zero-shell `import-gha`, hardened polyglot distillers, and `sumex-dsl` Date/export fixes.
+- **Security, Resilience, Quotas & Modularization (`#402`–`#406`, `#411`, `#413`, `#418`–`#421`, `#425`–`#427`):**
+  Hardens host `sccache` proxy, AST *Test Integrity Delta*, diff parsing, Firecracker `0600` script staging & `--fc-guest-uid`, L2 CAS LRU byte quotas, Pool B OOM diagnostics & memory guards, SQLite/L1 concurrency, hotspot modularization, and `>= 80%` line coverage.
 
 ---
 
-## 4. Planned: `v0.4.0` — Monorepo Scale, Frontend E2E & Sovereign Runtime Ecosystem
+## 4. Planned: `v0.4.0` — Cedar Runtime PEP, Identity & Air-Gapped Pool B ([`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349))
+
+- **Embedded Cedar Runtime PEP (`sumex-policy`):**
+  Adopt `cedar-policy` 4.x (pure Rust, Apache-2.0) with typed Rust diff signals, `sumex.cedarschema`, embedded `default-deny.cedar`, and `--policy-dir` (`ValidationMode::Strict`), logging determining `policy_id`s to `audit.jsonl` and `Sumex Policy` Check Runs.
+- **Control Plane Identity & RBAC/ABAC:**
+  Evolve beyond a single static `--auth-token` to scoped tokens and mTLS / SPIFFE X.509-SVID principals authorizing `/mcp`, `/admin/gc`, `/finops`, `release` pipelines, Pool A vs. Pool B selection, and `SpeculativeMergeQueue` auto-merges.
+- **Policy Tooling & Fuzzing:**
+  Add `sumex policy check` and `sumex policy eval` CLI subcommands to validate and dry-run `.cedar` bundles before deployment, paired with a dedicated `cargo-fuzz` target for schema/policy evaluation.
+- **Air-Gapped Pool B Locked Dependency Pre-Fetching ([`#349`](https://github.com/fike/sumex/issues/349)):**
+  Pre-fetch and verify locked dependency archives outside ephemeral Pool B Kata microVMs so air-gapped sandboxes build deterministically with zero runtime internet egress.
+- **CI IaC Gate Consolidation (Optional):**
+  Evaluate migrating static Kubernetes/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest`) into native `uirapia` rules to eliminate external Go/OPA tooling from CI.
+
+---
+
+## 5. Planned: `v0.5.0` — Monorepo Scale, Frontend E2E & Sovereign Runtime Ecosystem
 
 - **Pluggable S3/OCI L2 CAS Object Storage:** Offload content-addressed blobs from single-node local PVCs to S3-compatible or OCI object storage ahead of full HA Control Plane clustering.
 - **Granular Test Impact Analysis (TIA):** Map symbol/file coverage edges across test suites so incremental patches run only impacted test cases rather than full package commands.
@@ -58,27 +70,27 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 
 ---
 
-## 5. Target: `v1.0.0` — Production GA, HA Control Plane & Schema Freeze
+## 6. Target: `v1.0.0` — Production GA, HA Control Plane & Schema Freeze
 
 - **SemVer & Contract Freeze:** Lock `.sumex/pipeline.ts` (`schema_version: "1.0"`), `@sumex/sdk`, `proto/sumex/v1/*`, `sumex-distill` JSON, `sumex.cedarschema`, and MCP/HTTP response contracts under SemVer guarantees.
-- **HA Control Plane Metadata & Coordination (PostgreSQL):** Introduce optional PostgreSQL metadata + distributed poller/scheduler locking on top of `v0.4.0` S3/OCI L2 CAS to enable multi-replica Control Plane deployments (`replicas > 1`), while preserving zero-ops SQLite WAL as default.
+- **HA Control Plane Metadata & Coordination (PostgreSQL):** Introduce optional PostgreSQL metadata + distributed poller/scheduler locking on top of `v0.5.0` S3/OCI L2 CAS to enable multi-replica Control Plane deployments (`replicas > 1`), while preserving zero-ops SQLite WAL as default.
 - **Multi-Forge Outbound Polling (`ForgeProvider`):** Generalize outbound conditional ETag polling beyond GitHub Apps to support GitLab, Forgejo, and Gitea with zero inbound webhooks.
 - **GA Release & Supply-Chain Assurance:** Bit-for-bit reproducible release builds (`SOURCE_DATE_EPOCH`), signed SLSA Level 3 provenance + CycloneDX SBOM + OpenVEX, 24-hour multi-PR cluster soak tests, and OpenSSF Best Practices Gold alignment.
 
 ---
 
-## 6. Explicit Non-Goals
+## 7. Explicit Non-Goals
 
 1. **No Third-Party JavaScript GitHub Marketplace Actions (`uses: ...`):** Sumex will not ship a Node.js or Docker compatibility runtime for arbitrary Marketplace `actions/*` steps. `sumex import-gha` intentionally converts `run:`, `needs:`, `working-directory`, and `schedule.cron` while skipping GHA-specific `uses:` steps in favor of native `VirtualWorkspace`, `EXACT_CAS`, and `ToolchainCacheLayout`.
 2. **No Node.js, Bun, Deno, or JVM Requirement on Control Plane/Workers:** Pipeline configs in `.sumex/pipeline.ts` remain confined to in-memory `oxc` transpilation and sandboxed `rquickjs` evaluation (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout).
 3. **No Mandatory Public Inbound Webhooks:** GitHub/Forge integration remains strictly outbound via conditional `If-None-Match` ETag `304` polling.
 4. **No Shared `ReadWriteMany` (RWX) Cluster Storage:** Remote workers stay shared-nothing over gRPC `FetchBlobs` into isolated per-worker `L1CasStore` caches.
 5. **No Proprietary Feature Gating or Copyleft Dependencies:** All Sumex crates, runners, SDKs, Helm charts, and agent packs remain 100% **Apache-2.0** (`deny.toml` enforced).
-6. **No Runtime OPA/Rego Daemon or External Policy VM:** Runtime policy evaluation stays embedded in pure Rust (`sumex-policy` signal extractors + statically schema-checked Cedar PEP starting in `v0.3.0`). OPA/Rego (`conftest`) is strictly limited to offline CI infrastructure linting (`deploy/policies/`) and is never embedded in Sumex binaries.
+6. **No Runtime OPA/Rego Daemon or External Policy VM:** Runtime policy evaluation stays embedded in pure Rust (`sumex-policy` signal extractors + statically schema-checked Cedar PEP starting in `v0.4.0`). OPA/Rego (`conftest`) is strictly limited to offline CI infrastructure linting (`deploy/policies/`) and is never embedded in Sumex binaries.
 
 ---
 
-## 7. Version Maintenance & Upgrade Policy
+## 8. Version Maintenance & Upgrade Policy
 
 - **Supported Releases:** The latest minor release series (`0.2.x` / `main`) receives active bugfixes, security patches, and documentation updates (`SECURITY.md`).
 - **In-Place Upgrade:** Re-run `install.sh --version <vX.Y.Z>` or `cargo binstall --git https://github.com/fike/sumex sumex-cli sumex-server` to upgrade cleanly.

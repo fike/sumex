@@ -338,7 +338,10 @@ pub fn install_agent_pack(base_dir: &Path, mcp_url: &str, force: bool) -> Result
         force,
     )?);
 
-    let std_mcp_entry = json!({ "url": mcp_url });
+    let std_mcp_entry = json!({
+        "type": "http",
+        "url": mcp_url,
+    });
     for rel in [".agents/mcp_config.json", ".mcp.json", ".cursor/mcp.json"] {
         report.record(ensure_mcp_entry(
             &eff_base,
@@ -412,6 +415,16 @@ mod tests {
             std::fs::read_to_string(dir.path().join(".vscode/mcp.json")).unwrap();
         assert!(vscode_after_force.contains(DEFAULT_MCP_URL));
         assert!(vscode_after_force.contains("\"other\""));
+        assert!(vscode_after_force.contains("\"type\": \"http\""));
+        for rel in [".agents/mcp_config.json", ".mcp.json", ".cursor/mcp.json"] {
+            let body = std::fs::read_to_string(dir.path().join(rel)).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(parsed["mcpServers"]["sumex"]["type"], "http", "{rel}");
+            assert_eq!(
+                parsed["mcpServers"]["sumex"]["url"], DEFAULT_MCP_URL,
+                "{rel}"
+            );
+        }
     }
 
     #[cfg(unix)]

@@ -40,8 +40,7 @@ make_fixture() {
     "${dest}/sdks/typescript" \
     "${dest}/deploy/helm/sumex" \
     "${dest}/deploy/scripts" \
-    "${dest}/site" \
-    "${dest}/integrations/agent-pack/skills/sumex-pipeline-author"
+    "${dest}/site"
   cp "${ROOT_DIR}/Cargo.toml" "${dest}/Cargo.toml"
   cp "${ROOT_DIR}/sdks/typescript/package.json" "${dest}/sdks/typescript/package.json"
   cp "${ROOT_DIR}/deploy/helm/sumex/Chart.yaml" "${dest}/deploy/helm/sumex/Chart.yaml"
@@ -50,7 +49,6 @@ make_fixture() {
   cp "${ROOT_DIR}/site/404.html" "${dest}/site/404.html"
   cp "${ROOT_DIR}/deploy/scripts/run-mutants.sh" "${dest}/deploy/scripts/run-mutants.sh"
   cp "${ROOT_DIR}/deploy/scripts/run-mutants-diff.sh" "${dest}/deploy/scripts/run-mutants-diff.sh"
-  cp "${ROOT_DIR}/integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md" "${dest}/integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md"
 }
 
 assert_fails() {
@@ -131,21 +129,13 @@ make_fixture "$F9"
 sed -i.bak 's/^sumex-core = { path = "crates\/sumex-core", version = "'"${REPO_VER}"'" }/sumex-core = { path = "crates\/sumex-core", version = "9.9.9" }/' "${F9}/Cargo.toml"
 assert_fails "drifted workspace dependency sumex-core" "$F9"
 
-echo "[12/13] Testing drifted SKILL.md sumex-mutants helper version..."
-F10="${TMP_DIR}/drift-skill"
-make_fixture "$F10"
-# shellcheck disable=SC2016 # backticks are literal Markdown delimiters
-sed -i.bak 's/(v`'"${REPO_VER}"'`/(v`9.9.9`/' "${F10}/integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md"
-assert_fails "drifted SKILL.md helper version" "$F10"
-
-echo "[13/13] Testing missing manifest fail-closed behavior..."
+echo "[12/12] Testing missing manifest fail-closed behavior..."
 for rel in \
   CHANGELOG.md \
   site/index.html \
   site/404.html \
   deploy/scripts/run-mutants.sh \
-  deploy/scripts/run-mutants-diff.sh \
-  integrations/agent-pack/skills/sumex-pipeline-author/SKILL.md; do
+  deploy/scripts/run-mutants-diff.sh; do
   FM="${TMP_DIR}/missing-$(echo "$rel" | tr '/' '_')"
   make_fixture "$FM"
   rm -f "${FM}/${rel}"

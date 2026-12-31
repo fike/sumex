@@ -238,7 +238,7 @@ Rust filesystem library enforcing directory-handle confinement so operations can
 Cryptographic provenance signing primitives: **DSSE** (*Dead Simple Signing Envelope*) wraps in-toto/SLSA statements using canonical **PAE** (*Pre-Authentication Encoding*). Optional Cosign signing records transparency proofs in **Rekor v2** and automatically fails over to an **RFC 3161 TSA** (*Time Stamping Authority*) when Rekor is unreachable.
 
 ### Future Governance Terms (`PEP`, `SPIFFE`, `OpenVEX`)
-Roadmap governance standards (`v0.3.0`–`v1.0.0`): **`PEP`** (*Policy Enforcement Point*, planned Cedar runtime evaluator), **`SPIFFE`** (*Secure Production Identity Framework for Everyone*, cryptographic X.509-SVID workload identity), and **`OpenVEX`** (*Vulnerability Exploitability eXchange*, machine-readable exploitability statements paired with SBOMs).
+Roadmap governance standards (`v0.4.0`–`v1.0.0`): **`PEP`** (*Policy Enforcement Point*, planned Cedar runtime evaluator), **`SPIFFE`** (*Secure Production Identity Framework for Everyone*, cryptographic X.509-SVID workload identity), and **`OpenVEX`** (*Vulnerability Exploitability eXchange*, machine-readable exploitability statements paired with SBOMs).
 
 ### `OPA` & `Rego` (Offline IaC Policies)
 *Open Policy Agent* and its declarative policy language (`Rego`), used strictly offline via `conftest` (`deploy/policies/`) in CI to enforce Helm, Kubernetes, and Docker security invariants—never embedded in runtime binaries.

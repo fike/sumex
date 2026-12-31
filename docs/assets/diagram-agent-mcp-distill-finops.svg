@@ -30,7 +30,7 @@
   </defs>
   <rect width="960" height="502" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
   <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">AI Coding Agent Loop: MCP, Diagnostic Distillation, evalStep &amp; FinOps</text>
-  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">API-first patch validation shrinks noisy console logs by &gt;80%–98% while tracking agent convergence</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">API-first patch validation shrinks noisy console logs by 75%–96% while tracking agent convergence</text>
   <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="32" y="114" width="206" height="322" rx="5" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.4"/>
   <text x="44" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">AI Coding Agent Client</text>
@@ -71,7 +71,7 @@
   <text x="332" y="391" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">8000 B diff cap (no extra_files)</text>
   <text x="332" y="405" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#b45309">Fail-closed blocking if unset</text>
   <rect x="612" y="114" width="316" height="114" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
-  <text x="624" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">sumex-distill (&gt;80%–98% Smaller)</text>
+  <text x="624" y="134" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">sumex-distill (75%–96% Smaller)</text>
   <text x="624" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">cargo (rustc+test), tsc, jest/vitest,</text>
   <text x="624" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">pytest, go, junit, sarif, generic</text>
   <text x="624" y="184" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">4-line snippet + tree-sitter AstContext</text>
