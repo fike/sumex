@@ -2999,6 +2999,122 @@ fn extract_sha256_digests(text: &str, out: &mut HashSet<[u8; 32]>) {
 }
 
 /// Validates a SHA-256 hex digest (with optional `sha256:` prefix) and returns lowercase 64-char hex.
+/// Storage seam for content-addressed blob persistence.
+pub trait CasBackend: Send + Sync {
+    /// Stores arbitrary bytes atomically and returns the canonical `sha256:<hex>` digest.
+    fn put_blob(&self, bytes: &[u8]) -> impl std::future::Future<Output = Result<String>> + Send;
+
+    /// Fetches and digest-verifies the bytes stored under `hash`.
+    fn get_blob(&self, hash: &str) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send;
+
+    /// Returns the configured maximum byte length for a single blob read or write.
+    fn max_blob_bytes(&self) -> usize;
+}
+
+/// Metadata seam for action-cache, run-state, and GC coordination.
+pub trait MetadataStore: Send + Sync {
+    /// Looks up a cached step outcome by `action_key`.
+    fn get_action_cache(
+        &self,
+        action_key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ActionCacheEntry>>> + Send;
+
+    /// Inserts or replaces an `ActionCacheEntry`.
+    fn put_action_cache(
+        &self,
+        entry: &ActionCacheEntry,
+    ) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Inserts or replaces a run record.
+    fn upsert_run(&self, run: &StoredRun) -> impl std::future::Future<Output = Result<()>> + Send;
+
+    /// Loads a persisted run record by `run_id`.
+    fn get_run(
+        &self,
+        run_id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<StoredRun>>> + Send;
+
+    /// Transitions a run from `QUEUED` to `RUNNING`, returning `true` when updated.
+    fn mark_run_running_if_queued(
+        &self,
+        run_id: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+
+    /// Persists a terminal run only if missing or still active (`QUEUED`/`RUNNING`).
+    fn upsert_terminal_run_if_active(
+        &self,
+        run: &StoredRun,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send;
+
+    /// Runs garbage collection with explicit retention and quota options.
+    fn gc_with_options(
+        &self,
+        opts: GcOptions,
+    ) -> impl std::future::Future<Output = Result<GcStats>> + Send;
+}
+
+impl CasBackend for CasStore {
+    fn put_blob(&self, bytes: &[u8]) -> impl std::future::Future<Output = Result<String>> + Send {
+        Self::put_blob(self, bytes)
+    }
+
+    fn get_blob(&self, hash: &str) -> impl std::future::Future<Output = Result<Vec<u8>>> + Send {
+        Self::get_blob(self, hash)
+    }
+
+    fn max_blob_bytes(&self) -> usize {
+        Self::max_blob_bytes(self)
+    }
+}
+
+impl MetadataStore for CasStore {
+    fn get_action_cache(
+        &self,
+        action_key: &str,
+    ) -> impl std::future::Future<Output = Result<Option<ActionCacheEntry>>> + Send {
+        Self::get_action_cache(self, action_key)
+    }
+
+    fn put_action_cache(
+        &self,
+        entry: &ActionCacheEntry,
+    ) -> impl std::future::Future<Output = Result<()>> + Send {
+        Self::put_action_cache(self, entry)
+    }
+
+    fn upsert_run(&self, run: &StoredRun) -> impl std::future::Future<Output = Result<()>> + Send {
+        Self::upsert_run(self, run)
+    }
+
+    fn get_run(
+        &self,
+        run_id: &str,
+    ) -> impl std::future::Future<Output = Result<Option<StoredRun>>> + Send {
+        Self::get_run(self, run_id)
+    }
+
+    fn mark_run_running_if_queued(
+        &self,
+        run_id: &str,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        Self::mark_run_running_if_queued(self, run_id)
+    }
+
+    fn upsert_terminal_run_if_active(
+        &self,
+        run: &StoredRun,
+    ) -> impl std::future::Future<Output = Result<bool>> + Send {
+        Self::upsert_terminal_run_if_active(self, run)
+    }
+
+    fn gc_with_options(
+        &self,
+        opts: GcOptions,
+    ) -> impl std::future::Future<Output = Result<GcStats>> + Send {
+        Self::gc_with_options(self, opts)
+    }
+}
+
 pub fn validate_sha256_hex(hash: &str) -> Result<String> {
     Ok(Sha256Digest::parse(hash)?.hex().to_string())
 }
@@ -3082,10 +3198,25 @@ mod tests {
         assert_eq!(stats.removed_cache_entries, 0);
         assert_eq!(stats.removed_blobs, 2);
         assert_eq!(stats.freed_bytes, (orphan_1.len() + orphan_2.len()) as u64);
-        assert!(cas.get_blob(&live_hash).await.is_ok());
-        assert!(cas.get_blob(&run_blob_hash).await.is_ok());
-        assert!(cas.get_blob(&orphan_hash_1).await.is_err());
-        assert!(cas.get_blob(&orphan_hash_2).await.is_err());
+        assert_eq!(cas.get_blob(&live_hash).await.unwrap(), b"live log content");
+        assert_eq!(
+            cas.get_blob(&run_blob_hash).await.unwrap(),
+            b"run referenced blob"
+        );
+        assert!(matches!(
+            cas.get_blob(&orphan_hash_1)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &orphan_hash_1
+        ));
+        assert!(matches!(
+            cas.get_blob(&orphan_hash_2)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &orphan_hash_2
+        ));
     }
 
     #[tokio::test]
@@ -4147,23 +4278,42 @@ mod tests {
         assert_eq!(stats.freed_bytes, aged_orphan_bytes.len() as u64);
         assert!(cas.get_blob(&aged_orphan).await.is_err());
         assert!(cas.get_blob(&aged_dedup).await.is_ok());
-        assert!(cas.get_blob(&cached_log).await.is_ok());
-        assert!(cas.get_blob(&cached_out).await.is_ok());
-        assert!(cas.get_blob(&fresh_hash).await.is_ok());
+        assert_eq!(
+            cas.get_blob(&cached_log).await.unwrap(),
+            b"mid-sweep-cached-log-201"
+        );
+        assert_eq!(
+            cas.get_blob(&cached_out).await.unwrap(),
+            b"mid-sweep-cached-out-201"
+        );
+        assert_eq!(
+            cas.get_blob(&fresh_hash).await.unwrap(),
+            b"mid-sweep-fresh-201"
+        );
     }
 
     #[tokio::test]
     async fn issue_201_blob_caps_same_length_self_heal_and_dir_fsync() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(sync_dir_path(dir.path()).is_ok());
-        assert!(sync_dir_path(&dir.path().join("does-not-exist")).is_err());
+        assert_eq!(sync_dir_path(dir.path()).ok(), Some(()));
+        assert_eq!(
+            sync_dir_path(&dir.path().join("does-not-exist"))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
 
         // Direct read_bounded_blob boundary tests (exact cap and cap + 1).
         assert_eq!(
             read_bounded_blob(std::io::Cursor::new(b"12345678"), 8, "sha256:x").unwrap(),
             b"12345678"
         );
-        assert!(read_bounded_blob(std::io::Cursor::new(b"123456789"), 8, "sha256:x").is_err());
+        assert!(matches!(
+            read_bounded_blob(std::io::Cursor::new(b"123456789"), 8, "sha256:x")
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::BlobTooLarge { label, max_bytes: 8 }) if label == "sha256:x"
+        ));
 
         let cas = CasStore::open(dir.path())
             .await
@@ -5043,8 +5193,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stats.removed_blobs, 1);
-        assert!(cas.get_blob(&orphan_hash).await.is_err());
-        assert!(cas.get_blob(&prov_hash).await.is_ok());
+        assert!(matches!(
+            cas.get_blob(&orphan_hash)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &orphan_hash
+        ));
+        assert_eq!(cas.get_blob(&prov_hash).await.unwrap(), b"{\"stmt\":true}");
         assert_eq!(
             cas.get_blob(&bundle_hash).await.unwrap(),
             b"{\"bundle\":true}"
@@ -5124,13 +5280,27 @@ mod tests {
         let cas = CasStore::open(dir.path()).await.unwrap();
 
         // Reject invalid keys across all entrypoints.
-        assert!(
+        assert_eq!(
             cas.put_compiler_cache_entry("../escape", b"x")
                 .await
-                .is_err()
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler cache key"
         );
-        assert!(cas.head_compiler_cache_entry("../escape").await.is_err());
-        assert!(cas.get_compiler_cache_entry("../escape").await.is_err());
+        assert_eq!(
+            cas.head_compiler_cache_entry("../escape")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler cache key"
+        );
+        assert_eq!(
+            cas.get_compiler_cache_entry("../escape")
+                .await
+                .unwrap_err()
+                .to_string(),
+            "invalid compiler cache key"
+        );
 
         // Missing entry returns None.
         assert!(
@@ -5225,7 +5395,13 @@ mod tests {
             .unwrap();
         assert_eq!(stats_pin.removed_cache_entries, 0);
         assert_eq!(stats_pin.removed_blobs, 1);
-        assert!(cas.get_blob(&orphan_hash).await.is_err());
+        assert!(matches!(
+            cas.get_blob(&orphan_hash)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &orphan_hash
+        ));
         assert_eq!(cas.get_blob(&meta1.cas_hash).await.unwrap(), payload);
 
         // Missing backing blob self-heals by removing the orphaned index row.
@@ -5257,7 +5433,13 @@ mod tests {
         let bad_digest = Sha256Digest::parse(&bad_meta.cas_hash).unwrap();
         let bad_path = cas.objects_dir.join(bad_digest.relative_object_path());
         std::fs::write(&bad_path, b"corrupted-data").unwrap();
-        assert!(cas.get_compiler_cache_entry("a/b/corrupt").await.is_err());
+        assert!(matches!(
+            cas.get_compiler_cache_entry("a/b/corrupt")
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::CorruptedBlob { hash, .. }) if hash == &bad_meta.cas_hash
+        ));
         assert!(
             cas.head_compiler_cache_entry("a/b/corrupt")
                 .await
@@ -6186,7 +6368,13 @@ mod tests {
         let stats = cas.gc(3600).await.unwrap();
         assert_eq!(stats.removed_cache_entries, 0);
         assert_eq!(cas.get_blob(&blob2).await.unwrap(), b"log-two");
-        assert!(cas.get_blob(&blob1).await.is_err());
+        assert!(matches!(
+            cas.get_blob(&blob1)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &blob1
+        ));
     }
 
     #[tokio::test]
@@ -6384,8 +6572,15 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(cc_cas.get_blob(&m1.cas_hash).await.is_err());
-        assert!(cc_cas.get_blob(&mh.cas_hash).await.is_ok());
+        assert!(matches!(
+            cc_cas
+                .get_blob(&m1.cas_hash)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &m1.cas_hash
+        ));
+        assert_eq!(cc_cas.get_blob(&mh.cas_hash).await.unwrap(), hot);
 
         // Pinning protects oldest entry while newer unpinned entry is evicted.
         let pin_dir = tempfile::tempdir().unwrap();
@@ -6457,8 +6652,15 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(pin_cas.get_blob(&mo.cas_hash).await.is_ok());
-        assert!(pin_cas.get_blob(&mn.cas_hash).await.is_err());
+        assert_eq!(pin_cas.get_blob(&mo.cas_hash).await.unwrap(), p_old_bytes);
+        assert!(matches!(
+            pin_cas
+                .get_blob(&mn.cas_hash)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &mn.cas_hash
+        ));
         drop(active);
 
         // Combined gc_max_bytes evicts across compiler_cache and action_cache (with outputs),
@@ -6649,10 +6851,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(disk_cas.get_blob(&ac_log).await.is_ok());
-        assert!(disk_cas.get_blob(&ac_out).await.is_err());
-        assert!(disk_cas.get_blob(&run_blob2).await.is_ok());
-        assert!(disk_cas.get_blob(&cc_meta.cas_hash).await.is_ok());
+        assert_eq!(disk_cas.get_blob(&ac_log).await.unwrap(), [b'l'; 50]);
+        assert!(matches!(
+            disk_cas
+                .get_blob(&ac_out)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &ac_out
+        ));
+        assert_eq!(disk_cas.get_blob(&run_blob2).await.unwrap(), [b'x'; 60]);
+        assert_eq!(
+            disk_cas.get_blob(&cc_meta.cas_hash).await.unwrap(),
+            [b'c'; 100]
+        );
 
         // Under-quota gc_max_bytes does zero evictions.
         let disk_noop = disk_cas
@@ -6722,7 +6934,7 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        assert!(disk_cas.get_blob(&ac_hot_log).await.is_ok());
+        assert_eq!(disk_cas.get_blob(&ac_hot_log).await.unwrap(), [b'h'; 40]);
         drop(active_disk);
 
         // Single-table eviction under gc_max_bytes (non-empty compiler_cache, empty action_cache).
@@ -6780,5 +6992,131 @@ mod tests {
             5
         );
         assert_eq!(b_cas.compiler_cache_stats().await.unwrap().0, 0);
+    }
+
+    async fn exercise_cas_backend<B: CasBackend>(backend: &B) {
+        assert_eq!(backend.max_blob_bytes(), DEFAULT_MAX_BLOB_BYTES);
+        let payload = b"cas-backend-polymorphic-payload";
+        let hash = backend.put_blob(payload).await.unwrap();
+        assert_eq!(hash, format!("sha256:{}", sha256_hex(payload)));
+        assert_eq!(backend.get_blob(&hash).await.unwrap(), payload);
+        let missing = format!("sha256:{}", "0".repeat(64));
+        assert!(matches!(
+            backend
+                .get_blob(&missing)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &missing
+        ));
+    }
+
+    async fn exercise_metadata_store<B: CasBackend, M: MetadataStore>(backend: &B, store: &M) {
+        let log_hash = backend.put_blob(b"trait-log").await.unwrap();
+        assert!(store.get_action_cache("missing-k").await.unwrap().is_none());
+        let entry = ActionCacheEntry {
+            action_key: "trait-k".into(),
+            exit_code: 0,
+            raw_log_cas_hash: log_hash.clone(),
+            distilled_json: Some("{\"passed\":true}".into()),
+            duration_ms: 17,
+            outputs: vec![],
+        };
+        store.put_action_cache(&entry).await.unwrap();
+        let loaded = store.get_action_cache("trait-k").await.unwrap().unwrap();
+        assert_eq!(loaded.action_key, "trait-k");
+        assert_eq!(loaded.exit_code, 0);
+        assert_eq!(loaded.raw_log_cas_hash, log_hash);
+        assert_eq!(loaded.distilled_json.as_deref(), Some("{\"passed\":true}"));
+        assert_eq!(loaded.duration_ms, 17);
+
+        let orphan = backend.put_blob(b"trait-orphan").await.unwrap();
+        let queued = StoredRun {
+            run_id: "trait-run-1".into(),
+            repo_id: "acme/demo".into(),
+            base_commit: "abc123".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "QUEUED".into(),
+            patch_to_feedback_ms: 0,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        };
+        store.upsert_run(&queued).await.unwrap();
+        assert_eq!(
+            store.get_run("trait-run-1").await.unwrap().unwrap().state,
+            "QUEUED"
+        );
+        assert!(
+            store
+                .mark_run_running_if_queued("trait-run-1")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .mark_run_running_if_queued("trait-run-1")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.get_run("trait-run-1").await.unwrap().unwrap().state,
+            "RUNNING"
+        );
+
+        let terminal = StoredRun {
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 55,
+            ..queued
+        };
+        assert!(
+            store
+                .upsert_terminal_run_if_active(&terminal)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .upsert_terminal_run_if_active(&terminal)
+                .await
+                .unwrap()
+        );
+        let done = store.get_run("trait-run-1").await.unwrap().unwrap();
+        assert_eq!(done.state, "PASSED");
+        assert_eq!(done.patch_to_feedback_ms, 55);
+        assert!(store.get_run("trait-run-missing").await.unwrap().is_none());
+
+        let stats = store
+            .gc_with_options(GcOptions {
+                max_age_secs: 3600,
+                min_blob_age_secs: 0,
+                runs_max_age_secs: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(stats.removed_blobs, 1);
+        assert_eq!(stats.freed_bytes, b"trait-orphan".len() as u64);
+        assert_eq!(backend.get_blob(&log_hash).await.unwrap(), b"trait-log");
+        assert!(matches!(
+            backend
+                .get_blob(&orphan)
+                .await
+                .unwrap_err()
+                .downcast_ref::<CasError>(),
+            Some(CasError::MissingBlob { hash }) if hash == &orphan
+        ));
+    }
+
+    #[tokio::test]
+    async fn cas_backend_and_metadata_store_traits_roundtrip() {
+        let dir_backend = tempfile::tempdir().unwrap();
+        let cas_backend = CasStore::open(dir_backend.path()).await.unwrap();
+        exercise_cas_backend(&cas_backend).await;
+
+        let dir_meta = tempfile::tempdir().unwrap();
+        let cas_meta = CasStore::open(dir_meta.path()).await.unwrap();
+        exercise_metadata_store(&cas_meta, &cas_meta).await;
     }
 }

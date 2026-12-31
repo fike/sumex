@@ -780,7 +780,7 @@ impl DagSpec {
                 validate_env_key(&step.id, key)?;
             }
             for lang in &step.ast_early_cutoff.languages {
-                if crate::ast::AstLanguage::from_name(lang).is_none() {
+                if crate::AstLanguage::from_name(lang).is_none() {
                     return Err(DagError::InvalidAstLanguage {
                         step: step.id.clone(),
                         language: lang.clone(),
@@ -1691,7 +1691,7 @@ mod tests {
         }"#;
         let dag: DagSpec = serde_json::from_str(json).unwrap();
         assert_eq!(dag.schema_version, "1.0");
-        assert!(dag.validate_and_plan().is_ok());
+        assert_eq!(dag.validate_and_plan().unwrap(), vec![vec!["lint"]]);
 
         let step = dag.step_by_id("lint").unwrap();
         assert_eq!(step.id, "lint");
@@ -1806,7 +1806,10 @@ mod tests {
             schedule: None,
             concurrency_limits: BTreeMap::new(),
         };
-        assert!(invalid_dag.plan_for_stages(&[Stage::PrePr]).is_err());
+        assert!(matches!(
+            invalid_dag.plan_for_stages(&[Stage::PrePr]).unwrap_err(),
+            DagError::UnsupportedSchemaVersion(v) if v == "2.0"
+        ));
 
         let go_dag: DagSpec = serde_json::from_str(
             r#"{ "name": "go-ci", "steps": [{ "id": "t", "command": ["go", "test"], "distiller": "go", "isolation": "ephemeral_vm" }] }"#,
@@ -1959,7 +1962,10 @@ mod tests {
             schedule: None,
             concurrency_limits: BTreeMap::new(),
         };
-        assert!(valid_dag.validate_and_plan().is_ok());
+        assert_eq!(
+            valid_dag.validate_and_plan().unwrap(),
+            vec![vec!["prep"], vec!["build"]]
+        );
 
         let mut dot_workdir = mk_step("dot", &[]);
         dot_workdir.workdir = ".".into();
@@ -1971,7 +1977,7 @@ mod tests {
             schedule: None,
             concurrency_limits: BTreeMap::new(),
         };
-        assert!(dot_dag.validate_and_plan().is_ok());
+        assert_eq!(dot_dag.validate_and_plan().unwrap(), vec![vec!["dot"]]);
 
         // Reject unsafe `workdir` values.
         for bad_wd in [
@@ -3056,25 +3062,40 @@ mod tests {
         }
         let mut bad_cmd = mk_svc("s", ServiceKind::Molock);
         bad_cmd.command = vec!["   ".into()];
-        assert!(wrap_dag(vec![bad_cmd]).validate_and_plan().is_err());
+        assert!(matches!(
+            wrap_dag(vec![bad_cmd]).validate_and_plan().unwrap_err(),
+            DagError::EmptyCommand { ref step } if step == "it"
+        ));
 
         for bad_path in ["", "/abs/file", "../escape", "a/../b"] {
             let mut s1 = mk_svc("s", ServiceKind::Molock);
             s1.config_path = Some(bad_path.into());
-            assert!(wrap_dag(vec![s1]).validate_and_plan().is_err());
+            assert!(matches!(
+                wrap_dag(vec![s1]).validate_and_plan().unwrap_err(),
+                DagError::InvalidServiceConfig { ref service, .. } if service == "s"
+            ));
             let mut s2 = mk_svc("s", ServiceKind::Postgres);
             s2.snapshot_dir = Some(bad_path.into());
-            assert!(wrap_dag(vec![s2]).validate_and_plan().is_err());
+            assert!(matches!(
+                wrap_dag(vec![s2]).validate_and_plan().unwrap_err(),
+                DagError::InvalidServiceConfig { ref service, .. } if service == "s"
+            ));
         }
 
         for bad_rp in ["health", "/a/../b", "/a b", "/a\\b", "/a\nb"] {
             let mut s = mk_svc("s", ServiceKind::Molock);
             s.readiness_path = Some(bad_rp.into());
-            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+            assert!(matches!(
+                wrap_dag(vec![s]).validate_and_plan().unwrap_err(),
+                DagError::InvalidServiceConfig { ref service, .. } if service == "s"
+            ));
         }
         let mut ok_rp = mk_svc("s", ServiceKind::Molock);
         ok_rp.readiness_path = Some("/healthz".into());
-        assert!(wrap_dag(vec![ok_rp]).validate_and_plan().is_ok());
+        assert_eq!(
+            wrap_dag(vec![ok_rp]).validate_and_plan().unwrap(),
+            vec![vec!["it"]]
+        );
 
         for bad_timeout in [
             MIN_SERVICE_STARTUP_TIMEOUT_MS - 1,
@@ -3082,7 +3103,10 @@ mod tests {
         ] {
             let mut s = mk_svc("s", ServiceKind::Redis);
             s.startup_timeout_ms = bad_timeout;
-            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+            assert!(matches!(
+                wrap_dag(vec![s]).validate_and_plan().unwrap_err(),
+                DagError::InvalidServiceConfig { ref service, .. } if service == "s"
+            ));
         }
 
         let mut bad_env = mk_svc("s", ServiceKind::Redis);
@@ -3096,7 +3120,10 @@ mod tests {
             let mut s = mk_svc("pg", ServiceKind::Postgres);
             s.session_isolation = si;
             s.verify_requests = vr;
-            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+            assert!(matches!(
+                wrap_dag(vec![s]).validate_and_plan().unwrap_err(),
+                DagError::InvalidServiceConfig { ref service, .. } if service == "pg"
+            ));
         }
 
         // Neon URL & ID edge cases.
@@ -3187,7 +3214,10 @@ mod tests {
         ] {
             let mut s = mk_svc("pg", ServiceKind::Postgres);
             s.branch_hook = Some(bad_hook);
-            assert!(wrap_dag(vec![s]).validate_and_plan().is_err());
+            assert!(matches!(
+                wrap_dag(vec![s]).validate_and_plan().unwrap_err(),
+                DagError::InvalidServiceConfig { ref service, .. } if service == "pg"
+            ));
         }
         assert!(is_valid_k8s_storage_size("512Mi"));
         assert!(is_valid_k8s_storage_size("1024"));
@@ -3198,14 +3228,18 @@ mod tests {
     #[test]
     fn issue_333_validates_and_plans_multi_cadence_schedules() {
         // ScheduleSpec::validate boundaries.
-        assert!(ScheduleSpec::default().validate().is_err());
-        assert!(
+        assert_eq!(
+            ScheduleSpec::default().validate().unwrap_err(),
+            "must specify 'cron' or 'interval_secs'"
+        );
+        assert_eq!(
             ScheduleSpec {
                 cron: Some("   ".into()),
                 interval_secs: None
             }
             .validate()
-            .is_err()
+            .unwrap_err(),
+            "cron expression must not be empty"
         );
         assert!(
             ScheduleSpec {
@@ -3213,47 +3247,65 @@ mod tests {
                 interval_secs: None
             }
             .validate()
-            .is_err()
+            .unwrap_err()
+            .contains("25")
         );
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(0)
             }
             .validate()
-            .is_err()
+            .unwrap_err(),
+            format!(
+                "interval_secs=0 is outside allowed range {}..={}",
+                crate::schedule::MIN_SCHEDULE_INTERVAL_SECS,
+                crate::schedule::MAX_SCHEDULE_INTERVAL_SECS
+            )
         );
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(crate::schedule::MAX_SCHEDULE_INTERVAL_SECS + 1)
             }
             .validate()
-            .is_err()
+            .unwrap_err(),
+            format!(
+                "interval_secs={} is outside allowed range {}..={}",
+                crate::schedule::MAX_SCHEDULE_INTERVAL_SECS + 1,
+                crate::schedule::MIN_SCHEDULE_INTERVAL_SECS,
+                crate::schedule::MAX_SCHEDULE_INTERVAL_SECS
+            )
         );
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(crate::schedule::MIN_SCHEDULE_INTERVAL_SECS - 1)
             }
             .validate()
-            .is_err()
+            .unwrap_err(),
+            format!(
+                "interval_secs={} is outside allowed range {}..={}",
+                crate::schedule::MIN_SCHEDULE_INTERVAL_SECS - 1,
+                crate::schedule::MIN_SCHEDULE_INTERVAL_SECS,
+                crate::schedule::MAX_SCHEDULE_INTERVAL_SECS
+            )
         );
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(crate::schedule::MIN_SCHEDULE_INTERVAL_SECS)
             }
-            .validate()
-            .is_ok()
+            .validate(),
+            Ok(())
         );
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(crate::schedule::MAX_SCHEDULE_INTERVAL_SECS)
             }
-            .validate()
-            .is_ok()
+            .validate(),
+            Ok(())
         );
         assert_eq!(
             ScheduleSpec {
@@ -3841,21 +3893,26 @@ mod tests {
     #[test]
     fn issue_362_enforces_max_schedule_groups_min_interval_and_no_release_deps() {
         // 1. Exact interval boundary: 59 rejected, 60 accepted.
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(59),
             }
             .validate()
-            .is_err()
+            .unwrap_err(),
+            format!(
+                "interval_secs=59 is outside allowed range {}..={}",
+                crate::schedule::MIN_SCHEDULE_INTERVAL_SECS,
+                crate::schedule::MAX_SCHEDULE_INTERVAL_SECS
+            )
         );
-        assert!(
+        assert_eq!(
             ScheduleSpec {
                 cron: None,
                 interval_secs: Some(60),
             }
-            .validate()
-            .is_ok()
+            .validate(),
+            Ok(())
         );
 
         // 2. Exact schedule-group cap: 16 accepted, 17 rejected.
@@ -4118,7 +4175,10 @@ mod tests {
             cron: Some("0 3 * * *".into()),
             interval_secs: Some(3600),
         };
-        assert!(both.validate().is_err());
+        assert_eq!(
+            both.validate().unwrap_err(),
+            "cannot specify both 'cron' and 'interval_secs'"
+        );
         let both_dag = DagSpec {
             schema_version: "1.0".into(),
             name: "both-sched".into(),

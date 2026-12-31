@@ -6,6 +6,7 @@ mod api;
 pub(crate) mod auth;
 mod checks;
 mod error_classify;
+pub mod forge;
 mod git_mirror;
 mod on_demand;
 mod review_synthesis;
@@ -14,6 +15,7 @@ mod sticky_comment;
 pub use actor::{AdminRefRerunResult, AdminRefTarget, AdminRerunError, AdminRerunResult};
 pub use auth::{GitHubAppAuth, build_app_jwt};
 pub use checks::{build_check_run_annotations, strip_ansi_codes};
+pub use forge::ForgeProvider;
 
 use crate::engine::SumexEngine;
 use actor::{BoundedCursorMap, BoundedCursorSet, PrFailureBackoff, insert_cursor_sha};

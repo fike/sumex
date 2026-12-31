@@ -50,5 +50,5 @@ mod issue_114_outputs_tests;
 mod tests;
 
 #[cfg(test)]
-#[path = "cluster/tests_k8s_tokens.rs"]
+#[path = "cluster/tests_k8s_tokens/mod.rs"]
 mod issue_112_k8s_token_tests;

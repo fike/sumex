@@ -1505,6 +1505,17 @@ mod tests {
             "test-mutation-server-engine",
             "test-mutation-server-cluster",
             "test-mutation-server-github-2",
+            "test-mutation-distill-polyglot",
+            "test-mutation-cli-import-gha-0",
+            "test-mutation-cli-import-gha-1",
+            "test-mutation-runner-firecracker-0",
+            "test-mutation-runner-firecracker-1",
+            "test-mutation-runner-sccache-0",
+            "test-mutation-runner-sccache-1",
+            "test-mutation-server-runner-0",
+            "test-mutation-server-runner-1",
+            "test-mutation-server-k8s-sandbox-0",
+            "test-mutation-server-k8s-sandbox-1",
         ] {
             let sweep_step = dag
                 .steps
@@ -1565,6 +1576,87 @@ mod tests {
                 "test-mutation-server-github-2",
                 vec!["crates/sumex-server/src/github/api.rs"],
                 Some("2/3"),
+            ),
+            (
+                "test-mutation-distill-polyglot",
+                vec![
+                    "crates/sumex-distill/src/jest.rs",
+                    "crates/sumex-distill/src/pytest.rs",
+                    "crates/sumex-distill/src/go.rs",
+                ],
+                None,
+            ),
+            (
+                "test-mutation-cli-import-gha-0",
+                vec!["crates/sumex-cli/src/import_gha.rs"],
+                Some("0/2"),
+            ),
+            (
+                "test-mutation-cli-import-gha-1",
+                vec!["crates/sumex-cli/src/import_gha.rs"],
+                Some("1/2"),
+            ),
+            (
+                "test-mutation-runner-firecracker-0",
+                vec![
+                    "crates/sumex-runner/src/firecracker/api.rs",
+                    "crates/sumex-runner/src/firecracker/framing.rs",
+                    "crates/sumex-runner/src/firecracker/guards.rs",
+                ],
+                Some("0/2"),
+            ),
+            (
+                "test-mutation-runner-firecracker-1",
+                vec![
+                    "crates/sumex-runner/src/firecracker/api.rs",
+                    "crates/sumex-runner/src/firecracker/framing.rs",
+                    "crates/sumex-runner/src/firecracker/guards.rs",
+                ],
+                Some("1/2"),
+            ),
+            (
+                "test-mutation-runner-sccache-0",
+                vec!["crates/sumex-runner/src/sccache.rs"],
+                Some("0/2"),
+            ),
+            (
+                "test-mutation-runner-sccache-1",
+                vec!["crates/sumex-runner/src/sccache.rs"],
+                Some("1/2"),
+            ),
+            (
+                "test-mutation-server-runner-0",
+                vec![
+                    "crates/sumex-server/src/engine/runner/helpers.rs",
+                    "crates/sumex-server/src/engine/runner/gate.rs",
+                ],
+                Some("0/2"),
+            ),
+            (
+                "test-mutation-server-runner-1",
+                vec![
+                    "crates/sumex-server/src/engine/runner/helpers.rs",
+                    "crates/sumex-server/src/engine/runner/gate.rs",
+                ],
+                Some("1/2"),
+            ),
+            (
+                "test-mutation-server-k8s-sandbox-0",
+                vec![
+                    "crates/sumex-server/src/cluster/k8s_sandbox/diagnostics.rs",
+                    "crates/sumex-server/src/cluster/k8s_sandbox/token.rs",
+                    "crates/sumex-server/src/cluster/k8s_sandbox/claim_api.rs",
+                ],
+                Some("0/2"),
+            ),
+            (
+                "test-mutation-server-k8s-sandbox-1",
+                vec![
+                    "crates/sumex-server/src/cluster/k8s_sandbox/diagnostics.rs",
+                    "crates/sumex-server/src/cluster/k8s_sandbox/token.rs",
+                    "crates/sumex-server/src/cluster/k8s_sandbox/claim_api.rs",
+                ],
+                Some("1/2"),
             ),
         ] {
             let sweep_step = dag

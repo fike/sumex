@@ -927,4 +927,265 @@ export default definePipeline({
         );
         assert!(!payload["run_id"].as_str().unwrap_or("").is_empty());
     }
+
+    #[tokio::test]
+    async fn jsonrpc_error_matrix_batch_overflow_post_and_keepalive() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        // Error matrix on process_jsonrpc_item.
+        assert_eq!(
+            process_jsonrpc_item(&engine, json!(42)).await.unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "id": true, "method": "ping" })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "1.0", "id": 1, "method": "ping" })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(
+            process_jsonrpc_item(&engine, json!({ "jsonrpc": "2.0", "id": 1 }))
+                .await
+                .unwrap()["error"]["code"],
+            -32600
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "ping", "params": "bad" })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "method": "ping", "params": "bad" })
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            process_jsonrpc_item(&engine, json!({ "jsonrpc": "2.0", "method": "ping" }))
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": [] })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {} })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "ping", "arguments": "bad" } })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            process_jsonrpc_item(
+                &engine,
+                json!({ "jsonrpc": "2.0", "id": 1, "method": "no/such/method" })
+            )
+            .await
+            .unwrap()["error"]["code"],
+            -32601
+        );
+
+        // Batch overflow (-32000).
+        let overflow = process_jsonrpc_batch(
+            &engine,
+            vec![json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })],
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(overflow["error"]["code"], -32000);
+
+        // tool_error_resp variants.
+        assert_eq!(
+            tool_error_resp(json!(1), ToolDispatchError::InvalidParams("p".into()))["error"]["code"],
+            -32602
+        );
+        assert_eq!(
+            tool_error_resp(json!(2), ToolDispatchError::Overloaded("o".into()))["error"]["code"],
+            -32029
+        );
+        let exec_err = tool_error_resp(json!(3), ToolDispatchError::Execution("e".into()));
+        assert_eq!(exec_err["result"]["isError"], true);
+        assert_eq!(exec_err["result"]["content"][0]["text"], "e");
+
+        // handle_mcp_post empty batch, primitive 42, >32 batch, and notification-only batch.
+        let mk_state = |idle: std::time::Duration| HttpState {
+            engine: Arc::clone(&engine),
+            github_poller: None,
+            scheduler: None,
+            rate_limiter: super::super::HttpRateLimiter::new(100, 100),
+            http_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
+            compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            sse_idle_timeout: idle,
+        };
+        let empty_resp = handle_mcp_post(
+            State(mk_state(std::time::Duration::from_secs(5))),
+            HeaderMap::new(),
+            Ok(Json(json!([]))),
+        )
+        .await;
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let empty_body = axum::body::to_bytes(empty_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&empty_body).unwrap()["error"]["code"],
+            -32600
+        );
+
+        let prim_resp = handle_mcp_post(
+            State(mk_state(std::time::Duration::from_secs(5))),
+            HeaderMap::new(),
+            Ok(Json(json!(42))),
+        )
+        .await;
+        assert_eq!(prim_resp.status(), StatusCode::OK);
+        let prim_body = axum::body::to_bytes(prim_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&prim_body).unwrap()["error"]["code"],
+            -32600
+        );
+
+        let too_big: Vec<Value> = (0..=MAX_JSONRPC_BATCH_SIZE)
+            .map(|_| json!({ "jsonrpc": "2.0", "method": "ping" }))
+            .collect();
+        let big_resp = handle_mcp_post(
+            State(mk_state(std::time::Duration::from_secs(5))),
+            HeaderMap::new(),
+            Ok(Json(Value::Array(too_big))),
+        )
+        .await;
+        assert_eq!(big_resp.status(), StatusCode::BAD_REQUEST);
+
+        let notif_resp = handle_mcp_post(
+            State(mk_state(std::time::Duration::from_secs(5))),
+            HeaderMap::new(),
+            Ok(Json(json!([{ "jsonrpc": "2.0", "method": "ping" }]))),
+        )
+        .await;
+        assert_eq!(notif_resp.status(), StatusCode::ACCEPTED);
+
+        // Short sse_idle_timeout emits keepalive progress notification on slow step.
+        let slow_pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "slow-keepalive",
+  steps: [step("s", { command: ["sleep", "0.25"] })]
+});"#;
+        let slow_args = json!({
+            "repo_id": "org/slow-keepalive",
+            "base_commit": "HEAD",
+            "wait_for_completion": true,
+            "extra_files": [{
+                "path": ".sumex/pipeline.ts",
+                "op": "upsert",
+                "content_utf8": slow_pipeline,
+                "mode": 0o100644
+            }]
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let ka_resp = handle_streaming_submit_patch(
+            mk_state(std::time::Duration::from_millis(20)),
+            json!(99),
+            json!("tok-ka"),
+            slow_args.clone(),
+        )
+        .await;
+        let ka_body = axum::body::to_bytes(ka_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let ka_text = String::from_utf8(ka_body.to_vec()).unwrap();
+        assert!(
+            ka_text.contains("run still in progress"),
+            "expected keepalive frame, got: {ka_text}"
+        );
+
+        // Shutting-down engine returns -32029 Overloaded error.
+        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+        let sd_dir = tempfile::tempdir().unwrap();
+        let sd_cas = CasStore::open(sd_dir.path().join("cas")).await.unwrap();
+        let sd_audit = AuditLog::open(sd_dir.path().join("audit.jsonl")).unwrap();
+        let sd_engine = Arc::new(
+            SumexEngine::new(
+                sd_cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                None,
+                sd_audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_shutdown(sd_rx),
+        );
+        let _ = sd_tx.send(true);
+        let sd_state = HttpState {
+            engine: sd_engine,
+            github_poller: None,
+            scheduler: None,
+            rate_limiter: super::super::HttpRateLimiter::new(100, 100),
+            http_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
+            compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
+            sse_semaphore: Arc::new(tokio::sync::Semaphore::new(4)),
+            sse_idle_timeout: std::time::Duration::from_secs(5),
+        };
+        let sd_resp =
+            handle_streaming_submit_patch(sd_state, json!(100), json!("tok-sd"), slow_args).await;
+        let sd_body = axum::body::to_bytes(sd_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&sd_body).unwrap()["error"]["code"],
+            -32029
+        );
+    }
 }
