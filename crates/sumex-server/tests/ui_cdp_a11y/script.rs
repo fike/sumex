@@ -151,15 +151,82 @@ class CdpClient:
             pass
 
 
-def eval_js(cdp: CdpClient, session_id: str, expression: str):
-    res = cdp.call(
-        "Runtime.evaluate",
-        {"expression": expression, "returnByValue": True, "awaitPromise": True},
-        session_id=session_id,
-    )
+def eval_js(cdp: CdpClient, session_id: str, expression: str, user_gesture: bool = False):
+    params = {"expression": expression, "returnByValue": True, "awaitPromise": True}
+    if user_gesture:
+        params["userGesture"] = True
+    res = cdp.call("Runtime.evaluate", params, session_id=session_id)
     if "exceptionDetails" in res:
         raise AssertionError(f"JS exception: {res['exceptionDetails']}")
     return res.get("result", {}).get("value")
+
+
+def count_requests_for_path(events: list[dict], session_id: str, target_path: str) -> int:
+    count = 0
+    for ev in events:
+        if ev.get("sessionId") != session_id or ev.get("method") != "Network.requestWillBeSent":
+            continue
+        req_url = ev.get("params", {}).get("request", {}).get("url", "")
+        if urllib.parse.urlsplit(req_url).path == target_path:
+            count += 1
+    return count
+
+
+def assert_all_tabs_reflow(cdp: CdpClient, sid: str, width: int, height: int, label: str) -> None:
+    cdp.call(
+        "Emulation.setDeviceMetricsOverride",
+        {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": True},
+        session_id=sid,
+    )
+    tab_ids = [
+        "tab-runs",
+        "tab-run-detail",
+        "tab-finops",
+        "tab-cluster",
+        "tab-queue",
+        "tab-poller",
+        "tab-scheduler",
+        "tab-audit",
+    ]
+    for tab_id in tab_ids:
+        eval_js(cdp, sid, f"document.getElementById({json.dumps(tab_id)}).click()")
+        wait_for_frames(cdp, sid)
+        metrics = eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const innerW = window.innerWidth;
+              const docScrollW = document.documentElement.scrollWidth;
+              const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map(t => {
+                const r = t.getBoundingClientRect();
+                return { id: t.id, right: r.right, height: r.height };
+              });
+              const detailChecks = {};
+              if (document.getElementById('tab-run-detail').getAttribute('aria-selected') === 'true') {
+                for (const id of ['lookup-run-id', 'log-search', 'log-viewer']) {
+                  const node = document.getElementById(id);
+                  if (node) detailChecks[id] = node.getBoundingClientRect().right;
+                }
+                const tb = document.querySelector('.log-toolbar');
+                if (tb) detailChecks['log-toolbar'] = tb.getBoundingClientRect().right;
+              }
+              return { innerW, docScrollW, tabs, detailChecks };
+            })()""",
+        )
+        assert metrics["docScrollW"] <= metrics["innerW"], (
+            f"{label} ({tab_id}): horizontal overflow scrollWidth={metrics['docScrollW']} > innerWidth={metrics['innerW']}"
+        )
+        for t in metrics["tabs"]:
+            assert t["right"] <= metrics["innerW"] + 1, (
+                f"{label} ({tab_id}): tab {t['id']} right={t['right']} > innerWidth={metrics['innerW']}"
+            )
+            assert t["height"] >= 43.5, (
+                f"{label} ({tab_id}): tab {t['id']} touch height={t['height']} < 44px"
+            )
+        for name, right in metrics["detailChecks"].items():
+            assert right <= metrics["innerW"] + 1, (
+                f"{label} ({tab_id}): {name} right={right} > innerWidth={metrics['innerW']}"
+            )
 
 
 def wait_for(cdp: CdpClient, session_id: str, js_predicate: str, label: str, timeout_s: float = 15.0) -> None:
@@ -350,7 +417,7 @@ def assert_clean_auth_events(events: list[dict], sid: str, label: str) -> None:
         raise AssertionError(f"{label}: uncaught exceptions: {issues['exceptions']}")
 
 
-def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str) -> None:
+def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str, backoff_run_id: str) -> None:
     token = os.environ["SUMEX_UI_TEST_TOKEN"]
     fake_secret = os.environ["SUMEX_UI_TEST_SECRET"]
     user_data = tempfile.mkdtemp(prefix="sumex-ui-cdp-")
@@ -394,6 +461,13 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         cdp.call("Page.enable", session_id=sid)
         cdp.call("Runtime.enable", session_id=sid)
         cdp.call("Network.enable", session_id=sid)
+        cdp.call(
+            "Browser.grantPermissions",
+            {
+                "origin": base_url,
+                "permissions": ["clipboardReadWrite", "clipboardSanitizedWrite"],
+            },
+        )
 
         # 1. Unauthenticated initial load (1440x900, light).
         cdp.events.clear()
@@ -663,6 +737,164 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         eval_js(cdp, sid, "document.getElementById('log-line-numbers').click()")
         eval_js(cdp, sid, "document.getElementById('log-wrap-toggle').click()")
 
+        # 4b. WCAG 1.4.1 Copy buttons swap visible label to "Copied" / "Failed" and restore.
+        eval_js(
+            cdp,
+            sid,
+            """document.querySelector('#run-summary button[aria-label="Copy Run ID"]').click()""",
+            user_gesture=True,
+        )
+        wait_for(
+            cdp,
+            sid,
+            """(() => {
+              const btn = document.querySelector('#run-summary button[aria-label="Copy Run ID"]');
+              return btn && btn.textContent.trim() === 'Copied' && btn.hasAttribute('data-copied');
+            })()""",
+            "copy button swapped to Copied",
+        )
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('copy-status').textContent.includes('Copied Copy Run ID')",
+            "copy-status announced Copied Copy Run ID",
+        )
+        # Rapid repeat click must keep original label restorable to "Copy".
+        eval_js(
+            cdp,
+            sid,
+            """document.querySelector('#run-summary button[aria-label="Copy Run ID"]').click()""",
+            user_gesture=True,
+        )
+        wait_for(
+            cdp,
+            sid,
+            """(() => {
+              const btn = document.querySelector('#run-summary button[aria-label="Copy Run ID"]');
+              return btn && btn.textContent.trim() === 'Copy' && !btn.hasAttribute('data-copied');
+            })()""",
+            "copy button restored from Copied",
+            timeout_s=5.0,
+        )
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const origWrite = navigator.clipboard && navigator.clipboard.writeText;
+              const origExec = document.execCommand;
+              window.__sumexOrigClip = { origWrite, origExec };
+              if (navigator.clipboard) {
+                Object.defineProperty(navigator.clipboard, 'writeText', {
+                  configurable: true,
+                  value: () => Promise.reject(new Error('denied')),
+                });
+              }
+              document.execCommand = () => false;
+              document.querySelector('#run-summary button[aria-label="Copy Run ID"]').click();
+            })()""",
+            user_gesture=True,
+        )
+        wait_for(
+            cdp,
+            sid,
+            """(() => {
+              const btn = document.querySelector('#run-summary button[aria-label="Copy Run ID"]');
+              return btn && btn.textContent.trim() === 'Failed' && btn.hasAttribute('data-failed');
+            })()""",
+            "copy button swapped to Failed",
+        )
+        failed_border_style = eval_js(
+            cdp,
+            sid,
+            "getComputedStyle(document.querySelector('#run-summary button[aria-label=\"Copy Run ID\"]')).borderTopStyle",
+        )
+        assert failed_border_style == "dashed", f"expected dashed border cue on failed copy, got {failed_border_style!r}"
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('copy-status').textContent.includes('Copy failed for Copy Run ID')",
+            "copy-status announced Copy failed for Copy Run ID",
+        )
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const saved = window.__sumexOrigClip;
+              if (saved) {
+                if (navigator.clipboard && saved.origWrite) {
+                  Object.defineProperty(navigator.clipboard, 'writeText', {
+                    configurable: true,
+                    value: saved.origWrite,
+                  });
+                }
+                if (saved.origExec) document.execCommand = saved.origExec;
+                delete window.__sumexOrigClip;
+              }
+            })()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            """(() => {
+              const btn = document.querySelector('#run-summary button[aria-label="Copy Run ID"]');
+              return btn && btn.textContent.trim() === 'Copy' && !btn.hasAttribute('data-failed');
+            })()""",
+            "copy button restored from Failed",
+            timeout_s=5.0,
+        )
+
+        # 4c. Scroll-hijack guard: hashchange scrolls, Refresh re-render does not.
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              window.__stepScrollCount = 0;
+              window.__origScrollIntoView = Element.prototype.scrollIntoView;
+              Element.prototype.scrollIntoView = function(...args) {
+                if (this.getAttribute && this.getAttribute('data-step-id') === 'test') {
+                  window.__stepScrollCount += 1;
+                }
+                return window.__origScrollIntoView.apply(this, args);
+              };
+              window.location.hash = '#step-test';
+            })()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            "document.querySelector('#steps-tbody tr[data-step-id=\"test\"]')?.classList.contains('step-highlighted') && window.__stepScrollCount >= 1",
+            "hashchange highlighted and scrolled step row",
+        )
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              window.__stepScrollCount = 0;
+              document.getElementById('refresh-all').click();
+            })()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            "!document.getElementById('status-banner').hidden && document.getElementById('status-banner').textContent.includes('Telemetry refreshed')",
+            "refresh completed with hash active",
+        )
+        refresh_scrolls = eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const n = window.__stepScrollCount;
+              Element.prototype.scrollIntoView = window.__origScrollIntoView;
+              delete window.__origScrollIntoView;
+              delete window.__stepScrollCount;
+              return n;
+            })()""",
+        )
+        assert refresh_scrolls == 0, f"Refresh hijacked scroll {refresh_scrolls} time(s)"
+        # Pop the #step-test hash entry before testing history.back() to /ui.
+        eval_js(cdp, sid, "window.history.back()")
+        wait_for(cdp, sid, "location.hash === ''", "hash entry popped before /ui popstate")
+
         # History back resets Run Detail state cleanly.
         eval_js(cdp, sid, "window.history.back()")
         wait_for(cdp, sid, "location.pathname === '/ui'", "popstate back to /ui")
@@ -828,13 +1060,79 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
             "SSE run_completed updated UI",
         )
 
-        # 8. Mobile 390x844 responsive layout & caption width.
+        # 7b. Stop Stream during SSE reconnect backoff must cancel the retry timer.
+        backoff_events_path = f"/runs/{urllib.parse.quote(backoff_run_id, safe='')}/events"
         eval_js(cdp, sid, "document.getElementById('tab-runs').click()")
-        cdp.call(
-            "Emulation.setDeviceMetricsOverride",
-            {"width": 390, "height": 844, "deviceScaleFactor": 1, "mobile": True},
-            session_id=sid,
+        eval_js(
+            cdp,
+            sid,
+            f"""(() => {{
+              const target = {json.dumps(backoff_run_id)};
+              const btn = Array.from(document.querySelectorAll('#runs-tbody button')).find(b => b.textContent.trim() === target);
+              if (!btn) throw new Error('missing backoff run button for ' + target);
+              btn.click();
+            }})()""",
         )
+        wait_for(
+            cdp,
+            sid,
+            f"document.getElementById('lookup-run-id').value === {json.dumps(backoff_run_id)} && !document.getElementById('stream-toggle').hidden && document.getElementById('stream-toggle').textContent.trim() === 'Stream Events'",
+            "backoff run stream button ready",
+        )
+        assert count_requests_for_path(cdp.events, sid, backoff_events_path) == 0
+        eval_js(cdp, sid, "document.getElementById('stream-toggle').click()")
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('status-banner').textContent.includes('Event stream disconnected; reconnecting in') && document.getElementById('stream-toggle').textContent.trim() === 'Stop Stream'",
+            "SSE entered reconnect backoff after EOF",
+        )
+        assert count_requests_for_path(cdp.events, sid, backoff_events_path) == 1
+        eval_js(cdp, sid, "document.getElementById('stream-toggle').click()")
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('stream-toggle').textContent.trim() === 'Stream Events' && document.getElementById('status-banner').textContent.includes('Live event stream stopped.')",
+            "Stop Stream cancelled reconnect backoff",
+        )
+        cdp.pump_events(1.35)
+        after_stop_reqs = count_requests_for_path(cdp.events, sid, backoff_events_path)
+        assert after_stop_reqs == 1, f"expected 1 SSE request after stopping during backoff, got {after_stop_reqs}"
+
+        # 8. Open completed run with loaded log & diagnostics, then check 320x568 and 390x844 full-tab reflow.
+        eval_js(cdp, sid, "document.getElementById('tab-runs').click()")
+        eval_js(
+            cdp,
+            sid,
+            f"""(() => {{
+              const target = {json.dumps(completed_run_id)};
+              const btn = Array.from(document.querySelectorAll('#runs-tbody button')).find(b => b.textContent.trim() === target);
+              if (!btn) throw new Error('missing completed run button for ' + target);
+              btn.click();
+            }})()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            f"document.getElementById('lookup-run-id').value === {json.dumps(completed_run_id)} && document.querySelectorAll('#steps-tbody tr').length >= 2",
+            "completed run reopened for reflow check",
+        )
+        eval_js(
+            cdp,
+            sid,
+            """document.querySelector('#steps-tbody button[aria-label="View logs for step test"]').click()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('log-viewer').textContent.includes('last-err-line')",
+            "completed run log reloaded for reflow check",
+        )
+
+        assert_all_tabs_reflow(cdp, sid, 320, 568, "320x568 reflow")
+        assert_all_tabs_reflow(cdp, sid, 390, 844, "390x844 reflow")
+
+        eval_js(cdp, sid, "document.getElementById('tab-runs').click()")
         wait_for_frames(cdp, sid)
         mobile_runs = eval_js(
             cdp,
@@ -857,18 +1155,6 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         assert mobile_runs["capW"] >= 200, f"mobile caption collapsed: {mobile_runs}"
         assert mobile_runs["btnsFit"] is True, f"mobile ULID button overflow: {mobile_runs}"
 
-        eval_js(cdp, sid, "document.getElementById('tab-run-detail').click()")
-        wait_for_frames(cdp, sid)
-        mobile_lookup = eval_js(
-            cdp,
-            sid,
-            """(() => {
-              const r = document.getElementById('lookup-run-id').getBoundingClientRect();
-              return { right: r.right, clientW: document.documentElement.clientWidth };
-            })()""",
-        )
-        assert mobile_lookup["right"] <= mobile_lookup["clientW"] + 1, f"mobile lookup overflow: {mobile_lookup}"
-
         # 10. Verify zero errors/bad HTTP responses and zero automatic /audit/verify requests.
         assert_clean_auth_events(cdp.events, sid, "authenticated /ui flow")
 
@@ -883,7 +1169,41 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
             "on-demand audit verification completed",
         )
 
-        # 9. Clear Token UX + Escape dismisses the error banner.
+        # 10c. 404 URL consistency: failed Run Lookup must preserve existing URL, run, and log.
+        eval_js(cdp, sid, "document.getElementById('tab-run-detail').click()")
+        wait_for_frames(cdp, sid)
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const inp = document.getElementById('lookup-run-id');
+              inp.value = 'run_01JDOESNOTEXIST00000000000';
+              document.getElementById('run-lookup-form').requestSubmit();
+            })()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            "!document.getElementById('error-banner').hidden && document.getElementById('error-banner').textContent.includes('404')",
+            "404 error banner on missing run lookup",
+        )
+        after_404 = eval_js(
+            cdp,
+            sid,
+            """({
+              pathname: location.pathname,
+              title: document.title,
+              summaryText: document.getElementById('run-summary').textContent,
+              logText: document.getElementById('log-viewer').textContent,
+            })""",
+        )
+        assert after_404["pathname"] == f"/ui/runs/{completed_run_id}", after_404
+        assert completed_run_id in after_404["title"], after_404
+        assert completed_run_id in after_404["summaryText"], after_404
+        assert "last-err-line" in after_404["logText"], after_404
+        eval_js(cdp, sid, "document.getElementById('dismiss-error').click()")
+
+        # 9. Clear Token UX wipes all DOM telemetry, raw log buffer, and audit result + Escape dismisses banner.
         eval_js(cdp, sid, "document.getElementById('clear-token').click()")
         wait_for(
             cdp,
@@ -891,8 +1211,71 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
             "document.getElementById('auth-status').textContent.trim() === 'No token' && document.getElementById('clear-token').hidden && !document.getElementById('error-banner').hidden && document.getElementById('error-banner').textContent.includes('Unauthorized (401)')",
             "clear token returned to unauthenticated 401 state",
         )
+        wiped = eval_js(
+            cdp,
+            sid,
+            """({
+              runsRows: document.querySelectorAll('#runs-tbody tr').length,
+              summaryChildren: document.getElementById('run-summary').children.length,
+              stepRows: document.querySelectorAll('#steps-tbody tr').length,
+              diagChildren: document.getElementById('diagnostics-list').children.length,
+              logText: document.getElementById('log-viewer').textContent,
+              finopsChildren: document.getElementById('finops-metrics').children.length,
+              clusterRows: document.querySelectorAll('#cluster-tbody tr').length,
+              queueRows: document.querySelectorAll('#queue-tbody tr').length,
+              pollerChildren: document.getElementById('poller-summary').children.length,
+              schedulerChildren: document.getElementById('scheduler-summary').children.length,
+              auditText: document.getElementById('audit-result').textContent,
+            })""",
+        )
+        assert wiped["runsRows"] == 0, wiped
+        assert wiped["summaryChildren"] == 0, wiped
+        assert wiped["stepRows"] == 0, wiped
+        assert wiped["diagChildren"] == 0, wiped
+        assert wiped["logText"] == "", wiped
+        assert wiped["finopsChildren"] == 0, wiped
+        assert wiped["clusterRows"] == 0, wiped
+        assert wiped["queueRows"] == 0, wiped
+        assert wiped["pollerChildren"] == 0, wiped
+        assert wiped["schedulerChildren"] == 0, wiped
+        assert "VALID" not in wiped["auditText"], wiped
+
+        eval_js(cdp, sid, "document.getElementById('log-download-btn').click()")
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('copy-status').textContent.includes('No step log loaded to download')",
+            "download after Clear announced no log loaded",
+        )
         eval_js(cdp, sid, "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
         assert eval_js(cdp, sid, "document.getElementById('error-banner').hidden") is True
+
+        # 11. Invalid token shows "Token rejected" (never "Token active") alongside 401 banner.
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const inp = document.getElementById('bearer-token');
+              inp.value = 'invalid-rejected-token';
+              document.getElementById('apply-token').click();
+            })()""",
+        )
+        wait_for(
+            cdp,
+            sid,
+            "!document.getElementById('error-banner').hidden && document.getElementById('error-banner').textContent.includes('Unauthorized (401)') && document.getElementById('auth-status').textContent.trim() === 'Token rejected'",
+            "invalid token displayed Token rejected banner",
+        )
+        rejected_state = eval_js(
+            cdp,
+            sid,
+            """({
+              clearHidden: document.getElementById('clear-token').hidden,
+              activeId: document.activeElement?.id || '',
+              runsRows: document.querySelectorAll('#runs-tbody tr').length,
+            })""",
+        )
+        assert rejected_state == {"clearHidden": True, "activeId": "bearer-token", "runsRows": 0}, rejected_state
         print("OK: Headless Chrome CDP UI/a11y/SSE checks passed")
     finally:
         if cdp is not None:
@@ -907,9 +1290,9 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 5:
+    if len(sys.argv) != 6:
         raise SystemExit(
-            f"usage: {sys.argv[0]} <chrome_bin> <base_url> <completed_run_id> <live_run_id>"
+            f"usage: {sys.argv[0]} <chrome_bin> <base_url> <completed_run_id> <live_run_id> <backoff_run_id>"
         )
-    run(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4])
+    run(sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
 "##;
