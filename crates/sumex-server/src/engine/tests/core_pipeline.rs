@@ -122,24 +122,39 @@ async fn issue_418_watermark_gc_triggers_on_quota_and_updates_metrics() {
 
     let k1 = "1".repeat(64);
     let k2 = "2".repeat(64);
-    cas.put_compiler_cache_entry(&k1, &[b'a'; 80])
+    engine
+        .cas
+        .put_compiler_cache_entry(&k1, &[b'a'; 80])
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    cas.put_compiler_cache_entry(&k2, &[b'b'; 80])
+    // Crossing the 95% threshold (95 bytes) via engine.cas observer triggers async GC wakeup.
+    engine
+        .cas
+        .put_compiler_cache_entry(&k2, &[b'b'; 80])
         .await
         .unwrap();
-
-    // Crossing the 95% threshold (95 bytes) triggers the debounced async GC wakeup.
-    engine.note_cas_write_bytes(160);
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while cas.head_compiler_cache_entry(&k1).await.unwrap().is_some() {
+        while engine
+            .cas
+            .head_compiler_cache_entry(&k1)
+            .await
+            .unwrap()
+            .is_some()
+        {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("watermark GC must evict oldest entry k1");
-    assert!(cas.head_compiler_cache_entry(&k2).await.unwrap().is_some());
+    assert!(
+        engine
+            .cas
+            .head_compiler_cache_entry(&k2)
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     let _ = shutdown_tx.send(true);
     let _ = gc_handle.await;
@@ -152,6 +167,228 @@ async fn issue_418_watermark_gc_triggers_on_quota_and_updates_metrics() {
     assert!(prom.contains("sumex_l2_cas_objects_bytes 80"));
     assert!(prom.contains("sumex_l2_cas_quota_evictions_total 1"));
     assert!(prom.contains("sumex_l2_cas_watermark_gc_triggers_total 1"));
+}
+
+#[test]
+fn issue_452_should_trigger_watermark_gc_tracks_caps_independently() {
+    assert!(!should_trigger_watermark_gc(
+        10_000, 10_000, None, None, 0, 100_000, 0
+    ));
+    assert!(!should_trigger_watermark_gc(
+        10_000,
+        10_000,
+        Some(0),
+        Some(0),
+        0,
+        100_000,
+        0
+    ));
+    // Large non-compiler CAS must not trigger compiler_cache cap when cc is under threshold.
+    assert!(!should_trigger_watermark_gc(
+        94,
+        13_330,
+        Some(100),
+        None,
+        0,
+        100_000,
+        0
+    ));
+    assert!(should_trigger_watermark_gc(
+        95,
+        95,
+        Some(100),
+        None,
+        0,
+        100_000,
+        0
+    ));
+    // Total CAS cap triggers independently of compiler_cache usage.
+    assert!(!should_trigger_watermark_gc(
+        0,
+        94,
+        None,
+        Some(100),
+        0,
+        100_000,
+        0
+    ));
+    assert!(should_trigger_watermark_gc(
+        0,
+        95,
+        None,
+        Some(100),
+        0,
+        100_000,
+        0
+    ));
+    // Debounce boundary check.
+    assert!(!should_trigger_watermark_gc(
+        95,
+        95,
+        Some(100),
+        Some(1000),
+        100,
+        109,
+        10
+    ));
+    assert!(should_trigger_watermark_gc(
+        95,
+        95,
+        Some(100),
+        Some(1000),
+        100,
+        110,
+        10
+    ));
+    // Tiny cap floor threshold = 1.
+    assert!(!should_trigger_watermark_gc(
+        0,
+        0,
+        Some(1),
+        None,
+        0,
+        100_000,
+        0
+    ));
+    assert!(should_trigger_watermark_gc(
+        1,
+        1,
+        Some(1),
+        None,
+        0,
+        100_000,
+        0
+    ));
+}
+
+#[tokio::test]
+async fn issue_452_watermark_gc_no_storm_when_cc_under_cap_and_triggers_on_non_sccache_put_blob() {
+    // Part (a): large non-compiler CAS does not trigger 0-byte GC storm when compiler_cache is under cap.
+    let dir_a = tempfile::tempdir().unwrap();
+    let cas_a = CasStore::open(dir_a.path().join("cas")).await.unwrap();
+    cas_a.put_blob(&vec![b'n'; 13_330]).await.unwrap();
+    let audit_a = AuditLog::open(dir_a.path().join("audit.jsonl")).unwrap();
+    let (shutdown_tx_a, shutdown_rx_a) = tokio::sync::watch::channel(false);
+    let engine_a = Arc::new(
+        SumexEngine::new(
+            cas_a,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit_a,
+            None,
+            SecretVault::new(),
+        )
+        .with_gc_compiler_cache_max_bytes(Some(4_096))
+        .with_gc_max_bytes(None)
+        .with_gc_watermark_debounce_ms(0),
+    );
+    engine_a.seed_metrics_from_cas().await.unwrap();
+    let handle_a = engine_a
+        .spawn_periodic_gc_with_shutdown(0, 3600, Some(shutdown_rx_a))
+        .expect("compiler_cache quota must spawn watermark GC task");
+    engine_a
+        .cas
+        .put_compiler_cache_entry(&"a".repeat(64), &[b's'; 10])
+        .await
+        .unwrap();
+    // note_cas_write_bytes tracks only total CAS bytes and must not trigger compiler_cache cap.
+    engine_a.note_cas_write_bytes(50_000);
+    // Zero-byte write is a no-op.
+    engine_a.gc_watermark.note_write(0, 0);
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = shutdown_tx_a.send(true);
+    let _ = handle_a.await;
+    let finops_a = engine_a.finops_summary(None, None).await.unwrap();
+    let prom_a = engine_a.metrics.render_prometheus(&finops_a);
+    assert!(
+        prom_a.contains("sumex_l2_cas_watermark_gc_triggers_total 0"),
+        "expected 0 watermark GC triggers, got:\n{prom_a}"
+    );
+
+    // Part (b): non-sccache put_blob writes trigger --gc-max-bytes watermark GC.
+    let dir_b = tempfile::tempdir().unwrap();
+    let cas_b = CasStore::open(dir_b.path().join("cas")).await.unwrap();
+    let audit_b = AuditLog::open(dir_b.path().join("audit.jsonl")).unwrap();
+    let (shutdown_tx_b, shutdown_rx_b) = tokio::sync::watch::channel(false);
+    let engine_b = Arc::new(
+        SumexEngine::new(
+            cas_b,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit_b,
+            None,
+            SecretVault::new(),
+        )
+        .with_gc_compiler_cache_max_bytes(None)
+        .with_gc_max_bytes(Some(150))
+        .with_gc_watermark_debounce_ms(0),
+    );
+    engine_b.seed_metrics_from_cas().await.unwrap();
+    let handle_b = engine_b
+        .spawn_periodic_gc_with_shutdown(0, 3600, Some(shutdown_rx_b))
+        .expect("gc_max_bytes quota must spawn watermark GC task");
+    let h1 = engine_b.cas.put_blob(&[b'x'; 90]).await.unwrap();
+    engine_b
+        .cas
+        .put_action_cache(&ActionCacheEntry {
+            action_key: "ac-1".into(),
+            exit_code: 0,
+            raw_log_cas_hash: h1,
+            distilled_json: None,
+            duration_ms: 1,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let h2 = engine_b.cas.put_blob(&[b'y'; 90]).await.unwrap();
+    engine_b
+        .cas
+        .put_action_cache(&ActionCacheEntry {
+            action_key: "ac-2".into(),
+            exit_code: 0,
+            raw_log_cas_hash: h2,
+            distilled_json: None,
+            duration_ms: 1,
+            outputs: vec![],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while engine_b
+            .cas
+            .get_action_cache("ac-1")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("non-sccache put_blob writes must trigger gc_max_bytes watermark GC");
+    assert!(
+        engine_b
+            .cas
+            .get_action_cache("ac-2")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let _ = shutdown_tx_b.send(true);
+    let _ = handle_b.await;
+    let finops_b = engine_b.finops_summary(None, None).await.unwrap();
+    let prom_b = engine_b.metrics.render_prometheus(&finops_b);
+    assert!(
+        prom_b.contains("sumex_l2_cas_watermark_gc_triggers_total 1"),
+        "expected 1 watermark GC trigger, got:\n{prom_b}"
+    );
+    assert!(
+        prom_b.contains("sumex_l2_cas_objects_bytes 90"),
+        "expected 90 remaining CAS bytes, got:\n{prom_b}"
+    );
 }
 
 #[tokio::test]

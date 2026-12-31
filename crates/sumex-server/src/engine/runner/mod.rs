@@ -6,10 +6,9 @@ use crate::engine::merge_queue_exec::{
     PromotedLayer, evaluate_combined_stack_policy, promoted_layer_from_meta,
 };
 use crate::engine::pipeline_io::{
-    collect_and_store_outputs, collect_and_store_outputs_with_bytes, eval_should_run,
-    is_single_normal_component, normalize_rel_path_for_check, overwrite_trusted_pipeline_ts,
-    read_confined_pipeline_ts, redact_bytes_dual, redact_diagnostics_with, redact_str_dual,
-    restore_cached_outputs,
+    collect_and_store_outputs, eval_should_run, is_single_normal_component,
+    normalize_rel_path_for_check, overwrite_trusted_pipeline_ts, read_confined_pipeline_ts,
+    redact_bytes_dual, redact_diagnostics_with, redact_str_dual, restore_cached_outputs,
 };
 use crate::engine::proto_conv::{policy_to_pb, run_result_to_completed_event, step_to_pb};
 use crate::engine::queue::{

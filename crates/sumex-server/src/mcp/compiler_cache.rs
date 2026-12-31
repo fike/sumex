@@ -248,7 +248,6 @@ async fn handle_compiler_cache(state: HttpState, raw_path: &str, request: Reques
                         .engine
                         .metrics
                         .record_remote_compiler_cache_put(auth_ctx.pool, body.len() as u64);
-                    state.engine.note_cas_write_bytes(body.len() as u64);
                     let mut resp = StatusCode::CREATED.into_response();
                     if let Ok(etag_val) = HeaderValue::from_str(&format_etag(&meta.cas_hash)) {
                         resp.headers_mut().insert(header::ETAG, etag_val);
@@ -938,5 +937,69 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&body_probe[..], b"p2");
+    }
+
+    #[tokio::test]
+    async fn issue_452_duplicate_compiler_cache_puts_do_not_trigger_watermark_gc() {
+        use axum::body::Body;
+        use axum::http::Method;
+        use std::sync::Arc;
+        use sumex_core::CasStore;
+        use sumex_policy::{AuditLog, SecretVault};
+        use sumex_runner::LocalIsolatedRunner;
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("data")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let engine = Arc::new(
+            crate::engine::SumexEngine::new(
+                cas,
+                Arc::new(LocalIsolatedRunner),
+                None,
+                Some("admin-tok".into()),
+                audit,
+                None,
+                SecretVault::new(),
+            )
+            .with_worker_auth_tokens(Some("pool-a-tok".into()), Some("pool-b-tok".into()))
+            .with_gc_compiler_cache_max_bytes(Some(100))
+            .with_gc_max_bytes(None)
+            .with_gc_watermark_debounce_ms(0),
+        );
+        engine.seed_metrics_from_cas().await.unwrap();
+        let gc_handle = engine
+            .spawn_periodic_gc_with_shutdown(0, 3600, Some(shutdown_rx))
+            .expect("compiler_cache quota must spawn watermark GC task");
+        let app = super::super::build_http_router(Arc::clone(&engine), None, None);
+
+        let payload = vec![b'd'; 60];
+        for _ in 0..5 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PUT)
+                        .uri("/cache/sccache/repo-x/ab/dup")
+                        .header(header::AUTHORIZATION, "Bearer pool-a-tok")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CREATED);
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let _ = shutdown_tx.send(true);
+        let _ = gc_handle.await;
+
+        let finops = engine.finops_summary(None, None).await.unwrap();
+        let prom = engine.metrics.render_prometheus(&finops);
+        assert!(
+            prom.contains("sumex_l2_cas_watermark_gc_triggers_total 0"),
+            "5 identical 60B PUTs under 100B cap must not trigger watermark GC, got:\n{prom}"
+        );
     }
 }
