@@ -398,7 +398,10 @@ export default definePipeline({
     };
 
     let app = Router::new()
-        .route("/user", get(|| async { StatusCode::NOT_FOUND }))
+        .route(
+            "/user",
+            get(|| async { Json(json!({ "login": "sumex-bot" })) }),
+        )
         .route(
             "/repos/acme/contract/pulls",
             get(
@@ -521,10 +524,11 @@ export default definePipeline({
             "/repos/acme/contract/issues/{pr}/comments",
             get(|Path(pr): Path<u64>| async move {
                 if pr == 1 {
-                    // Existing sticky comment without `user` field triggers PATCH -> 403 -> POST fallback
+                    // Existing sticky comment authored by authenticated PAT user triggers PATCH -> 403 -> POST fallback
                     Json(json!([{
                         "id": 77,
-                        "body": "<!-- sumex-ci-evidence -->\nold comment"
+                        "body": "<!-- sumex-ci-evidence -->\nold comment",
+                        "user": { "login": "sumex-bot", "type": "User" }
                     }]))
                 } else {
                     Json(json!([]))
