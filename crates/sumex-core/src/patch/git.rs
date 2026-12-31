@@ -451,7 +451,7 @@ pub(super) fn copy_tree_with_filter(
     for entry_res in WalkDir::new(src)
         .min_depth(1)
         .into_iter()
-        .filter_entry(|e| !filter_noise || should_descend_workspace_entry(e, Some(".sumex-data")))
+        .filter_entry(|e| !filter_noise || should_descend_workspace_entry(e))
     {
         let entry = entry_res.map_err(|e| walkdir_io_err_with_rel_path(e, src))?;
         let Ok(rel) = entry.path().strip_prefix(src) else {

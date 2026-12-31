@@ -599,6 +599,75 @@ impl StepServicesGuard {
     }
 }
 
+fn same_filesystem(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn is_usable_snapshot_parent(candidate: &Path, src_dir: &Path) -> bool {
+    if candidate == Path::new("/") {
+        return false;
+    }
+    std::fs::symlink_metadata(candidate).is_ok_and(|meta| meta.file_type().is_dir())
+        && same_filesystem(candidate, src_dir)
+}
+
+fn create_snapshot_tmpdir_with_fallback(
+    workspace_root: &Path,
+    src_dir: &Path,
+    fallback_tmp: &Path,
+) -> Result<TempDir, RunnerError> {
+    if same_filesystem(fallback_tmp, src_dir)
+        && let Ok(tmp) = tempfile::Builder::new()
+            .prefix("sumex-svc-snap-")
+            .tempdir_in(fallback_tmp)
+    {
+        return Ok(tmp);
+    }
+
+    if let Ok(canon_ws) = std::fs::canonicalize(workspace_root) {
+        if let Some(ws_parent) = canon_ws.parent()
+            && is_usable_snapshot_parent(ws_parent, src_dir)
+            && let Ok(tmp) = tempfile::Builder::new()
+                .prefix("sumex-svc-snap-")
+                .tempdir_in(ws_parent)
+        {
+            return Ok(tmp);
+        }
+
+        if let Some(src_parent) = src_dir.parent()
+            && src_parent != canon_ws
+            && src_parent.starts_with(&canon_ws)
+            && is_usable_snapshot_parent(src_parent, src_dir)
+            && let Ok(tmp) = tempfile::Builder::new()
+                .prefix("sumex-svc-snap-")
+                .tempdir_in(src_parent)
+        {
+            return Ok(tmp);
+        }
+    }
+
+    tempfile::Builder::new()
+        .prefix("sumex-svc-snap-")
+        .tempdir_in(fallback_tmp)
+        .map_err(|e| RunnerError::ServiceFailed(format!("failed to create snapshot tempdir: {e}")))
+}
+
+fn create_snapshot_tmpdir(workspace_root: &Path, src_dir: &Path) -> Result<TempDir, RunnerError> {
+    create_snapshot_tmpdir_with_fallback(workspace_root, src_dir, &std::env::temp_dir())
+}
+
 async fn start_single_service(
     workspace_root: &Path,
     step: &StepSpec,
@@ -615,14 +684,18 @@ async fn start_single_service(
     let snapshot_tmpdir = match svc.snapshot_dir {
         Some(ref rel) => {
             let src_dir = resolve_contained_workspace_path(workspace_root, rel)?;
-            let tmp = tempfile::Builder::new()
-                .prefix("sumex-svc-snap-")
-                .tempdir()
-                .map_err(|e| {
-                    RunnerError::ServiceFailed(format!("failed to create snapshot tempdir: {e}"))
-                })?;
+            let tmp = create_snapshot_tmpdir(workspace_root, &src_dir)?;
             crate::fs_cleanup::write_owner_pid_marker(tmp.path());
-            clone_snapshot_dir(&src_dir, tmp.path())?;
+            let clone_stats = clone_snapshot_dir(&src_dir, tmp.path())?;
+            tracing::debug!(
+                service = %svc.name,
+                mode = ?clone_stats.mode,
+                files_copied = clone_stats.files_copied,
+                files_reflinked = clone_stats.files_reflinked,
+                bytes_copied = clone_stats.bytes_copied,
+                snapshot_dir = %tmp.path().display(),
+                "cloned service snapshot directory"
+            );
             Some(tmp)
         }
         None => None,
@@ -1642,5 +1715,74 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
 
         let dir_err = load_molock_config(Some(dir.path())).unwrap_err();
         assert!(matches!(dir_err, RunnerError::ServiceFailed(msg) if msg.contains("regular file")));
+    }
+
+    #[test]
+    fn issue_426_create_snapshot_tmpdir_prefers_same_fs_without_polluting_workspace_root() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        let snap = ws.join("snap");
+        let nested_snap = ws.join("fixtures/pg-snap");
+        let fb = base.path().join("tmp");
+        std::fs::create_dir_all(&snap).unwrap();
+        std::fs::create_dir_all(&nested_snap).unwrap();
+        std::fs::create_dir_all(&fb).unwrap();
+
+        // Root `/` is never usable as a snapshot parent.
+        assert!(!is_usable_snapshot_parent(Path::new("/"), &snap));
+
+        // 1. Same-FS fallback_tmp wins without polluting workspace_root.
+        let t1 = create_snapshot_tmpdir_with_fallback(&ws, &snap, &fb).unwrap();
+        assert_eq!(t1.path().parent(), Some(fb.as_path()));
+        assert!(
+            t1.path()
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("sumex-svc-snap-"))
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // SAFETY: `geteuid` is a trivial POSIX syscall with no pointer or memory invariants.
+            let euid = unsafe { libc::geteuid() };
+            if euid != 0 {
+                // 2. Read-only fallback_tmp falls through to canon_ws.parent().
+                let ro_fb = base.path().join("ro-tmp");
+                std::fs::create_dir_all(&ro_fb).unwrap();
+                std::fs::set_permissions(&ro_fb, std::fs::Permissions::from_mode(0o555)).unwrap();
+                let t2 = create_snapshot_tmpdir_with_fallback(&ws, &snap, &ro_fb).unwrap();
+                assert_eq!(t2.path().parent(), Some(base.path()));
+                drop(t2);
+
+                // 3. Read-only canon_ws.parent() falls through to nested src_dir.parent() inside canon_ws,
+                //    but refuses to place a tempdir directly inside canon_ws for top-level `ws/snap`.
+                let ro_parent = base.path().join("ro-parent");
+                let inner_ws = ro_parent.join("ws");
+                let inner_top_snap = inner_ws.join("snap");
+                let inner_nested = inner_ws.join("fixtures/pg-snap");
+                std::fs::create_dir_all(&inner_top_snap).unwrap();
+                std::fs::create_dir_all(&inner_nested).unwrap();
+                std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+
+                let t3 =
+                    create_snapshot_tmpdir_with_fallback(&inner_ws, &inner_nested, &ro_fb).unwrap();
+                assert_eq!(
+                    t3.path().parent(),
+                    Some(inner_ws.join("fixtures").as_path())
+                );
+                drop(t3);
+
+                let err_top =
+                    create_snapshot_tmpdir_with_fallback(&inner_ws, &inner_top_snap, &ro_fb);
+                assert!(matches!(err_top, Err(RunnerError::ServiceFailed(_))));
+
+                // Restore writable permissions so TempDir cleanup succeeds.
+                std::fs::set_permissions(&ro_parent, std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                std::fs::set_permissions(&ro_fb, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
     }
 }

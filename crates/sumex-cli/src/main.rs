@@ -112,6 +112,9 @@ enum Commands {
         /// Enqueue patch into the OCC SpeculativeMergeQueue
         #[arg(long)]
         speculative_queue: bool,
+        /// Allow submitting a patch even when untracked files exceed count or byte caps
+        #[arg(long)]
+        allow_truncated_untracked: bool,
     },
     /// Import a GitHub Actions workflow (.github/workflows/*.yml) into .sumex/pipeline.ts
     ImportGha {
@@ -142,6 +145,9 @@ enum Commands {
         /// Debounce quiet window in milliseconds before submitting changed files
         #[arg(long, default_value_t = 300)]
         debounce_ms: u64,
+        /// Allow submitting a patch even when untracked files exceed count or byte caps
+        #[arg(long)]
+        allow_truncated_untracked: bool,
     },
     /// Inspect status and distilled diagnostics for a run
     Status {
@@ -300,6 +306,7 @@ async fn main() -> Result<()> {
             tui,
             json,
             speculative_queue,
+            allow_truncated_untracked,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
@@ -317,6 +324,8 @@ async fn main() -> Result<()> {
                 );
             }
             let patch = collect_workspace_patch(&repo_root)?;
+            enforce_untracked_truncation(&patch, allow_truncated_untracked)?;
+            let untracked_truncation = patch.untracked_truncation.clone();
 
             let mut client = connect_control_plane(&server_url, &tls_opts).await?;
 
@@ -355,7 +364,10 @@ async fn main() -> Result<()> {
                 if let Some(task) = stream_task {
                     task.abort();
                 }
-                output::print_run_summary(&final_resp);
+                output::print_run_summary_with_truncation(
+                    &final_resp,
+                    untracked_truncation.as_ref(),
+                );
                 if final_resp.state != pb::RunState::Passed as i32 {
                     std::process::exit(1);
                 }
@@ -377,9 +389,15 @@ async fn main() -> Result<()> {
                     })?
                     .into_inner();
                 if json {
-                    print!("{}", output::format_run_json(&resp)?);
+                    print!(
+                        "{}",
+                        output::format_run_json_with_truncation(
+                            &resp,
+                            untracked_truncation.as_ref()
+                        )?
+                    );
                 } else {
-                    output::print_run_summary(&resp);
+                    output::print_run_summary_with_truncation(&resp, untracked_truncation.as_ref());
                 }
                 if resp.state != pb::RunState::Passed as i32 {
                     std::process::exit(1);
@@ -408,6 +426,7 @@ async fn main() -> Result<()> {
             stage,
             interval_ms,
             debounce_ms,
+            allow_truncated_untracked,
         } => {
             let cwd = std::env::current_dir()?;
             let repo_root = resolve_git_repo_root(&cwd);
@@ -429,8 +448,12 @@ async fn main() -> Result<()> {
             let mut backoff = WatchBackoff::new(effective_ms);
             let mut cached_client = None;
             loop {
-                let sleep_dur = match collect_workspace_patch(&repo_root) {
+                let sleep_dur = match collect_workspace_patch(&repo_root).and_then(|patch| {
+                    enforce_untracked_truncation(&patch, allow_truncated_untracked)?;
+                    Ok(patch)
+                }) {
                     Ok(patch) => {
+                        let untracked_truncation = patch.untracked_truncation.clone();
                         let sig = compute_watch_signature(
                             &patch.base_commit,
                             &patch.unified_diff,
@@ -461,7 +484,10 @@ async fn main() -> Result<()> {
                             match submit_res {
                                 Ok(resp) => {
                                     last_sig = sig;
-                                    output::print_run_summary(&resp);
+                                    output::print_run_summary_with_truncation(
+                                        &resp,
+                                        untracked_truncation.as_ref(),
+                                    );
                                     backoff.on_success()
                                 }
                                 Err(e) => {
@@ -1052,20 +1078,27 @@ struct LocalWorkspacePatch {
     base_commit: String,
     unified_diff: String,
     extra_files: Vec<pb::FileDelta>,
+    untracked_truncation: Option<output::UntrackedTruncation>,
 }
 
-fn git_diff_in(repo_root: &Path, extra_args: &[&str]) -> Result<String> {
-    let mut args = vec![
-        "diff",
-        "--no-ext-diff",
-        "--no-color",
-        "--src-prefix=a/",
-        "--dst-prefix=b/",
-        "--binary",
-    ];
-    args.extend_from_slice(extra_args);
-    git_raw_output_in(repo_root, &args)
+fn enforce_untracked_truncation(patch: &LocalWorkspacePatch, allow_truncated: bool) -> Result<()> {
+    if !allow_truncated
+        && let Some(ref trunc) = patch.untracked_truncation
+        && trunc.is_truncated()
+    {
+        anyhow::bail!("{}", trunc.summary_message());
+    }
+    Ok(())
 }
+
+const BASE_DIFF_ARGS: &[&str] = &[
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+    "--src-prefix=a/",
+    "--dst-prefix=b/",
+    "--binary",
+];
 
 fn resolve_git_repo_root(cwd: &Path) -> PathBuf {
     git_output_in(cwd, &["rev-parse", "--show-toplevel"])
@@ -1073,15 +1106,171 @@ fn resolve_git_repo_root(cwd: &Path) -> PathBuf {
         .unwrap_or_else(|_| cwd.to_path_buf())
 }
 
+fn collect_diff_and_non_utf8_tracked_deltas(
+    repo_root: &Path,
+) -> Result<(String, Vec<pb::FileDelta>)> {
+    let mut fast_args = BASE_DIFF_ARGS.to_vec();
+    fast_args.push("HEAD");
+    let raw_bytes = git_raw_bytes_in(repo_root, &fast_args)?;
+    if let Ok(diff_utf8) = String::from_utf8(raw_bytes) {
+        return Ok((diff_utf8, Vec::new()));
+    }
+
+    // Fallback when at least one tracked file diff contains non-UTF-8 bytes.
+    let status_bytes = git_raw_bytes_in(
+        repo_root,
+        &["diff", "--no-renames", "--name-status", "-z", "HEAD"],
+    )?;
+    let canon_root = std::fs::canonicalize(repo_root)
+        .with_context(|| format!("failed canonicalizing {}", repo_root.display()))?;
+
+    let mut excluded_paths: Vec<String> = Vec::new();
+    let mut deltas: Vec<pb::FileDelta> = Vec::new();
+    let mut tracked_total_bytes = 0usize;
+
+    let mut tokens = status_bytes.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(status_raw) = tokens.next() {
+        let Some(path_raw) = tokens.next() else {
+            anyhow::bail!("unexpected truncated output from git diff --name-status -z HEAD");
+        };
+        let status = std::str::from_utf8(status_raw)
+            .context("git diff --name-status returned non-UTF-8 status")?;
+        let rel_path = std::str::from_utf8(path_raw).map_err(|_| {
+            anyhow::anyhow!(
+                "tracked file path contains non-UTF-8 bytes; rename the file to valid UTF-8 before running sumex"
+            )
+        })?;
+
+        let pathspec = format!(":(literal){rel_path}");
+        let mut probe_args = BASE_DIFF_ARGS.to_vec();
+        probe_args.push("HEAD");
+        probe_args.push("--");
+        probe_args.push(&pathspec);
+        let entry_bytes = git_raw_bytes_in(repo_root, &probe_args)?;
+        if std::str::from_utf8(&entry_bytes).is_ok() {
+            continue;
+        }
+
+        excluded_paths.push(rel_path.to_string());
+        match status {
+            "D" => {
+                deltas.push(pb::FileDelta {
+                    path: rel_path.to_string(),
+                    op: pb::file_delta::Op::Delete as i32,
+                    content: Vec::new(),
+                    mode: 0,
+                });
+            }
+            "M" | "A" => {
+                let p = Path::new(rel_path);
+                if p.is_absolute() || p.components().any(|c| !matches!(c, Component::Normal(_))) {
+                    anyhow::bail!(
+                        "unsafe non-UTF-8 tracked path '{rel_path}'; commit or rename it before running sumex"
+                    );
+                }
+                let full = repo_root.join(rel_path);
+                let meta = std::fs::symlink_metadata(&full).with_context(|| {
+                    format!("failed inspecting non-UTF-8 tracked file '{rel_path}'")
+                })?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    anyhow::bail!(
+                        "non-UTF-8 tracked path '{rel_path}' is not a regular file; commit it directly"
+                    );
+                }
+                let canon_file = std::fs::canonicalize(&full).with_context(|| {
+                    format!("failed canonicalizing non-UTF-8 tracked file '{rel_path}'")
+                })?;
+                if !canon_file.starts_with(&canon_root) {
+                    anyhow::bail!("non-UTF-8 tracked file '{rel_path}' escapes repository root");
+                }
+                if meta.len() > MAX_UNTRACKED_FILE_BYTES {
+                    anyhow::bail!(
+                        "non-UTF-8 tracked file '{rel_path}' ({} bytes) exceeds {MAX_UNTRACKED_FILE_BYTES}-byte limit",
+                        meta.len()
+                    );
+                }
+                let content = std::fs::read(&canon_file).with_context(|| {
+                    format!("failed reading non-UTF-8 tracked file '{rel_path}'")
+                })?;
+                if (content.len() as u64) > MAX_UNTRACKED_FILE_BYTES {
+                    anyhow::bail!(
+                        "non-UTF-8 tracked file '{rel_path}' ({} bytes) exceeds {MAX_UNTRACKED_FILE_BYTES}-byte limit",
+                        content.len()
+                    );
+                }
+                if tracked_total_bytes.saturating_add(content.len()) > MAX_UNTRACKED_TOTAL_BYTES {
+                    anyhow::bail!(
+                        "non-UTF-8 tracked files exceed {MAX_UNTRACKED_TOTAL_BYTES}-byte total payload limit at '{rel_path}'"
+                    );
+                }
+                tracked_total_bytes += content.len();
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    if meta.permissions().mode() & 0o111 != 0 {
+                        0o100755
+                    } else {
+                        0o100644
+                    }
+                };
+                #[cfg(not(unix))]
+                let mode = 0o100644;
+
+                deltas.push(pb::FileDelta {
+                    path: rel_path.to_string(),
+                    op: pb::file_delta::Op::Upsert as i32,
+                    content,
+                    mode,
+                });
+            }
+            other => {
+                anyhow::bail!(
+                    "tracked file '{rel_path}' has non-UTF-8 diff with unsupported git status '{other}'; commit it directly"
+                );
+            }
+        }
+    }
+
+    let exclude_specs: Vec<String> = excluded_paths
+        .iter()
+        .map(|p| format!(":(exclude,literal){p}"))
+        .collect();
+    let mut filtered_args = BASE_DIFF_ARGS.to_vec();
+    filtered_args.push("HEAD");
+    if !exclude_specs.is_empty() {
+        filtered_args.push("--");
+        for spec in &exclude_specs {
+            filtered_args.push(spec.as_str());
+        }
+    }
+    let filtered_bytes = git_raw_bytes_in(repo_root, &filtered_args)?;
+    let unified_diff = String::from_utf8(filtered_bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "git diff produced non-UTF-8 bytes at offset {} after excluding modified non-UTF-8 files",
+            e.utf8_error().valid_up_to()
+        )
+    })?;
+    Ok((unified_diff, deltas))
+}
+
 fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
     match git_output_in(repo_root, &["rev-parse", "--verify", "HEAD"]) {
         Ok(head_sha) => {
-            let unified_diff = git_diff_in(repo_root, &["HEAD"])?;
-            let extra_files = collect_untracked_files(repo_root)?;
+            let (unified_diff, tracked_deltas) =
+                collect_diff_and_non_utf8_tracked_deltas(repo_root)?;
+            let (mut extra_files, trunc) = collect_untracked_files(repo_root)?;
+            if !tracked_deltas.is_empty() {
+                let tracked_paths: std::collections::BTreeSet<&str> =
+                    tracked_deltas.iter().map(|d| d.path.as_str()).collect();
+                extra_files.retain(|d| !tracked_paths.contains(d.path.as_str()));
+                extra_files.extend(tracked_deltas);
+                extra_files.sort_by(|a, b| a.path.cmp(&b.path));
+            }
             Ok(LocalWorkspacePatch {
                 base_commit: head_sha,
                 unified_diff,
                 extra_files,
+                untracked_truncation: trunc.is_truncated().then_some(trunc),
             })
         }
         Err(head_err) => {
@@ -1102,7 +1291,7 @@ fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
             // Ship staged + working-tree tracked/untracked files as `extra_files` with empty
             // `unified_diff` so `VirtualWorkspace::materialize` (which copies the working tree on
             // unborn HEAD) never fails `git apply` with "already exists in working directory".
-            let extra_files = collect_files_with_ls_args(
+            let (extra_files, trunc) = collect_files_with_ls_args(
                 repo_root,
                 &[
                     "ls-files",
@@ -1116,6 +1305,7 @@ fn collect_workspace_patch(repo_root: &Path) -> Result<LocalWorkspacePatch> {
                 base_commit: String::new(),
                 unified_diff: String::new(),
                 extra_files,
+                untracked_truncation: trunc.is_truncated().then_some(trunc),
             })
         }
     }
@@ -1454,7 +1644,16 @@ fn compute_watch_signature(
     format!("sha256:{}", hex::encode(hasher.finalize()))
 }
 
-fn is_safe_untracked_rel_path(rel: &str) -> bool {
+fn is_nested_build_target_dir(dir_path: &Path) -> bool {
+    if let Some(parent) = dir_path.parent()
+        && (parent.join("Cargo.toml").is_file() || parent.join("pom.xml").is_file())
+    {
+        return true;
+    }
+    dir_path.join("CACHEDIR.TAG").is_file()
+}
+
+fn is_safe_untracked_rel_path_in(repo_root: &Path, rel: &str) -> bool {
     if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') {
         return false;
     }
@@ -1462,18 +1661,31 @@ fn is_safe_untracked_rel_path(rel: &str) -> bool {
     if path.is_absolute() {
         return false;
     }
-    let mut first = true;
-    for comp in path.components() {
+    let mut cur = repo_root.to_path_buf();
+    let mut depth = 0usize;
+    let mut comps = path.components().peekable();
+    while let Some(comp) = comps.next() {
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_string_lossy();
-                if s == ".git" || s == "node_modules" {
+                let is_dir_component = comps.peek().is_some();
+                depth += 1;
+                cur.push(seg);
+                if s == ".git"
+                    || s == "node_modules"
+                    || s == ".sumex-data"
+                    || s.starts_with(".sumex-data-")
+                {
                     return false;
                 }
-                if first && (s == "target" || s == ".sumex-data" || s.starts_with(".sumex-data-")) {
-                    return false;
+                if s == "target" {
+                    if depth == 1 {
+                        return false;
+                    }
+                    if is_dir_component && is_nested_build_target_dir(&cur) {
+                        return false;
+                    }
                 }
-                first = false;
             }
             _ => return false,
         }
@@ -1481,14 +1693,24 @@ fn is_safe_untracked_rel_path(rel: &str) -> bool {
     true
 }
 
-fn collect_untracked_files(repo_root: &Path) -> Result<Vec<pb::FileDelta>> {
+#[cfg(test)]
+fn is_safe_untracked_rel_path(rel: &str) -> bool {
+    is_safe_untracked_rel_path_in(Path::new("."), rel)
+}
+
+fn collect_untracked_files(
+    repo_root: &Path,
+) -> Result<(Vec<pb::FileDelta>, output::UntrackedTruncation)> {
     collect_files_with_ls_args(
         repo_root,
         &["ls-files", "--others", "--exclude-standard", "-z"],
     )
 }
 
-fn collect_files_with_ls_args(repo_root: &Path, ls_args: &[&str]) -> Result<Vec<pb::FileDelta>> {
+fn collect_files_with_ls_args(
+    repo_root: &Path,
+    ls_args: &[&str],
+) -> Result<(Vec<pb::FileDelta>, output::UntrackedTruncation)> {
     let out = Command::new("git")
         .args(ls_args)
         .current_dir(repo_root)
@@ -1506,18 +1728,22 @@ fn collect_files_with_ls_args(repo_root: &Path, ls_args: &[&str]) -> Result<Vec<
         .split(|&b| b == 0)
         .filter(|slice| !slice.is_empty())
         .filter_map(|slice| std::str::from_utf8(slice).ok().map(String::from))
-        .filter(|rel| is_safe_untracked_rel_path(rel))
+        .filter(|rel| is_safe_untracked_rel_path_in(repo_root, rel))
         .collect();
     rel_paths.sort();
     rel_paths.dedup();
 
     let mut deltas = Vec::new();
+    let mut trunc = output::UntrackedTruncation::default();
     let mut total_bytes = 0usize;
 
-    for rel in rel_paths {
+    let total_candidates = rel_paths.len();
+    for (idx, rel) in rel_paths.into_iter().enumerate() {
         if deltas.len() >= MAX_UNTRACKED_FILES {
+            trunc.skipped_file_limit = total_candidates.saturating_sub(idx);
             eprintln!(
-                "sumex: untracked file limit ({MAX_UNTRACKED_FILES}) reached; skipping remaining files"
+                "sumex: untracked file limit ({MAX_UNTRACKED_FILES}) reached; skipping {} remaining file(s)",
+                trunc.skipped_file_limit
             );
             break;
         }
@@ -1539,18 +1765,25 @@ fn collect_files_with_ls_args(repo_root: &Path, ls_args: &[&str]) -> Result<Vec<
                 "sumex: skipping oversized untracked file {rel} ({} bytes > {MAX_UNTRACKED_FILE_BYTES} limit)",
                 meta.len()
             );
+            trunc.skipped_oversized.push(rel);
             continue;
         }
         let Ok(content) = std::fs::read(&canon_file) else {
             continue;
         };
         if (content.len() as u64) > MAX_UNTRACKED_FILE_BYTES {
+            eprintln!(
+                "sumex: skipping oversized untracked file {rel} ({} bytes > {MAX_UNTRACKED_FILE_BYTES} limit)",
+                content.len()
+            );
+            trunc.skipped_oversized.push(rel);
             continue;
         }
         if total_bytes.saturating_add(content.len()) > MAX_UNTRACKED_TOTAL_BYTES {
             eprintln!(
                 "sumex: skipping untracked file {rel} (total payload would exceed {MAX_UNTRACKED_TOTAL_BYTES} bytes)"
             );
+            trunc.skipped_total_budget.push(rel);
             continue;
         }
         total_bytes += content.len();
@@ -1575,7 +1808,7 @@ fn collect_files_with_ls_args(repo_root: &Path, ls_args: &[&str]) -> Result<Vec<
         });
     }
 
-    Ok(deltas)
+    Ok((deltas, trunc))
 }
 
 fn git_output_in(dir: &Path, args: &[&str]) -> Result<String> {
@@ -1590,7 +1823,7 @@ fn git_output_in(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
 }
 
-fn git_raw_output_in(dir: &Path, args: &[&str]) -> Result<String> {
+fn git_raw_bytes_in(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let out = Command::new("git").args(args).current_dir(dir).output()?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -1599,7 +1832,13 @@ fn git_raw_output_in(dir: &Path, args: &[&str]) -> Result<String> {
         }
         anyhow::bail!("git {:?} failed: {}", args, stderr);
     }
-    String::from_utf8(out.stdout).map_err(|e| {
+    Ok(out.stdout)
+}
+
+#[cfg(test)]
+fn git_raw_output_in(dir: &Path, args: &[&str]) -> Result<String> {
+    let stdout = git_raw_bytes_in(dir, args)?;
+    String::from_utf8(stdout).map_err(|e| {
         anyhow::anyhow!(
             "git {:?} produced non-UTF-8 bytes at offset {}: commit binary/non-UTF-8 changes or mark path binary in .gitattributes",
             args,
@@ -1801,13 +2040,33 @@ mod tests {
         assert!(normal.unified_diff.contains("GIT binary patch"));
         assert!(!normal.unified_diff.contains('\x1b'));
 
-        // 3. Non-UTF-8 bytes in diff must fail loudly rather than corrupting with U+FFFD
+        // 3. Non-UTF-8 modified/deleted tracked files are routed through `extra_files` while keeping `unified_diff` valid UTF-8.
         std::fs::write(root.join("latin1.txt"), b"hello\n").unwrap();
-        git(&["add", "latin1.txt"]);
+        std::fs::write(root.join("del_latin1.txt"), b"bye\xff\n").unwrap();
+        git(&["add", "latin1.txt", "del_latin1.txt"]);
         git(&["commit", "-q", "-m", "add text"]);
+        std::fs::write(root.join("icon.bin"), [0u8, 9, 8, 0xff, 0xfe]).unwrap();
         std::fs::write(root.join("latin1.txt"), b"bad\xff\xfe\n").unwrap();
-        let bad_patch = collect_workspace_patch(root);
-        assert!(bad_patch.is_err(), "expected non-UTF-8 diff to be rejected");
+        std::fs::remove_file(root.join("del_latin1.txt")).unwrap();
+        let non_utf8_patch = collect_workspace_patch(root).unwrap();
+        assert!(non_utf8_patch.unified_diff.contains("--- a/staged.rs"));
+        assert!(non_utf8_patch.unified_diff.contains("GIT binary patch"));
+        assert!(!non_utf8_patch.unified_diff.contains("latin1.txt"));
+        assert!(!non_utf8_patch.unified_diff.contains("del_latin1.txt"));
+        let latin1_delta = non_utf8_patch
+            .extra_files
+            .iter()
+            .find(|f| f.path == "latin1.txt")
+            .expect("expected latin1.txt Upsert in extra_files");
+        assert_eq!(latin1_delta.op, pb::file_delta::Op::Upsert as i32);
+        assert_eq!(latin1_delta.content, b"bad\xff\xfe\n");
+        let del_delta = non_utf8_patch
+            .extra_files
+            .iter()
+            .find(|f| f.path == "del_latin1.txt")
+            .expect("expected del_latin1.txt Delete in extra_files");
+        assert_eq!(del_delta.op, pb::file_delta::Op::Delete as i32);
+        assert!(del_delta.content.is_empty());
 
         // 4. Non-git directory fails loudly instead of returning empty patch
         let non_git = tempfile::tempdir().unwrap();
@@ -1950,6 +2209,7 @@ mod tests {
                 tui,
                 json,
                 speculative_queue,
+                allow_truncated_untracked,
             } => {
                 assert_eq!(repo_id.as_deref(), Some("fike/sumex"));
                 assert_eq!(step, vec!["check"]);
@@ -1957,9 +2217,20 @@ mod tests {
                 assert!(tui);
                 assert!(!json);
                 assert!(!speculative_queue);
+                assert!(!allow_truncated_untracked);
             }
             other => panic!("unexpected command {other:?}"),
         }
+
+        let c_run_allow =
+            Cli::try_parse_from(["sumex", "run", "--allow-truncated-untracked"]).unwrap();
+        assert!(matches!(
+            c_run_allow.command,
+            Commands::Run {
+                allow_truncated_untracked: true,
+                ..
+            }
+        ));
 
         let conflict = Cli::try_parse_from(["sumex", "run", "--tui", "--json"]);
         assert!(conflict.is_err());
@@ -1973,6 +2244,7 @@ mod tests {
             "500",
             "--debounce-ms",
             "150",
+            "--allow-truncated-untracked",
         ])
         .unwrap();
         match c_watch.command {
@@ -1980,11 +2252,13 @@ mod tests {
                 stage,
                 interval_ms,
                 debounce_ms,
+                allow_truncated_untracked,
                 ..
             } => {
                 assert_eq!(stage, "release");
                 assert_eq!(interval_ms, 500);
                 assert_eq!(debounce_ms, 150);
+                assert!(allow_truncated_untracked);
             }
             other => panic!("unexpected command {other:?}"),
         }
@@ -2022,6 +2296,7 @@ mod tests {
                 base_commit: "HEAD".into(),
                 unified_diff: String::new(),
                 extra_files: vec![],
+                untracked_truncation: None,
             },
             vec![],
             "pre_pr".into(),
@@ -2037,6 +2312,7 @@ mod tests {
                 base_commit: "abc".into(),
                 unified_diff: "diff".into(),
                 extra_files: vec![],
+                untracked_truncation: None,
             },
             vec!["lint".into()],
             "post_merge".into(),
@@ -2253,11 +2529,34 @@ mod tests {
             std::os::unix::fs::symlink(outside.path(), root.join("escape_link.txt")).unwrap();
         }
 
-        let collected = collect_untracked_files(root).unwrap();
+        // Nested build/data dirs must be excluded while source `src/target/mod.rs` stays included.
+        std::fs::create_dir_all(root.join("crates/sub/target/debug")).unwrap();
+        std::fs::write(
+            root.join("crates/sub/Cargo.toml"),
+            "[package]\nname=\"s\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("crates/sub/target/debug/out"), "bin").unwrap();
+        std::fs::create_dir_all(root.join("nested/.sumex-data")).unwrap();
+        std::fs::write(root.join("nested/.sumex-data/state.db"), "db").unwrap();
+        std::fs::create_dir_all(root.join("src/target")).unwrap();
+        std::fs::write(root.join("src/target/mod.rs"), "pub fn ok() {}\n").unwrap();
+
+        let (collected, trunc) = collect_untracked_files(root).unwrap();
         let paths: Vec<&str> = collected.iter().map(|d| d.path.as_str()).collect();
-        assert_eq!(paths, vec![".sumex/pipeline.ts", "src/untracked.rs"]);
-        assert_eq!(collected[1].content, b"pub fn u() -> u32 { 7 }\n");
-        assert_eq!(collected[1].op, pb::file_delta::Op::Upsert as i32);
+        assert_eq!(
+            paths,
+            vec![
+                ".sumex/pipeline.ts",
+                "crates/sub/Cargo.toml",
+                "src/target/mod.rs",
+                "src/untracked.rs"
+            ]
+        );
+        assert_eq!(collected[3].content, b"pub fn u() -> u32 { 7 }\n");
+        assert_eq!(collected[3].op, pb::file_delta::Op::Upsert as i32);
+        assert!(trunc.is_truncated());
+        assert_eq!(trunc.skipped_oversized, vec!["big.bin".to_string()]);
 
         // Resolving from subdirectory finds repo root and collects repo-relative untracked files
         let sub_root = resolve_git_repo_root(&root.join("src"));
@@ -2266,7 +2565,9 @@ mod tests {
             std::fs::canonicalize(root).unwrap()
         );
         let patch = collect_workspace_patch(&sub_root).unwrap();
-        assert_eq!(patch.extra_files.len(), 2);
+        assert_eq!(patch.extra_files.len(), 4);
+        assert!(enforce_untracked_truncation(&patch, false).is_err());
+        assert!(enforce_untracked_truncation(&patch, true).is_ok());
 
         // Total payload cap (2 MiB): three 900 KiB untracked files -> only first 2 collected
         let chunk_dir = tempfile::tempdir().unwrap();
@@ -2282,10 +2583,39 @@ mod tests {
         for name in ["a.txt", "b.txt", "c.txt"] {
             std::fs::write(croot.join(name), vec![b'a'; 900 * 1024]).unwrap();
         }
-        let capped = collect_untracked_files(croot).unwrap();
+        let (capped, capped_trunc) = collect_untracked_files(croot).unwrap();
         assert_eq!(capped.len(), 2);
+        assert_eq!(capped_trunc.skipped_total_budget, vec!["c.txt".to_string()]);
         let total_size: usize = capped.iter().map(|d| d.content.len()).sum();
         assert!(total_size <= MAX_UNTRACKED_TOTAL_BYTES);
+
+        // JSON formatting omits untracked_truncation when None and emits it when truncated.
+        let sample_resp = pb::SubmitPatchResponse {
+            run_id: "r_trunc".into(),
+            virtual_tree_hash: "sha256:0".into(),
+            state: pb::RunState::Passed as i32,
+            policy: None,
+            accepted_at_unix_ms: 0,
+            patch_to_feedback_ms: 1,
+            steps: vec![],
+            distilled_diagnostics_json: vec![],
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            eval_verdicts: vec![],
+        };
+        assert!(
+            !output::format_run_json(&sample_resp)
+                .unwrap()
+                .contains("untracked_truncation")
+        );
+        let with_trunc =
+            output::format_run_json_with_truncation(&sample_resp, Some(&capped_trunc)).unwrap();
+        assert!(with_trunc.contains("untracked_truncation"));
+        assert!(with_trunc.contains("c.txt"));
+        assert!(
+            output::format_run_summary_with_truncation(&sample_resp, Some(&capped_trunc))
+                .contains("Warning: untracked payload truncated")
+        );
 
         // Path containment helper rejections
         assert!(!is_safe_untracked_rel_path(""));
@@ -2295,6 +2625,9 @@ mod tests {
         assert!(!is_safe_untracked_rel_path(".git/HEAD"));
         assert!(!is_safe_untracked_rel_path("pkg/node_modules/x.js"));
         assert!(!is_safe_untracked_rel_path(".sumex-data-self/cas.db"));
+        assert!(!is_safe_untracked_rel_path(
+            "nested/.sumex-data-self/cas.db"
+        ));
         assert!(!is_safe_untracked_rel_path("target/debug/x"));
         assert!(is_safe_untracked_rel_path("src/target_utils.rs"));
     }
