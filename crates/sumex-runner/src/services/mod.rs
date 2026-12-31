@@ -498,7 +498,11 @@ struct PendingServiceGuard {
     tracked_snapshot_dir: Option<crate::TrackedTempDirGuard>,
     branch_handle: Option<ExternalBranchHandle>,
     molock: Option<EmbeddedMolockServer>,
-    subprocess: Option<(Child, Option<u32>, Option<crate::fs_cleanup::TrackedChildGuard>)>,
+    subprocess: Option<(
+        Child,
+        Option<u32>,
+        Option<crate::fs_cleanup::TrackedChildGuard>,
+    )>,
     sandbox: Option<Arc<PreparedStepSandbox>>,
 }
 
@@ -788,15 +792,11 @@ async fn start_single_service(
     if let Some(ref rel) = svc.snapshot_dir {
         let src_dir = resolve_contained_workspace_path(workspace_root, rel)?;
         let tmp = create_snapshot_tmpdir(workspace_root, &src_dir)?;
-        crate::fs_cleanup::write_owner_pid_marker(tmp.path());
-        pending.tracked_snapshot_dir = crate::fs_cleanup::TrackedTempDirGuard::register(tmp.path());
+        let snap_path = tmp.path().to_path_buf();
+        crate::fs_cleanup::write_owner_pid_marker(&snap_path);
+        pending.tracked_snapshot_dir = crate::fs_cleanup::TrackedTempDirGuard::register(&snap_path);
         pending.snapshot_tmpdir = Some(crate::WritableTempDir::new(tmp));
-        let snap_path = pending
-            .snapshot_tmpdir
-            .as_ref()
-            .expect("snapshot_tmpdir set immediately above")
-            .path();
-        let clone_stats = clone_snapshot_dir(&src_dir, snap_path)?;
+        let clone_stats = clone_snapshot_dir(&src_dir, &snap_path)?;
         tracing::debug!(
             service = %svc.name,
             mode = ?clone_stats.mode,
@@ -888,7 +888,9 @@ async fn start_single_service(
     }
 
     // External-only branch hook (no local command or snapshot directory to spawn).
-    if pending.branch_handle.is_some() && svc.command.is_empty() && pending.snapshot_tmpdir.is_none()
+    if pending.branch_handle.is_some()
+        && svc.command.is_empty()
+        && pending.snapshot_tmpdir.is_none()
     {
         let env = build_service_env_vars(
             svc,
@@ -1946,7 +1948,10 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(molock_closed, "molock port leaked on PendingServiceGuard drop");
+        assert!(
+            molock_closed,
+            "molock port leaked on PendingServiceGuard drop"
+        );
 
         // 2. Explicit async rollback tears down snapshot, marker, and subprocess.
         let rb_td = tempfile::Builder::new()

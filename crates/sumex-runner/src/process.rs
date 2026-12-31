@@ -1600,15 +1600,14 @@ mod tests {
                         && let Ok(pid) = raw.trim().parse::<u32>()
                     {
                         seen_pid_poll.store(pid, std::sync::atomic::Ordering::Release);
-                        if std::fs::read_dir(&crate::fs_cleanup::default_pid_tracking_dir().unwrap())
+                        if std::fs::read_dir(crate::fs_cleanup::default_pid_tracking_dir().unwrap())
                             .into_iter()
                             .flatten()
                             .flatten()
                             .any(|e| {
-                                e.file_name().to_string_lossy().starts_with(&format!(
-                                    "step-{}-{pid}-",
-                                    std::process::id()
-                                ))
+                                e.file_name()
+                                    .to_string_lossy()
+                                    .starts_with(&format!("step-{}-{pid}-", std::process::id()))
                             })
                         {
                             saw_marker_poll.store(true, std::sync::atomic::Ordering::Release);

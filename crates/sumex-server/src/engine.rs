@@ -1139,9 +1139,8 @@ mod issue_453_active_run_tests {
         assert!(!engine.drain_active_runs(Duration::from_millis(30)).await);
 
         let drain_eng = Arc::clone(&engine);
-        let drain_task = tokio::spawn(async move {
-            drain_eng.drain_active_runs(Duration::from_secs(2)).await
-        });
+        let drain_task =
+            tokio::spawn(async move { drain_eng.drain_active_runs(Duration::from_secs(2)).await });
         tokio::time::sleep(Duration::from_millis(20)).await;
         drop(g2);
         assert!(drain_task.await.unwrap());

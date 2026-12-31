@@ -1291,7 +1291,11 @@ mod tests {
         let mid_corrupt = dir.join("mid_corrupt.jsonl");
         std::fs::write(
             &mid_corrupt,
-            format!("{}\nnot-json\n{}\n", e1_line, serde_json::to_string(&e2).unwrap()),
+            format!(
+                "{}\nnot-json\n{}\n",
+                e1_line,
+                serde_json::to_string(&e2).unwrap()
+            ),
         )
         .unwrap();
         assert_eq!(

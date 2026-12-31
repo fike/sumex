@@ -3602,12 +3602,9 @@ secrets_file = "{}"
             "version = 1\naudit_recover_truncated_tail = true\n",
         )
         .unwrap();
-        let (from_cfg, _) = parse_args_with_config_from([
-            "sumex-server",
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .unwrap();
+        let (from_cfg, _) =
+            parse_args_with_config_from(["sumex-server", "--config", cfg_path.to_str().unwrap()])
+                .unwrap();
         assert!(from_cfg.audit_recover_truncated_tail);
 
         let audit_path = dir.path().join("audit.jsonl");

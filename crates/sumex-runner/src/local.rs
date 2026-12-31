@@ -980,7 +980,12 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let seed_dir = mutant_guard._seed_dir.as_ref().unwrap().path().to_path_buf();
+        let seed_dir = mutant_guard
+            ._seed_dir
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_path_buf();
         let out_dir = mutant_guard._out_dir.as_ref().unwrap().path().to_path_buf();
         let diff_dir = diff_guard.path().to_path_buf();
 
@@ -1000,7 +1005,11 @@ mod tests {
         drop(diff_guard);
         drop(mutant_guard);
         for d in [&diff_dir, &seed_dir, &out_dir] {
-            assert!(!d.exists(), "{} must be removed even with read-only files", d.display());
+            assert!(
+                !d.exists(),
+                "{} must be removed even with read-only files",
+                d.display()
+            );
         }
     }
 }

@@ -99,26 +99,30 @@ pub fn remove_tempdir_writable(dir: tempfile::TempDir) {
 /// Wrapper around [`tempfile::TempDir`] whose `Drop` restores owner write bits before removal
 /// so read-only trees (such as Go module caches or Cargo seeds) never leak on exit or unwind.
 #[derive(Debug)]
-pub struct WritableTempDir(Option<tempfile::TempDir>);
+pub struct WritableTempDir {
+    dir: Option<tempfile::TempDir>,
+    path: PathBuf,
+}
 
 impl WritableTempDir {
     /// Wraps `dir` so it is cleaned up via [`remove_tempdir_writable`] on drop.
     pub fn new(dir: tempfile::TempDir) -> Self {
-        Self(Some(dir))
+        let path = dir.path().to_path_buf();
+        Self {
+            dir: Some(dir),
+            path,
+        }
     }
 
     /// Returns the path to the underlying temporary directory.
     pub fn path(&self) -> &Path {
-        self.0
-            .as_ref()
-            .expect("WritableTempDir remains populated until Drop")
-            .path()
+        &self.path
     }
 }
 
 impl Drop for WritableTempDir {
     fn drop(&mut self) {
-        if let Some(dir) = self.0.take() {
+        if let Some(dir) = self.dir.take() {
             remove_tempdir_writable(dir);
         }
     }
@@ -362,10 +366,8 @@ fn parse_tracked_temp_dir_record(raw: &str) -> Option<TrackedTempDirRecord> {
         match k.trim() {
             "owner_pid" => owner_pid = v.trim().parse::<u32>().ok().filter(|&p| p > 0),
             "owner_starttime" => owner_starttime = v.trim().parse::<u64>().ok(),
-            "dir_path" => {
-                if !v.is_empty() && !v.contains('\0') {
-                    dir_path = Some(PathBuf::from(v));
-                }
+            "dir_path" if !v.is_empty() && !v.contains('\0') => {
+                dir_path = Some(PathBuf::from(v));
             }
             _ => {}
         }
@@ -1061,10 +1063,8 @@ pub fn sweep_stale_runner_artifacts(min_age: Duration) -> StaleArtifactSweepRepo
             &mounted_work_roots,
         ));
     }
-    removed_temp_dirs = removed_temp_dirs.saturating_add(sweep_stale_tracked_temp_dirs(
-        min_age,
-        &mounted_work_roots,
-    ));
+    removed_temp_dirs = removed_temp_dirs
+        .saturating_add(sweep_stale_tracked_temp_dirs(min_age, &mounted_work_roots));
     let removed_socket_dirs = crate::firecracker::sweep_stale_socket_dirs(min_age);
 
     StaleArtifactSweepReport {
@@ -1511,7 +1511,11 @@ mod tests {
             assert!(!d.exists(), "{} must be swept", d.display());
         }
         for l in live_dirs {
-            assert!(l.exists(), "{} must be kept while owner is alive", l.display());
+            assert!(
+                l.exists(),
+                "{} must be kept while owner is alive",
+                l.display()
+            );
         }
     }
 
