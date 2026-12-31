@@ -561,6 +561,20 @@ for name in sorted(set(local_scores) | set(required_mins)):
     elif (name, l_score, a_score) in allowed_variances:
         note = allowed_variances[(name, l_score, a_score)]
         print(f"  [allowed]  {name:<24} local={l_score:>2}/10  api={a_score:>2}/10 ({note})")
+    elif (
+        name == "SAST"
+        and not strict_api
+        and l_score == 10
+        and 7 <= a_score < 10
+        and "sast tool detected but not run on all commits" in a_reason.lower()
+    ):
+        print(
+            f"  [WARN]     {name:<24} local={l_score:>2}/10  api={a_score:>2}/10 "
+            "(structural CodeQL/Scorecard commit-window lag)"
+        )
+        comparison_warnings.append(
+            f"{name} (local {l_score}/10 vs api {a_score}/10: {a_reason})"
+        )
     elif abs(l_score - a_score) >= max_divergence:
         print(f"  [DIVERGED] {name:<24} local={l_score:>2}/10  api={a_score:>2}/10")
         divergence_failures.append(f"{name} (local {l_score}/10 vs api {a_score}/10)")
@@ -644,7 +658,7 @@ if staleness_failures or divergence_failures or api_failures:
     sys.exit(1)
 
 if comparison_warnings:
-    print(f"\nNote: {len(comparison_warnings)} local vs API check(s) emitted pre-publish warning(s).")
+    print(f"\nNote: {len(comparison_warnings)} local vs API check(s) emitted warning(s).")
 if api_warnings:
     print(f"\nNote: {len(api_warnings)} API-only check(s) below target baseline (run with --strict-api to enforce).")
 print(f"\nAPI Scorecard comparison passed (fresh within {max_age_days} days, zero unexpected divergences).")
