@@ -424,7 +424,7 @@ mod tests {
                 steps: [
                     step("pm-base", { command: ["true"], stage: "post_merge" }),
                     step("rel-base", { command: ["true"], stage: "release" }),
-                    step("sched-base", { command: ["true"], stage: "scheduled" }),
+                    step("sched-base", { command: ["true"], stage: "scheduled", schedule: { cron: "0 3 * * *" } }),
                     step("eval-opt", { command: ["true"], stage: "eval", on_demand: true }),
                     step("pm-opt", { command: ["true"], stage: "post_merge", on_demand: true }),
                     step("rel-opt", { command: ["true"], stage: "release", on_demand: true }),

@@ -145,6 +145,8 @@ pub enum DagError {
     ScheduleOnNonScheduledStep { step: String, stage: &'static str },
     #[error("unknown step id '{0}'")]
     UnknownStepId(String),
+    #[error("step '{step}' specifies unknown ast_early_cutoff language '{language}'")]
+    InvalidAstLanguage { step: String, language: String },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
@@ -198,6 +200,9 @@ impl ScheduleSpec {
     pub fn validate(&self) -> Result<(), String> {
         if self.cron.is_none() && self.interval_secs.is_none() {
             return Err("must specify 'cron' or 'interval_secs'".to_string());
+        }
+        if self.cron.is_some() && self.interval_secs.is_some() {
+            return Err("cannot specify both 'cron' and 'interval_secs'".to_string());
         }
         if let Some(ref raw) = self.cron {
             let trimmed = raw.trim();
@@ -771,6 +776,17 @@ impl DagSpec {
                 }
             }
             validate_step_env(&step.id, &step.env)?;
+            for key in &step.env_allowlist {
+                validate_env_key(&step.id, key)?;
+            }
+            for lang in &step.ast_early_cutoff.languages {
+                if crate::ast::AstLanguage::from_name(lang).is_none() {
+                    return Err(DagError::InvalidAstLanguage {
+                        step: step.id.clone(),
+                        language: lang.clone(),
+                    });
+                }
+            }
             validate_step_services(step)?;
             if !is_safe_relative_path_str(&step.workdir, true) {
                 return Err(DagError::UnsafePath {
@@ -827,7 +843,7 @@ impl DagSpec {
                 });
             }
             for dep in &eval.depends_on {
-                let Some(&(dep_blocking, _dep_on_demand, _dep_stage)) =
+                let Some(&(dep_blocking, dep_on_demand, dep_stage)) =
                     step_flags_by_id.get(dep.as_str())
                 else {
                     return Err(DagError::UnknownDependency {
@@ -835,8 +851,22 @@ impl DagSpec {
                         dep: dep.clone(),
                     });
                 };
+                if !stage_can_depend_on(Stage::Eval, dep_stage) {
+                    return Err(DagError::CrossStageDependencyInversion {
+                        step: eval.id.clone(),
+                        step_stage: Stage::Eval.as_str().to_string(),
+                        dep: dep.clone(),
+                        dep_stage: dep_stage.as_str().to_string(),
+                    });
+                }
                 if eval.blocking && !dep_blocking {
                     return Err(DagError::BlockingDependsOnAdvisory {
+                        step: eval.id.clone(),
+                        dep: dep.clone(),
+                    });
+                }
+                if dep_on_demand {
+                    return Err(DagError::RequiredDependsOnOnDemand {
                         step: eval.id.clone(),
                         dep: dep.clone(),
                     });
@@ -931,6 +961,20 @@ impl DagSpec {
                 .map(|(k, _)| k)
                 .collect();
             return Err(DagError::CycleDetected(stuck));
+        }
+
+        for step in &self.steps {
+            if step.stage == Stage::Scheduled
+                && !step.on_demand
+                && step.schedule.is_none()
+                && self.schedule.is_none()
+            {
+                return Err(DagError::InvalidStepSchedule {
+                    step: step.id.clone(),
+                    reason: "scheduled step requires step.schedule or pipeline.schedule"
+                        .to_string(),
+                });
+            }
         }
 
         let schedule_group_count = self.resolved_schedule_groups().len();
@@ -1278,36 +1322,41 @@ fn validate_argv(step_id: &str, argv: &[String]) -> Result<(), DagError> {
     Ok(())
 }
 
+fn validate_env_key(step_id: &str, key: &str) -> Result<(), DagError> {
+    if key.is_empty() {
+        return Err(DagError::InvalidEnv {
+            step: step_id.to_string(),
+            key: key.to_string(),
+            reason: "key must not be empty",
+        });
+    }
+    if key.chars().any(char::is_whitespace) {
+        return Err(DagError::InvalidEnv {
+            step: step_id.to_string(),
+            key: key.to_string(),
+            reason: "key must not contain whitespace",
+        });
+    }
+    if key.contains('=') {
+        return Err(DagError::InvalidEnv {
+            step: step_id.to_string(),
+            key: key.to_string(),
+            reason: "key must not contain '='",
+        });
+    }
+    if key.contains('\0') {
+        return Err(DagError::InvalidEnv {
+            step: step_id.to_string(),
+            key: key.to_string(),
+            reason: "key must not contain NUL byte",
+        });
+    }
+    Ok(())
+}
+
 fn validate_step_env(step_id: &str, env: &BTreeMap<String, String>) -> Result<(), DagError> {
     for (key, val) in env {
-        if key.is_empty() {
-            return Err(DagError::InvalidEnv {
-                step: step_id.to_string(),
-                key: key.clone(),
-                reason: "key must not be empty",
-            });
-        }
-        if key.chars().any(char::is_whitespace) {
-            return Err(DagError::InvalidEnv {
-                step: step_id.to_string(),
-                key: key.clone(),
-                reason: "key must not contain whitespace",
-            });
-        }
-        if key.contains('=') {
-            return Err(DagError::InvalidEnv {
-                step: step_id.to_string(),
-                key: key.clone(),
-                reason: "key must not contain '='",
-            });
-        }
-        if key.contains('\0') {
-            return Err(DagError::InvalidEnv {
-                step: step_id.to_string(),
-                key: key.clone(),
-                reason: "key must not contain NUL byte",
-            });
-        }
+        validate_env_key(step_id, key)?;
         if val.contains('\0') {
             return Err(DagError::InvalidEnv {
                 step: step_id.to_string(),
@@ -1678,7 +1727,7 @@ mod tests {
 
         let json = r#"{
             "name": "multi-stage",
-            "schedule": { "cron": "15 3 * * 1-5", "interval_secs": 3600 },
+            "schedule": { "cron": "15 3 * * 1-5" },
             "steps": [
                 { "id": "lint", "command": ["echo", "lint"], "stage": "pre_pr" },
                 { "id": "doc", "command": ["echo", "doc"], "depends_on": ["lint"], "stage": "pre_pr" },
@@ -1693,7 +1742,7 @@ mod tests {
             dag.schedule,
             Some(ScheduleSpec {
                 cron: Some("15 3 * * 1-5".into()),
-                interval_secs: Some(3600),
+                interval_secs: None,
             })
         );
         assert_eq!(dag.step_by_id("deploy").unwrap().stage, Stage::PostMerge);
@@ -3740,8 +3789,20 @@ mod tests {
 
                 let mut dep_step = mk_step("dep", &[]);
                 dep_step.stage = dep_stage;
+                if dep_stage == Stage::Scheduled {
+                    dep_step.schedule = Some(ScheduleSpec {
+                        cron: Some("0 3 * * *".into()),
+                        interval_secs: None,
+                    });
+                }
                 let mut child_step = mk_step("child", &["dep"]);
                 child_step.stage = step_stage;
+                if step_stage == Stage::Scheduled {
+                    child_step.schedule = Some(ScheduleSpec {
+                        cron: Some("0 3 * * *".into()),
+                        interval_secs: None,
+                    });
+                }
                 let dag = DagSpec {
                     schema_version: "1.0".into(),
                     name: "stage-matrix".into(),
@@ -4047,5 +4108,248 @@ mod tests {
                 DagError::InvalidConcurrencyGroup { .. }
             ));
         }
+    }
+
+    #[test]
+    fn issue_425_validates_schedule_exclusivity_scheduled_steps_eval_deps_allowlist_and_ast_langs()
+    {
+        // 1. ScheduleSpec rejects simultaneous cron and interval_secs.
+        let both = ScheduleSpec {
+            cron: Some("0 3 * * *".into()),
+            interval_secs: Some(3600),
+        };
+        assert!(both.validate().is_err());
+        let both_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "both-sched".into(),
+            steps: vec![mk_step("a", &[])],
+            evals: vec![],
+            schedule: Some(both),
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(matches!(
+            both_dag.validate_and_plan().unwrap_err(),
+            DagError::InvalidPipelineSchedule { .. }
+        ));
+
+        // 2. Non-on-demand Stage::Scheduled requires step.schedule or pipeline.schedule.
+        let mut sched_missing = mk_step("nightly", &[]);
+        sched_missing.stage = Stage::Scheduled;
+        let missing_dag = DagSpec {
+            schema_version: "1.0".into(),
+            name: "missing-sched".into(),
+            steps: vec![sched_missing.clone()],
+            evals: vec![],
+            schedule: None,
+            concurrency_limits: BTreeMap::new(),
+        };
+        assert!(matches!(
+            missing_dag.validate_and_plan().unwrap_err(),
+            DagError::InvalidStepSchedule { ref step, .. } if step == "nightly"
+        ));
+
+        let mut sched_on_demand = sched_missing.clone();
+        sched_on_demand.on_demand = true;
+        assert!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "ok-on-demand".into(),
+                steps: vec![sched_on_demand],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .is_ok()
+        );
+
+        assert!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "ok-top-sched".into(),
+                steps: vec![sched_missing.clone()],
+                evals: vec![],
+                schedule: Some(ScheduleSpec {
+                    cron: Some("0 3 * * *".into()),
+                    interval_secs: None,
+                }),
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .is_ok()
+        );
+
+        let mut sched_own = sched_missing;
+        sched_own.schedule = Some(ScheduleSpec {
+            cron: None,
+            interval_secs: Some(3600),
+        });
+        assert!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "ok-step-sched".into(),
+                steps: vec![sched_own],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .is_ok()
+        );
+
+        // 3. Evals cannot depend on on_demand, Stage::Release, or Stage::Scheduled steps.
+        let mut opt_step = mk_step("opt", &[]);
+        opt_step.on_demand = true;
+        let eval_opt = EvalSpec {
+            id: "judge".into(),
+            depends_on: vec!["opt".into()],
+            model_profile: "default-judge".into(),
+            rubric: "ok".into(),
+            blocking: false,
+        };
+        assert!(matches!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "eval-opt".into(),
+                steps: vec![opt_step],
+                evals: vec![eval_opt],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .unwrap_err(),
+            DagError::RequiredDependsOnOnDemand { ref step, ref dep }
+                if step == "judge" && dep == "opt"
+        ));
+
+        for bad_stage in [Stage::Release, Stage::Scheduled] {
+            let mut dep_s = mk_step("dep", &[]);
+            dep_s.stage = bad_stage;
+            if bad_stage == Stage::Scheduled {
+                dep_s.schedule = Some(ScheduleSpec {
+                    cron: Some("0 3 * * *".into()),
+                    interval_secs: None,
+                });
+            }
+            let eval_bad_stage = EvalSpec {
+                id: "judge".into(),
+                depends_on: vec!["dep".into()],
+                model_profile: "default-judge".into(),
+                rubric: "ok".into(),
+                blocking: false,
+            };
+            assert!(matches!(
+                DagSpec {
+                    schema_version: "1.0".into(),
+                    name: "eval-bad-stage".into(),
+                    steps: vec![dep_s],
+                    evals: vec![eval_bad_stage],
+                    schedule: None,
+                    concurrency_limits: BTreeMap::new(),
+                }
+                .validate_and_plan()
+                .unwrap_err(),
+                DagError::CrossStageDependencyInversion { ref step, ref dep, .. }
+                    if step == "judge" && dep == "dep"
+            ));
+        }
+
+        for ok_stage in [Stage::PrePr, Stage::PostMerge] {
+            let mut dep_s = mk_step("dep", &[]);
+            dep_s.stage = ok_stage;
+            let eval_ok = EvalSpec {
+                id: "judge".into(),
+                depends_on: vec!["dep".into()],
+                model_profile: "default-judge".into(),
+                rubric: "ok".into(),
+                blocking: false,
+            };
+            assert!(
+                DagSpec {
+                    schema_version: "1.0".into(),
+                    name: "eval-ok-stage".into(),
+                    steps: vec![dep_s],
+                    evals: vec![eval_ok],
+                    schedule: None,
+                    concurrency_limits: BTreeMap::new(),
+                }
+                .validate_and_plan()
+                .is_ok()
+            );
+        }
+
+        // 4. env_allowlist rejects empty, whitespace, '=', and NUL keys.
+        for bad_key in ["", "BAD KEY", "A=B", "A\0B"] {
+            let mut s = mk_step("s", &[]);
+            s.env_allowlist = vec![bad_key.into()];
+            assert!(matches!(
+                DagSpec {
+                    schema_version: "1.0".into(),
+                    name: "bad-allowlist".into(),
+                    steps: vec![s],
+                    evals: vec![],
+                    schedule: None,
+                    concurrency_limits: BTreeMap::new(),
+                }
+                .validate_and_plan()
+                .unwrap_err(),
+                DagError::InvalidEnv { ref step, .. } if step == "s"
+            ));
+        }
+        let mut good_env = mk_step("good-env", &[]);
+        good_env.env_allowlist = vec!["CARGO_HOME".into()];
+        assert!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "ok-allowlist".into(),
+                steps: vec![good_env],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .is_ok()
+        );
+
+        // 5. ast_early_cutoff.languages rejects unknown names and accepts all built-ins.
+        for bad_lang in ["rustt", ""] {
+            let mut s = mk_step("ast", &[]);
+            s.ast_early_cutoff.languages = vec![bad_lang.into()];
+            assert!(matches!(
+                DagSpec {
+                    schema_version: "1.0".into(),
+                    name: "bad-lang".into(),
+                    steps: vec![s],
+                    evals: vec![],
+                    schedule: None,
+                    concurrency_limits: BTreeMap::new(),
+                }
+                .validate_and_plan()
+                .unwrap_err(),
+                DagError::InvalidAstLanguage { ref step, ref language }
+                    if step == "ast" && language == bad_lang
+            ));
+        }
+        let mut good_langs = mk_step("ast-ok", &[]);
+        good_langs.ast_early_cutoff.languages = vec![
+            "rust".into(),
+            "ts".into(),
+            "tsx".into(),
+            "python".into(),
+            "go".into(),
+            "java".into(),
+        ];
+        assert!(
+            DagSpec {
+                schema_version: "1.0".into(),
+                name: "ok-langs".into(),
+                steps: vec![good_langs],
+                evals: vec![],
+                schedule: None,
+                concurrency_limits: BTreeMap::new(),
+            }
+            .validate_and_plan()
+            .is_ok()
+        );
     }
 }

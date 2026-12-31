@@ -3012,6 +3012,16 @@ mod tests {
         assert!(!contains_git_binary_patch(
             "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1,1 @@\n+GIT binary patch\n"
         ));
+        let bin_summary_diff =
+            "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n";
+        assert!(contains_git_binary_patch(bin_summary_diff));
+        assert!(matches!(
+            VirtualWorkspace::materialize(Some(&repo), "HEAD", bin_summary_diff, &[]),
+            Err(PatchError::GitApplyFailed(_))
+        ));
+        assert!(!contains_git_binary_patch(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -0,0 +1,1 @@\n+const S: &str = \"Binary files a/x and b/y differ\";\n"
+        ));
         let err_bin = VirtualWorkspace::materialize(Some(&repo), "HEAD", bin_diff, &[]);
         assert!(
             matches!(

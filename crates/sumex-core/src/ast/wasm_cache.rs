@@ -10,6 +10,9 @@ use cap_std::fs::{Dir, OpenOptions};
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Maximum permitted byte size for a single WASM Tree-sitter grammar artifact.
 pub const MAX_WASM_GRAMMAR_BYTES: usize = 16 * 1024 * 1024;
@@ -74,6 +77,20 @@ fn grammar_filename(language_id: &str, digest: &Sha256Digest) -> String {
     format!("{language_id}-{}.wasm", digest.hex())
 }
 
+fn check_grammars_dir_meta(meta: &cap_std::fs::Metadata) -> Result<(), AstRegistryError> {
+    if meta.file_type().is_symlink() {
+        return Err(AstRegistryError::PathViolation(format!(
+            "refusing symlinked '{GRAMMARS_SUBDIR}' directory"
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(AstRegistryError::PathViolation(format!(
+            "'{GRAMMARS_SUBDIR}' exists and is not a directory"
+        )));
+    }
+    Ok(())
+}
+
 fn open_grammars_dir(
     toolchains_dir: &PathBuf,
     create: bool,
@@ -85,23 +102,18 @@ fn open_grammars_dir(
     }
     let root_dir = Dir::open_ambient_dir(toolchains_dir, ambient_authority())?;
     match root_dir.symlink_metadata(GRAMMARS_SUBDIR) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(AstRegistryError::PathViolation(format!(
-                    "refusing symlinked '{GRAMMARS_SUBDIR}' directory"
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(AstRegistryError::PathViolation(format!(
-                    "'{GRAMMARS_SUBDIR}' exists and is not a directory"
-                )));
-            }
-        }
+        Ok(meta) => check_grammars_dir_meta(&meta)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !create {
                 return Ok(None);
             }
-            root_dir.create_dir(GRAMMARS_SUBDIR)?;
+            match root_dir.create_dir(GRAMMARS_SUBDIR) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    check_grammars_dir_meta(&root_dir.symlink_metadata(GRAMMARS_SUBDIR)?)?;
+                }
+                Err(create_err) => return Err(AstRegistryError::Io(create_err)),
+            }
         }
         Err(e) => return Err(AstRegistryError::Io(e)),
     }
@@ -123,14 +135,22 @@ fn write_grammar_atomic(
             "refusing symlink at grammar path '{filename}'"
         )));
     }
-    let tmp_name = format!("{filename}.{}.tmp", std::process::id());
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!("{filename}.{}.{seq}.tmp", std::process::id());
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     let mut file = grammars_dir.open_with(&tmp_name, &opts)?;
-    file.write_all(wasm_bytes)?;
-    file.sync_all()?;
-    drop(file);
-    grammars_dir.rename(&tmp_name, &grammars_dir, filename)?;
+    if let Err(err) = file
+        .write_all(wasm_bytes)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            grammars_dir.rename(&tmp_name, &grammars_dir, filename)
+        })
+    {
+        let _ = grammars_dir.remove_file(&tmp_name);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -547,7 +567,54 @@ mod tests {
                     .unwrap();
                 assert!(matches!(lg_write, Err(AstRegistryError::Io(_))));
                 assert!(matches!(lg_read, Err(AstRegistryError::Io(_))));
+
+                // Read-only parent directory must surface PermissionDenied from create_dir (not NotFound).
+                let ro_root = tempfile::tempdir().unwrap();
+                std::fs::set_permissions(ro_root.path(), std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                let ro_cache = CasGrammarCache::with_toolchains_dir(ro_root.path().to_path_buf());
+                let ro_write = ro_cache.store_wasm_grammar("zig", &wasm).await;
+                std::fs::set_permissions(ro_root.path(), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                assert!(matches!(
+                    ro_write,
+                    Err(AstRegistryError::Io(ref e))
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                ));
             }
         }
+    }
+
+    #[test]
+    fn issue_425_write_grammar_atomic_handles_concurrent_writers_without_tmp_leaks() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let payload = Arc::new(b"\0asm\x01\0\0\0concurrent".to_vec());
+        let filename = "zig-concurrent.wasm";
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let dp = dir_path.clone();
+                let bytes = Arc::clone(&payload);
+                std::thread::spawn(move || write_grammar_atomic(&dp, filename, &bytes))
+            })
+            .collect();
+        for h in handles {
+            h.join()
+                .unwrap()
+                .expect("concurrent atomic write must succeed");
+        }
+        let grammars_dir = dir_path.join(GRAMMARS_SUBDIR);
+        let final_bytes = std::fs::read(grammars_dir.join(filename)).unwrap();
+        assert_eq!(final_bytes, *payload);
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&grammars_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "unexpected leftover .tmp files: {leftover_tmps:?}"
+        );
     }
 }
