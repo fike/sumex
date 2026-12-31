@@ -39,7 +39,9 @@
             "intervalSecs": { "type": "integer", "minimum": 0 },
             "maxAgeSecs": { "type": "integer", "minimum": 0 },
             "minBlobAgeSecs": { "type": "integer", "minimum": 0 },
-            "runsMaxAgeSecs": { "type": "integer", "minimum": 0 }
+            "runsMaxAgeSecs": { "type": "integer", "minimum": 0 },
+            "compilerCacheMaxBytes": { "type": "integer", "minimum": 0 },
+            "maxBytes": { "type": "integer", "minimum": 0 }
           }
         },
         "schedulerTickSecs": { "type": "integer", "minimum": 0 },

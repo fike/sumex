@@ -36,6 +36,10 @@ controlPlane:
     maxAgeSecs: 604800
     minBlobAgeSecs: 300
     runsMaxAgeSecs: 2592000
+    # Optional deduplicated byte cap for L2 compiler_cache (0 disables; e.g. 53687091200 for 50 GiB)
+    compilerCacheMaxBytes: 0
+    # Optional total L2 CAS cas/objects disk byte cap across compiler_cache and action_cache (0 disables)
+    maxBytes: 0
   schedulerTickSecs: 30
 
   auth:

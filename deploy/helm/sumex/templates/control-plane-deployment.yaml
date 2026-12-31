@@ -114,6 +114,8 @@ spec:
             - "--gc-max-age-secs={{ .Values.controlPlane.gc.maxAgeSecs | int64 }}"
             - "--gc-min-blob-age-secs={{ .Values.controlPlane.gc.minBlobAgeSecs | int64 }}"
             - "--gc-runs-max-age-secs={{ .Values.controlPlane.gc.runsMaxAgeSecs | int64 }}"
+            - "--compiler-cache-max-bytes={{ .Values.controlPlane.gc.compilerCacheMaxBytes | int64 }}"
+            - "--gc-max-bytes={{ .Values.controlPlane.gc.maxBytes | int64 }}"
             - "--scheduler-tick-secs={{ .Values.controlPlane.schedulerTickSecs | int64 }}"
             {{- if .Values.controlPlane.metrics.otlpEndpoint }}
             - "--otlp-endpoint={{ .Values.controlPlane.metrics.otlpEndpoint }}"
