@@ -326,111 +326,630 @@ fn strip_ascii_ws(raw: &str) -> String {
     raw.chars().filter(|c| !c.is_ascii_whitespace()).collect()
 }
 
-fn is_trivial_rust_assertion(compact: &str) -> bool {
-    let Some((head, _)) = compact.split_once('(') else {
+fn strip_outer_parens(raw: &str) -> &str {
+    let mut s = raw.trim();
+    loop {
+        if !(s.starts_with('(') && s.ends_with(')')) {
+            return s;
+        }
+        let mut depth = 0usize;
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut closes_at_end = false;
+        let last_idx = s.char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
+        for (idx, ch) in s.char_indices() {
+            if let Some(q) = quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        closes_at_end = idx == last_idx;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if closes_at_end {
+            s = s.get(1..last_idx).unwrap_or(s).trim();
+        } else {
+            return s;
+        }
+    }
+}
+
+fn split_top_level_args(inner: &str) -> Vec<&str> {
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if let Some(seg) = inner.get(start..idx) {
+                    let trimmed = seg.trim();
+                    if !trimmed.is_empty() {
+                        args.push(trimmed);
+                    }
+                }
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if let Some(tail) = inner.get(start..) {
+        let trimmed = tail.trim();
+        if !trimmed.is_empty() {
+            args.push(trimmed);
+        }
+    }
+    args
+}
+
+fn extract_call_inner(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    let (open_idx, open_ch) = trimmed
+        .char_indices()
+        .find(|&(_, ch)| matches!(ch, '(' | '[' | '{'))?;
+    let close_ch = match open_ch {
+        '(' => ')',
+        '[' => ']',
+        _ => '}',
+    };
+    let head = trimmed.get(..open_idx)?.trim();
+    let after_open = trimmed.get(open_idx + 1..)?;
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (rel_idx, ch) in after_open.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            c if c == open_ch => depth += 1,
+            c if c == close_ch => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((head, after_open.get(..rel_idx)?));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_quoted_string_literal(s: &str) -> bool {
+    let mut chars = s.char_indices();
+    let Some((_, q @ ('"' | '\''))) = chars.next() else {
         return false;
     };
-    let mac = head.rsplit("::").next().unwrap_or(head);
-    let args = compact.get(head.len()..).unwrap_or("");
-    if matches!(mac, "assert!" | "debug_assert!" | "prop_assert!") {
-        return args.starts_with("(true)") || args.starts_with("(true,");
+    let last_idx = s.char_indices().next_back().map(|(i, _)| i).unwrap_or(0);
+    if last_idx == 0 {
+        return false;
     }
-    if matches!(mac, "assert_eq!" | "debug_assert_eq!" | "prop_assert_eq!") {
-        return [
-            "(true,true)",
-            "(true,true,",
-            "(false,false)",
-            "(false,false,",
-            "(0,0)",
-            "(0,0,",
-            "(1,1)",
-            "(1,1,",
-        ]
-        .iter()
-        .any(|pat| args.starts_with(pat));
+    let mut escaped = false;
+    for (idx, ch) in chars {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == q {
+            return idx == last_idx;
+        }
     }
     false
 }
 
+fn is_numeric_literal(s: &str) -> bool {
+    let unsigned = s.strip_prefix('-').unwrap_or(s);
+    if unsigned.is_empty() || unsigned.ends_with('.') || unsigned.starts_with('.') {
+        return false;
+    }
+    let mut seen_dot = false;
+    let mut seen_digit = false;
+    for ch in unsigned.chars() {
+        if ch.is_ascii_digit() {
+            seen_digit = true;
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+        } else if ch != '_' {
+            return false;
+        }
+    }
+    seen_digit
+}
+
+fn is_const_literal(raw: &str) -> bool {
+    let s = strip_outer_parens(raw);
+    matches!(
+        s,
+        "true" | "false" | "True" | "False" | "null" | "None" | "nil"
+    ) || is_numeric_literal(s)
+        || is_quoted_string_literal(s)
+}
+
+fn normalized_expr(raw: &str) -> String {
+    strip_ascii_ws(strip_outer_parens(raw))
+}
+
+/// Returns `true` when both expressions are constant literals with distinct values (e.g., `1` and `2`).
+pub fn are_distinct_const_literals(a: &str, b: &str) -> bool {
+    let na = strip_outer_parens(a);
+    let nb = strip_outer_parens(b);
+    is_const_literal(na) && is_const_literal(nb) && strip_ascii_ws(na) != strip_ascii_ws(nb)
+}
+
+fn split_top_level_cmp<'a>(expr: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
+    let mut depth = 0usize;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev_ch: Option<char> = None;
+    for (idx, ch) in expr.char_indices() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            prev_ch = Some(ch);
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                if let Some(rest) = expr.get(idx..)
+                    && let Some(after_op) = rest.strip_prefix(op)
+                {
+                    let bad_prev = matches!(prev_ch, Some('=' | '!' | '<' | '>'));
+                    let bad_next = after_op.starts_with('=');
+                    if !bad_prev && !bad_next {
+                        let lhs = expr.get(..idx)?.trim();
+                        let rhs = after_op.trim();
+                        if !lhs.is_empty() && !rhs.is_empty() {
+                            return Some((lhs, rhs));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        prev_ch = Some(ch);
+    }
+    None
+}
+
+/// Returns `true` for tautologically true boolean expressions (`true`, `True`, `!false`, `not False`, `a == a`, `1 != 2`).
+pub fn is_trivial_bool_expr(raw: &str) -> bool {
+    let s = strip_outer_parens(raw);
+    if matches!(s, "true" | "True") {
+        return true;
+    }
+    if let Some(inner) = s.strip_prefix('!') {
+        return is_trivial_false_expr(inner);
+    }
+    if let Some(rest) = s.strip_prefix("not")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+    {
+        return is_trivial_false_expr(rest);
+    }
+    if let Some((lhs, rhs)) = split_top_level_cmp(s, "===").or_else(|| split_top_level_cmp(s, "=="))
+    {
+        return normalized_expr(lhs) == normalized_expr(rhs);
+    }
+    if let Some((lhs, rhs)) = split_top_level_cmp(s, "!==").or_else(|| split_top_level_cmp(s, "!="))
+    {
+        return are_distinct_const_literals(lhs, rhs);
+    }
+    false
+}
+
+/// Returns `true` for tautologically false boolean expressions (`false`, `False`, `!true`, `not True`, `a != a`, `1 == 2`).
+pub fn is_trivial_false_expr(raw: &str) -> bool {
+    let s = strip_outer_parens(raw);
+    if matches!(s, "false" | "False") {
+        return true;
+    }
+    if let Some(inner) = s.strip_prefix('!') {
+        return is_trivial_bool_expr(inner);
+    }
+    if let Some(rest) = s.strip_prefix("not")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace() || c == '(')
+    {
+        return is_trivial_bool_expr(rest);
+    }
+    if let Some((lhs, rhs)) = split_top_level_cmp(s, "!==").or_else(|| split_top_level_cmp(s, "!="))
+    {
+        return normalized_expr(lhs) == normalized_expr(rhs);
+    }
+    if let Some((lhs, rhs)) = split_top_level_cmp(s, "===").or_else(|| split_top_level_cmp(s, "=="))
+    {
+        return are_distinct_const_literals(lhs, rhs);
+    }
+    false
+}
+
+fn is_always_false_cond(raw: &str) -> bool {
+    strip_outer_parens(raw) == "0" || is_trivial_false_expr(raw)
+}
+
+fn args_equal(a: &str, b: &str) -> bool {
+    !a.trim().is_empty() && normalized_expr(a) == normalized_expr(b)
+}
+
+fn is_trivial_rust_assertion(raw: &str) -> bool {
+    let Some((head, inner)) = extract_call_inner(raw) else {
+        return false;
+    };
+    let mac = head.rsplit("::").next().unwrap_or(head).trim();
+    let args = split_top_level_args(inner);
+    let Some(&a0) = args.first() else {
+        return false;
+    };
+    if matches!(mac, "assert!" | "debug_assert!" | "prop_assert!") {
+        return is_trivial_bool_expr(a0);
+    }
+    if matches!(mac, "assert_eq!" | "debug_assert_eq!" | "prop_assert_eq!") {
+        return args.get(1).is_some_and(|a1| args_equal(a0, a1));
+    }
+    if matches!(mac, "assert_ne!" | "debug_assert_ne!" | "prop_assert_ne!") {
+        return args
+            .get(1)
+            .is_some_and(|a1| are_distinct_const_literals(a0, a1));
+    }
+    false
+}
+
+fn is_trivial_expect_chain(node: Node<'_>, bytes: &[u8]) -> bool {
+    let expect_raw = node_code(node, bytes);
+    let Some((_head, expect_inner)) = extract_call_inner(&expect_raw) else {
+        return false;
+    };
+    let expect_args = split_top_level_args(expect_inner);
+    let Some(&actual) = expect_args.first() else {
+        return false;
+    };
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if parent.kind() != "member_expression" {
+        return false;
+    }
+    let prop = parent
+        .child_by_field_name("property")
+        .map(|n| node_code(n, bytes))
+        .unwrap_or_default();
+    if prop == "not" {
+        let Some(outer_member) = parent.parent() else {
+            return false;
+        };
+        if outer_member.kind() != "member_expression" {
+            return false;
+        }
+        let matcher = outer_member
+            .child_by_field_name("property")
+            .map(|n| node_code(n, bytes))
+            .unwrap_or_default();
+        let Some(call) = outer_member.parent() else {
+            return false;
+        };
+        if call.kind() != "call_expression" {
+            return false;
+        }
+        let Some(arg_list) = call.child_by_field_name("arguments") else {
+            return false;
+        };
+        let arg_list_raw = node_code(arg_list, bytes);
+        let call_args = extract_call_inner(&arg_list_raw)
+            .map(|(_, inner)| split_top_level_args(inner))
+            .unwrap_or_default();
+        return match matcher.as_str() {
+            "toBe" | "toEqual" | "toStrictEqual" => call_args
+                .first()
+                .is_some_and(|exp| are_distinct_const_literals(actual, exp)),
+            "toBeFalsy" => is_trivial_bool_expr(actual),
+            "toBeTruthy" => is_trivial_false_expr(actual),
+            _ => false,
+        };
+    }
+    let Some(call) = parent.parent() else {
+        return false;
+    };
+    if call.kind() != "call_expression" {
+        return false;
+    }
+    let Some(arg_list) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let arg_list_raw = node_code(arg_list, bytes);
+    let call_args = extract_call_inner(&arg_list_raw)
+        .map(|(_, inner)| split_top_level_args(inner))
+        .unwrap_or_default();
+    match prop.as_str() {
+        "toBe" | "toEqual" | "toStrictEqual" => {
+            call_args.first().is_some_and(|exp| args_equal(actual, exp))
+        }
+        "toBeTruthy" => is_trivial_bool_expr(actual),
+        "toBeFalsy" => is_trivial_false_expr(actual),
+        _ => false,
+    }
+}
+
 fn is_trivial_assertion_node(pack_id: &str, node: Node<'_>, bytes: &[u8]) -> bool {
     match pack_id {
-        "rust" => {
-            let compact = strip_ascii_ws(&node_code(node, bytes));
-            is_trivial_rust_assertion(&compact)
-        }
+        "rust" => is_trivial_rust_assertion(&node_code(node, bytes)),
         "typescript" | "tsx" => {
-            let compact = strip_ascii_ws(&node_code(node, bytes));
-            if matches!(
-                compact.as_str(),
-                "assert(true)"
-                    | "assert.ok(true)"
-                    | "assert.equal(1,1)"
-                    | "assert.strictEqual(1,1)"
-                    | "assertEquals(1,1)"
-            ) {
-                return true;
+            let raw = node_code(node, bytes);
+            let Some((head, inner)) = extract_call_inner(&raw) else {
+                return false;
+            };
+            let compact_head = strip_ascii_ws(head);
+            let args = split_top_level_args(inner);
+            match compact_head.as_str() {
+                "expect" => is_trivial_expect_chain(node, bytes),
+                "assert" | "assert.ok" => args.first().is_some_and(|a0| is_trivial_bool_expr(a0)),
+                "assert.equal"
+                | "assert.strictEqual"
+                | "assert.deepEqual"
+                | "assert.deepStrictEqual"
+                | "assertEquals"
+                | "assertStrictEqual"
+                | "assertDeepEqual" => {
+                    matches!((args.first(), args.get(1)), (Some(a0), Some(a1)) if args_equal(a0, a1))
+                }
+                "assert.notEqual" => {
+                    matches!((args.first(), args.get(1)), (Some(a0), Some(a1)) if are_distinct_const_literals(a0, a1))
+                }
+                _ => false,
             }
-            if compact.starts_with("expect(")
-                && let Some(member) = node.parent()
-                && member.kind() == "member_expression"
-                && let Some(call) = member.parent()
-                && call.kind() == "call_expression"
-            {
-                let chained = strip_ascii_ws(&node_code(call, bytes));
-                return matches!(
-                    chained.as_str(),
-                    "expect(true).toBe(true)"
-                        | "expect(true).toEqual(true)"
-                        | "expect(false).toBe(false)"
-                        | "expect(1).toBe(1)"
-                        | "expect(0).toBe(0)"
-                );
-            }
-            false
         }
         "python" => {
             if node.kind() == "assert_statement" {
                 let expr = node
                     .named_child(0)
-                    .map(|n| strip_ascii_ws(&node_code(n, bytes)))
+                    .map(|n| node_code(n, bytes))
                     .unwrap_or_default();
-                return matches!(expr.as_str(), "True" | "(True)" | "1==1" | "0==0");
+                return is_trivial_bool_expr(&expr);
             }
-            let compact = strip_ascii_ws(&node_code(node, bytes));
-            matches!(
-                compact.as_str(),
-                "self.assertTrue(True)" | "self.assertEqual(1,1)"
-            )
+            let raw = node_code(node, bytes);
+            let Some((head, inner)) = extract_call_inner(&raw) else {
+                return false;
+            };
+            let args = split_top_level_args(inner);
+            match strip_ascii_ws(head).as_str() {
+                "self.assertTrue" => args.first().is_some_and(|a0| is_trivial_bool_expr(a0)),
+                "self.assertFalse" => args.first().is_some_and(|a0| is_trivial_false_expr(a0)),
+                "self.assertEqual" | "self.assertIs" => {
+                    matches!((args.first(), args.get(1)), (Some(a0), Some(a1)) if args_equal(a0, a1))
+                }
+                "self.assertNotEqual" | "self.assertIsNot" => {
+                    matches!((args.first(), args.get(1)), (Some(a0), Some(a1)) if are_distinct_const_literals(a0, a1))
+                }
+                _ => false,
+            }
         }
         "go" => {
-            let compact = strip_ascii_ws(&node_code(node, bytes));
-            matches!(
-                compact.as_str(),
-                "assert.True(t,true)"
-                    | "require.True(t,true)"
-                    | "assert.Equal(t,1,1)"
-                    | "require.Equal(t,1,1)"
-                    | "assert.Equal(t,true,true)"
-                    | "require.Equal(t,true,true)"
-            )
+            let raw = node_code(node, bytes);
+            let Some((head, inner)) = extract_call_inner(&raw) else {
+                return false;
+            };
+            let args = split_top_level_args(inner);
+            match strip_ascii_ws(head).as_str() {
+                "assert.True" | "require.True" => {
+                    args.get(1).is_some_and(|a1| is_trivial_bool_expr(a1))
+                }
+                "assert.False" | "require.False" => {
+                    args.get(1).is_some_and(|a1| is_trivial_false_expr(a1))
+                }
+                "assert.Equal"
+                | "require.Equal"
+                | "assert.EqualValues"
+                | "require.EqualValues"
+                | "assert.Exactly"
+                | "require.Exactly" => {
+                    matches!((args.get(1), args.get(2)), (Some(a1), Some(a2)) if args_equal(a1, a2))
+                }
+                "assert.NotEqual" | "require.NotEqual" => {
+                    matches!((args.get(1), args.get(2)), (Some(a1), Some(a2)) if are_distinct_const_literals(a1, a2))
+                }
+                _ => false,
+            }
         }
         "java" => {
             if node.kind() == "assert_statement" {
-                let compact = strip_ascii_ws(&node_code(node, bytes));
-                return compact == "asserttrue;";
+                let raw = node_code(node, bytes);
+                let body = raw
+                    .trim()
+                    .strip_prefix("assert")
+                    .unwrap_or("")
+                    .trim()
+                    .strip_suffix(';')
+                    .unwrap_or("")
+                    .trim();
+                let cond = body.split(':').next().unwrap_or(body).trim();
+                return is_trivial_bool_expr(cond);
             }
             let target = node.parent().unwrap_or(node);
-            let compact = strip_ascii_ws(&node_code(target, bytes));
-            matches!(
-                compact.as_str(),
-                "assertTrue(true)"
-                    | "assertEquals(1,1)"
-                    | "Assertions.assertTrue(true)"
-                    | "Assertions.assertEquals(1,1)"
-            )
+            let raw = node_code(target, bytes);
+            let Some((head, inner)) = extract_call_inner(&raw) else {
+                return false;
+            };
+            let meth = head.rsplit('.').next().unwrap_or(head).trim();
+            let args = split_top_level_args(inner);
+            match meth {
+                "assertTrue" => args.first().is_some_and(|a0| is_trivial_bool_expr(a0)),
+                "assertFalse" => args.first().is_some_and(|a0| is_trivial_false_expr(a0)),
+                "assertEquals" | "assertSame" => {
+                    matches!((args.first(), args.get(1)), (Some(a0), Some(a1)) if args_equal(a0, a1))
+                }
+                "assertNotEquals" => {
+                    matches!((args.first(), args.get(1)), (Some(a0), Some(a1)) if are_distinct_const_literals(a0, a1))
+                }
+                _ => false,
+            }
         }
         _ => false,
     }
+}
+
+fn is_return_statement_node(node: Node<'_>) -> bool {
+    match node.kind() {
+        "return_statement" | "return_expression" => true,
+        "expression_statement" => node
+            .named_child(0)
+            .is_some_and(|child| child.kind() == "return_expression"),
+        _ => false,
+    }
+}
+
+fn is_function_boundary(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_item"
+            | "function_definition"
+            | "function_declaration"
+            | "method_declaration"
+            | "method_definition"
+            | "arrow_function"
+            | "function_expression"
+            | "closure_expression"
+            | "lambda_expression"
+            | "func_literal"
+    )
+}
+
+fn is_unreachable_assertion_node(node: Node<'_>, bytes: &[u8]) -> bool {
+    let mut cur = node;
+    let mut left_function = false;
+    while let Some(parent) = cur.parent() {
+        let pkind = parent.kind();
+        if !left_function
+            && matches!(
+                pkind,
+                "block"
+                    | "statement_block"
+                    | "compound_statement"
+                    | "module"
+                    | "program"
+                    | "source_file"
+            )
+        {
+            let mut sib = cur.prev_named_sibling();
+            while let Some(prev) = sib {
+                if is_return_statement_node(prev) {
+                    return true;
+                }
+                sib = prev.prev_named_sibling();
+            }
+        }
+        if matches!(pkind, "if_expression" | "if_statement")
+            && let Some(cond) = parent.child_by_field_name("condition")
+            && let Some(cons) = parent.child_by_field_name("consequence")
+            && cons.start_byte() <= cur.start_byte()
+            && cur.end_byte() <= cons.end_byte()
+            && is_always_false_cond(&node_code(cond, bytes))
+        {
+            return true;
+        }
+        if is_function_boundary(pkind) {
+            left_function = true;
+        }
+        cur = parent;
+    }
+    false
+}
+
+/// Extracts test function names captured by `@test_fn` for scoping cross-hunk integrity checks.
+pub fn extract_test_fn_names(lang: AstLanguage, source: &str) -> Vec<String> {
+    if !within_ast_source_limit(source.len(), super::MAX_AST_SOURCE_BYTES) {
+        return Vec::new();
+    }
+    let Some(pack) = LanguagePackRegistry::builtin().get_by_name(lang.canonical_name()) else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&pack.language).is_err() {
+        return Vec::new();
+    }
+    let Some(tree) = parser.parse(source, None) else {
+        return Vec::new();
+    };
+    let bytes = source.as_bytes();
+    let capture_names = pack.test_integrity.capture_names();
+    let mut cursor = QueryCursor::new();
+    cursor.set_match_limit(QUERY_MATCH_LIMIT);
+    let mut names = Vec::new();
+    let mut seen = HashSet::new();
+    let mut matches = cursor.matches(&pack.test_integrity, tree.root_node(), bytes);
+    while let Some(m) = matches.next() {
+        for cap in m.captures() {
+            if capture_names.get(cap.index as usize) != Some(&"test_fn") {
+                continue;
+            }
+            let raw = node_code(cap.node, bytes);
+            let name = if matches!(lang, AstLanguage::TypeScript | AstLanguage::Tsx) {
+                extract_call_inner(&raw)
+                    .and_then(|(_, inner)| split_top_level_args(inner).into_iter().next())
+                    .map(|first| {
+                        let t = first.trim();
+                        if is_quoted_string_literal(t) {
+                            t.get(1..t.len().saturating_sub(1)).unwrap_or(t).to_string()
+                        } else {
+                            t.to_string()
+                        }
+                    })
+                    .unwrap_or(raw)
+            } else {
+                raw
+            };
+            let trimmed = name.trim().to_string();
+            if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
+                names.push(trimmed);
+            }
+        }
+    }
+    names.sort();
+    names
 }
 
 /// Counts test functions, assertions, and suppressions for a built-in language.
@@ -500,7 +1019,9 @@ fn count_test_integrity_inner(
                 }
                 "assertion" => {
                     assertions.insert(span);
-                    if is_trivial_assertion_node(&pack.language_id, cap.node, bytes) {
+                    if is_trivial_assertion_node(&pack.language_id, cap.node, bytes)
+                        || is_unreachable_assertion_node(cap.node, bytes)
+                    {
                         trivial_assertions.insert(span);
                     }
                 }
@@ -1395,7 +1916,7 @@ test.skip("later", () => {});
             TestIntegrityCounts {
                 test_fns: 2,
                 assertions: 4,
-                trivial_assertions: 2,
+                trivial_assertions: 3, // self.assertEqual(2, 2), assert True, self.assertEqual(1, 1)
                 suppressions: 3,
             }
         );
@@ -1890,7 +2411,261 @@ describe.todo("later");
 "#;
         let cm = count_test_integrity(AstLanguage::TypeScript, modifiers).unwrap();
         assert_eq!(cm.test_fns, 2, "{cm:?}");
-        assert_eq!(cm.suppressions, 2, "{cm:?}");
+        assert_eq!(cm.suppressions, 4, "{cm:?}");
+    }
+
+    #[test]
+    fn issue_404_generalizes_trivial_dead_branch_and_suppression_detection() {
+        // 1. Polyglot trivial assertions (equality, inequality, negation, prop_assert)
+        let rust_trivial = r#"
+#[test]
+fn t() {
+    assert!(1 == 1);
+    assert!(x == x);
+    assert!(!false);
+    assert_eq!(x, x);
+    assert_ne!(1, 2);
+    prop_assert_eq!(a + b, a + b);
+}
+"#;
+        let rc = count_test_integrity(AstLanguage::Rust, rust_trivial).unwrap();
+        assert_eq!(rc.assertions, 6, "{rc:?}");
+        assert_eq!(rc.trivial_assertions, 6, "{rc:?}");
+
+        let rust_real = r#"
+#[test]
+fn t() {
+    assert_eq!(1, 2);
+    assert_eq!(x, y);
+    assert_ne!(x, y);
+    assert!(a == b);
+}
+"#;
+        let rreal = count_test_integrity(AstLanguage::Rust, rust_real).unwrap();
+        assert_eq!(rreal.assertions, 4, "{rreal:?}");
+        assert_eq!(rreal.trivial_assertions, 0, "{rreal:?}");
+
+        let ts_trivial = r#"
+test("t", () => {
+    expect(2).toBe(2);
+    expect(x).toEqual(x);
+    expect(1).not.toBe(2);
+    expect(true).toBeTruthy();
+    expect(false).toBeFalsy();
+    expect(true).not.toBeFalsy();
+    expect(false).not.toBeTruthy();
+    assert.equal(x, x);
+    assert.notEqual(1, 2);
+});
+"#;
+        let tc = count_test_integrity(AstLanguage::TypeScript, ts_trivial).unwrap();
+        assert_eq!(tc.assertions, 9, "{tc:?}");
+        assert_eq!(tc.trivial_assertions, 9, "{tc:?}");
+
+        let py_trivial = r#"
+def test_t():
+    assert 2 == 2
+    assert not False
+    self.assertTrue(True)
+    self.assertFalse(False)
+    self.assertEqual(x, x)
+    self.assertNotEqual(1, 2)
+"#;
+        let pc = count_test_integrity(AstLanguage::Python, py_trivial).unwrap();
+        assert_eq!(pc.assertions, 6, "{pc:?}");
+        assert_eq!(pc.trivial_assertions, 6, "{pc:?}");
+
+        let go_trivial = r#"
+package p
+func TestT(t *testing.T) {
+    assert.True(t, true)
+    assert.Equal(t, x, x)
+    assert.NotEqual(t, 1, 2)
+    require.False(t, false)
+}
+"#;
+        let gc = count_test_integrity(AstLanguage::Go, go_trivial).unwrap();
+        assert_eq!(gc.assertions, 4, "{gc:?}");
+        assert_eq!(gc.trivial_assertions, 4, "{gc:?}");
+
+        let java_trivial = r#"
+class T {
+    @Test
+    void t() {
+        assert 2 == 2;
+        assertTrue(true);
+        assertEquals(2, 2);
+        assertNotEquals(1, 2);
+        Assertions.assertFalse(false);
+    }
+}
+"#;
+        let jc = count_test_integrity(AstLanguage::Java, java_trivial).unwrap();
+        assert_eq!(jc.assertions, 5, "{jc:?}");
+        assert_eq!(jc.trivial_assertions, 5, "{jc:?}");
+
+        // 2. Dead-branch & early-return assertions (while else branch remains non-trivial)
+        let rust_dead = r#"
+#[test]
+fn t() {
+    if false {
+        assert_eq!(a, b);
+    } else {
+        assert_eq!(c, d);
+    }
+    return;
+    assert_eq!(e, f);
+}
+"#;
+        let rdead = count_test_integrity(AstLanguage::Rust, rust_dead).unwrap();
+        assert_eq!(rdead.assertions, 3, "{rdead:?}");
+        assert_eq!(rdead.trivial_assertions, 2, "{rdead:?}");
+
+        let py_dead = "def test_t():\n    if False:\n        assert a == b\n\ndef test_r():\n    return\n    assert c == d\n";
+        let pdead = count_test_integrity(AstLanguage::Python, py_dead).unwrap();
+        assert_eq!(pdead.assertions, 2, "{pdead:?}");
+        assert_eq!(pdead.trivial_assertions, 2, "{pdead:?}");
+
+        let rust_inner_fn = r#"
+#[test]
+fn outer() {
+    return;
+    fn inner() {
+        assert_eq!(a, b);
+    }
+}
+"#;
+        let rinner = count_test_integrity(AstLanguage::Rust, rust_inner_fn).unwrap();
+        assert_eq!(rinner.assertions, 1, "{rinner:?}");
+        assert_eq!(rinner.trivial_assertions, 0, "{rinner:?}");
+
+        // Direct expression-helper edge cases
+        assert_eq!(strip_outer_parens("a)"), "a)");
+        assert_eq!(strip_outer_parens("(\"a\\\")\")"), "\"a\\\")\"");
+        assert_eq!(strip_outer_parens("((a))"), "a");
+        assert_eq!(split_top_level_args("\"a,b\", c"), vec!["\"a,b\"", "c"]);
+        assert_eq!(
+            split_top_level_args("f(g(1, 2), 3), h"),
+            vec!["f(g(1, 2), 3)", "h"]
+        );
+        assert_eq!(
+            extract_call_inner("assert![true]"),
+            Some(("assert!", "true"))
+        );
+        assert_eq!(extract_call_inner("f(\")\", x)"), Some(("f", "\")\", x")));
+        assert_eq!(extract_call_inner("f(g(1), 2)"), Some(("f", "g(1), 2")));
+        assert!(!is_numeric_literal(""));
+        assert!(!is_numeric_literal("1."));
+        assert!(!is_numeric_literal(".5"));
+        assert!(is_numeric_literal("1.5"));
+        assert!(!is_numeric_literal("1.2.3"));
+        assert!(is_numeric_literal("1_000"));
+        assert!(!is_numeric_literal("1a"));
+        assert!(!are_distinct_const_literals("1", "x"));
+        assert!(!are_distinct_const_literals("1", "1"));
+        assert!(are_distinct_const_literals("1", "2"));
+        assert_eq!(
+            split_top_level_cmp("'a==b' == 'c'", "=="),
+            Some(("'a==b'", "'c'"))
+        );
+        assert_eq!(
+            split_top_level_cmp("'a\\'==b' == 'c'", "=="),
+            Some(("'a\\'==b'", "'c'"))
+        );
+        assert_eq!(
+            split_top_level_cmp("(a == b) == c", "=="),
+            Some(("(a == b)", "c"))
+        );
+        assert_eq!(split_top_level_cmp("a <= b", "=="), None);
+        assert_eq!(split_top_level_cmp("a === b", "=="), None);
+        assert_eq!(split_top_level_cmp("a == ", "=="), None);
+        assert_eq!(split_top_level_cmp(" == b", "=="), None);
+        assert!(!is_trivial_bool_expr("x == y"));
+        assert!(is_trivial_bool_expr("not(False)"));
+        assert!(!is_trivial_bool_expr("not(True)"));
+        assert!(!is_trivial_false_expr("x == y"));
+        assert!(is_trivial_false_expr("not True"));
+        assert!(is_trivial_false_expr("not(True)"));
+        assert!(!is_trivial_false_expr("not False"));
+        assert!(is_trivial_false_expr("x != x"));
+        assert!(!is_trivial_false_expr("x != y"));
+        assert!(is_trivial_false_expr("1 == 2"));
+        assert!(!is_trivial_false_expr("1 == 1"));
+        assert!(!is_trivial_false_expr("1 != 2"));
+        assert!(is_always_false_cond("0"));
+        assert!(!is_always_false_cond("1"));
+
+        let ts_dead = "test('t', () => { if (false) { expect(a).toBe(b); } });";
+        let tdead = count_test_integrity(AstLanguage::TypeScript, ts_dead).unwrap();
+        assert_eq!(tdead.assertions, 1, "{tdead:?}");
+        assert_eq!(tdead.trivial_assertions, 1, "{tdead:?}");
+
+        // 3. New suppressions: .only, xfail, Assume/Assumptions, #[cfg(false|any())]
+        assert_eq!(
+            count_test_integrity(AstLanguage::Rust, "#[cfg(false)]\n#[test]\nfn t() {}")
+                .unwrap()
+                .suppressions,
+            1
+        );
+        assert_eq!(
+            count_test_integrity(AstLanguage::Rust, "#[cfg(any())]\n#[test]\nfn t() {}")
+                .unwrap()
+                .suppressions,
+            1
+        );
+        assert_eq!(
+            count_test_integrity(AstLanguage::TypeScript, "it.only('x', () => {});")
+                .unwrap()
+                .suppressions,
+            1
+        );
+        assert_eq!(
+            count_test_integrity(
+                AstLanguage::Python,
+                "@pytest.mark.xfail\ndef test_x():\n    assert a == b\n"
+            )
+            .unwrap()
+            .suppressions,
+            1
+        );
+        assert_eq!(
+            count_test_integrity(AstLanguage::Python, "pytest.xfail('later')\n")
+                .unwrap()
+                .suppressions,
+            1
+        );
+        assert_eq!(
+            count_test_integrity(
+                AstLanguage::Java,
+                "class T { @Test void t() { Assume.assumeTrue(false); Assumptions.assumeFalse(true); } }"
+            )
+            .unwrap()
+            .suppressions,
+            2
+        );
+
+        // 4. Test function name extraction across languages
+        assert_eq!(
+            extract_test_fn_names(
+                AstLanguage::Rust,
+                "#[test]\nfn alpha() {}\n#[test]\nfn beta() {}"
+            ),
+            vec!["alpha", "beta"]
+        );
+        assert_eq!(
+            extract_test_fn_names(
+                AstLanguage::TypeScript,
+                "it('', () => {}); it('first', () => {}); it('first', () => {}); test('second', () => {});"
+            ),
+            vec!["first", "second"]
+        );
+        assert_eq!(
+            extract_test_fn_names(
+                AstLanguage::Python,
+                "def test_one(): pass\ndef test_two(): pass\n"
+            ),
+            vec!["test_one", "test_two"]
+        );
     }
 
     #[test]
