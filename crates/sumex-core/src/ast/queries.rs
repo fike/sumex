@@ -95,14 +95,14 @@ pub const RUST_TEST_INTEGRITY_SCM: &str = r#"
     (identifier) @_cfg_dead
     arguments: (token_tree) @_cfg_dead_args)
   (#eq? @_cfg_dead "cfg")
-  (#match? @_cfg_dead_args "^\\(\\s*(false|any\\(\\s*\\))\\s*\\)$")) @suppression
+  (#match? @_cfg_dead_args "^\\(\\s*(false|any\\(\\s*\\)|not\\s*\\(\\s*test\\s*\\))\\s*\\)$")) @suppression
 
 (inner_attribute_item
   (attribute
     (identifier) @_inner_cfg_dead
     arguments: (token_tree) @_inner_cfg_dead_args)
   (#eq? @_inner_cfg_dead "cfg")
-  (#match? @_inner_cfg_dead_args "^\\(\\s*(false|any\\(\\s*\\))\\s*\\)$")) @suppression
+  (#match? @_inner_cfg_dead_args "^\\(\\s*(false|any\\(\\s*\\)|not\\s*\\(\\s*test\\s*\\))\\s*\\)$")) @suppression
 "#;
 
 pub const RUST_ENCLOSING_SYMBOL_SCM: &str = r#"
@@ -135,7 +135,7 @@ pub const TYPESCRIPT_PUBLIC_API_SCM: &str = r#"
 pub const TYPESCRIPT_TEST_INTEGRITY_SCM: &str = r#"
 (call_expression
   function: (identifier) @_fn
-  (#match? @_fn "^(it|test)$")) @test_fn
+  (#match? @_fn "^(it|test|fit)$")) @test_fn
 
 (call_expression
   function: (member_expression
@@ -164,6 +164,10 @@ pub const TYPESCRIPT_TEST_INTEGRITY_SCM: &str = r#"
     property: (property_identifier) @_skip_prop)
   (#match? @_skip_obj "^(it|test|describe)$")
   (#match? @_skip_prop "^(skip|todo|only)$")) @suppression
+
+(call_expression
+  function: (identifier) @_skip_fn
+  (#match? @_skip_fn "^(xdescribe|fdescribe|fit|xit|xtest)$")) @suppression
 
 ((comment) @suppression
   (#match? @suppression "(@ts-ignore|@ts-expect-error|@ts-nocheck|eslint-disable)"))
