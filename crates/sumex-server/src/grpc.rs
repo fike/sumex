@@ -1268,6 +1268,7 @@ export default definePipeline({
             manager: svc.engine.async_runs.clone(),
             engine: engine.clone(),
             run_id: aborted_run_id.clone(),
+            engine_active_run: None,
         };
         let handle = tokio::spawn(async move {
             let _guard = guard;

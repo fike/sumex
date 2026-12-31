@@ -53,7 +53,7 @@ use session_cache::{SESSION_ATTEMPTS_TTL_MS, SessionAttemptsCache};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use sumex_core::cas::unix_now_ms;
 use sumex_core::{CasStore, SpeculativeMergeQueue};
@@ -123,6 +123,7 @@ pub struct SumexEngine {
     pub(in crate::engine) patch_to_feedback_hist: Histogram<f64>,
     pub(in crate::engine) compression_ratio_hist: Histogram<f64>,
     pub(in crate::engine) convergence_loops_hist: Histogram<f64>,
+    pub(in crate::engine) active_run_tracker: Arc<ActiveRunTracker>,
 }
 
 pub(in crate::engine) const DEFAULT_GC_WATERMARK_DEBOUNCE_MS: u64 = 30_000;
@@ -299,6 +300,7 @@ impl SumexEngine {
             patch_to_feedback_hist,
             compression_ratio_hist,
             convergence_loops_hist,
+            active_run_tracker: Arc::new(ActiveRunTracker::default()),
         }
     }
 
@@ -1042,6 +1044,109 @@ pub fn slice_step_logs(
         returned_bytes,
         truncated,
     )
+}
+
+pub(crate) struct ActiveRunTracker {
+    active: AtomicUsize,
+    notify: tokio::sync::Notify,
+}
+
+impl Default for ActiveRunTracker {
+    fn default() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            notify: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+pub struct EngineActiveRunGuard {
+    tracker: Arc<ActiveRunTracker>,
+}
+
+impl Drop for EngineActiveRunGuard {
+    fn drop(&mut self) {
+        if self.tracker.active.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.tracker.notify.notify_waiters();
+        }
+    }
+}
+
+impl SumexEngine {
+    pub fn enter_active_run(&self) -> EngineActiveRunGuard {
+        self.active_run_tracker
+            .active
+            .fetch_add(1, Ordering::AcqRel);
+        EngineActiveRunGuard {
+            tracker: Arc::clone(&self.active_run_tracker),
+        }
+    }
+
+    pub fn active_run_count(&self) -> usize {
+        self.active_run_tracker.active.load(Ordering::Acquire)
+    }
+
+    /// Waits up to `timeout` for all tracked in-flight runs (sync, async, scheduler, poller)
+    /// to finish.
+    pub async fn drain_active_runs(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.active_run_tracker.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_run_tracker.active.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+}
+
+#[cfg(test)]
+mod issue_453_active_run_tests {
+    use super::*;
+    use sumex_policy::{AuditLog, SecretVault};
+    use sumex_runner::LocalIsolatedRunner;
+
+    #[tokio::test]
+    async fn issue_453_active_run_tracker_tracks_and_drains_without_race() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+
+        assert_eq!(engine.active_run_count(), 0);
+        assert!(engine.drain_active_runs(Duration::from_millis(50)).await);
+
+        let g1 = engine.enter_active_run();
+        let g2 = engine.enter_active_run();
+        assert_eq!(engine.active_run_count(), 2);
+        assert!(!engine.drain_active_runs(Duration::from_millis(30)).await);
+
+        drop(g1);
+        assert_eq!(engine.active_run_count(), 1);
+        assert!(!engine.drain_active_runs(Duration::from_millis(30)).await);
+
+        let drain_eng = Arc::clone(&engine);
+        let drain_task = tokio::spawn(async move {
+            drain_eng.drain_active_runs(Duration::from_secs(2)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(g2);
+        assert!(drain_task.await.unwrap());
+        assert_eq!(engine.active_run_count(), 0);
+    }
 }
 
 #[cfg(test)]
