@@ -47,8 +47,8 @@ function summarizeCaption(text) {
 
 (function initDocChartZoom() {
   const images = Array.from(
-    document.querySelectorAll('#mdbook-content main img[src$=".svg"], #content main img[src$=".svg"]'),
-  );
+    document.querySelectorAll("#mdbook-content main img[src], #content main img[src]"),
+  ).filter((img) => /\.svg(?:[?#]|$)/i.test(img.getAttribute("src") || ""));
   if (images.length === 0) return;
 
   const dialog = document.createElement("dialog");
@@ -130,7 +130,7 @@ function summarizeCaption(text) {
 
   function openImage(img, invoker) {
     const label = (img.getAttribute("alt") || "Diagram").trim();
-    titleEl.textContent = label;
+    titleEl.textContent = summarizeCaption(label);
     zoomImg.src = img.currentSrc || img.src;
     zoomImg.alt = label;
     rawLink.href = img.getAttribute("src") || img.src;
@@ -170,7 +170,10 @@ function summarizeCaption(text) {
     if (!img.isConnected || img.closest("a, button, .sumex-chart-figure, .img-wrapper")) continue;
 
     const checkboxLabel = img.closest("label.checkbox-label");
-    const mountTarget = checkboxLabel || img;
+    const mountTarget =
+      checkboxLabel && checkboxLabel.querySelector("input.checkbox-img")
+        ? checkboxLabel
+        : img;
 
     const label = (img.getAttribute("alt") || "Diagram").trim();
     const figure = document.createElement("figure");
