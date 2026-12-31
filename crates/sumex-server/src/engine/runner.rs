@@ -2753,8 +2753,8 @@ impl SumexEngine {
                             repo_id: sub.repo_id.clone(),
                             risk_level: dispatch_risk_level.clone(),
                             require_ephemeral_vm: force_high_risk_isolation,
-                            file_hashes: file_index.files().clone(),
-                            symlinks: file_index.symlinks().clone(),
+                            file_hashes: file_index.files_arc(),
+                            symlinks: file_index.symlinks_arc(),
                             upstream_inputs: upstream_inputs.clone(),
                             step_diff: if step_allows_diff {
                                 step_diff.clone()

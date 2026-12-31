@@ -975,8 +975,8 @@ fn step_manifest_filter_retains_cargo_workspace_entrypoints_configs_and_upstream
     let ctx = StepDispatchContext {
         repo_id: "org/multi".into(),
         risk_level: "LOW".into(),
-        file_hashes: index.files().clone(),
-        symlinks: index.symlinks().clone(),
+        file_hashes: index.files_arc(),
+        symlinks: index.symlinks_arc(),
         upstream_inputs: vec!["crates/shared/**".into()],
         ..Default::default()
     };

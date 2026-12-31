@@ -1015,8 +1015,8 @@ fn issue_66_red_worker_manifest_filters_by_step_inputs_retains_manifests_workdir
     let ctx = StepDispatchContext {
         repo_id: "org/repo".into(),
         risk_level: "LOW".into(),
-        file_hashes: index.files().clone(),
-        symlinks: index.symlinks().clone(),
+        file_hashes: index.files_arc(),
+        symlinks: index.symlinks_arc(),
         ..StepDispatchContext::default()
     };
 
@@ -1095,16 +1095,14 @@ fn issue_66_red_worker_manifest_filters_by_step_inputs_retains_manifests_workdir
     #[cfg(unix)]
     {
         let mut bad_sym_ctx = ctx.clone();
-        bad_sym_ctx
-            .symlinks
+        Arc::make_mut(&mut bad_sym_ctx.symlinks)
             .insert("crates/api/escape".into(), "../../../etc/passwd".into());
         let mut esc_step = mk_test_step("esc", vec!["true"]);
         esc_step.inputs = vec!["crates/api/**".into()];
         assert!(build_workspace_manifest(root, &esc_step, &bad_sym_ctx).is_err());
 
         let mut skip_ctx = ctx.clone();
-        skip_ctx
-            .symlinks
+        Arc::make_mut(&mut skip_ctx.symlinks)
             .insert("docs/unrelated_escape".into(), "../../../etc/passwd".into());
         let (skipped_entries, _) = build_workspace_manifest(root, &scoped_step, &skip_ctx).unwrap();
         assert!(

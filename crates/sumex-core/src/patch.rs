@@ -2988,7 +2988,7 @@ mod tests {
             ) -> Result<MaterializedBaseTree, PatchError> {
                 copy_tree(base_repo, dst)?;
                 let mut idx = WorkspaceFileIndex::scan(dst)?;
-                idx.files
+                std::sync::Arc::make_mut(&mut idx.files)
                     .insert("untouched.txt".into(), "sentinel-untouched".into());
                 Ok(MaterializedBaseTree {
                     extracted_via_git: false,
@@ -3364,7 +3364,7 @@ mod tests {
             ) -> Result<MaterializedBaseTree, PatchError> {
                 copy_tree(base_repo, dst)?;
                 let mut idx = WorkspaceFileIndex::scan(dst)?;
-                idx.files
+                std::sync::Arc::make_mut(&mut idx.files)
                     .insert("untouched.txt".into(), "sentinel-untouched".into());
                 Ok(MaterializedBaseTree {
                     extracted_via_git: false,
@@ -4459,5 +4459,307 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(safe_directory_for_path(dir.path()), Some(expected));
+    }
+
+    #[test]
+    fn issue_426_prunes_nested_node_modules_and_sumex_data_streams_sha256_and_shares_arc() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("node_modules");
+        std::fs::write(dir.path().join("package.json"), "{}").unwrap();
+        std::fs::create_dir_all(ws.join("packages/web/node_modules/pkg")).unwrap();
+        std::fs::write(ws.join("packages/web/package.json"), "{}").unwrap();
+        std::fs::write(
+            ws.join("packages/web/node_modules/pkg/index.js"),
+            "pruned\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join("src/node_modules")).unwrap();
+        std::fs::write(ws.join("src/node_modules/keep.ts"), "kept\n").unwrap();
+        std::fs::create_dir_all(ws.join("sympkg/node_modules")).unwrap();
+        std::fs::write(ws.join("sympkg/node_modules/keep.js"), "kept-sym\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            ws.join("packages/web/package.json"),
+            ws.join("sympkg/package.json"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(ws.join(".sumex-data")).unwrap();
+        std::fs::write(ws.join(".sumex-data/state.db"), "db\n").unwrap();
+
+        let empty_bytes = b"";
+        let small_bytes = b"hello streaming";
+        let large_bytes = vec![0x5au8; 140_000];
+        std::fs::write(ws.join("empty.bin"), empty_bytes).unwrap();
+        std::fs::write(ws.join("small.bin"), small_bytes).unwrap();
+        std::fs::write(ws.join("large.bin"), &large_bytes).unwrap();
+
+        let mut idx = WorkspaceFileIndex::scan(&ws).unwrap();
+        assert!(
+            !idx.files()
+                .contains_key("packages/web/node_modules/pkg/index.js")
+        );
+        assert!(!idx.files().contains_key(".sumex-data/state.db"));
+        assert!(idx.files().contains_key("src/node_modules/keep.ts"));
+        #[cfg(unix)]
+        assert!(idx.files().contains_key("sympkg/node_modules/keep.js"));
+
+        assert_eq!(
+            idx.files().get("empty.bin").map(String::as_str),
+            Some(crate::cas::sha256_hex(empty_bytes).as_str())
+        );
+        assert_eq!(
+            idx.files().get("small.bin").map(String::as_str),
+            Some(crate::cas::sha256_hex(small_bytes).as_str())
+        );
+        assert_eq!(
+            idx.files().get("large.bin").map(String::as_str),
+            Some(crate::cas::sha256_hex(&large_bytes).as_str())
+        );
+
+        let cloned = idx.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &idx.files_arc(),
+            &cloned.files_arc()
+        ));
+        assert!(std::sync::Arc::ptr_eq(
+            &idx.symlinks_arc(),
+            &cloned.symlinks_arc()
+        ));
+
+        let large_updated = vec![0xa5u8; 140_000];
+        std::fs::write(ws.join("large.bin"), &large_updated).unwrap();
+        idx.refresh_paths(
+            &ws,
+            &[
+                "large.bin".into(),
+                "packages/web/node_modules/pkg/index.js".into(),
+                ".sumex-data/state.db".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            idx.files().get("large.bin").map(String::as_str),
+            Some(crate::cas::sha256_hex(&large_updated).as_str())
+        );
+        assert!(
+            !idx.files()
+                .contains_key("packages/web/node_modules/pkg/index.js")
+        );
+        assert!(!idx.files().contains_key(".sumex-data/state.db"));
+        // Copy-on-write must leave clone untouched.
+        assert_eq!(
+            cloned.files().get("large.bin").map(String::as_str),
+            Some(crate::cas::sha256_hex(&large_bytes).as_str())
+        );
+    }
+
+    #[test]
+    fn issue_426_single_flight_coalesces_misses_allows_parallel_keys_and_recovers_from_err_or_panic()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let provider = Arc::new(CachedWorkspaceProvider::new(4));
+        let repo = tempfile::tempdir().unwrap();
+        let key1 = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "1".repeat(40),
+        };
+        let mk_entry = || {
+            let td = tempfile::tempdir().unwrap();
+            std::fs::write(td.path().join("f.txt"), "ok\n").unwrap();
+            let idx = WorkspaceFileIndex::scan(td.path()).unwrap();
+            Arc::new(cache::CachedBaseTree {
+                root: td.path().to_path_buf(),
+                _dir: td,
+                index: idx,
+            })
+        };
+
+        // 1. 4 concurrent threads on same key coalesce into 1 extraction (1 miss + 3 hits).
+        let calls = Arc::new(AtomicUsize::new(0));
+        let start_barrier = Arc::new(Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = Arc::clone(&provider);
+                let k = key1.clone();
+                let c = Arc::clone(&calls);
+                let b = Arc::clone(&start_barrier);
+                std::thread::spawn(move || {
+                    b.wait();
+                    p.get_or_extract_coalesced(&k, || {
+                        c.fetch_add(1, Ordering::SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        Ok(mk_entry())
+                    })
+                    .unwrap()
+                    .unwrap()
+                })
+            })
+            .collect();
+        let roots: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().root.clone())
+            .collect();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(roots.iter().all(|r| r == &roots[0]));
+        let st = provider.stats();
+        assert_eq!((st.misses, st.hits, st.cached_entries), (1, 3, 1));
+
+        // 2. Two distinct keys run concurrently without holding the global cache lock.
+        let key_a = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "a".repeat(40),
+        };
+        let key_b = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "b".repeat(40),
+        };
+        let distinct_barrier = Arc::new(Barrier::new(2));
+        let ha = std::thread::spawn({
+            let (p, k, b) = (Arc::clone(&provider), key_a, Arc::clone(&distinct_barrier));
+            move || {
+                p.get_or_extract_coalesced(&k, || {
+                    b.wait();
+                    Ok(mk_entry())
+                })
+                .unwrap()
+                .unwrap()
+            }
+        });
+        let hb = std::thread::spawn({
+            let (p, k, b) = (Arc::clone(&provider), key_b, Arc::clone(&distinct_barrier));
+            move || {
+                p.get_or_extract_coalesced(&k, || {
+                    b.wait();
+                    Ok(mk_entry())
+                })
+                .unwrap()
+                .unwrap()
+            }
+        });
+        assert!(ha.join().unwrap().root.exists());
+        assert!(hb.join().unwrap().root.exists());
+
+        // 3. Solo leader error and panic clear in_flight immediately via Drop guard (before any concurrent waiter).
+        let key_solo_err = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "c".repeat(40),
+        };
+        assert!(
+            provider
+                .get_or_extract_coalesced(&key_solo_err, || {
+                    Err(PatchError::Io(std::io::Error::other("solo-err")))
+                })
+                .is_err()
+        );
+        assert_eq!(provider.in_flight_len(), 0);
+
+        let key_panic = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "f".repeat(40),
+        };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = provider.get_or_extract_coalesced(&key_panic, || panic!("simulated panic"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(provider.in_flight_len(), 0);
+        assert!(
+            provider
+                .get_or_extract_coalesced(&key_panic, || Ok(mk_entry()))
+                .unwrap()
+                .is_some()
+        );
+
+        // 4a. Concurrent leader transient error wakes waiter, which retries and succeeds.
+        let key_retry = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "d".repeat(40),
+        };
+        let retry_calls = Arc::new(AtomicUsize::new(0));
+        let (lead_tx, lead_rx) = std::sync::mpsc::channel::<()>();
+        let rh1 = std::thread::spawn({
+            let (p, k, c) = (
+                Arc::clone(&provider),
+                key_retry.clone(),
+                Arc::clone(&retry_calls),
+            );
+            move || {
+                p.get_or_extract_coalesced(&k, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let _ = lead_tx.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    Err(PatchError::Io(std::io::Error::other("transient")))
+                })
+            }
+        });
+        let rh2 = std::thread::spawn({
+            let (p, k, c) = (
+                Arc::clone(&provider),
+                key_retry.clone(),
+                Arc::clone(&retry_calls),
+            );
+            move || {
+                lead_rx.recv().unwrap();
+                p.get_or_extract_coalesced(&k, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(mk_entry())
+                })
+            }
+        });
+        let r1 = rh1.join().unwrap();
+        let r2 = rh2.join().unwrap();
+        assert!(r1.is_err());
+        assert!(r2.unwrap().is_some());
+        assert_eq!(retry_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(provider.in_flight_len(), 0);
+
+        // 4b. Concurrent leader and waiter both fail -> both return Err, in_flight cleared, next call succeeds.
+        let key_err = cache::BaseTreeCacheKey {
+            canonical_repo: repo.path().to_path_buf(),
+            commit_oid: "e".repeat(40),
+        };
+        let err_calls = Arc::new(AtomicUsize::new(0));
+        let err_bar = Arc::new(Barrier::new(2));
+        let eh1 = std::thread::spawn({
+            let (p, k, c, b) = (
+                Arc::clone(&provider),
+                key_err.clone(),
+                Arc::clone(&err_calls),
+                Arc::clone(&err_bar),
+            );
+            move || {
+                b.wait();
+                p.get_or_extract_coalesced(&k, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    Err(PatchError::Io(std::io::Error::other("boom")))
+                })
+            }
+        });
+        let eh2 = std::thread::spawn({
+            let (p, k, c, b) = (
+                Arc::clone(&provider),
+                key_err.clone(),
+                Arc::clone(&err_calls),
+                Arc::clone(&err_bar),
+            );
+            move || {
+                b.wait();
+                p.get_or_extract_coalesced(&k, || {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Err(PatchError::Io(std::io::Error::other("boom")))
+                })
+            }
+        });
+        assert!(eh1.join().unwrap().is_err());
+        assert!(eh2.join().unwrap().is_err());
+        assert_eq!(provider.in_flight_len(), 0);
+        assert!(
+            provider
+                .get_or_extract_coalesced(&key_err, || Ok(mk_entry()))
+                .unwrap()
+                .is_some()
+        );
     }
 }

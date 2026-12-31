@@ -8,7 +8,7 @@ use super::git::{
 use super::index::WorkspaceFileIndex;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use tempfile::TempDir;
 
 /// Default capacity for the bounded process-global `base_commit` tree cache.
@@ -91,10 +91,40 @@ pub(super) struct BaseTreeCacheKey {
 }
 
 #[derive(Debug)]
+enum InFlightState {
+    Pending,
+    Ready(Arc<CachedBaseTree>),
+    Failed,
+}
+
+#[derive(Debug)]
+struct InFlightSlot {
+    state: Mutex<InFlightState>,
+    ready: Condvar,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightState::Pending),
+            ready: Condvar::new(),
+        }
+    }
+}
+
+enum CacheLookup {
+    Hit(Arc<CachedBaseTree>),
+    Wait(Arc<InFlightSlot>),
+    Lead(Arc<InFlightSlot>),
+    Bypass,
+}
+
+#[derive(Debug)]
 pub(super) struct BaseTreeCache {
     capacity: usize,
     entries: HashMap<BaseTreeCacheKey, Arc<CachedBaseTree>>,
     lru_order: VecDeque<BaseTreeCacheKey>,
+    in_flight: HashMap<BaseTreeCacheKey, Arc<InFlightSlot>>,
     hits: u64,
     misses: u64,
     evictions: u64,
@@ -106,6 +136,7 @@ impl BaseTreeCache {
             capacity,
             entries: HashMap::new(),
             lru_order: VecDeque::new(),
+            in_flight: HashMap::new(),
             hits: 0,
             misses: 0,
             evictions: 0,
@@ -117,6 +148,75 @@ impl BaseTreeCache {
             self.lru_order.remove(pos);
         }
         self.lru_order.push_back(key.clone());
+    }
+
+    fn insert_entry(
+        &mut self,
+        key: BaseTreeCacheKey,
+        entry: Arc<CachedBaseTree>,
+    ) -> Arc<CachedBaseTree> {
+        if let Some(existing) = self.entries.get(&key).cloned() {
+            self.touch_lru(&key);
+            self.hits += 1;
+            return existing;
+        }
+        self.misses += 1;
+        while self.entries.len() >= self.capacity {
+            let Some(evicted_key) = self.lru_order.pop_front() else {
+                break;
+            };
+            if self.entries.remove(&evicted_key).is_some() {
+                self.evictions += 1;
+            }
+        }
+        self.lru_order.push_back(key.clone());
+        self.entries.insert(key, Arc::clone(&entry));
+        entry
+    }
+}
+
+struct InFlightLeaderGuard<'a> {
+    provider: &'a CachedWorkspaceProvider,
+    key: BaseTreeCacheKey,
+    slot: Option<Arc<InFlightSlot>>,
+}
+
+impl<'a> InFlightLeaderGuard<'a> {
+    fn finish(mut self, entry: Arc<CachedBaseTree>) -> Arc<CachedBaseTree> {
+        let cached = {
+            let mut guard = self
+                .provider
+                .cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let cached = guard.insert_entry(self.key.clone(), entry);
+            guard.in_flight.remove(&self.key);
+            cached
+        };
+        if let Some(s) = self.slot.take() {
+            let mut st = s.state.lock().unwrap_or_else(|p| p.into_inner());
+            *st = InFlightState::Ready(Arc::clone(&cached));
+            s.ready.notify_all();
+        }
+        cached
+    }
+}
+
+impl Drop for InFlightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.take() {
+            {
+                let mut guard = self
+                    .provider
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.in_flight.remove(&self.key);
+            }
+            let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+            *st = InFlightState::Failed;
+            slot.ready.notify_all();
+        }
     }
 }
 
@@ -146,6 +246,7 @@ impl CachedWorkspaceProvider {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
         self.cache
             .lock()
@@ -161,6 +262,7 @@ impl CachedWorkspaceProvider {
         guard.misses += 1;
     }
 
+    #[cfg(test)]
     pub(super) fn get_cached(&self, key: &BaseTreeCacheKey) -> Option<Arc<CachedBaseTree>> {
         let mut guard = self
             .cache
@@ -181,6 +283,48 @@ impl CachedWorkspaceProvider {
         guard.entries.values().map(|e| e.root.clone()).collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn in_flight_len(&self) -> usize {
+        self.cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .in_flight
+            .len()
+    }
+
+    fn acquire_or_join(&self, key: &BaseTreeCacheKey) -> CacheLookup {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard.entries.get(key).cloned() {
+            guard.touch_lru(key);
+            guard.hits += 1;
+            return CacheLookup::Hit(existing);
+        }
+        if guard.capacity == 0 {
+            return CacheLookup::Bypass;
+        }
+        if let Some(slot) = guard.in_flight.get(key).cloned() {
+            return CacheLookup::Wait(slot);
+        }
+        let slot = Arc::new(InFlightSlot::new());
+        guard.in_flight.insert(key.clone(), Arc::clone(&slot));
+        CacheLookup::Lead(slot)
+    }
+
+    fn record_coalesced_hit(&self, key: &BaseTreeCacheKey) {
+        let mut guard = self
+            .cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.entries.contains_key(key) {
+            guard.touch_lru(key);
+        }
+        guard.hits += 1;
+    }
+
+    #[cfg(test)]
     pub(super) fn insert_or_get(
         &self,
         key: BaseTreeCacheKey,
@@ -190,23 +334,48 @@ impl CachedWorkspaceProvider {
             .cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard.entries.get(&key).cloned() {
-            guard.touch_lru(&key);
-            guard.hits += 1;
-            return existing;
-        }
-        guard.misses += 1;
-        while guard.entries.len() >= guard.capacity {
-            let Some(evicted_key) = guard.lru_order.pop_front() else {
-                break;
-            };
-            if guard.entries.remove(&evicted_key).is_some() {
-                guard.evictions += 1;
+        guard.insert_entry(key, entry)
+    }
+
+    pub(super) fn get_or_extract_coalesced<F>(
+        &self,
+        key: &BaseTreeCacheKey,
+        mut extract_and_scan: F,
+    ) -> Result<Option<Arc<CachedBaseTree>>, PatchError>
+    where
+        F: FnMut() -> Result<Arc<CachedBaseTree>, PatchError>,
+    {
+        for _ in 0..2 {
+            match self.acquire_or_join(key) {
+                CacheLookup::Hit(cached) => return Ok(Some(cached)),
+                CacheLookup::Bypass => return Ok(None),
+                CacheLookup::Lead(slot) => {
+                    let leader = InFlightLeaderGuard {
+                        provider: self,
+                        key: key.clone(),
+                        slot: Some(slot),
+                    };
+                    let entry = extract_and_scan()?;
+                    return Ok(Some(leader.finish(entry)));
+                }
+                CacheLookup::Wait(slot) => {
+                    let mut st = slot.state.lock().unwrap_or_else(|p| p.into_inner());
+                    while matches!(*st, InFlightState::Pending) {
+                        st = slot.ready.wait(st).unwrap_or_else(|p| p.into_inner());
+                    }
+                    if let InFlightState::Ready(cached) = &*st {
+                        let res = Arc::clone(cached);
+                        drop(st);
+                        self.record_coalesced_hit(key);
+                        return Ok(Some(res));
+                    }
+                    // Leader failed or panicked: loop retries once (2 total attempts).
+                }
             }
         }
-        guard.lru_order.push_back(key.clone());
-        guard.entries.insert(key, entry.clone());
-        entry
+        Err(PatchError::Io(std::io::Error::other(
+            "concurrent base_commit extraction failed",
+        )))
     }
 }
 
@@ -250,39 +419,34 @@ impl WorkspaceProvider for CachedWorkspaceProvider {
                     canonical_repo,
                     commit_oid: commit_oid.clone(),
                 };
-                if let Some(cached) = self.get_cached(&key) {
-                    copy_tree_with_filter(&cached.root, dst, false)?;
-                    return Ok(MaterializedBaseTree {
-                        extracted_via_git: true,
-                        base_index: Some(cached.index.clone()),
-                    });
+                match self.get_or_extract_coalesced(&key, || {
+                    let cache_dir = tempfile::Builder::new()
+                        .prefix(BASE_TREE_TEMPDIR_PREFIX)
+                        .tempdir()?;
+                    extract_git_commit(base_repo, &commit_oid, cache_dir.path())?;
+                    let index = WorkspaceFileIndex::scan(cache_dir.path())?;
+                    Ok(Arc::new(CachedBaseTree {
+                        root: cache_dir.path().to_path_buf(),
+                        _dir: cache_dir,
+                        index,
+                    }))
+                })? {
+                    Some(cached) => {
+                        copy_tree_with_filter(&cached.root, dst, false)?;
+                        return Ok(MaterializedBaseTree {
+                            extracted_via_git: true,
+                            base_index: Some(cached.index.clone()),
+                        });
+                    }
+                    None => {
+                        extract_git_commit(base_repo, &commit_oid, dst)?;
+                        self.record_miss();
+                        return Ok(MaterializedBaseTree {
+                            extracted_via_git: true,
+                            base_index: None,
+                        });
+                    }
                 }
-
-                if self.capacity() == 0 {
-                    extract_git_commit(base_repo, &commit_oid, dst)?;
-                    self.record_miss();
-                    return Ok(MaterializedBaseTree {
-                        extracted_via_git: true,
-                        base_index: None,
-                    });
-                }
-
-                let cache_dir = tempfile::Builder::new()
-                    .prefix(BASE_TREE_TEMPDIR_PREFIX)
-                    .tempdir()?;
-                extract_git_commit(base_repo, &commit_oid, cache_dir.path())?;
-                let index = WorkspaceFileIndex::scan(cache_dir.path())?;
-                let entry = Arc::new(CachedBaseTree {
-                    root: cache_dir.path().to_path_buf(),
-                    _dir: cache_dir,
-                    index,
-                });
-                let cached = self.insert_or_get(key, entry);
-                copy_tree_with_filter(&cached.root, dst, false)?;
-                return Ok(MaterializedBaseTree {
-                    extracted_via_git: true,
-                    base_index: Some(cached.index.clone()),
-                });
             }
         }
 

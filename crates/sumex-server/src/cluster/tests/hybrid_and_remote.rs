@@ -226,8 +226,8 @@ async fn remote_worker_preserves_confined_relative_symlinks_and_rejects_escapes(
     let ctx = StepDispatchContext {
         repo_id: "org/uirapia".into(),
         risk_level: "LOW".into(),
-        file_hashes: index.files().clone(),
-        symlinks: index.symlinks().clone(),
+        file_hashes: index.files_arc(),
+        symlinks: index.symlinks_arc(),
         ..StepDispatchContext::default()
     };
 

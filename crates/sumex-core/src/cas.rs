@@ -1916,10 +1916,10 @@ impl CasStore {
         &self,
         max_bytes: u64,
         current_disk_bytes: u64,
-        blob_sizes: &HashMap<String, u64>,
-        pinned_hashes: &HashSet<String>,
+        blob_sizes: &HashMap<[u8; 32], u64>,
+        pinned_hashes: &HashSet<[u8; 32]>,
         batch_size: usize,
-    ) -> Result<Option<(u64, u64, HashSet<String>)>> {
+    ) -> Result<Option<(u64, u64, HashSet<[u8; 32]>)>> {
         if current_disk_bytes <= max_bytes {
             return Ok(None);
         }
@@ -1927,14 +1927,14 @@ impl CasStore {
             ts: i64,
             is_compiler: bool,
             rowid: i64,
-            hashes: Vec<String>,
+            hashes: Vec<[u8; 32]>,
         }
 
         let mut read_tx = self.pool.begin().await?;
         let mut protected_hashes = gc_collect_run_hashes_paged(&mut read_tx, GC_PAGE_SIZE).await?;
-        protected_hashes.extend(pinned_hashes.iter().cloned());
+        protected_hashes.extend(pinned_hashes.iter().copied());
 
-        let mut ref_counts: HashMap<String, u64> = HashMap::new();
+        let mut ref_counts: HashMap<[u8; 32], u64> = HashMap::new();
         let mut candidates: Vec<QuotaCandidate> = Vec::new();
 
         let mut last_cc_rowid = 0i64;
@@ -1954,9 +1954,9 @@ impl CasStore {
                 let ts: i64 = row.get("last_accessed_at");
                 let raw_hash: String = row.get("cas_hash");
                 let mut hashes = Vec::new();
-                if let Ok(hex) = validate_sha256_hex(&raw_hash) {
-                    *ref_counts.entry(hex.clone()).or_insert(0) += 1;
-                    hashes.push(hex);
+                if let Some(digest) = decode_sha256_bytes(&raw_hash) {
+                    *ref_counts.entry(digest).or_insert(0) += 1;
+                    hashes.push(digest);
                 }
                 candidates.push(QuotaCandidate {
                     ts,
@@ -1983,18 +1983,18 @@ impl CasStore {
             for row in rows {
                 last_ac_rowid = row.get("rowid");
                 let ts: i64 = row.get("effective_ts");
-                let mut hash_set: HashSet<String> = HashSet::new();
+                let mut hash_set: HashSet<[u8; 32]> = HashSet::new();
                 let raw_log: String = row.get("raw_log_cas_hash");
-                if let Ok(hex) = validate_sha256_hex(&raw_log) {
-                    hash_set.insert(hex);
+                if let Some(digest) = decode_sha256_bytes(&raw_log) {
+                    hash_set.insert(digest);
                 }
                 let outputs_json: Option<String> = row.get("outputs_json");
                 if let Some(oj) = outputs_json {
                     extract_sha256_digests(&oj, &mut hash_set);
                 }
-                let hashes: Vec<String> = hash_set.into_iter().collect();
-                for h in &hashes {
-                    *ref_counts.entry(h.clone()).or_insert(0) += 1;
+                let hashes: Vec<[u8; 32]> = hash_set.into_iter().collect();
+                for &h in &hashes {
+                    *ref_counts.entry(h).or_insert(0) += 1;
                 }
                 candidates.push(QuotaCandidate {
                     ts,
@@ -2011,7 +2011,7 @@ impl CasStore {
         let mut remaining_bytes = current_disk_bytes;
         let mut cc_rowids: Vec<i64> = Vec::new();
         let mut ac_rowids: Vec<i64> = Vec::new();
-        let mut evicted_hashes: HashSet<String> = HashSet::new();
+        let mut evicted_hashes: HashSet<[u8; 32]> = HashSet::new();
         let mut evicted_bytes = 0u64;
 
         for c in candidates {
@@ -2185,7 +2185,15 @@ impl CasStore {
             .await?;
 
         if let Some(total_cap) = opts.gc_max_bytes {
-            let pinned_now = self.snapshot_pinned_hashes();
+            let pinned_now: HashSet<[u8; 32]> = self
+                .snapshot_pinned_hashes()
+                .iter()
+                .filter_map(|h| decode_sha256_bytes(h))
+                .collect();
+            let mut quota_evicted_digests: HashSet<[u8; 32]> = quota_evicted_hashes
+                .iter()
+                .filter_map(|h| decode_sha256_bytes(h))
+                .collect();
             if let Some((ev_cnt, ev_bytes, ev_hashes)) = self
                 .evict_all_caches_to_disk_quota(
                     total_cap,
@@ -2198,7 +2206,8 @@ impl CasStore {
             {
                 quota_evicted_entries = quota_evicted_entries.saturating_add(ev_cnt);
                 quota_evicted_bytes = quota_evicted_bytes.saturating_add(ev_bytes);
-                quota_evicted_hashes.extend(ev_hashes);
+                quota_evicted_digests.extend(ev_hashes);
+                quota_evicted_hashes.extend(quota_evicted_digests.iter().map(hex::encode));
                 let mut read_tx2 = self.pool.begin().await?;
                 let live_after = gc_collect_live_hashes_paged(&mut read_tx2, GC_PAGE_SIZE).await?;
                 read_tx2.commit().await?;
@@ -2265,23 +2274,25 @@ async fn delete_rowids_in_batches(
     Ok(total)
 }
 
+type CasSweepResult = (u64, u64, u64, HashMap<[u8; 32], u64>);
+
 #[allow(clippy::too_many_arguments)]
 async fn sweep_cas_objects(
     objects_dir: PathBuf,
     active_runs: Arc<Mutex<ActiveRunsState>>,
-    live_hashes: HashSet<String>,
+    live_hashes: HashSet<[u8; 32]>,
     quota_evicted_hashes: HashSet<String>,
     explicit_grace: Option<u64>,
     tmp_cutoff_ms: Option<u64>,
     start_epoch: u64,
     now_ms: u64,
     collect_sizes: bool,
-) -> Result<(u64, u64, u64, HashMap<String, u64>)> {
-    tokio::task::spawn_blocking(move || -> Result<(u64, u64, u64, HashMap<String, u64>)> {
+) -> Result<CasSweepResult> {
+    tokio::task::spawn_blocking(move || -> Result<CasSweepResult> {
         let mut removed = 0u64;
         let mut freed = 0u64;
         let mut remaining_bytes = 0u64;
-        let mut blob_sizes: HashMap<String, u64> = HashMap::new();
+        let mut blob_sizes: HashMap<[u8; 32], u64> = HashMap::new();
         for entry_res in walkdir::WalkDir::new(&objects_dir) {
             let entry = entry_res.map_err(|e| anyhow::anyhow!("walk CAS objects: {e}"))?;
             if !entry.file_type().is_file() {
@@ -2320,18 +2331,21 @@ async fn sweep_cas_objects(
                 }
                 continue;
             }
-            let key = name.to_ascii_lowercase();
+            let digest_opt = decode_sha256_bytes(name);
             let Ok(meta) = entry.metadata() else {
                 continue;
             };
             let file_len = meta.len();
-            if live_hashes.contains(&key) {
+            if let Some(digest) = digest_opt
+                && live_hashes.contains(&digest)
+            {
                 remaining_bytes = remaining_bytes.saturating_add(file_len);
                 if collect_sizes {
-                    blob_sizes.insert(key, file_len);
+                    blob_sizes.insert(digest, file_len);
                 }
                 continue;
             }
+            let key = name.to_ascii_lowercase();
             let mtime_ms = system_time_ms(meta.modified().ok());
             let grace = if quota_evicted_hashes.contains(&key) {
                 None
@@ -2346,8 +2360,8 @@ async fn sweep_cas_objects(
             if guard.should_preserve_blob(&key, mtime_ms, grace, start_epoch, now_ms) {
                 drop(guard);
                 remaining_bytes = remaining_bytes.saturating_add(file_len);
-                if collect_sizes {
-                    blob_sizes.insert(key, file_len);
+                if collect_sizes && let Some(digest) = digest_opt {
+                    blob_sizes.insert(digest, file_len);
                 }
                 continue;
             }
@@ -2356,8 +2370,8 @@ async fn sweep_cas_objects(
                 freed += file_len;
             } else {
                 remaining_bytes = remaining_bytes.saturating_add(file_len);
-                if collect_sizes {
-                    blob_sizes.insert(key, file_len);
+                if collect_sizes && let Some(digest) = digest_opt {
+                    blob_sizes.insert(digest, file_len);
                 }
             }
         }
@@ -2529,8 +2543,8 @@ where
 async fn gc_collect_run_hashes_paged(
     conn: &mut sqlx::SqliteConnection,
     page_size: i64,
-) -> Result<HashSet<String>> {
-    let mut live_hashes: HashSet<String> = HashSet::new();
+) -> Result<HashSet<[u8; 32]>> {
+    let mut live_hashes: HashSet<[u8; 32]> = HashSet::new();
     let mut last_run_rowid = 0i64;
     loop {
         let rows = sqlx::query(
@@ -2548,12 +2562,12 @@ async fn gc_collect_run_hashes_paged(
             let s: String = r.get("steps_json");
             extract_sha256_digests(&s, &mut live_hashes);
             let prov: String = r.get("provenance_cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&prov) {
-                live_hashes.insert(hex);
+            if let Some(digest) = decode_sha256_bytes(&prov) {
+                live_hashes.insert(digest);
             }
             let prov_bundle: String = r.get("provenance_bundle_cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&prov_bundle) {
-                live_hashes.insert(hex);
+            if let Some(digest) = decode_sha256_bytes(&prov_bundle) {
+                live_hashes.insert(digest);
             }
         }
     }
@@ -2563,7 +2577,7 @@ async fn gc_collect_run_hashes_paged(
 async fn gc_collect_live_hashes_paged(
     conn: &mut sqlx::SqliteConnection,
     page_size: i64,
-) -> Result<HashSet<String>> {
+) -> Result<HashSet<[u8; 32]>> {
     let mut live_hashes = gc_collect_run_hashes_paged(&mut *conn, page_size).await?;
     let mut last_cache_rowid = 0i64;
     loop {
@@ -2580,8 +2594,8 @@ async fn gc_collect_live_hashes_paged(
         for r in &rows {
             last_cache_rowid = r.get("rowid");
             let h: String = r.get("raw_log_cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&h) {
-                live_hashes.insert(hex);
+            if let Some(digest) = decode_sha256_bytes(&h) {
+                live_hashes.insert(digest);
             }
             let outputs_json: Option<String> = r.get("outputs_json");
             if let Some(oj) = outputs_json {
@@ -2605,8 +2619,8 @@ async fn gc_collect_live_hashes_paged(
         for r in &rows {
             last_cc_rowid = r.get("rowid");
             let cc_hash: String = r.get("cas_hash");
-            if let Ok(hex) = validate_sha256_hex(&cc_hash) {
-                live_hashes.insert(hex);
+            if let Some(digest) = decode_sha256_bytes(&cc_hash) {
+                live_hashes.insert(digest);
             }
         }
     }
@@ -2963,16 +2977,23 @@ fn decode_cached_outputs(raw: &str) -> Result<Vec<CachedOutputFile>> {
     Ok(out)
 }
 
-fn extract_sha256_digests(text: &str, out: &mut HashSet<String>) {
+fn decode_sha256_bytes(raw: &str) -> Option<[u8; 32]> {
+    let hex_str = raw.strip_prefix("sha256:").unwrap_or(raw);
+    if hex_str.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(hex_str, &mut out).ok()?;
+    Some(out)
+}
+
+fn extract_sha256_digests(text: &str, out: &mut HashSet<[u8; 32]>) {
     for token in text.split("sha256:").skip(1) {
-        if let Some(prefix64) = token.as_bytes().get(..64)
-            && prefix64.iter().all(|b| b.is_ascii_hexdigit())
-        {
-            let hex_str: String = prefix64
-                .iter()
-                .map(|b| char::from(b.to_ascii_lowercase()))
-                .collect();
-            out.insert(hex_str);
+        if let Some(prefix64) = token.as_bytes().get(..64) {
+            let mut digest = [0u8; 32];
+            if hex::decode_to_slice(prefix64, &mut digest).is_ok() {
+                out.insert(digest);
+            }
         }
     }
 }
@@ -4428,7 +4449,8 @@ mod tests {
         let paged_live = gc_collect_live_hashes_paged(&mut tx, 2).await.unwrap();
         tx.commit().await.unwrap();
         for h in &expected_live {
-            assert!(paged_live.contains(h), "missing paged hash {h}");
+            let digest = decode_sha256_bytes(h).unwrap();
+            assert!(paged_live.contains(&digest), "missing paged hash {h}");
         }
 
         // runs_max_age_secs prunes old terminal runs while keeping old QUEUED/RUNNING and fresh runs.
@@ -6080,6 +6102,34 @@ mod tests {
         let fin = cas.get_run("r-active").await.unwrap().unwrap();
         assert_eq!(fin.state, "CANCELLED");
         assert_eq!(fin.patch_to_feedback_ms, 42);
+    }
+
+    #[test]
+    fn issue_426_decode_sha256_bytes_and_extract_digests_exact_boundaries() {
+        let lower = "ab".repeat(32);
+        let upper = "AB".repeat(32);
+        let expected = [0xabu8; 32];
+        assert_eq!(decode_sha256_bytes(&lower), Some(expected));
+        assert_eq!(decode_sha256_bytes(&upper), Some(expected));
+        assert_eq!(
+            decode_sha256_bytes(&format!("sha256:{lower}")),
+            Some(expected)
+        );
+        assert_eq!(decode_sha256_bytes(&"a".repeat(63)), None);
+        assert_eq!(decode_sha256_bytes(&"a".repeat(65)), None);
+        assert_eq!(decode_sha256_bytes(&format!("zz{}", "a".repeat(62))), None);
+
+        let mut extracted = HashSet::new();
+        let text = format!(
+            "ok sha256:{upper} short sha256:{} bad sha256:zz{} second sha256:{}",
+            "c".repeat(63),
+            "d".repeat(62),
+            "12".repeat(32)
+        );
+        extract_sha256_digests(&text, &mut extracted);
+        assert_eq!(extracted.len(), 2);
+        assert!(extracted.contains(&expected));
+        assert!(extracted.contains(&[0x12u8; 32]));
     }
 
     #[tokio::test]

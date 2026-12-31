@@ -2,12 +2,35 @@
 
 use super::PatchError;
 use super::outputs::build_globset;
-use crate::cas::sha256_hex;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use walkdir::WalkDir;
+
+const STREAM_HASH_BUF_BYTES: usize = 65_536;
+
+struct Sha256Writer(Sha256);
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn sha256_file_streaming(path: &Path) -> std::io::Result<String> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = std::io::BufReader::with_capacity(STREAM_HASH_BUF_BYTES, file);
+    let mut writer = Sha256Writer(Sha256::new());
+    std::io::copy(&mut reader, &mut writer)?;
+    Ok(hex::encode(writer.0.finalize()))
+}
 
 /// Returns the canonical host platform identifier (`<os>/<arch>`) used in CAS action keys.
 pub fn default_action_platform() -> String {
@@ -43,10 +66,10 @@ pub(super) struct IndexedFileMeta {
 /// Pre-scanned SHA-256 index of workspace regular files and relative symlinks for fast action/AST key computation.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceFileIndex {
-    pub(super) files: BTreeMap<String, String>,
-    symlinks: BTreeMap<String, String>,
-    path_files: BTreeMap<PathBuf, IndexedFileMeta>,
-    path_symlinks: BTreeMap<PathBuf, OsString>,
+    pub(super) files: Arc<BTreeMap<String, String>>,
+    symlinks: Arc<BTreeMap<String, String>>,
+    path_files: Arc<BTreeMap<PathBuf, IndexedFileMeta>>,
+    path_symlinks: Arc<BTreeMap<PathBuf, OsString>>,
     ast_cache: BTreeMap<PathBuf, String>,
 }
 
@@ -59,9 +82,9 @@ fn ignore_vanished_io_err<T>(res: std::io::Result<T>) -> std::io::Result<Option<
 }
 
 impl WorkspaceFileIndex {
-    /// Walks `root` once (pruning root `.git`, `target`, and `node_modules` directories plus
-    /// nested build `target` directories) and indexes regular files (including Unix executable
-    /// bits) and symlinks.
+    /// Walks `root` once (pruning root `.git`, `.sumex-data`, `target`, and `node_modules`
+    /// directories plus nested build `target` and `package.json`-scoped `node_modules`
+    /// directories) and indexes regular files (streaming SHA-256) and symlinks.
     pub fn scan(root: &Path) -> Result<Self, std::io::Error> {
         let _ = std::fs::metadata(root)?;
         let mut files = BTreeMap::new();
@@ -70,7 +93,7 @@ impl WorkspaceFileIndex {
         let mut path_symlinks = BTreeMap::new();
         for entry_res in WalkDir::new(root)
             .into_iter()
-            .filter_entry(|e| should_descend_workspace_entry(e, None))
+            .filter_entry(should_descend_workspace_entry)
         {
             let Some(entry) = ignore_vanished_io_err(
                 entry_res.map_err(|e| walkdir_io_err_with_rel_path(e, root)),
@@ -104,13 +127,12 @@ impl WorkspaceFileIndex {
                 else {
                     continue;
                 };
-                let Some(bytes) = ignore_vanished_io_err(
-                    std::fs::read(entry.path()).map_err(|e| io_err_with_rel_path(e, rel)),
+                let Some(digest) = ignore_vanished_io_err(
+                    sha256_file_streaming(entry.path()).map_err(|e| io_err_with_rel_path(e, rel)),
                 )?
                 else {
                     continue;
                 };
-                let digest = sha256_hex(&bytes);
                 let exec_mode = read_exec_bits(&meta);
                 files.insert(rel.to_string_lossy().to_string(), digest.clone());
                 path_files.insert(
@@ -123,10 +145,10 @@ impl WorkspaceFileIndex {
             }
         }
         Ok(Self {
-            files,
-            symlinks,
-            path_files,
-            path_symlinks,
+            files: Arc::new(files),
+            symlinks: Arc::new(symlinks),
+            path_files: Arc::new(path_files),
+            path_symlinks: Arc::new(path_symlinks),
             ast_cache: BTreeMap::new(),
         })
     }
@@ -136,22 +158,32 @@ impl WorkspaceFileIndex {
         &self.files
     }
 
+    /// Returns a cheap `Arc` clone of the indexed relative file hash map.
+    pub fn files_arc(&self) -> Arc<BTreeMap<String, String>> {
+        Arc::clone(&self.files)
+    }
+
     /// Returns the indexed mapping of relative symlink paths to their raw link targets.
     pub fn symlinks(&self) -> &BTreeMap<String, String> {
         &self.symlinks
     }
 
+    /// Returns a cheap `Arc` clone of the indexed relative symlink map.
+    pub fn symlinks_arc(&self) -> Arc<BTreeMap<String, String>> {
+        Arc::clone(&self.symlinks)
+    }
+
     /// Computes a canonical SHA-256 digest of the indexed tree (including executable bits and raw OS paths).
     pub fn tree_hash(&self) -> String {
         let mut hasher = Sha256::new();
-        for (p, meta) in &self.path_files {
+        for (p, meta) in self.path_files.iter() {
             hash_len_bytes(&mut hasher, p.as_os_str().as_encoded_bytes());
             hasher.update(b":");
             hasher.update(meta.sha256.as_bytes());
             hasher.update(meta.exec_mode.to_le_bytes());
             hasher.update(b"\n");
         }
-        for (p, target) in &self.path_symlinks {
+        for (p, target) in self.path_symlinks.iter() {
             hasher.update(b"symlink:");
             hash_len_bytes(&mut hasher, p.as_os_str().as_encoded_bytes());
             hasher.update(b"->");
@@ -198,7 +230,7 @@ impl WorkspaceFileIndex {
         let upstream_globset = build_globset(inputs.upstream_inputs)?;
         let mut hasher = init_action_hasher(None, inputs);
         let mut upstream_entries: Vec<(&Path, Vec<u8>)> = Vec::new();
-        for (path, meta) in &self.path_files {
+        for (path, meta) in self.path_files.iter() {
             let val = format!("{}:{:03o}", meta.sha256, meta.exec_mode);
             partition_scoped_entry(
                 &mut hasher,
@@ -210,7 +242,7 @@ impl WorkspaceFileIndex {
                 val.as_bytes(),
             );
         }
-        for (path, target) in &self.path_symlinks {
+        for (path, target) in self.path_symlinks.iter() {
             let mut val = b"symlink:".to_vec();
             val.extend_from_slice(target.as_encoded_bytes());
             partition_scoped_entry(
@@ -255,7 +287,7 @@ impl WorkspaceFileIndex {
         let mut upstream_entries: Vec<(&Path, Vec<u8>)> = Vec::new();
         let mut has_ast_upstream = false;
 
-        for (rel_path, meta) in &self.path_files {
+        for (rel_path, meta) in self.path_files.iter() {
             if inputs.self_inputs.is_empty() || self_globset.is_match(rel_path) {
                 let exact_val = format!("{}:{:03o}", meta.sha256, meta.exec_mode);
                 hash_len_bytes(&mut hasher, rel_path.as_os_str().as_encoded_bytes());
@@ -281,7 +313,7 @@ impl WorkspaceFileIndex {
             return Ok(None);
         }
 
-        for (path, target) in &self.path_symlinks {
+        for (path, target) in self.path_symlinks.iter() {
             let mut val = b"symlink:".to_vec();
             val.extend_from_slice(target.as_encoded_bytes());
             if inputs.self_inputs.is_empty() || self_globset.is_match(path) {
@@ -344,19 +376,18 @@ impl WorkspaceFileIndex {
                     let target = std::fs::read_link(&abs)?;
                     let key_str = clean_rel.to_string_lossy().to_string();
                     self.remove_self_and_descendants(&clean_rel);
-                    self.symlinks
+                    Arc::make_mut(&mut self.symlinks)
                         .insert(key_str, target.to_string_lossy().to_string());
-                    self.path_symlinks
+                    Arc::make_mut(&mut self.path_symlinks)
                         .insert(clean_rel, target.into_os_string());
                 }
                 Ok(meta) if meta.file_type().is_file() => {
-                    let bytes = std::fs::read(&abs)?;
-                    let digest = sha256_hex(&bytes);
+                    let digest = sha256_file_streaming(&abs)?;
                     let exec_mode = read_exec_bits(&meta);
                     let key_str = clean_rel.to_string_lossy().to_string();
                     self.remove_self_and_descendants(&clean_rel);
-                    self.files.insert(key_str, digest.clone());
-                    self.path_files.insert(
+                    Arc::make_mut(&mut self.files).insert(key_str, digest.clone());
+                    Arc::make_mut(&mut self.path_files).insert(
                         clean_rel,
                         IndexedFileMeta {
                             sha256: digest,
@@ -382,10 +413,10 @@ impl WorkspaceFileIndex {
     fn remove_exact_entry(&mut self, clean_rel: &Path) {
         self.ast_cache.remove(clean_rel);
         let key_str = clean_rel.to_string_lossy().to_string();
-        self.files.remove(&key_str);
-        self.symlinks.remove(&key_str);
-        self.path_files.remove(clean_rel);
-        self.path_symlinks.remove(clean_rel);
+        Arc::make_mut(&mut self.files).remove(&key_str);
+        Arc::make_mut(&mut self.symlinks).remove(&key_str);
+        Arc::make_mut(&mut self.path_files).remove(clean_rel);
+        Arc::make_mut(&mut self.path_symlinks).remove(clean_rel);
     }
 
     fn remove_self_and_descendants(&mut self, clean_rel: &Path) {
@@ -396,9 +427,9 @@ impl WorkspaceFileIndex {
             .cloned()
             .collect();
         for p in dead_files {
-            self.path_files.remove(&p);
+            Arc::make_mut(&mut self.path_files).remove(&p);
             self.ast_cache.remove(&p);
-            self.files.remove(&p.to_string_lossy().to_string());
+            Arc::make_mut(&mut self.files).remove(&p.to_string_lossy().to_string());
         }
         let dead_symlinks: Vec<PathBuf> = self
             .path_symlinks
@@ -407,9 +438,9 @@ impl WorkspaceFileIndex {
             .cloned()
             .collect();
         for p in dead_symlinks {
-            self.path_symlinks.remove(&p);
+            Arc::make_mut(&mut self.path_symlinks).remove(&p);
             self.ast_cache.remove(&p);
-            self.symlinks.remove(&p.to_string_lossy().to_string());
+            Arc::make_mut(&mut self.symlinks).remove(&p.to_string_lossy().to_string());
         }
     }
 }
@@ -464,22 +495,29 @@ pub(super) fn is_nested_build_target_dir(dir_path: &Path) -> bool {
     dir_path.join("CACHEDIR.TAG").is_file()
 }
 
+pub(super) fn is_nested_node_modules_dir(dir_path: &Path) -> bool {
+    dir_path.parent().is_some_and(|parent| {
+        std::fs::symlink_metadata(parent.join("package.json"))
+            .is_ok_and(|meta| meta.file_type().is_file())
+    })
+}
+
 pub(super) fn is_pruned_workspace_dir_name(
     depth: usize,
     name: &std::ffi::OsStr,
     dir_path: &Path,
-    extra_root_dir: Option<&str>,
 ) -> bool {
     if depth == 0 {
         return false;
     }
     if depth == 1 {
-        if name == ".git" || name == "target" || name == "node_modules" {
-            return true;
-        }
-        return extra_root_dir.is_some_and(|extra| name == extra);
+        return name == ".git"
+            || name == ".sumex-data"
+            || name == "target"
+            || name == "node_modules";
     }
-    name == "target" && is_nested_build_target_dir(dir_path)
+    (name == "target" && is_nested_build_target_dir(dir_path))
+        || (name == "node_modules" && is_nested_node_modules_dir(dir_path))
 }
 
 pub(super) fn is_pruned_workspace_rel_path(root: &Path, clean_rel: &Path) -> bool {
@@ -495,7 +533,7 @@ pub(super) fn is_pruned_workspace_rel_path(root: &Path, clean_rel: &Path) -> boo
         }
         depth += 1;
         cur.push(seg);
-        if is_pruned_workspace_dir_name(depth, seg, &cur, None) {
+        if is_pruned_workspace_dir_name(depth, seg, &cur) {
             return true;
         }
     }
@@ -521,17 +559,9 @@ pub(super) fn has_blocked_ancestor(root: &Path, clean_rel: &Path) -> Result<bool
     Ok(false)
 }
 
-pub(super) fn should_descend_workspace_entry(
-    entry: &walkdir::DirEntry,
-    extra_root_dir: Option<&str>,
-) -> bool {
+pub(super) fn should_descend_workspace_entry(entry: &walkdir::DirEntry) -> bool {
     !(entry.file_type().is_dir()
-        && is_pruned_workspace_dir_name(
-            entry.depth(),
-            entry.file_name(),
-            entry.path(),
-            extra_root_dir,
-        ))
+        && is_pruned_workspace_dir_name(entry.depth(), entry.file_name(), entry.path()))
 }
 
 pub(super) fn read_exec_bits(meta: &std::fs::Metadata) -> u32 {
