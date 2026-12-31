@@ -404,6 +404,10 @@ impl SumexEngine {
     }
 
     pub fn with_merge_queue_config(mut self, cfg: MergeQueueConfig) -> Self {
+        self.merge_queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_max_queue_depth(cfg.effective_max_queue_depth());
         self.merge_queue_config = cfg;
         self
     }

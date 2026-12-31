@@ -556,9 +556,18 @@ pub(in crate::engine) fn should_bypass_speculative_queue(
         || touched_paths.iter().any(|p| path_touches_sumex_dir(p))
 }
 
+pub(in crate::engine) fn release_resources_before_queue_wait(
+    run_permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+    initial_ws_opt: &mut Option<VirtualWorkspace>,
+) {
+    drop(initial_ws_opt.take());
+    drop(run_permit.take());
+}
+
 pub(in crate::engine) fn promoted_waiter_outcome(
     run_id: &str,
     status: Option<MergeExecutionStatus>,
+    auto_merge_mode: AutoMergeMode,
 ) -> (&'static str, Option<anyhow::Error>) {
     match status {
         Some(MergeExecutionStatus::Failed) => (
@@ -568,6 +577,12 @@ pub(in crate::engine) fn promoted_waiter_outcome(
             )),
         ),
         Some(MergeExecutionStatus::Blocked) => ("BLOCKED_BY_POLICY", None),
+        None if auto_merge_mode != AutoMergeMode::Disabled => (
+            "FAILED",
+            Some(anyhow::anyhow!(
+                "auto-merge outcome missing after lane head promotion for '{run_id}'"
+            )),
+        ),
         _ => ("PASSED", None),
     }
 }
@@ -599,21 +614,28 @@ pub(in crate::engine) fn resolve_stack_trust_options(
 
 pub(in crate::engine) struct LanePromotionGuard<'a> {
     pub(in crate::engine) merge_queue: &'a std::sync::Mutex<sumex_core::SpeculativeMergeQueue>,
-    pub(in crate::engine) notify: Arc<tokio::sync::Notify>,
+    pub(in crate::engine) coordinator:
+        Arc<crate::engine::merge_queue_exec::SpeculativeQueueCoordinator>,
     pub(in crate::engine) lane_key: (String, String),
+    pub(in crate::engine) head_patch_id: String,
+    pub(in crate::engine) promoted_patch_ids: Vec<String>,
     pub(in crate::engine) finished: bool,
 }
 
 impl<'a> LanePromotionGuard<'a> {
     pub(in crate::engine) fn new(
         merge_queue: &'a std::sync::Mutex<sumex_core::SpeculativeMergeQueue>,
-        notify: Arc<tokio::sync::Notify>,
+        coordinator: Arc<crate::engine::merge_queue_exec::SpeculativeQueueCoordinator>,
         lane_key: (String, String),
+        head_patch_id: String,
+        promoted_patch_ids: Vec<String>,
     ) -> Self {
         Self {
             merge_queue,
-            notify,
+            coordinator,
             lane_key,
+            head_patch_id,
+            promoted_patch_ids,
             finished: false,
         }
     }
@@ -628,16 +650,39 @@ impl<'a> LanePromotionGuard<'a> {
 
 impl Drop for LanePromotionGuard<'_> {
     fn drop(&mut self) {
-        if !self.finished {
+        if self.finished {
+            return;
+        }
+        // Strict lock order: `merge_queue` -> `coordinator.state`.
+        let mut invalidated = Vec::new();
+        {
             let mut mq = self
                 .merge_queue
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if mq.is_lane_promoting(&self.lane_key.0, &self.lane_key.1) {
+                for pid in &self.promoted_patch_ids {
+                    let _ = self.coordinator.take_entry(pid);
+                    if pid != &self.head_patch_id {
+                        self.coordinator
+                            .record_promoted_outcome(pid.clone(), MergeExecutionStatus::Failed);
+                    }
+                }
+            }
+            if !self.promoted_patch_ids.is_empty() {
+                invalidated = mq.demote_unmerged_and_invalidate_lane(
+                    &self.lane_key.0,
+                    &self.lane_key.1,
+                    &self.promoted_patch_ids,
+                );
+            }
             mq.end_lane_promotion(&self.lane_key.0, &self.lane_key.1);
-            drop(mq);
-            self.notify.notify_waiters();
-            self.finished = true;
+            let lane_has_more = lane_has_pending_entries(&mq, &self.lane_key);
+            self.coordinator
+                .clear_lane_if_empty(&self.lane_key, lane_has_more);
         }
+        self.coordinator.cancel_invalidated(&invalidated);
+        self.finished = true;
     }
 }
 

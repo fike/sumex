@@ -4024,3 +4024,172 @@ export default definePipeline({
     assert_eq!(attempts.load(Ordering::SeqCst), 2);
     assert!(res.steps[0].flaky_detected);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issue_451_run_lease_scope_guard_release_cancellation_falls_back_to_drop_cleanup() {
+    use crate::cluster::{K8sSandboxConfig, K8sSandboxPoolRunner, WorkerRegistry};
+    use crate::engine::runner::RunLeaseScopeGuard;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use sumex_runner::SandboxRunner;
+
+    struct PingWorker;
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for PingWorker {
+        async fn ping(
+            &self,
+            _req: tonic::Request<pb::WorkerPingRequest>,
+        ) -> Result<tonic::Response<pb::WorkerPingResponse>, tonic::Status> {
+            Ok(tonic::Response::new(pb::WorkerPingResponse {
+                worker_id: "w-451-guard".into(),
+                backend: "local_isolated".into(),
+                kernel_release: "6.12-kata".into(),
+                ready: true,
+                max_slots: 1,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            _req: tonic::Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<tonic::Response<pb::ExecuteRemoteStepResponse>, tonic::Status> {
+            Ok(tonic::Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                runner_backend: "mock_kata_guard".into(),
+                worker_id: "w-451-guard".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    let deletes = Arc::new(AtomicUsize::new(0));
+    let del_cnt = Arc::clone(&deletes);
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims",
+            post(|| async { (StatusCode::CREATED, Json(serde_json::json!({}))) }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ci/sandboxclaims/{name}",
+            get(|| async {
+                Json(serde_json::json!({
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": "sb-451-guard", "podIPs": ["127.0.0.1"] }
+                    }
+                }))
+            })
+            .delete(move || {
+                let c = Arc::clone(&del_cnt);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let k8s_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_addr = k8s_l.local_addr().unwrap();
+    let k8s_srv = tokio::spawn(async move {
+        let _ = axum::serve(k8s_l, k8s_app).await;
+    });
+
+    let w_l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = w_l.local_addr().unwrap().port();
+    let w_srv = tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(PingWorker))
+            .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(w_l))
+            .await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(tmp.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let pool_b = Arc::new(
+        K8sSandboxPoolRunner::new(
+            K8sSandboxConfig {
+                api_url: format!("http://{k8s_addr}"),
+                namespace: "ci".into(),
+                warm_pool: "wp".into(),
+                bearer_token: "tok".into(),
+                token_file: None,
+                ca_cert_pem: None,
+                worker_port: w_port,
+                control_plane_advertise_url: "http://127.0.0.1:1".into(),
+                claim_timeout: Duration::from_secs(3),
+                worker_auth_token: None,
+            },
+            reg,
+        )
+        .unwrap(),
+    );
+
+    let step = sumex_core::StepSpec {
+        id: "seed-451".into(),
+        name: None,
+        stage: Stage::PrePr,
+        command: vec!["true".into()],
+        commands: vec![],
+        workdir: ".".into(),
+        depends_on: vec![],
+        inputs: vec![],
+        interface_inputs: vec![],
+        outputs: vec![],
+        env_allowlist: vec![],
+        env: std::collections::BTreeMap::new(),
+        cache_policy: sumex_core::CachePolicy::Disabled,
+        ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+        flakiness: sumex_core::FlakinessConfig::default(),
+        resources: sumex_core::ResourceLimits::default(),
+        distiller: sumex_core::DistillerKind::Generic,
+        isolation: sumex_core::IsolationTier::Auto,
+        concurrency_group: None,
+        concurrency: None,
+        priority: sumex_core::StepPriority::Normal,
+        cancel_on_wave_failure: false,
+        blocking: true,
+        on_demand: false,
+        services: vec![],
+        schedule: None,
+    };
+    pool_b
+        .execute_step_with_context(
+            ws.path(),
+            &step,
+            &sumex_runner::StepDispatchContext {
+                run_id: Some("run-451-cancel".into()),
+                repo_id: "org/guard".into(),
+                risk_level: "HIGH".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(pool_b.has_run_lease("run-451-cancel").await);
+
+    let lock_guard = pool_b.hold_run_leases_lock_for_test().await;
+    let scope_guard = RunLeaseScopeGuard::new(Some(Arc::clone(&pool_b)), "run-451-cancel");
+    let mut release_fut = Box::pin(scope_guard.release());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut release_fut)
+            .await
+            .is_err(),
+        "release() must block while run_leases lock is held"
+    );
+    // Cancel release() mid-await; Drop must remain armed and spawn fallback cleanup.
+    drop(release_fut);
+    drop(lock_guard);
+
+    pool_b.drain_claim_cleanups(Duration::from_secs(2)).await;
+    assert!(
+        !pool_b.has_run_lease("run-451-cancel").await,
+        "cancelled release() must fall back to Drop cleanup and remove the run lease"
+    );
+    assert_eq!(deletes.load(Ordering::SeqCst), 1);
+
+    w_srv.abort();
+    k8s_srv.abort();
+}
