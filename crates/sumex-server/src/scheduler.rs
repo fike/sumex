@@ -1223,15 +1223,19 @@ export default definePipeline({{
         mk_git_mirror("other__api", "32 4 * * *");
 
         let iv_repo = repos_root.join("cooldown");
+        let iv_barrier = dir.path().join("iv-cooldown-release");
+        let iv_barrier_str = iv_barrier.display().to_string();
         std::fs::create_dir_all(iv_repo.join(".sumex")).unwrap();
         std::fs::write(
             iv_repo.join(".sumex/pipeline.ts"),
-            r#"import { definePipeline, step } from "@sumex/sdk";
-export default definePipeline({
+            format!(
+                r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
   name: "iv-cooldown",
-  schedule: { interval_secs: 60 },
-  steps: [step("slow_iv", { cache_policy: "disabled", command: ["sleep", "1.1"] })]
-});"#,
+  schedule: {{ interval_secs: 60 }},
+  steps: [step("slow_iv", {{ cache_policy: "disabled", command: ["sh", "-c", "while [ ! -f '{iv_barrier_str}' ]; do sleep 0.05; done"] }})]
+}});"#
+            ),
         )
         .unwrap();
 
@@ -1249,18 +1253,19 @@ export default definePipeline({
         let scheduler = PipelineScheduler::new(engine, Some(repos_root), Some(mirrors_dir));
 
         // Tick 1 at 04:30:10 UTC: `local-api` (cron 30 4) and `iv-cooldown` launch asynchronously.
-        // `tick_at` MUST return immediately (< 900ms) rather than blocking 1.1s inline!
+        // `tick_at` MUST return immediately while `iv-cooldown` is still blocked on the barrier file.
         let ts_0430 = 20_527 * 86_400 + 4 * 3600 + 30 * 60 + 10;
         let t0 = std::time::Instant::now();
         let launched_1 = scheduler.tick_at(ts_0430).await.unwrap();
         assert_eq!(launched_1, 2);
+        assert!(!iv_barrier.exists());
         assert!(
-            t0.elapsed() < std::time::Duration::from_millis(900),
-            "tick_at must spawn asynchronously without blocking, took {:?}",
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "tick_at must spawn asynchronously without blocking on barrier, took {:?}",
             t0.elapsed()
         );
 
-        // Tick 2 while `iv-cooldown` is still in-flight: must NOT duplicate `iv-cooldown`,
+        // Tick 2 while `iv-cooldown` is still blocked on the barrier: must NOT duplicate `iv-cooldown`,
         // while jumping to 04:33:10 UTC (skipping 04:31 and 04:32!) discovers & fires BOTH
         // `acme__api` (31 4) AND `other__api` (32 4) via the `(last_tick, now]` window!
         let ts_0433 = ts_0430 + 180;
@@ -1270,19 +1275,24 @@ export default definePipeline({
             "both colliding-short-name mirrors must fire on skipped (last_tick, now] minutes"
         );
 
-        // Wait for all 4 background runs (including `slow_iv` taking 1.1s) to finish
+        // Release `iv-cooldown` and wait for all 4 background runs to finish.
+        std::fs::write(&iv_barrier, "go").unwrap();
         scheduler.wait_for_idle().await;
         assert_eq!(scheduler.telemetry.read().await.triggered_runs, 4);
 
-        // `iv-cooldown` took 1.1s (completed at ts_0430 + 1s). With `interval_secs = 60`,
-        // ticking at `ts_0430 + 60` (only 59s after completion!) MUST NOT re-fire,
-        // while ticking at `ts_0430 + 61` (60s after completion) DOES re-fire!
+        // Read the recorded completion timestamp `done_secs` for `iv-cooldown`. With `interval_secs = 60`,
+        // ticking at `done_secs + 59` MUST NOT re-fire, while ticking at `done_secs + 60` DOES re-fire!
+        let done_secs = {
+            let iv_map = scheduler.last_interval_secs.lock().await;
+            assert_eq!(iv_map.len(), 1, "expected only iv-cooldown in interval map");
+            *iv_map.values().next().unwrap()
+        };
         assert_eq!(
-            scheduler.tick_at(ts_0430 + 60).await.unwrap(),
+            scheduler.tick_at(done_secs + 59).await.unwrap(),
             0,
             "interval cooldown must measure from completion timestamp, not start-of-tick"
         );
-        assert_eq!(scheduler.tick_at(ts_0430 + 61).await.unwrap(), 1);
+        assert_eq!(scheduler.tick_at(done_secs + 60).await.unwrap(), 1);
         scheduler.wait_for_idle().await;
         assert_eq!(scheduler.telemetry.read().await.triggered_runs, 5);
     }

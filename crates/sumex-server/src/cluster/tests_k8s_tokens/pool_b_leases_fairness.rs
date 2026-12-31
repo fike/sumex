@@ -1791,7 +1791,7 @@ async fn issue_451_pool_b_concurrency_gate_no_ping_pong_livelock() {
             &self,
         ) -> Result<sumex_runner::ConcurrencyPermitGuard, sumex_runner::RunnerError> {
             self.acquire_calls.fetch_add(1, Ordering::SeqCst);
-            self.entered_acquire.notify_waiters();
+            self.entered_acquire.notify_one();
             self.release_acquire.notified().await;
             Ok(Box::new(DropCheckPermit {
                 on_drop: Arc::clone(&self.on_permit_drop),
@@ -1882,7 +1882,7 @@ async fn issue_451_pool_b_concurrency_gate_no_ping_pong_livelock() {
         )
         .unwrap()
         .with_max_concurrent_claims(1)
-        .with_claim_queue_timeout(Duration::from_millis(600)),
+        .with_claim_queue_timeout(Duration::from_secs(5)),
     );
 
     // Seed an active 2-slot claim for run-451-b by running one step without a gate.
@@ -1957,7 +1957,7 @@ async fn issue_451_pool_b_concurrency_gate_no_ping_pong_livelock() {
             .await
     });
 
-    tokio::time::timeout(Duration::from_secs(2), entered_acquire.notified())
+    tokio::time::timeout(Duration::from_secs(5), entered_acquire.notified())
         .await
         .expect("Pool B step A must enter gate.acquire()");
     // Inject a higher-priority waiter ticket into waiter_queue while 1 slot is free.
@@ -1967,9 +1967,9 @@ async fn issue_451_pool_b_concurrency_gate_no_ping_pong_livelock() {
         .unwrap()
         .waiter_queue
         .push_back(LeaseWaiter::with_priority(999, 1000, 0));
-    release_acquire.notify_waiters();
+    release_acquire.notify_one();
 
-    let a_res = tokio::time::timeout(Duration::from_secs(2), a_task)
+    let a_res = tokio::time::timeout(Duration::from_secs(5), a_task)
         .await
         .expect("Pool B step A must not livelock behind waiter_queue")
         .unwrap();

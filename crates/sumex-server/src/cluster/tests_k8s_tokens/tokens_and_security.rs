@@ -287,9 +287,21 @@ async fn k8s_sandbox_detects_kubelet_symlink_mtime_swap_before_ttl() {
     std::fs::create_dir_all(&v1_dir).unwrap();
     std::fs::create_dir_all(&v2_dir).unwrap();
     std::fs::write(v1_dir.join("token"), "tok-sym-1\n").unwrap();
-    // Ensure distinct mtime on v2 file (sleep 20ms before creating v2).
-    tokio::time::sleep(Duration::from_millis(20)).await;
     std::fs::write(v2_dir.join("token"), "tok-sym-2\n").unwrap();
+    // Set explicit distinct mtimes without sleeping (immune to coarse FS timestamp granularity).
+    let t1 = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::File::options()
+        .write(true)
+        .open(v1_dir.join("token"))
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(v2_dir.join("token"))
+        .unwrap()
+        .set_modified(t1 + Duration::from_secs(60))
+        .unwrap();
 
     let data_link = token_dir.path().join("..data");
     symlink("..v1", &data_link).unwrap();

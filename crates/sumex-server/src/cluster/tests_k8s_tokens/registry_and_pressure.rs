@@ -1526,44 +1526,6 @@ async fn wave_b4_registry_preserves_pressure_respects_active_slots_suppresses_he
         .await
         .expect("increasing max_slots on re-register must wake slot_notify");
 
-    // Bounded acquire waits full timeout duration (kills `+ -> -` deadline mutant).
-    let t_b = Instant::now();
-    assert!(
-        reg2.acquire_worker_resources(
-            "empty-b",
-            "org/a",
-            StepResourceDemand::default(),
-            Duration::from_millis(80),
-        )
-        .await
-        .is_err()
-    );
-    assert!(t_b.elapsed() >= Duration::from_millis(60));
-
-    // Mid-wait wakeup during no_worker_timeout uses remaining time (kills `- -> +` mutant).
-    let reg_q = reg2.clone();
-    let waker = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        reg_q.slot_notify.notify_waiters();
-    });
-    let t_q = Instant::now();
-    assert!(
-        reg2.acquire_worker_resources_queued(
-            "empty-q",
-            "org/a",
-            StepResourceDemand::default(),
-            Duration::from_millis(120),
-        )
-        .await
-        .is_err()
-    );
-    waker.await.unwrap();
-    let q_elapsed = t_q.elapsed();
-    assert!(
-        q_elapsed >= Duration::from_millis(100) && q_elapsed < Duration::from_millis(200),
-        "expected no_worker_timeout near 120ms after mid-wait notify, got {q_elapsed:?}"
-    );
-
     // Single-worker pool must NOT exclude its sole worker on retry after 1 transient Unavailable.
     struct FlakyOnceSvc {
         calls: Arc<AtomicUsize>,
@@ -2220,4 +2182,54 @@ async fn pr_r1_l1_pin_boot_nonce_heartbeat_fifo_drain_and_pool_b_guards() {
         .await;
     hang_srv.abort();
     k8s_c_srv.abort();
+}
+
+#[tokio::test]
+async fn issue_459_bounded_and_queued_acquire_timeouts_use_remaining_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+    tokio::time::pause();
+    let reg2 = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+    // Bounded acquire waits full timeout duration (kills `+ -> -` deadline mutant).
+    let t_b = tokio::time::Instant::now();
+    assert!(
+        reg2.acquire_worker_resources(
+            "empty-b",
+            "org/a",
+            StepResourceDemand::default(),
+            Duration::from_millis(80),
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        t_b.elapsed() >= Duration::from_millis(80),
+        "expected bounded acquire to wait full 80ms, got {:?}",
+        t_b.elapsed()
+    );
+
+    // Mid-wait wakeup during no_worker_timeout uses remaining time (kills `- -> +` mutant).
+    let reg_q = reg2.clone();
+    let waker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        reg_q.slot_notify.notify_waiters();
+    });
+    let t_q = tokio::time::Instant::now();
+    assert!(
+        reg2.acquire_worker_resources_queued(
+            "empty-q",
+            "org/a",
+            StepResourceDemand::default(),
+            Duration::from_millis(120),
+        )
+        .await
+        .is_err()
+    );
+    waker.await.unwrap();
+    let q_elapsed = t_q.elapsed();
+    assert!(
+        q_elapsed >= Duration::from_millis(120) && q_elapsed < Duration::from_millis(200),
+        "expected no_worker_timeout near 120ms after mid-wait notify, got {q_elapsed:?}"
+    );
 }

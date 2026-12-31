@@ -878,10 +878,10 @@ async fn remote_worker_pool_runner_defaults_and_cumulative_queue_timeout_across_
     let runner = Arc::new(
         RemoteWorkerPoolRunner::new(registry.clone(), "warm", cp_url)
             .with_no_worker_timeout(Duration::from_secs(5))
-            .with_queue_timeout(Duration::from_millis(400)),
+            .with_queue_timeout(Duration::from_millis(1200)),
     );
     assert_eq!(runner.wait_timeout, Duration::from_secs(5));
-    assert_eq!(runner.queue_timeout, Duration::from_millis(400));
+    assert_eq!(runner.queue_timeout, Duration::from_millis(1200));
 
     let step = mk_test_step("retry-budget-step", vec!["cat", "in.txt"]);
     let ws = ws_dir.path().to_path_buf();
@@ -890,25 +890,25 @@ async fn remote_worker_pool_runner_defaults_and_cumulative_queue_timeout_across_
     let exec_handle = tokio::spawn(async move { runner_task.execute_step(&ws, &step).await });
     wait_for_queued_steps(&registry, 1).await;
 
-    // Burn 220ms of the 400ms cumulative queue budget before waking attempt 1 on draining w1.
-    tokio::time::sleep(Duration::from_millis(220)).await;
+    // Burn 700ms of the 1200ms cumulative queue budget before waking attempt 1 on draining w1.
+    tokio::time::sleep(Duration::from_millis(700)).await;
     drop(holder_1);
 
-    // Attempt 2 must only receive the ~180ms remaining budget, not a fresh 400ms wait.
-    let err = tokio::time::timeout(Duration::from_millis(560), exec_handle)
+    // Attempt 2 must only receive the ~500ms remaining budget, not a fresh 1200ms wait.
+    let err = tokio::time::timeout(Duration::from_millis(1750), exec_handle)
         .await
-        .expect("cumulative queue budget must expire before a second full 400ms wait")
+        .expect("cumulative queue budget must expire before a second full 1200ms wait")
         .unwrap()
         .expect_err("expected cumulative queue timeout error");
     let total_elapsed = started_at.elapsed();
     let msg = err.to_string();
     assert!(
-        total_elapsed < Duration::from_millis(580),
-        "expected total wait near 400ms, took {:?}",
+        total_elapsed < Duration::from_millis(1750),
+        "expected total wait near 1200ms, took {:?}",
         total_elapsed
     );
     assert!(
-        msg.contains("step queued in pool 'warm' timed out after 400ms"),
+        msg.contains("step queued in pool 'warm' timed out after 1200ms"),
         "unexpected cumulative retry timeout message: {msg}"
     );
 

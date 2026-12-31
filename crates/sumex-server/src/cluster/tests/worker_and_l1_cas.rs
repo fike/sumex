@@ -291,11 +291,12 @@ async fn fifo_queue_runs_busy_tasks_beyond_no_worker_timeout_and_tracks_queued_s
 async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
     let dir = tempfile::tempdir().unwrap();
     let cas = CasStore::open(dir.path()).await.unwrap();
+    tokio::time::pause();
     let registry = Arc::new(WorkerRegistry::new(cas, 1_000));
     let demand = StepResourceDemand::default();
 
     // 1. Initially empty pool fails after no_worker_timeout.
-    let start = Instant::now();
+    let start = tokio::time::Instant::now();
     let err = registry
         .acquire_worker_resources_queued("warm", "org/repo", demand, Duration::from_millis(50))
         .await
@@ -306,7 +307,7 @@ async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
             .contains("no ready worker available in pool 'warm' within 50ms"),
         "unexpected error: {err}"
     );
-    assert!(start.elapsed() >= Duration::from_millis(45));
+    assert!(start.elapsed() >= Duration::from_millis(50));
     assert_eq!(registry.snapshot().queued_steps, 0);
 
     // 2. Worker deregistering while waiter is queued triggers immediate countdown & failure.
@@ -327,7 +328,7 @@ async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
     tokio::time::sleep(Duration::from_millis(75)).await;
     assert_eq!(registry.snapshot().queued_steps, 1);
 
-    let dereg_at = Instant::now();
+    let dereg_at = tokio::time::Instant::now();
     assert!(registry.deregister_worker("worker-1"));
     drop(holder);
     let err = tokio::time::timeout(Duration::from_millis(150), waiter)
@@ -341,7 +342,7 @@ async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
             .contains("no ready worker available in pool 'warm' within 50ms"),
         "unexpected error: {err}"
     );
-    assert!(dereg_at.elapsed() >= Duration::from_millis(45));
+    assert!(dereg_at.elapsed() >= Duration::from_millis(50));
     assert_eq!(registry.snapshot().queued_steps, 0);
 
     // 3. Transient 0-worker period clears no_worker_since when an active worker appears.
@@ -404,7 +405,8 @@ async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
     );
     reset_head.await.unwrap();
 
-    // 4. Worker expiring silently via heartbeat TTL triggers failure after no_worker_timeout.
+    // 4. Worker expiring silently via heartbeat TTL uses wall-clock unix_now_ms(); resume real time.
+    tokio::time::resume();
     register_test_worker(&registry, "worker-ttl", "warm", 1, 1);
     let ttl_holder = registry
         .acquire_worker_resources_queued("warm", "org/repo", demand, Duration::from_millis(50))
@@ -418,7 +420,7 @@ async fn queued_acquire_fails_when_pool_has_zero_healthy_workers() {
     });
     wait_for_queued_steps(&registry, 1).await;
     // Wait for heartbeat_ttl_ms (1_000ms) + poll/timeout. Keep ttl_holder alive so slot isn't freed.
-    let ttl_err = tokio::time::timeout(Duration::from_millis(1_600), ttl_waiter)
+    let ttl_err = tokio::time::timeout(Duration::from_millis(4_000), ttl_waiter)
         .await
         .expect("expired worker must cause waiter to fail")
         .unwrap()
