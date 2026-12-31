@@ -393,6 +393,11 @@ impl L1CasStore {
                 }
             }
         }
+        let _ = sumex_runner::sweep_stale_temp_dirs_in(
+            &ws_dir,
+            min_age,
+            &std::collections::HashSet::new(),
+        );
 
         let mut swept_tmp = 0usize;
         if let Ok(shards) = std::fs::read_dir(&self.objects_dir) {

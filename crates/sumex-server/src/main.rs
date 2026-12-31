@@ -372,6 +372,14 @@ struct Args {
     #[arg(long, env = "SUMEX_GC_MAX_BYTES", default_value_t = 0)]
     gc_max_bytes: u64,
 
+    /// Explicitly truncate an incomplete trailing `audit.jsonl` line on startup after verifying the prefix hash chain
+    #[arg(
+        long,
+        env = "SUMEX_AUDIT_RECOVER_TRUNCATED_TAIL",
+        default_value_t = false
+    )]
+    audit_recover_truncated_tail: bool,
+
     /// Pipeline cron/interval scheduler tick period in seconds (0 disables)
     #[arg(long, env = "SUMEX_SCHEDULER_TICK_SECS", default_value_t = 30)]
     scheduler_tick_secs: u64,
@@ -1147,6 +1155,25 @@ fn load_github_app_auth(args: &Args) -> Result<Option<GitHubAppAuth>> {
     }
 }
 
+fn open_audit_log_for_server(
+    path: &std::path::Path,
+    recover_truncated_tail: bool,
+) -> Result<AuditLog> {
+    if recover_truncated_tail {
+        let report = AuditLog::recover_truncated_tail(path)?;
+        if report.recovered {
+            tracing::warn!(
+                path = %path.display(),
+                preserved_entries = report.preserved_entries,
+                truncated_bytes = report.truncated_bytes,
+                head_hash = %report.head_hash,
+                "recovered truncated trailing line from audit log"
+            );
+        }
+    }
+    AuditLog::open(path).map_err(Into::into)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1238,7 +1265,10 @@ async fn run_server_with_shutdown(
             "reaped stale runner artifacts on startup"
         );
     }
-    let audit_log = AuditLog::open(args.data_dir.join("audit.jsonl"))?;
+    let audit_log = open_audit_log_for_server(
+        &args.data_dir.join("audit.jsonl"),
+        args.audit_recover_truncated_tail,
+    )?;
     let secrets = build_secret_vault(&args)?;
     let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
 
@@ -1609,7 +1639,6 @@ async fn run_server_with_shutdown(
         .spawn_with_shutdown(args.scheduler_tick_secs, Some(shutdown_rx.clone()));
 
     let cp_service = ControlPlaneService::new(engine.clone());
-    let cp_drain = cp_service.clone();
     let grpc_service = pb::control_plane_server::ControlPlaneServer::new(cp_service)
         .max_decoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(sumex_server::cluster::MAX_GRPC_MESSAGE_BYTES);
@@ -1683,58 +1712,115 @@ async fn run_server_with_shutdown(
     )
     .await?;
 
-    let _ = tokio::time::timeout(Duration::from_secs(15), async {
-        let drain_gc = async {
-            if let Some(h) = gc_handle {
-                let _ = h.await;
-            }
-        };
-        let drain_sched = async {
-            if let Some(h) = scheduler_handle {
-                let _ = h.await;
-            }
-        };
-        let drain_poller = async {
-            if let Some(h) = poller_handle {
-                let _ = h.await;
-            }
-        };
-        let drain_reaper = async {
-            if let Some(h) = k8s_reaper_handle {
-                let _ = h.await;
-            }
-        };
-        let drain_async = async {
-            let drained = cp_drain.drain_async_runs(Duration::from_secs(15)).await;
-            tracing::info!(drained, "finished draining async submit_patch runs");
-        };
-        tokio::join!(
-            drain_gc,
-            drain_sched,
-            drain_poller,
-            drain_reaper,
-            drain_async
-        );
-    })
+    drain_server_shutdown(
+        &engine,
+        k8s_runner_handle.as_deref(),
+        gc_handle,
+        scheduler_handle,
+        poller_handle,
+        k8s_reaper_handle,
+        &telemetry_guard,
+    )
     .await;
-    if let Some(ref k8s) = k8s_runner_handle {
-        let _ = k8s.drain_claim_cleanups(Duration::from_secs(10)).await;
-    }
-    match tokio::time::timeout(Duration::from_secs(5), engine.cas.checkpoint_wal_truncate()).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            tracing::warn!(error = %e, "failed to truncate SQLite WAL during shutdown");
-        }
-        Err(_) => {
-            tracing::warn!("timed out truncating SQLite WAL during shutdown");
-        }
-    }
-
-    if let Err(e) = telemetry_guard.shutdown() {
-        tracing::warn!(error = %e, "failed to flush OpenTelemetry metrics on shutdown");
-    }
 
     Ok(())
+}
+
+const SHUTDOWN_PRODUCERS_TIMEOUT: Duration = Duration::from_secs(15);
+const SHUTDOWN_ACTIVE_RUNS_TIMEOUT: Duration = Duration::from_secs(25);
+const SHUTDOWN_K8S_CLEANUP_TIMEOUT: Duration = Duration::from_secs(10);
+const SHUTDOWN_WAL_TRUNCATE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn drain_server_shutdown_phases(
+    stop_producers: impl std::future::Future<Output = ()>,
+    drain_runs: impl std::future::Future<Output = ()>,
+    drain_k8s: impl std::future::Future<Output = ()>,
+    checkpoint_wal: impl std::future::Future<Output = ()>,
+    shutdown_telemetry: impl FnOnce(),
+) {
+    stop_producers.await;
+    drain_runs.await;
+    drain_k8s.await;
+    checkpoint_wal.await;
+    shutdown_telemetry();
+}
+
+async fn drain_server_shutdown(
+    engine: &SumexEngine,
+    k8s_runner: Option<&K8sSandboxPoolRunner>,
+    gc_handle: Option<tokio::task::JoinHandle<()>>,
+    scheduler_handle: Option<tokio::task::JoinHandle<()>>,
+    poller_handle: Option<tokio::task::JoinHandle<()>>,
+    k8s_reaper_handle: Option<tokio::task::JoinHandle<()>>,
+    telemetry_guard: &sumex_server::metrics::TelemetryGuard,
+) {
+    let stop_producers = async {
+        let _ = tokio::time::timeout(SHUTDOWN_PRODUCERS_TIMEOUT, async {
+            let drain_gc = async {
+                if let Some(h) = gc_handle {
+                    let _ = h.await;
+                }
+            };
+            let drain_sched = async {
+                if let Some(h) = scheduler_handle {
+                    let _ = h.await;
+                }
+            };
+            let drain_poller = async {
+                if let Some(h) = poller_handle {
+                    let _ = h.await;
+                }
+            };
+            let drain_reaper = async {
+                if let Some(h) = k8s_reaper_handle {
+                    let _ = h.await;
+                }
+            };
+            tokio::join!(drain_gc, drain_sched, drain_poller, drain_reaper);
+        })
+        .await;
+    };
+    let drain_runs = async {
+        let drained = engine.drain_active_runs(SHUTDOWN_ACTIVE_RUNS_TIMEOUT).await;
+        tracing::info!(
+            drained,
+            remaining = engine.active_run_count(),
+            "finished draining active runs"
+        );
+    };
+    let drain_k8s = async {
+        if let Some(k8s) = k8s_runner {
+            let _ = k8s.drain_claim_cleanups(SHUTDOWN_K8S_CLEANUP_TIMEOUT).await;
+        }
+    };
+    let checkpoint_wal = async {
+        match tokio::time::timeout(
+            SHUTDOWN_WAL_TRUNCATE_TIMEOUT,
+            engine.cas.checkpoint_wal_truncate(),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "failed to truncate SQLite WAL during shutdown");
+            }
+            Err(_) => {
+                tracing::warn!("timed out truncating SQLite WAL during shutdown");
+            }
+        }
+    };
+    drain_server_shutdown_phases(
+        stop_producers,
+        drain_runs,
+        drain_k8s,
+        checkpoint_wal,
+        || {
+            if let Err(e) = telemetry_guard.shutdown() {
+                tracing::warn!(error = %e, "failed to flush OpenTelemetry metrics on shutdown");
+            }
+        },
+    )
+    .await;
 }
 
 async fn serve_listeners_until_shutdown<G, H, GE, HE>(
@@ -3498,5 +3584,141 @@ secrets_file = "{}"
                 .redact_cow(&format!("leak={secret_val}"))
                 .contains(&secret_val)
         );
+    }
+
+    #[test]
+    fn issue_453_audit_recover_truncated_tail_flag_config_and_open_helper() {
+        let defaults = Args::try_parse_from(["sumex-server"]).unwrap();
+        assert!(!defaults.audit_recover_truncated_tail);
+
+        let enabled =
+            Args::try_parse_from(["sumex-server", "--audit-recover-truncated-tail"]).unwrap();
+        assert!(enabled.audit_recover_truncated_tail);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("recover.toml");
+        std::fs::write(
+            &cfg_path,
+            "version = 1\naudit_recover_truncated_tail = true\n",
+        )
+        .unwrap();
+        let (from_cfg, _) =
+            parse_args_with_config_from(["sumex-server", "--config", cfg_path.to_str().unwrap()])
+                .unwrap();
+        assert!(from_cfg.audit_recover_truncated_tail);
+
+        let audit_path = dir.path().join("audit.jsonl");
+        let mut log = AuditLog::open(&audit_path).unwrap();
+        log.append(sumex_policy::AuditRecord {
+            timestamp_unix_ms: 1000,
+            actor: sumex_policy::AuditActor {
+                kind: "AGENT".into(),
+                identity: "test".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            run_id: "r1".into(),
+            repo_id: "repo".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:t".into(),
+            run_state: "PASSED".into(),
+            policy_decision: "AUTO_MERGE".into(),
+            risk_level: "LOW".into(),
+            provenance_cas_hash: "sha256:p".into(),
+        })
+        .unwrap();
+        drop(log);
+
+        let mut bytes = std::fs::read(&audit_path).unwrap();
+        bytes.extend_from_slice(br#"{"seq":2,"truncated"#);
+        std::fs::write(&audit_path, &bytes).unwrap();
+
+        assert!(open_audit_log_for_server(&audit_path, false).is_err());
+        let recovered = open_audit_log_for_server(&audit_path, true).unwrap();
+        assert_eq!(recovered.verify_chain().unwrap(), (true, 1));
+    }
+
+    #[tokio::test]
+    async fn issue_453_drain_server_shutdown_enforces_strict_phase_order() {
+        let log = Arc::new(tokio::sync::Mutex::new(Vec::<&'static str>::new()));
+        let l1 = Arc::clone(&log);
+        let l2 = Arc::clone(&log);
+        let l3 = Arc::clone(&log);
+        let l4 = Arc::clone(&log);
+        let l5 = Arc::clone(&log);
+
+        drain_server_shutdown_phases(
+            async move {
+                l1.lock().await.push("producers");
+            },
+            async move {
+                l2.lock().await.push("runs");
+            },
+            async move {
+                l3.lock().await.push("k8s");
+            },
+            async move {
+                l4.lock().await.push("wal");
+            },
+            move || {
+                l5.try_lock().unwrap().push("telemetry");
+            },
+        )
+        .await;
+
+        assert_eq!(
+            *log.lock().await,
+            vec!["producers", "runs", "k8s", "wal", "telemetry"]
+        );
+
+        // Verify drain_server_shutdown awaits an active sync run guard before WAL/telemetry.
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        cas.upsert_run(&sumex_core::StoredRun {
+            run_id: "r-shutdown-wal".into(),
+            repo_id: "fike/sumex".into(),
+            base_commit: "HEAD".into(),
+            virtual_tree_hash: "sha256:v".into(),
+            state: "PASSED".into(),
+            patch_to_feedback_ms: 1,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas,
+            Arc::new(LocalIsolatedRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let telemetry = sumex_server::metrics::init_otel_metrics(None).unwrap();
+        let guard = engine.enter_active_run();
+        let eng_drain = Arc::clone(&engine);
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let task = tokio::spawn(async move {
+            drain_server_shutdown(&eng_drain, None, None, None, None, None, &telemetry).await;
+            finished_bg.store(true, std::sync::atomic::Ordering::Release);
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(
+            !finished.load(std::sync::atomic::Ordering::Acquire),
+            "shutdown must not finish while an active run guard is still held"
+        );
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("shutdown must finish promptly once active run drains")
+            .unwrap();
+        assert!(finished.load(std::sync::atomic::Ordering::Acquire));
     }
 }

@@ -88,6 +88,7 @@ pub(crate) struct AsyncRunGuard {
     pub(crate) manager: Arc<AsyncRunManager>,
     pub(crate) engine: Arc<SumexEngine>,
     pub(crate) run_id: String,
+    pub(crate) engine_active_run: Option<super::EngineActiveRunGuard>,
 }
 
 impl Drop for AsyncRunGuard {
@@ -107,6 +108,7 @@ impl Drop for AsyncRunGuard {
         {
             self.manager.drain_notify.notify_waiters();
         }
+        drop(self.engine_active_run.take());
     }
 }
 
@@ -114,6 +116,7 @@ pub(crate) struct ActiveAsyncSlotReservation {
     active_async_runs: Arc<AtomicUsize>,
     drain_notify: Arc<Notify>,
     armed: bool,
+    engine_active_run: Option<super::EngineActiveRunGuard>,
 }
 
 impl ActiveAsyncSlotReservation {
@@ -138,11 +141,20 @@ impl ActiveAsyncSlotReservation {
                         active_async_runs: Arc::clone(active_async_runs),
                         drain_notify: Arc::clone(drain_notify),
                         armed: true,
+                        engine_active_run: None,
                     });
                 }
                 Err(next) => cur = next,
             }
         }
+    }
+
+    pub(crate) fn attach_engine_run(&mut self, guard: super::EngineActiveRunGuard) {
+        self.engine_active_run = Some(guard);
+    }
+
+    pub(crate) fn take_engine_run(&mut self) -> Option<super::EngineActiveRunGuard> {
+        self.engine_active_run.take()
     }
 
     pub(crate) fn disarm(&mut self) {
@@ -218,6 +230,7 @@ impl SumexEngine {
                 max_active.max(1)
             ))
         })?;
+        slot_reservation.attach_engine_run(self.enter_active_run());
 
         let accepted_at_unix_ms = unix_now_ms();
         let run_id = format!("run_{}", Ulid::generate());
@@ -316,6 +329,7 @@ impl SumexEngine {
             manager: Arc::clone(&self.async_runs),
             engine: Arc::clone(self),
             run_id: run_id.clone(),
+            engine_active_run: slot_reservation.take_engine_run(),
         };
         let engine = Arc::clone(self);
         let run_id_bg = run_id.clone();

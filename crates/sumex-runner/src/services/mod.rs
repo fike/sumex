@@ -428,7 +428,9 @@ struct RunningService {
     verify_requests: bool,
     backend: RunningBackend,
     branch_handle: Option<ExternalBranchHandle>,
-    snapshot_tmpdir: Option<TempDir>,
+    snapshot_tmpdir: Option<crate::WritableTempDir>,
+    // Declared AFTER `snapshot_tmpdir` so Drop deletes the dir before removing its tracking marker.
+    _tracked_snapshot_dir: Option<crate::TrackedTempDirGuard>,
     _sandbox: Option<Arc<PreparedStepSandbox>>,
 }
 
@@ -456,9 +458,8 @@ impl RunningService {
         if let Some(handle) = self.branch_handle.take() {
             let _ = branch_hook::teardown_neon_branch(&handle).await;
         }
-        if let Some(td) = self.snapshot_tmpdir.take() {
-            crate::remove_tempdir_writable(td);
-        }
+        drop(self.snapshot_tmpdir.take());
+        drop(self._tracked_snapshot_dir.take());
     }
 }
 
@@ -486,9 +487,115 @@ impl Drop for RunningService {
                 }
             }
         }
-        if let Some(td) = self.snapshot_tmpdir.take() {
-            crate::remove_tempdir_writable(td);
+        drop(self.snapshot_tmpdir.take());
+        drop(self._tracked_snapshot_dir.take());
+    }
+}
+
+struct PendingServiceGuard {
+    name: String,
+    snapshot_tmpdir: Option<crate::WritableTempDir>,
+    tracked_snapshot_dir: Option<crate::TrackedTempDirGuard>,
+    branch_handle: Option<ExternalBranchHandle>,
+    molock: Option<EmbeddedMolockServer>,
+    subprocess: Option<(
+        Child,
+        Option<u32>,
+        Option<crate::fs_cleanup::TrackedChildGuard>,
+    )>,
+    sandbox: Option<Arc<PreparedStepSandbox>>,
+}
+
+impl PendingServiceGuard {
+    fn new(name: String) -> Self {
+        Self {
+            name,
+            snapshot_tmpdir: None,
+            tracked_snapshot_dir: None,
+            branch_handle: None,
+            molock: None,
+            subprocess: None,
+            sandbox: None,
         }
+    }
+
+    async fn rollback(mut self) {
+        if let Some((mut child, pgid, tracked_child)) = self.subprocess.take() {
+            #[cfg(unix)]
+            if let Some(id) = pgid {
+                kill_process_group(id);
+            }
+            #[cfg(not(unix))]
+            let _ = pgid;
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            drop(tracked_child);
+        }
+        if let Some(srv) = self.molock.take() {
+            srv.shutdown().await;
+        }
+        if let Some(handle) = self.branch_handle.take() {
+            let _ = branch_hook::teardown_neon_branch(&handle).await;
+        }
+        drop(self.snapshot_tmpdir.take());
+        drop(self.tracked_snapshot_dir.take());
+    }
+
+    fn into_running(mut self, verify_requests: bool) -> RunningService {
+        let backend = if let Some((child, pgid, tracked_child)) = self.subprocess.take() {
+            RunningBackend::Subprocess {
+                child,
+                pgid,
+                _tracked_child: tracked_child,
+            }
+        } else if let Some(srv) = self.molock.take() {
+            RunningBackend::EmbeddedMolock(srv)
+        } else {
+            RunningBackend::ExternalOnly
+        };
+        RunningService {
+            name: std::mem::take(&mut self.name),
+            verify_requests,
+            backend,
+            branch_handle: self.branch_handle.take(),
+            snapshot_tmpdir: self.snapshot_tmpdir.take(),
+            _tracked_snapshot_dir: self.tracked_snapshot_dir.take(),
+            _sandbox: self.sandbox.take(),
+        }
+    }
+}
+
+impl Drop for PendingServiceGuard {
+    fn drop(&mut self) {
+        if let Some((child, pgid, tracked_child)) = self.subprocess.take() {
+            #[cfg(unix)]
+            if let Some(id) = pgid {
+                kill_process_group(id);
+            }
+            #[cfg(not(unix))]
+            let _ = pgid;
+            drop(child);
+            drop(tracked_child);
+        }
+        if let Some(handle) = self.branch_handle.take() {
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(async move {
+                        let _ = branch_hook::teardown_neon_branch(&handle).await;
+                    });
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        service = %self.name,
+                        branch_id = %handle.branch_id,
+                        "PendingServiceGuard dropped outside Tokio runtime; skipping Neon branch teardown"
+                    );
+                }
+            }
+        }
+        drop(self.molock.take());
+        drop(self.snapshot_tmpdir.take());
+        drop(self.tracked_snapshot_dir.take());
     }
 }
 
@@ -676,32 +783,31 @@ async fn start_single_service(
     step_tmp: Option<&Path>,
     allowed_branch_hook_origins: &[String],
 ) -> Result<(RunningService, BTreeMap<String, String>, Vec<String>), RunnerError> {
+    let mut pending = PendingServiceGuard::new(svc.name.clone());
     let config_path = match svc.config_path {
         Some(ref rel) => Some(resolve_contained_workspace_path(workspace_root, rel)?),
         None => None,
     };
 
-    let snapshot_tmpdir = match svc.snapshot_dir {
-        Some(ref rel) => {
-            let src_dir = resolve_contained_workspace_path(workspace_root, rel)?;
-            let tmp = create_snapshot_tmpdir(workspace_root, &src_dir)?;
-            crate::fs_cleanup::write_owner_pid_marker(tmp.path());
-            let clone_stats = clone_snapshot_dir(&src_dir, tmp.path())?;
-            tracing::debug!(
-                service = %svc.name,
-                mode = ?clone_stats.mode,
-                files_copied = clone_stats.files_copied,
-                files_reflinked = clone_stats.files_reflinked,
-                bytes_copied = clone_stats.bytes_copied,
-                snapshot_dir = %tmp.path().display(),
-                "cloned service snapshot directory"
-            );
-            Some(tmp)
-        }
-        None => None,
-    };
+    if let Some(ref rel) = svc.snapshot_dir {
+        let src_dir = resolve_contained_workspace_path(workspace_root, rel)?;
+        let tmp = create_snapshot_tmpdir(workspace_root, &src_dir)?;
+        let snap_path = tmp.path().to_path_buf();
+        crate::fs_cleanup::write_owner_pid_marker(&snap_path);
+        pending.tracked_snapshot_dir = crate::fs_cleanup::TrackedTempDirGuard::register(&snap_path);
+        pending.snapshot_tmpdir = Some(crate::WritableTempDir::new(tmp));
+        let clone_stats = clone_snapshot_dir(&src_dir, &snap_path)?;
+        tracing::debug!(
+            service = %svc.name,
+            mode = ?clone_stats.mode,
+            files_copied = clone_stats.files_copied,
+            files_reflinked = clone_stats.files_reflinked,
+            bytes_copied = clone_stats.bytes_copied,
+            snapshot_dir = %snap_path.display(),
+            "cloned service snapshot directory"
+        );
+    }
 
-    let mut branch_handle: Option<ExternalBranchHandle> = None;
     let mut pvc_manifest_json: Option<String> = None;
     let mut redaction_values = Vec::new();
     if let Some(ref hook) = svc.branch_hook {
@@ -725,7 +831,7 @@ async fn start_single_service(
                 if let Some(uri) = handle.database_url.as_deref() {
                     redaction_values.extend(branch_hook::extract_url_password_redactions(uri));
                 }
-                branch_handle = Some(handle);
+                pending.branch_handle = Some(handle);
             }
             ServiceBranchHook::K8sVolumeSnapshot {
                 snapshot_class,
@@ -758,63 +864,49 @@ async fn start_single_service(
         let cfg = load_molock_config(config_path.as_deref())?;
         let srv = EmbeddedMolockServer::start(cfg, session_token.clone()).await?;
         let port = srv.port();
+        pending.molock = Some(srv);
         let probe_path = svc.readiness_path.as_deref().unwrap_or("/__molock/health");
         if let Err(err) =
             wait_for_service_readiness(svc, port, Some(probe_path), session_token.as_deref(), None)
                 .await
         {
-            srv.shutdown().await;
-            if let Some(handle) = branch_handle {
-                let _ = branch_hook::teardown_neon_branch(&handle).await;
-            }
+            pending.rollback().await;
             return Err(err);
         }
         let env = build_service_env_vars(
             svc,
             Some(port),
             session_token.as_deref(),
-            branch_handle.as_ref(),
+            pending.branch_handle.as_ref(),
             pvc_manifest_json.as_deref(),
         );
         return Ok((
-            RunningService {
-                name: svc.name.clone(),
-                verify_requests: svc.verify_requests,
-                backend: RunningBackend::EmbeddedMolock(srv),
-                branch_handle,
-                snapshot_tmpdir,
-                _sandbox: None,
-            },
+            pending.into_running(svc.verify_requests),
             env,
             redaction_values,
         ));
     }
 
     // External-only branch hook (no local command or snapshot directory to spawn).
-    if branch_handle.is_some() && svc.command.is_empty() && snapshot_tmpdir.is_none() {
+    if pending.branch_handle.is_some()
+        && svc.command.is_empty()
+        && pending.snapshot_tmpdir.is_none()
+    {
         let env = build_service_env_vars(
             svc,
             None,
             None,
-            branch_handle.as_ref(),
+            pending.branch_handle.as_ref(),
             pvc_manifest_json.as_deref(),
         );
-        return Ok((
-            RunningService {
-                name: svc.name.clone(),
-                verify_requests: false,
-                backend: RunningBackend::ExternalOnly,
-                branch_handle,
-                snapshot_tmpdir,
-                _sandbox: None,
-            },
-            env,
-            redaction_values,
-        ));
+        return Ok((pending.into_running(false), env, redaction_values));
     }
 
     let port = allocate_loopback_port().await?;
-    let data_dir_path = snapshot_tmpdir.as_ref().map(TempDir::path);
+    let data_dir_path = pending
+        .snapshot_tmpdir
+        .as_ref()
+        .map(crate::WritableTempDir::path);
     let argv = build_default_service_argv(
         svc,
         port,
@@ -826,11 +918,9 @@ async fn start_single_service(
         RunnerError::ServiceFailed(format!("service '{}' resolved empty command", svc.name))
     })?;
 
-    let sidecar_sandbox = if sandbox_config.is_enabled() {
+    if sandbox_config.is_enabled() {
         if sandbox_config.mode == KernelIsolationMode::Strict && sandbox_config.isolate_network {
-            if let Some(handle) = branch_handle {
-                let _ = branch_hook::teardown_neon_branch(&handle).await;
-            }
+            pending.rollback().await;
             return Err(RunnerError::ServiceFailed(format!(
                 "service '{}' cannot combine strict isolate_network with loopback sidecar",
                 svc.name
@@ -853,17 +943,13 @@ async fn start_single_service(
             &step.resources,
             &format!("{}:svc:{}", step.id, svc.name),
         ) {
-            Ok(prepared) => Some(Arc::new(prepared)),
+            Ok(prepared) => pending.sandbox = Some(Arc::new(prepared)),
             Err(err) => {
-                if let Some(handle) = branch_handle {
-                    let _ = branch_hook::teardown_neon_branch(&handle).await;
-                }
+                pending.rollback().await;
                 return Err(err);
             }
         }
-    } else {
-        None
-    };
+    }
 
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -877,7 +963,7 @@ async fn start_single_service(
     #[cfg(unix)]
     cmd.process_group(0);
     #[cfg(target_os = "linux")]
-    if let Some(ref sb) = sidecar_sandbox
+    if let Some(ref sb) = pending.sandbox
         && sb.has_pre_exec_hooks()
     {
         let sb_for_exec = Arc::clone(sb);
@@ -888,12 +974,10 @@ async fn start_single_service(
         }
     }
 
-    let mut child = match cmd.spawn() {
+    let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            if let Some(handle) = branch_handle {
-                let _ = branch_hook::teardown_neon_branch(&handle).await;
-            }
+            pending.rollback().await;
             return Err(RunnerError::ServiceFailed(format!(
                 "failed to spawn service '{}' ({program}): {e}",
                 svc.name
@@ -903,26 +987,23 @@ async fn start_single_service(
     let pgid = child.id();
     let tracked_child =
         pgid.and_then(|pid| crate::fs_cleanup::TrackedChildGuard::register("svc", pid, true));
+    pending.subprocess = Some((child, pgid, tracked_child));
 
-    if let Err(err) = wait_for_service_readiness(
-        svc,
-        port,
-        svc.readiness_path.as_deref(),
-        session_token.as_deref(),
-        Some(&mut child),
-    )
-    .await
-    {
-        #[cfg(unix)]
-        if let Some(id) = pgid {
-            kill_process_group(id);
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        drop(tracked_child);
-        if let Some(handle) = branch_handle {
-            let _ = branch_hook::teardown_neon_branch(&handle).await;
-        }
+    let readiness_res = {
+        let Some((child_ref, _, _)) = pending.subprocess.as_mut() else {
+            unreachable!("subprocess populated immediately above")
+        };
+        wait_for_service_readiness(
+            svc,
+            port,
+            svc.readiness_path.as_deref(),
+            session_token.as_deref(),
+            Some(child_ref),
+        )
+        .await
+    };
+    if let Err(err) = readiness_res {
+        pending.rollback().await;
         return Err(err);
     }
 
@@ -930,25 +1011,10 @@ async fn start_single_service(
         svc,
         Some(port),
         session_token.as_deref(),
-        branch_handle.as_ref(),
+        pending.branch_handle.as_ref(),
         pvc_manifest_json.as_deref(),
     );
-    Ok((
-        RunningService {
-            name: svc.name.clone(),
-            verify_requests: false,
-            backend: RunningBackend::Subprocess {
-                child,
-                pgid,
-                _tracked_child: tracked_child,
-            },
-            branch_handle,
-            snapshot_tmpdir,
-            _sandbox: sidecar_sandbox,
-        },
-        env,
-        redaction_values,
-    ))
+    Ok((pending.into_running(false), env, redaction_values))
 }
 
 #[cfg(test)]
@@ -1616,6 +1682,7 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 None,
             )),
             snapshot_tmpdir: None,
+            _tracked_snapshot_dir: None,
             _sandbox: None,
         };
         drop(svc);
@@ -1784,5 +1851,131 @@ http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
                 std::fs::set_permissions(&ro_fb, std::fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn issue_453_pending_service_guard_cleans_up_on_drop_and_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tracking_dir = tempfile::tempdir().unwrap();
+        let pid_dir = tempfile::tempdir().unwrap();
+
+        // 1. Drop cleans up subprocess -pgid, Neon branch DELETE, molock, read-only snapshot dir,
+        //    and removes tracked_snapshot_dir marker & tracked_child marker.
+        let neon_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let neon_addr = neon_listener.local_addr().unwrap();
+        let neon_srv = tokio::spawn(async move {
+            let (mut sock, _) = neon_listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).into_owned();
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await;
+            req
+        });
+
+        let snap_td = tempfile::Builder::new()
+            .prefix("sumex-svc-snap-")
+            .tempdir()
+            .unwrap();
+        let snap_path = snap_td.path().to_path_buf();
+        let ro_sub = snap_path.join("ro");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        let ro_file = ro_sub.join("data");
+        std::fs::write(&ro_file, b"seed").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let tracked_snap =
+            crate::fs_cleanup::TrackedTempDirGuard::register_in(tracking_dir.path(), &snap_path)
+                .unwrap();
+
+        let molock = EmbeddedMolockServer::start(MolockConfig::default(), None)
+            .await
+            .unwrap();
+        let molock_port = molock.port();
+
+        let mut cmd = Command::new("sleep");
+        cmd.arg("60").process_group(0).kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let pgid = child.id();
+        let tracked_child = pgid.and_then(|pid| {
+            crate::fs_cleanup::TrackedChildGuard::register_in(pid_dir.path(), "svc", pid, true)
+        });
+
+        let mut pending = PendingServiceGuard::new("pending-drop".into());
+        pending.snapshot_tmpdir = Some(crate::WritableTempDir::new(snap_td));
+        pending.tracked_snapshot_dir = Some(tracked_snap);
+        pending.branch_handle = Some(ExternalBranchHandle::for_test_endpoint(
+            &format!("http://{neon_addr}"),
+            "proj-pending",
+            "br-pending-1",
+            None,
+        ));
+        pending.molock = Some(molock);
+        pending.subprocess = Some((child, pgid, tracked_child));
+        drop(pending);
+
+        assert!(!snap_path.exists());
+        assert_eq!(
+            std::fs::read_dir(tracking_dir.path()).unwrap().count(),
+            0,
+            "tracked snapshot marker must be removed on Drop"
+        );
+        assert_eq!(
+            std::fs::read_dir(pid_dir.path()).unwrap().count(),
+            0,
+            "tracked child marker must be removed on Drop"
+        );
+        let req = tokio::time::timeout(Duration::from_secs(2), neon_srv)
+            .await
+            .expect("PendingServiceGuard::drop must spawn Neon branch DELETE")
+            .unwrap();
+        assert!(req.starts_with("DELETE /projects/proj-pending/branches/br-pending-1 HTTP/1.1"));
+
+        let mut molock_closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect_timeout(
+                &std::net::SocketAddr::from(([127, 0, 0, 1], molock_port)),
+                Duration::from_millis(25),
+            )
+            .is_err()
+            {
+                molock_closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            molock_closed,
+            "molock port leaked on PendingServiceGuard drop"
+        );
+
+        // 2. Explicit async rollback tears down snapshot, marker, and subprocess.
+        let rb_td = tempfile::Builder::new()
+            .prefix("sumex-svc-snap-")
+            .tempdir()
+            .unwrap();
+        let rb_path = rb_td.path().to_path_buf();
+        let rb_tracked =
+            crate::fs_cleanup::TrackedTempDirGuard::register_in(tracking_dir.path(), &rb_path)
+                .unwrap();
+        let mut rb_cmd = Command::new("sleep");
+        rb_cmd.arg("60").process_group(0).kill_on_drop(true);
+        let rb_child = rb_cmd.spawn().unwrap();
+        let rb_pgid = rb_child.id();
+        let rb_child_guard = rb_pgid.and_then(|pid| {
+            crate::fs_cleanup::TrackedChildGuard::register_in(pid_dir.path(), "svc", pid, true)
+        });
+        let mut rb_pending = PendingServiceGuard::new("pending-rb".into());
+        rb_pending.snapshot_tmpdir = Some(crate::WritableTempDir::new(rb_td));
+        rb_pending.tracked_snapshot_dir = Some(rb_tracked);
+        rb_pending.subprocess = Some((rb_child, rb_pgid, rb_child_guard));
+        rb_pending.rollback().await;
+        assert!(!rb_path.exists());
+        assert_eq!(std::fs::read_dir(tracking_dir.path()).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(pid_dir.path()).unwrap().count(), 0);
     }
 }

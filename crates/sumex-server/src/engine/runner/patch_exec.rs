@@ -10,6 +10,7 @@ impl SumexEngine {
         observer: Option<mpsc::Sender<pb::RunEvent>>,
         explicit_run_id: Option<String>,
     ) -> Result<RunResult> {
+        let _engine_active_run = self.enter_active_run();
         struct RunExecutionGuard<'a> {
             engine: &'a SumexEngine,
             run_id: String,

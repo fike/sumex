@@ -154,7 +154,7 @@ pub(crate) fn materialize_step_diff_env(
     step: &StepSpec,
     ctx: &StepDispatchContext,
     extra_env: &mut BTreeMap<String, String>,
-) -> Result<Option<tempfile::TempDir>, RunnerError> {
+) -> Result<Option<crate::WritableTempDir>, RunnerError> {
     if !step
         .env_allowlist
         .iter()
@@ -173,6 +173,7 @@ pub(crate) fn materialize_step_diff_env(
         )));
     }
     let tmp_dir = tempfile::Builder::new().prefix("sumex-diff-").tempdir()?;
+    crate::fs_cleanup::write_owner_pid_marker(tmp_dir.path());
     let diff_path = tmp_dir.path().join("changes.diff");
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -187,12 +188,12 @@ pub(crate) fn materialize_step_diff_env(
         super::STEP_DIFF_ENV_VAR.to_string(),
         diff_path.to_string_lossy().into_owned(),
     );
-    Ok(Some(tmp_dir))
+    Ok(Some(crate::WritableTempDir::new(tmp_dir)))
 }
 
 pub(crate) struct MutantCacheGuard {
-    _seed_dir: Option<tempfile::TempDir>,
-    _out_dir: Option<tempfile::TempDir>,
+    _seed_dir: Option<crate::WritableTempDir>,
+    _out_dir: Option<crate::WritableTempDir>,
     out_path: Option<PathBuf>,
 }
 
@@ -235,13 +236,14 @@ pub(crate) fn materialize_mutant_cache_env(
         let dir = tempfile::Builder::new()
             .prefix("sumex-mutant-seed-")
             .tempdir()?;
+        crate::fs_cleanup::write_owner_pid_marker(dir.path());
         let seed_path = dir.path().join("seed.tsv");
         write_private_file(&seed_path, seed)?;
         extra_env.insert(
             super::STEP_MUTANT_CACHE_SEED_ENV_VAR.to_string(),
             seed_path.to_string_lossy().into_owned(),
         );
-        seed_dir = Some(dir);
+        seed_dir = Some(crate::WritableTempDir::new(dir));
     }
 
     let mut out_dir = None;
@@ -250,6 +252,7 @@ pub(crate) fn materialize_mutant_cache_env(
         let dir = tempfile::Builder::new()
             .prefix("sumex-mutant-out-")
             .tempdir()?;
+        crate::fs_cleanup::write_owner_pid_marker(dir.path());
         let path = dir.path().join("updates.tsv");
         write_private_file(&path, &[])?;
         extra_env.insert(
@@ -257,7 +260,7 @@ pub(crate) fn materialize_mutant_cache_env(
             path.to_string_lossy().into_owned(),
         );
         out_path = Some(path);
-        out_dir = Some(dir);
+        out_dir = Some(crate::WritableTempDir::new(dir));
     }
 
     if seed_dir.is_none() && out_dir.is_none() {
@@ -924,5 +927,89 @@ mod tests {
             std::fs::read_to_string(ws.path().join("out.txt")).unwrap(),
             "ok"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_453_diff_and_mutant_guards_write_owner_pid_and_clean_readonly_trees() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let step = sumex_core::StepSpec {
+            id: "env-guards".into(),
+            name: None,
+            stage: sumex_core::Stage::PrePr,
+            command: vec!["true".into()],
+            commands: vec![],
+            workdir: ".".into(),
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env_allowlist: vec![
+                crate::STEP_DIFF_ENV_VAR.into(),
+                crate::STEP_MUTANT_CACHE_SEED_ENV_VAR.into(),
+                crate::STEP_MUTANT_CACHE_OUT_ENV_VAR.into(),
+            ],
+            env: BTreeMap::new(),
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            flakiness: sumex_core::FlakinessConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            isolation: sumex_core::IsolationTier::Auto,
+            concurrency_group: None,
+            concurrency: None,
+            priority: sumex_core::StepPriority::Normal,
+            cancel_on_wave_failure: false,
+            blocking: true,
+            on_demand: false,
+            services: vec![],
+            schedule: None,
+        };
+        let ctx = StepDispatchContext {
+            step_diff: Some(Arc::new("diff --git a/a b/a\n".into())),
+            mutant_cache_seed: Some(Arc::new(b"k\tCAUGHT\n".to_vec())),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let mut extra = BTreeMap::new();
+        let diff_guard = materialize_step_diff_env(&step, &ctx, &mut extra)
+            .unwrap()
+            .unwrap();
+        let mutant_guard = materialize_mutant_cache_env(&step, &ctx, &mut extra)
+            .unwrap()
+            .unwrap();
+
+        let seed_dir = mutant_guard
+            ._seed_dir
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_path_buf();
+        let out_dir = mutant_guard._out_dir.as_ref().unwrap().path().to_path_buf();
+        let diff_dir = diff_guard.path().to_path_buf();
+
+        for d in [&diff_dir, &seed_dir, &out_dir] {
+            assert!(
+                crate::fs_cleanup::is_dir_owner_marker_alive(d),
+                "{} must carry a live .sumex-owner-pid marker",
+                d.display()
+            );
+            let ro_sub = d.join("ro-sub");
+            std::fs::create_dir_all(&ro_sub).unwrap();
+            let ro_file = ro_sub.join("f");
+            std::fs::write(&ro_file, b"x").unwrap();
+            std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        drop(diff_guard);
+        drop(mutant_guard);
+        for d in [&diff_dir, &seed_dir, &out_dir] {
+            assert!(
+                !d.exists(),
+                "{} must be removed even with read-only files",
+                d.display()
+            );
+        }
     }
 }

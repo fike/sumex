@@ -573,6 +573,50 @@ impl EmbeddedMolockServer {
     }
 }
 
+impl Drop for EmbeddedMolockServer {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.task.take() {
+            handle.abort();
+        }
+    }
+}
+
+#[cfg(test)]
+mod issue_453_molock_drop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn issue_453_embedded_molock_drop_aborts_accept_task_and_closes_port() {
+        let srv = EmbeddedMolockServer::start(MolockConfig::default(), None)
+            .await
+            .unwrap();
+        let port = srv.port();
+        assert_eq!(
+            http_get_loopback(port, "/__molock/health", None, Duration::from_secs(2))
+                .await
+                .unwrap()
+                .status,
+            200
+        );
+        drop(srv);
+        let mut closed = false;
+        for _ in 0..40 {
+            if std::net::TcpStream::connect_timeout(
+                &SocketAddr::from(([127, 0, 0, 1], port)),
+                Duration::from_millis(25),
+            )
+            .is_err()
+            {
+                closed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed, "molock listener port must close promptly on Drop");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

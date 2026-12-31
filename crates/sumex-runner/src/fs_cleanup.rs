@@ -11,15 +11,21 @@ use std::time::Duration;
 const MAX_CHMOD_DEPTH: usize = 128;
 const OWNER_PID_MARKER_FILE: &str = ".sumex-owner-pid";
 const TRACKED_CHILD_DIR_PREFIX: &str = "sumex-pids-";
+const TRACKED_TEMP_DIR_PREFIX: &str = "sumex-dirs-";
+const TRACKED_SVC_SNAP_PREFIX: &str = "sumex-svc-snap-";
 const STALE_TEMP_PREFIXES: &[&str] = &[
     "sumex-ovl-",
     "sumex-sandbox-tmp-",
     "sumex-svc-snap-",
     "sumex-cargo-home-",
+    "sumex-diff-",
+    "sumex-mutant-seed-",
+    "sumex-mutant-out-",
     "sxsc-",
 ];
 
 static TRACKED_CHILD_SEQ: AtomicU64 = AtomicU64::new(0);
+static TRACKED_TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Summary counts returned by [`sweep_stale_runner_artifacts`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -87,6 +93,38 @@ pub fn remove_tempdir_writable(dir: tempfile::TempDir) {
             error = %err,
             "failed removing temporary directory"
         );
+    }
+}
+
+/// Wrapper around [`tempfile::TempDir`] whose `Drop` restores owner write bits before removal
+/// so read-only trees (such as Go module caches or Cargo seeds) never leak on exit or unwind.
+#[derive(Debug)]
+pub struct WritableTempDir {
+    dir: Option<tempfile::TempDir>,
+    path: PathBuf,
+}
+
+impl WritableTempDir {
+    /// Wraps `dir` so it is cleaned up via [`remove_tempdir_writable`] on drop.
+    pub fn new(dir: tempfile::TempDir) -> Self {
+        let path = dir.path().to_path_buf();
+        Self {
+            dir: Some(dir),
+            path,
+        }
+    }
+
+    /// Returns the path to the underlying temporary directory.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WritableTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.dir.take() {
+            remove_tempdir_writable(dir);
+        }
     }
 }
 
@@ -299,13 +337,55 @@ fn parse_tracked_child_record(raw: &str) -> Option<TrackedChildRecord> {
     })
 }
 
-fn default_pid_tracking_dir() -> Option<PathBuf> {
+/// Tracked temporary snapshot directory identity stored in a per-UID `0700` directory so
+/// `sumex-svc-snap-*` directories outside `/tmp` can be reaped safely after `SIGKILL`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedTempDirRecord {
+    pub owner_pid: u32,
+    pub owner_starttime: Option<u64>,
+    pub dir_path: PathBuf,
+}
+
+fn format_tracked_temp_dir_record(rec: &TrackedTempDirRecord) -> String {
+    let mut out = format!("owner_pid={}\n", rec.owner_pid);
+    if let Some(st) = rec.owner_starttime {
+        out.push_str(&format!("owner_starttime={st}\n"));
+    }
+    out.push_str(&format!("dir_path={}\n", rec.dir_path.to_string_lossy()));
+    out
+}
+
+fn parse_tracked_temp_dir_record(raw: &str) -> Option<TrackedTempDirRecord> {
+    let mut owner_pid = None;
+    let mut owner_starttime = None;
+    let mut dir_path = None;
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k.trim() {
+            "owner_pid" => owner_pid = v.trim().parse::<u32>().ok().filter(|&p| p > 0),
+            "owner_starttime" => owner_starttime = v.trim().parse::<u64>().ok(),
+            "dir_path" if !v.is_empty() && !v.contains('\0') => {
+                dir_path = Some(PathBuf::from(v));
+            }
+            _ => {}
+        }
+    }
+    Some(TrackedTempDirRecord {
+        owner_pid: owner_pid?,
+        owner_starttime,
+        dir_path: dir_path?,
+    })
+}
+
+fn default_private_tracking_dir(prefix: &str) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
         let euid = current_euid();
-        let dir = PathBuf::from(format!("/tmp/{TRACKED_CHILD_DIR_PREFIX}{euid}"));
+        let dir = PathBuf::from(format!("/tmp/{prefix}{euid}"));
         if let Ok(meta) = std::fs::symlink_metadata(&dir) {
             if !meta.file_type().is_dir() || meta.uid() != euid {
                 return None;
@@ -326,8 +406,203 @@ fn default_pid_tracking_dir() -> Option<PathBuf> {
     }
     #[cfg(not(unix))]
     {
+        let _ = prefix;
         None
     }
+}
+
+pub(crate) fn default_pid_tracking_dir() -> Option<PathBuf> {
+    default_private_tracking_dir(TRACKED_CHILD_DIR_PREFIX)
+}
+
+fn default_temp_dir_tracking_dir() -> Option<PathBuf> {
+    default_private_tracking_dir(TRACKED_TEMP_DIR_PREFIX)
+}
+
+/// RAII marker file recording an active `sumex-svc-snap-*` directory (including those placed
+/// outside `/tmp` for same-filesystem CoW reflinks) so a startup/periodic reaper can clean it up
+/// if this process dies with `SIGKILL`.
+pub struct TrackedTempDirGuard {
+    marker_path: Option<PathBuf>,
+}
+
+impl TrackedTempDirGuard {
+    /// Registers `dir_path` under the private per-UID tracking directory.
+    pub fn register(dir_path: &Path) -> Option<Self> {
+        let tracking_dir = default_temp_dir_tracking_dir()?;
+        Self::register_in(&tracking_dir, dir_path)
+    }
+
+    /// Registers `dir_path` inside an explicit tracking directory (primarily for tests).
+    pub fn register_in(tracking_dir: &Path, dir_path: &Path) -> Option<Self> {
+        let raw_path = dir_path.to_str()?;
+        if !dir_path.is_absolute()
+            || raw_path.contains('\n')
+            || raw_path.contains('\r')
+            || raw_path.contains('\0')
+        {
+            return None;
+        }
+        let owner_pid = std::process::id();
+        let rec = TrackedTempDirRecord {
+            owner_pid,
+            owner_starttime: proc_starttime_for_pid(owner_pid),
+            dir_path: dir_path.to_path_buf(),
+        };
+        let seq = TRACKED_TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let marker_path = tracking_dir.join(format!("dir-{owner_pid}-{seq}.dir"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        use std::io::Write as _;
+        let mut file = opts.open(&marker_path).ok()?;
+        if file
+            .write_all(format_tracked_temp_dir_record(&rec).as_bytes())
+            .is_err()
+        {
+            let _ = std::fs::remove_file(&marker_path);
+            return None;
+        }
+        Some(Self {
+            marker_path: Some(marker_path),
+        })
+    }
+
+    /// Explicitly removes the tracking marker (after the directory has been cleaned up).
+    pub fn clear(mut self) {
+        if let Some(path) = self.marker_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for TrackedTempDirGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.marker_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn sweep_stale_tracked_temp_dirs_with_env(
+    tracking_dir: &Path,
+    _min_age: Duration,
+    mounted_work_roots: &HashSet<PathBuf>,
+    active_tmpdir: Option<&std::ffi::OsStr>,
+    active_sccache_uds: Option<&std::ffi::OsStr>,
+) -> usize {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(dir_meta) = std::fs::symlink_metadata(tracking_dir) else {
+            return 0;
+        };
+        if !dir_meta.file_type().is_dir() || dir_meta.uid() != current_euid() {
+            return 0;
+        }
+        let Ok(entries) = std::fs::read_dir(tracking_dir) else {
+            return 0;
+        };
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().ends_with(".dir") {
+                continue;
+            }
+            let marker_path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&marker_path) else {
+                continue;
+            };
+            if !meta.file_type().is_file() || meta.uid() != current_euid() {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&marker_path) else {
+                continue;
+            };
+            let Some(rec) = parse_tracked_temp_dir_record(&raw) else {
+                let _ = std::fs::remove_file(&marker_path);
+                continue;
+            };
+            if is_pid_alive_with_starttime(rec.owner_pid, rec.owner_starttime) {
+                continue;
+            }
+            let target = &rec.dir_path;
+            let valid_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(TRACKED_SVC_SNAP_PREFIX));
+            if !target.is_absolute() || !valid_name {
+                let _ = std::fs::remove_file(&marker_path);
+                continue;
+            }
+            if mounted_work_roots.contains(target)
+                || is_active_env_dir_with(target, active_tmpdir, active_sccache_uds)
+            {
+                continue;
+            }
+            let target_meta = match std::fs::symlink_metadata(target) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    let _ = std::fs::remove_file(&marker_path);
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            if !target_meta.file_type().is_dir() || target_meta.uid() != current_euid() {
+                let _ = std::fs::remove_file(&marker_path);
+                continue;
+            }
+            if is_dir_owner_marker_alive(target) {
+                continue;
+            }
+            if remove_dir_all_writable(target).is_ok() {
+                let _ = std::fs::remove_file(&marker_path);
+                removed = removed.saturating_add(1);
+            }
+        }
+        removed
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (
+            tracking_dir,
+            mounted_work_roots,
+            active_tmpdir,
+            active_sccache_uds,
+        );
+        0
+    }
+}
+
+/// Removes stale `sumex-svc-snap-*` directories recorded under `tracking_dir` whose owners exited.
+pub fn sweep_stale_tracked_temp_dirs_in(
+    tracking_dir: &Path,
+    min_age: Duration,
+    mounted_work_roots: &HashSet<PathBuf>,
+) -> usize {
+    sweep_stale_tracked_temp_dirs_with_env(
+        tracking_dir,
+        min_age,
+        mounted_work_roots,
+        std::env::var_os("TMPDIR").as_deref(),
+        std::env::var_os("SCCACHE_SERVER_UDS").as_deref(),
+    )
+}
+
+/// Removes stale `sumex-svc-snap-*` directories recorded in the default per-UID tracking directory.
+pub fn sweep_stale_tracked_temp_dirs(
+    min_age: Duration,
+    mounted_work_roots: &HashSet<PathBuf>,
+) -> usize {
+    let Some(dir) = default_temp_dir_tracking_dir() else {
+        return 0;
+    };
+    sweep_stale_tracked_temp_dirs_in(&dir, min_age, mounted_work_roots)
 }
 
 fn sanitize_tracking_kind(kind: &str) -> String {
@@ -788,6 +1063,8 @@ pub fn sweep_stale_runner_artifacts(min_age: Duration) -> StaleArtifactSweepRepo
             &mounted_work_roots,
         ));
     }
+    removed_temp_dirs = removed_temp_dirs
+        .saturating_add(sweep_stale_tracked_temp_dirs(min_age, &mounted_work_roots));
     let removed_socket_dirs = crate::firecracker::sweep_stale_socket_dirs(min_age);
 
     StaleArtifactSweepReport {
@@ -1177,5 +1454,170 @@ mod tests {
         }
         let _ = orphan_child.wait();
         assert!(reaped, "orphaned child pid {orphan_pid} must be reaped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_453_writable_tempdir_and_extra_stale_prefixes_cleanup() {
+        // 1. WritableTempDir removes read-only dirs/files on drop.
+        let td = tempfile::Builder::new()
+            .prefix("sumex-diff-")
+            .tempdir()
+            .unwrap();
+        let td_path = td.path().to_path_buf();
+        let ro_sub = td_path.join("ro");
+        std::fs::create_dir_all(&ro_sub).unwrap();
+        let ro_file = ro_sub.join("patch.diff");
+        std::fs::write(&ro_file, b"diff").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let wrapped = WritableTempDir::new(td);
+        assert_eq!(wrapped.path(), td_path.as_path());
+        drop(wrapped);
+        assert!(!td_path.exists());
+
+        // 2. sumex-diff-, sumex-mutant-seed-, sumex-mutant-out- are swept when owner is dead,
+        //    and preserved when owner is live.
+        let base = tempfile::tempdir().unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = exited.id();
+        let _ = exited.wait().unwrap();
+
+        let prefixes = ["sumex-diff-", "sumex-mutant-seed-", "sumex-mutant-out-"];
+        let mut dead_dirs = Vec::new();
+        let mut live_dirs = Vec::new();
+        for pref in prefixes {
+            let dead = base.path().join(format!("{pref}dead"));
+            std::fs::create_dir_all(&dead).unwrap();
+            std::fs::write(
+                dead.join(OWNER_PID_MARKER_FILE),
+                format!("owner_pid={dead_pid}\nowner_starttime=1\n"),
+            )
+            .unwrap();
+            dead_dirs.push(dead);
+
+            let live = base.path().join(format!("{pref}live"));
+            std::fs::create_dir_all(&live).unwrap();
+            write_owner_pid_marker(&live);
+            live_dirs.push(live);
+        }
+
+        let mounted = HashSet::new();
+        assert_eq!(
+            sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(3600), &mounted),
+            3
+        );
+        for d in dead_dirs {
+            assert!(!d.exists(), "{} must be swept", d.display());
+        }
+        for l in live_dirs {
+            assert!(
+                l.exists(),
+                "{} must be kept while owner is alive",
+                l.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_453_sweep_stale_tracked_temp_dirs_enforces_containment_and_owner_markers() {
+        let tracking = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead_pid = exited.id();
+        let _ = exited.wait().unwrap();
+
+        let write_dead_marker = |name: &str, target: &Path| {
+            let marker = tracking.path().join(name);
+            let rec = TrackedTempDirRecord {
+                owner_pid: dead_pid,
+                owner_starttime: Some(1),
+                dir_path: target.to_path_buf(),
+            };
+            std::fs::write(&marker, format_tracked_temp_dir_record(&rec)).unwrap();
+            marker
+        };
+
+        // 1. Dead owner + read-only sumex-svc-snap-* outside /tmp -> swept and marker unlinked.
+        let dead_snap = parent.path().join("sumex-svc-snap-dead");
+        let dead_ro_sub = dead_snap.join("pg");
+        std::fs::create_dir_all(&dead_ro_sub).unwrap();
+        let ro_file = dead_ro_sub.join("data");
+        std::fs::write(&ro_file, b"seed").unwrap();
+        std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&dead_ro_sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let dead_marker = write_dead_marker("dead.dir", &dead_snap);
+
+        // 2. Live owner guard -> preserved.
+        let live_snap = parent.path().join("sumex-svc-snap-live");
+        std::fs::create_dir_all(&live_snap).unwrap();
+        let live_guard = TrackedTempDirGuard::register_in(tracking.path(), &live_snap).unwrap();
+
+        // 3. Dead tracking marker but live `.sumex-owner-pid` inside target -> preserved.
+        let reused_snap = parent.path().join("sumex-svc-snap-reused");
+        std::fs::create_dir_all(&reused_snap).unwrap();
+        write_owner_pid_marker(&reused_snap);
+        let reused_marker = write_dead_marker("reused.dir", &reused_snap);
+
+        // 4. Wrong prefix -> target preserved, marker unlinked.
+        let wrong_prefix = parent.path().join("not-a-snap-dir");
+        std::fs::create_dir_all(&wrong_prefix).unwrap();
+        let wrong_marker = write_dead_marker("wrong.dir", &wrong_prefix);
+
+        // 5. Symlink target -> real target preserved, marker unlinked.
+        let real_target = parent.path().join("real-target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        let symlink_snap = parent.path().join("sumex-svc-snap-symlink");
+        std::os::unix::fs::symlink(&real_target, &symlink_snap).unwrap();
+        let symlink_marker = write_dead_marker("symlink.dir", &symlink_snap);
+
+        // 6. Mounted work root & active TMPDIR -> preserved.
+        let mounted_snap = parent.path().join("sumex-svc-snap-mounted");
+        std::fs::create_dir_all(&mounted_snap).unwrap();
+        let mounted_marker = write_dead_marker("mounted.dir", &mounted_snap);
+        let tmpdir_snap = parent.path().join("sumex-svc-snap-tmpdir");
+        std::fs::create_dir_all(&tmpdir_snap).unwrap();
+        let tmpdir_marker = write_dead_marker("tmpdir.dir", &tmpdir_snap);
+
+        // 7. Corrupt marker -> unlinked cleanly.
+        let corrupt_marker = tracking.path().join("corrupt.dir");
+        std::fs::write(&corrupt_marker, "garbage").unwrap();
+
+        let mut mounted_set = HashSet::new();
+        mounted_set.insert(mounted_snap.clone());
+        let swept = sweep_stale_tracked_temp_dirs_with_env(
+            tracking.path(),
+            Duration::from_secs(3600),
+            &mounted_set,
+            Some(tmpdir_snap.as_os_str()),
+            None,
+        );
+        assert_eq!(swept, 1);
+        assert!(!dead_snap.exists());
+        assert!(!dead_marker.exists());
+        assert!(live_snap.exists());
+        assert!(reused_snap.exists());
+        assert!(reused_marker.exists());
+        assert!(wrong_prefix.exists());
+        assert!(!wrong_marker.exists());
+        assert!(real_target.exists());
+        assert!(!symlink_marker.exists());
+        assert!(mounted_snap.exists());
+        assert!(mounted_marker.exists());
+        assert!(tmpdir_snap.exists());
+        assert!(tmpdir_marker.exists());
+        assert!(!corrupt_marker.exists());
+
+        // Clearing live guard removes marker.
+        live_guard.clear();
+        assert_eq!(
+            std::fs::read_dir(tracking.path())
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| e.file_name().to_string_lossy().ends_with(".dir"))
+                .count(),
+            3 // reused, mounted, tmpdir
+        );
     }
 }
