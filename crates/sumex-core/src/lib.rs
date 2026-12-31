@@ -56,8 +56,8 @@ pub use dag::{
 };
 #[cfg(feature = "engine")]
 pub use merge_queue::{
-    MergeOutcomeReport, PatchStackPlan, QueueItemStatus, QueuedPatch, SpeculativeBatch,
-    SpeculativeMergeQueue,
+    DEFAULT_MAX_MERGE_QUEUE_DEPTH, MergeOutcomeReport, MergeQueueEnqueueError, PatchStackPlan,
+    QueueItemStatus, QueuedPatch, SpeculativeBatch, SpeculativeMergeQueue,
 };
 #[cfg(feature = "engine")]
 pub use patch::{
