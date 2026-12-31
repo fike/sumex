@@ -831,6 +831,10 @@ export default definePipeline({
 
     let app = Router::new()
         .route(
+            "/user",
+            get(|| async { Json(serde_json::json!({ "login": "sumex-bot" })) }),
+        )
+        .route(
             "/repos/acme/page/pulls",
             get(
                 |State(s): State<PageMockState>, Query(q): Query<HashMap<String, String>>| async move {
@@ -941,7 +945,8 @@ export default definePipeline({
                     } else if pr == 2 {
                         Json(serde_json::json!([{
                             "id": 222,
-                            "body": "<!-- sumex-ci-evidence -->\nold evidence"
+                            "body": "<!-- sumex-ci-evidence -->\nold evidence",
+                            "user": { "login": "sumex-bot" }
                         }]))
                         .into_response()
                     } else {

@@ -215,7 +215,7 @@ async fn runner_error_posts_comment_check_run_status_and_allows_retry() {
             seed_initial_refs: false,
             dry_run_status: false,
         },
-        engine,
+        engine.clone(),
     );
 
     poller.poll_repo("acme/demo").await.unwrap();
@@ -929,7 +929,7 @@ export default definePipeline({
             seed_initial_refs: false,
             dry_run_status: false,
         },
-        engine,
+        engine.clone(),
     );
 
     // 1. PASSED + HumanReviewRequired -> `Sumex CI` is `success` (noting human review),
@@ -1594,7 +1594,7 @@ export default definePipeline({
             seed_initial_refs: false,
             dry_run_status: false,
         },
-        engine,
+        engine.clone(),
     );
 
     // Run 1: RUNNER_ERROR
@@ -2792,7 +2792,8 @@ async fn issue_204_poller_comment_403_rate_limit_no_post_and_corrupt_cursor_quar
                             StatusCode::OK,
                             axum::Json(serde_json::json!([{
                                 "id": 42,
-                                "body": "<!-- sumex-ci-evidence -->\nold"
+                                "body": "<!-- sumex-ci-evidence -->\nold",
+                                "user": { "login": "sumex-bot" }
                             }])),
                         )
                     }
@@ -2808,6 +2809,10 @@ async fn issue_204_poller_comment_403_rate_limit_no_post_and_corrupt_cursor_quar
                     )
                 }
             }),
+        )
+        .route(
+            "/user",
+            get(|| async { axum::Json(serde_json::json!({ "login": "sumex-bot" })) }),
         )
         .route(
             "/repos/acme/demo/issues/comments/42",
@@ -2848,7 +2853,7 @@ async fn issue_204_poller_comment_403_rate_limit_no_post_and_corrupt_cursor_quar
     let poller = GitHubPoller::new(
         GitHubConfig {
             repos: vec!["acme/demo".into()],
-            token: None,
+            token: Some("pat_demo".into()),
             app_auth: None,
             poll_interval_secs: 60,
             api_base_url: format!("http://{addr}"),
@@ -2858,7 +2863,7 @@ async fn issue_204_poller_comment_403_rate_limit_no_post_and_corrupt_cursor_quar
             seed_initial_refs: false,
             dry_run_status: false,
         },
-        engine,
+        engine.clone(),
     );
 
     // Corrupt cursor JSON was quarantined instead of overwritten silently.
@@ -4131,7 +4136,7 @@ async fn wave_b1_bug_c1_progressive_markdown_compaction_and_commit_status_clamp(
             seed_initial_refs: false,
             dry_run_status: false,
         },
-        engine,
+        engine.clone(),
     );
     poller
         .post_commit_status(
@@ -5259,7 +5264,7 @@ async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
             seed_initial_refs: false,
             dry_run_status: false,
         },
-        engine,
+        engine.clone(),
     );
 
     assert_eq!(
@@ -5355,6 +5360,10 @@ async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
         parse_merge_comment_command_spec(&format!("{STICKY_ON_DEMAND_MARKER}\n/merge")).is_none()
     );
 
+    let bot_identity = super::auth::SumexBotIdentity {
+        app_id: Some(123),
+        logins: vec!["sumex[bot]".into(), "sumex".into()],
+    };
     let od_comment = serde_json::json!({
         "id": 1,
         "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
@@ -5362,74 +5371,167 @@ async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
     });
     assert!(is_sumex_authored_comment_with_marker(
         &od_comment,
-        None,
-        true,
+        Some(&bot_identity),
         STICKY_ON_DEMAND_MARKER
     ));
     assert!(!is_sumex_authored_comment_with_marker(
         &od_comment,
-        None,
-        true,
+        Some(&bot_identity),
         STICKY_EVIDENCE_MARKER
     ));
-    let bot_type_only = serde_json::json!({
+    // Fail-closed: unresolved identity (e.g. PAT /user 500) must never match.
+    assert!(!is_sumex_authored_comment_with_marker(
+        &od_comment,
+        None,
+        STICKY_ON_DEMAND_MARKER
+    ));
+    // Fail-closed: third-party bot must not hijack even with matching marker.
+    let third_party_bot = serde_json::json!({
         "id": 2,
         "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
-        "user": { "login": "sumex-custom", "type": "Bot" }
+        "user": { "login": "other-bot[bot]", "type": "Bot" }
     });
-    assert!(is_sumex_authored_comment_with_marker(
-        &bot_type_only,
-        None,
-        true,
+    assert!(!is_sumex_authored_comment_with_marker(
+        &third_party_bot,
+        Some(&bot_identity),
         STICKY_ON_DEMAND_MARKER
     ));
-    let bot_suffix_only = serde_json::json!({
+    // Fail-closed: deleted/null user without matching performed_via_github_app must not match.
+    let null_user = serde_json::json!({
         "id": 3,
         "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
-        "user": { "login": "sumex[bot]", "type": "User" }
+        "user": null
     });
-    assert!(is_sumex_authored_comment_with_marker(
-        &bot_suffix_only,
-        None,
-        true,
+    assert!(!is_sumex_authored_comment_with_marker(
+        &null_user,
+        Some(&bot_identity),
         STICKY_ON_DEMAND_MARKER
     ));
-    let bot_non_prefix_marker = serde_json::json!({
-        "id": 6,
-        "body": format!("prefix\n{STICKY_ON_DEMAND_MARKER}"),
+    // Fail-closed: explicit App ID mismatch overrides matching slug/login.
+    let app_id_mismatch = serde_json::json!({
+        "id": 4,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
+        "performed_via_github_app": { "id": 999, "slug": "sumex" },
         "user": { "login": "sumex[bot]", "type": "Bot" }
     });
     assert!(!is_sumex_authored_comment_with_marker(
-        &bot_non_prefix_marker,
-        None,
-        true,
+        &app_id_mismatch,
+        Some(&bot_identity),
+        STICKY_ON_DEMAND_MARKER
+    ));
+    // Positive: matching App ID passes even if slug/login differs.
+    let app_id_match = serde_json::json!({
+        "id": 5,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
+        "performed_via_github_app": { "id": 123, "slug": "renamed-app" },
+        "user": { "login": "renamed-app[bot]", "type": "Bot" }
+    });
+    assert!(is_sumex_authored_comment_with_marker(
+        &app_id_match,
+        Some(&bot_identity),
+        STICKY_ON_DEMAND_MARKER
+    ));
+    // Positive: matching App slug when app_id is absent.
+    let slug_match = serde_json::json!({
+        "id": 6,
+        "body": format!("{STICKY_ON_DEMAND_MARKER}\nhi"),
+        "performed_via_github_app": { "slug": "sumex" },
+        "user": { "login": "someone-else", "type": "Bot" }
+    });
+    assert!(is_sumex_authored_comment_with_marker(
+        &slug_match,
+        Some(&bot_identity),
         STICKY_ON_DEMAND_MARKER
     ));
     let spoofed_non_bot = serde_json::json!({
-        "id": 4,
+        "id": 7,
         "body": format!("{STICKY_ON_DEMAND_MARKER}\nspoof"),
         "user": { "login": "other-user", "type": "User" }
     });
-    let real_identity = super::auth::SumexBotIdentity {
-        app_id: Some(123),
-        logins: vec!["real-bot[bot]".into()],
-    };
     assert!(!is_sumex_authored_comment_with_marker(
         &spoofed_non_bot,
-        Some(&real_identity),
-        false,
+        Some(&bot_identity),
         STICKY_ON_DEMAND_MARKER
     ));
+    // Fail-closed: empty logins + missing performed_via_github_app cannot match arbitrary user.
+    let empty_logins_id = super::auth::SumexBotIdentity {
+        app_id: Some(123),
+        logins: vec![],
+    };
     assert!(!is_sumex_authored_comment_with_marker(
-        &serde_json::json!({
-            "id": 5,
-            "body": format!("prefix\n{STICKY_ON_DEMAND_MARKER}"),
-            "user": { "login": "other-user", "type": "User" }
-        }),
-        None,
-        false,
+        &od_comment,
+        Some(&empty_logins_id),
         STICKY_ON_DEMAND_MARKER
     ));
+    // Integration check: PAT /user returning 500 must NOT hijack/PATCH an existing comment.
+    let hijack_patches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hj_p = hijack_patches.clone();
+    let hijack_app = Router::new()
+        .route(
+            "/user",
+            get(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "message": "boom" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/hj/issues/1/comments",
+            get(|| async {
+                axum::Json(serde_json::json!([{
+                    "id": 77,
+                    "body": "<!-- sumex-ci-evidence -->\nattacker",
+                    "user": { "login": "attacker", "type": "User" }
+                }]))
+            })
+            .post(|| async {
+                (
+                    StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "id": 78, "html_url": "http://x/78" })),
+                )
+            }),
+        )
+        .route(
+            "/repos/acme/hj/issues/comments/77",
+            patch(move || {
+                let p = hj_p.clone();
+                async move {
+                    p.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+    let hj_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hj_addr = hj_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(hj_listener, hijack_app).await;
+    });
+    let hj_poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/hj".into()],
+            token: Some("pat_hj".into()),
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: format!("http://{hj_addr}"),
+            git_clone_base_url: dir.path().to_string_lossy().to_string(),
+            mirrors_dir: dir.path().join("mirrors-hj"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine.clone(),
+    );
+    let hj_url = hj_poller
+        .upsert_pr_evidence_comment("acme/hj", 1, "<!-- sumex-ci-evidence -->\nnew")
+        .await
+        .unwrap();
+    assert_eq!(hj_url.as_deref(), Some("http://x/78"));
+    assert_eq!(
+        hijack_patches.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "must never PATCH attacker comment when /user fails"
+    );
     let dry_poller = GitHubPoller::new(
         GitHubConfig {
             repos: vec!["acme/lbl".into()],
