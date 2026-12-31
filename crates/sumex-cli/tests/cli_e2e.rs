@@ -593,14 +593,92 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
                 .is_some_and(|s| s.contains("not assuming :8080"))
     }));
 
-    let real_wf_dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows");
-    for wf_name in [
-        "macos-smoke.yml",
-        "release-binaries.yml",
-        "release-containers.yml",
-    ] {
-        let wf_path = real_wf_dir.join(wf_name);
+    let wf_fixtures: &[(&str, &str)] = &[
+        (
+            "macos-smoke.yml",
+            r#"name: macOS CLI & installer smoke
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: macos-15
+    steps:
+      - name: Check bashism and run cargo tests
+        run: |
+          set -euo pipefail
+          if [[ -x "/opt/homebrew/bin/brew" ]]; then
+            echo "brew ready"
+          fi
+          cargo test --locked -p sumex-cli --lib
+"#,
+        ),
+        (
+            "release-binaries.yml",
+            r#"name: Release Binaries & npm SDK
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  publish-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Merge and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          shopt -s nullglob
+          assets=(*.tar.gz)
+          echo "${#assets[@]}"
+"#,
+        ),
+        (
+            "release-containers.yml",
+            r#"name: Release Containers & OCI Helm Chart
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  build-and-publish-images:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - artifact: sumex-worker-polyglot-multi-arch-container-artifact
+            dockerfile: deploy/docker/Dockerfile.worker
+            target: runtime-polyglot
+            image: sumex-worker
+            flavor: suffix=-polyglot
+            cache_from: |
+              type=gha,scope=sumex-worker-polyglot-primary-buildx-cache-layer
+              type=gha,scope=sumex-worker-shared-base-buildx-cache-layer
+              type=gha,scope=sumex-worker-extra-layer-cache-prefix-for-length
+          - artifact: sumex-worker-rust-multi-arch-container-artifact
+            dockerfile: deploy/docker/Dockerfile.worker
+            target: runtime-rust
+            image: sumex-worker
+            flavor: suffix=-rust
+            cache_from: |
+              type=gha,scope=sumex-worker-rust-primary-buildx-cache-layer
+              type=gha,scope=sumex-worker-shared-base-buildx-cache-layer
+              type=gha,scope=sumex-worker-extra-layer-cache-prefix-for-length
+    steps:
+      - name: Build multi-arch image with SBOM and SLSA provenance verification
+        run: echo build
+"#,
+        ),
+    ];
+
+    let fixture_wf_dir = repo.path().join(".github/workflows");
+    std::fs::create_dir_all(&fixture_wf_dir).unwrap();
+    for (wf_name, wf_body) in wf_fixtures {
+        let wf_path = fixture_wf_dir.join(wf_name);
+        std::fs::write(&wf_path, wf_body).unwrap();
         let out_rel = format!(".sumex/imported-{}.ts", wf_name.trim_end_matches(".yml"));
         let imp_real = Command::new(bin)
             .args([
@@ -614,10 +692,10 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
             .current_dir(repo.path())
             .output()
             .unwrap();
+        let imp_stderr = String::from_utf8_lossy(&imp_real.stderr);
         assert!(
             imp_real.status.success(),
-            "import-gha failed for {wf_name}: stderr={}",
-            String::from_utf8_lossy(&imp_real.stderr)
+            "import-gha failed for {wf_name}: stderr={imp_stderr}"
         );
         let val_real = Command::new(bin)
             .args(["validate", "--file", &out_rel, "--json"])
@@ -638,15 +716,52 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
             generated.contains("stage: \"release\""),
             "for {wf_name}:\n{generated}"
         );
+        if *wf_name == "macos-smoke.yml" {
+            assert!(
+                generated.contains("[\"bash\",\"-eo\",\"pipefail\",\"-c\""),
+                "expected bash -eo pipefail -c for {wf_name}:\n{generated}"
+            );
+            assert!(
+                generated.contains("\"CARGO_TARGET_DIR\""),
+                "expected CARGO_TARGET_DIR preserved for {wf_name}:\n{generated}"
+            );
+            assert!(
+                imp_stderr.contains("workflow_dispatch") && imp_stderr.contains("release"),
+                "expected workflow_dispatch release warning for {wf_name}: {imp_stderr}"
+            );
+        }
+        if *wf_name == "release-binaries.yml" {
+            assert!(
+                generated.contains("[\"bash\",\"-eo\",\"pipefail\",\"-c\""),
+                "expected bash -eo pipefail -c for {wf_name}:\n{generated}"
+            );
+            assert!(
+                imp_stderr.contains("GITHUB_TOKEN") && imp_stderr.contains("env_allowlist"),
+                "expected GITHUB_TOKEN warning for {wf_name}: {imp_stderr}"
+            );
+            assert!(
+                imp_stderr.contains("NPM_TOKEN") && imp_stderr.contains("env_allowlist"),
+                "expected NPM_TOKEN warning for {wf_name}: {imp_stderr}"
+            );
+        }
+        let mut step_count = 0usize;
         for line in generated.lines() {
             if let Some(rest) = line.trim().strip_prefix("step(\"")
                 && let Some((id, _)) = rest.split_once('"')
             {
+                step_count += 1;
                 assert!(
                     id.len() <= 128,
                     "step ID > 128 bytes ({}) in {wf_name}: {id}",
                     id.len()
                 );
+                if *wf_name == "release-containers.yml" {
+                    assert_eq!(
+                        id.len(),
+                        128,
+                        "expected clamped 128-byte hashed step ID in {wf_name}: {id}"
+                    );
+                }
             }
             if line.trim().starts_with("env_allowlist:") {
                 assert!(
@@ -655,5 +770,6 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
                 );
             }
         }
+        assert!(step_count >= 1, "expected imported step in {wf_name}");
     }
 }
