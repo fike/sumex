@@ -155,9 +155,13 @@ fn hermetic_git_cmd(cwd: &Path) -> Command {
 }
 
 fn run_git_capture(cmd: &mut Command, label: &str) -> Result<String, String> {
-    let out = cmd
-        .output()
-        .map_err(|e| format!("{label} spawn failed: {e}"))?;
+    let out = sumex_core::patch::run_command_with_timeout(
+        cmd,
+        sumex_core::patch::DEFAULT_GIT_LOCAL_TIMEOUT,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDOUT_BYTES,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDERR_BYTES,
+    )
+    .map_err(|e| format!("{label} failed: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "{label} failed: {}",

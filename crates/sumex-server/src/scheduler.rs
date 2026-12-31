@@ -903,13 +903,16 @@ fn git_command(repo_dir: &Path) -> Command {
 }
 
 fn git_rev_parse_head_opt(repo_dir: &Path) -> Option<String> {
-    git_command(repo_dir)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty() && sumex_core::SafeGitRev::parse(s).is_ok())
+    sumex_core::patch::run_command_with_timeout(
+        git_command(repo_dir).args(["rev-parse", "--verify", "HEAD"]),
+        sumex_core::patch::DEFAULT_GIT_LOCAL_TIMEOUT,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDOUT_BYTES,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDERR_BYTES,
+    )
+    .ok()
+    .filter(|o| o.status.success())
+    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    .filter(|s| !s.is_empty() && sumex_core::SafeGitRev::parse(s).is_ok())
 }
 
 fn git_rev_parse_head(repo_dir: &Path) -> String {
@@ -941,6 +944,7 @@ fn parse_regular_pipeline_blob_oid(ls_tree_stdout: &str) -> Option<&str> {
     Some(oid)
 }
 
+#[cfg(test)]
 fn read_bounded_utf8(reader: impl std::io::Read, max_bytes: usize) -> Option<String> {
     use std::io::Read as _;
     let mut buf = Vec::new();
@@ -955,24 +959,29 @@ fn read_bounded_utf8(reader: impl std::io::Read, max_bytes: usize) -> Option<Str
 }
 
 fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
-    use std::process::Stdio;
     if sumex_core::SafeGitRev::parse(rev).is_err() {
         return None;
     }
-    let ls_out = git_command(repo_dir)
-        .args(["ls-tree", "--", rev, ".sumex/pipeline.ts"])
-        .output()
-        .ok()?;
+    let ls_out = sumex_core::patch::run_command_with_timeout(
+        git_command(repo_dir).args(["ls-tree", "--", rev, ".sumex/pipeline.ts"]),
+        sumex_core::patch::DEFAULT_GIT_LOCAL_TIMEOUT,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDOUT_BYTES,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDERR_BYTES,
+    )
+    .ok()?;
     if !ls_out.status.success() {
         return None;
     }
     let ls_text = std::str::from_utf8(&ls_out.stdout).ok()?;
     let oid = parse_regular_pipeline_blob_oid(ls_text)?;
 
-    let size_out = git_command(repo_dir)
-        .args(["cat-file", "-s", oid])
-        .output()
-        .ok()?;
+    let size_out = sumex_core::patch::run_command_with_timeout(
+        git_command(repo_dir).args(["cat-file", "-s", oid]),
+        sumex_core::patch::DEFAULT_GIT_LOCAL_TIMEOUT,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDOUT_BYTES,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDERR_BYTES,
+    )
+    .ok()?;
     if !size_out.status.success() {
         return None;
     }
@@ -986,25 +995,17 @@ fn git_show_pipeline_at(repo_dir: &Path, rev: &str) -> Option<String> {
         return None;
     }
 
-    let mut child = git_command(repo_dir)
-        .args(["cat-file", "blob", oid])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let stdout = child.stdout.take()?;
-    let content = read_bounded_utf8(stdout, max_bytes);
-    if content.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
+    let blob_out = sumex_core::patch::run_command_with_timeout(
+        git_command(repo_dir).args(["cat-file", "blob", oid]),
+        sumex_core::patch::DEFAULT_GIT_LOCAL_TIMEOUT,
+        max_bytes as u64,
+        sumex_core::patch::DEFAULT_GIT_MAX_STDERR_BYTES,
+    )
+    .ok()?;
+    if !blob_out.status.success() || blob_out.stdout.len() > max_bytes {
         return None;
     }
-    let status = child.wait().ok()?;
-    if !status.success() {
-        return None;
-    }
-    content
+    String::from_utf8(blob_out.stdout).ok()
 }
 
 #[cfg(test)]
