@@ -41,16 +41,75 @@ Object.defineProperty(Math, "random", {
 });
 (function() {
   const OriginalDate = globalThis.Date;
-  OriginalDate.prototype.getTimezoneOffset = () => 0;
-  OriginalDate.prototype.toString = function() {
-    return this.toUTCString();
+  const isoDateTimeNoTzRe = /^[+-]?\d{4,6}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/;
+  const isoDateOnlyRe = /^[+-]?\d{4,6}(?:-\d{2}(?:-\d{2})?)?$/;
+  const explicitTzSuffixRe = /(?:GMT|UTC|Z|[+-]\d{2}:?\d{2})\s*$/i;
+  function deterministicParse(raw) {
+    const s = String(raw).trim();
+    if (isoDateTimeNoTzRe.test(s)) {
+      return OriginalDate.parse(s.replace(" ", "T") + "Z");
+    }
+    if (isoDateOnlyRe.test(s) || explicitTzSuffixRe.test(s)) {
+      return OriginalDate.parse(s);
+    }
+    return OriginalDate.parse(s + " GMT");
+  }
+  const proto = OriginalDate.prototype;
+  proto.getTimezoneOffset = () => 0;
+  for (const name of [
+    "FullYear",
+    "Month",
+    "Date",
+    "Day",
+    "Hours",
+    "Minutes",
+    "Seconds",
+    "Milliseconds",
+  ]) {
+    const utcGetter = proto["getUTC" + name];
+    if (typeof utcGetter === "function") {
+      proto["get" + name] = utcGetter;
+    }
+    const utcSetter = proto["setUTC" + name];
+    if (typeof utcSetter === "function") {
+      proto["set" + name] = utcSetter;
+    }
+  }
+  proto.getYear = function() {
+    if (Number.isNaN(this.getTime())) {
+      return NaN;
+    }
+    return this.getUTCFullYear() - 1900;
   };
-  OriginalDate.prototype.toDateString = function() {
-    return this.toUTCString().slice(0, 16);
+  proto.setYear = function(year) {
+    const n = Number(year);
+    if (Number.isNaN(n)) {
+      return this.setTime(NaN);
+    }
+    const t = Math.trunc(n);
+    const full = t >= 0 && t <= 99 ? 1900 + t : t;
+    if (Number.isNaN(this.getTime())) {
+      this.setTime(0);
+    }
+    return this.setUTCFullYear(full);
   };
-  OriginalDate.prototype.toTimeString = function() {
-    return this.toUTCString().slice(17, 25) + " GMT+0000 (Coordinated Universal Time)";
+  const utcToString = function() {
+    return Number.isNaN(this.getTime()) ? "Invalid Date" : this.toUTCString();
   };
+  const utcToDateString = function() {
+    return Number.isNaN(this.getTime()) ? "Invalid Date" : this.toUTCString().slice(0, 16);
+  };
+  const utcToTimeString = function() {
+    return Number.isNaN(this.getTime())
+      ? "Invalid Date"
+      : this.toUTCString().slice(17, 25) + " GMT+0000 (Coordinated Universal Time)";
+  };
+  proto.toString = utcToString;
+  proto.toDateString = utcToDateString;
+  proto.toTimeString = utcToTimeString;
+  proto.toLocaleString = utcToString;
+  proto.toLocaleDateString = utcToDateString;
+  proto.toLocaleTimeString = utcToTimeString;
   function DeterministicDate(...args) {
     if (!new.target) {
       return new OriginalDate(0).toUTCString();
@@ -59,18 +118,21 @@ Object.defineProperty(Math, "random", {
       return new OriginalDate(0);
     }
     if (args.length === 1) {
+      if (typeof args[0] === "string") {
+        return new OriginalDate(deterministicParse(args[0]));
+      }
       return new OriginalDate(args[0]);
     }
     return new OriginalDate(OriginalDate.UTC(...args));
   }
-  DeterministicDate.prototype = OriginalDate.prototype;
-  Object.defineProperty(OriginalDate.prototype, "constructor", {
+  DeterministicDate.prototype = proto;
+  Object.defineProperty(proto, "constructor", {
     value: DeterministicDate,
     writable: true,
     configurable: true,
   });
   DeterministicDate.now = () => 0;
-  DeterministicDate.parse = OriginalDate.parse;
+  DeterministicDate.parse = deterministicParse;
   DeterministicDate.UTC = OriginalDate.UTC;
   Object.defineProperty(globalThis, "Date", {
     value: DeterministicDate,
@@ -379,12 +441,91 @@ function __validateServices(stepId, services) {
   }
 }
 
+function __validateIdentifier(label, id) {
+  if (typeof id !== "string" || id.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (id.length > 128) {
+    throw new Error(`${label} '${id}' exceeds maximum length of 128 bytes`);
+  }
+  if (id.startsWith("-") || id.startsWith(".")) {
+    throw new Error(`${label} '${id}' must not start with '-' or '.'`);
+  }
+  if (!/^[A-Za-z0-9._:-]+$/.test(id)) {
+    throw new Error(`${label} '${id}' contains invalid characters`);
+  }
+}
+
+function __validateResources(stepId, resources) {
+  if (resources === undefined) {
+    return;
+  }
+  if (resources === null || typeof resources !== "object" || Array.isArray(resources)) {
+    throw new Error(`step '${stepId}' resources must be an object`);
+  }
+  if (resources.vcpus !== undefined) {
+    if (
+      typeof resources.vcpus !== "number" ||
+      !Number.isInteger(resources.vcpus) ||
+      resources.vcpus < 1 ||
+      resources.vcpus > 128
+    ) {
+      throw new Error(`step '${stepId}' resources.vcpus must be an integer between 1 and 128`);
+    }
+  }
+  if (resources.memory_mb !== undefined) {
+    if (
+      typeof resources.memory_mb !== "number" ||
+      !Number.isInteger(resources.memory_mb) ||
+      resources.memory_mb < 16 ||
+      resources.memory_mb > 524288
+    ) {
+      throw new Error(`step '${stepId}' resources.memory_mb must be an integer between 16 and 524288`);
+    }
+  }
+  if (resources.timeout_ms !== undefined) {
+    if (
+      typeof resources.timeout_ms !== "number" ||
+      !Number.isInteger(resources.timeout_ms) ||
+      resources.timeout_ms < 1 ||
+      resources.timeout_ms > 86400000
+    ) {
+      throw new Error(`step '${stepId}' resources.timeout_ms must be an integer between 1 and 86400000`);
+    }
+  }
+}
+
+function __validateFlakiness(stepId, flakiness) {
+  if (flakiness === undefined) {
+    return;
+  }
+  if (flakiness === null || typeof flakiness !== "object" || Array.isArray(flakiness)) {
+    throw new Error(`step '${stepId}' flakiness must be an object`);
+  }
+  if (flakiness.retry_on_fail !== undefined && typeof flakiness.retry_on_fail !== "boolean") {
+    throw new Error(`step '${stepId}' flakiness.retry_on_fail must be a boolean`);
+  }
+  if (flakiness.max_retries !== undefined) {
+    if (
+      typeof flakiness.max_retries !== "number" ||
+      !Number.isInteger(flakiness.max_retries) ||
+      flakiness.max_retries < 0 ||
+      flakiness.max_retries > 10
+    ) {
+      throw new Error(`step '${stepId}' flakiness.max_retries must be an integer between 0 and 10`);
+    }
+  }
+}
+
 function __validateScheduleSpec(label, sched) {
   if (sched === null || typeof sched !== "object" || Array.isArray(sched)) {
     throw new Error(`${label} must be an object`);
   }
   if (sched.cron === undefined && sched.interval_secs === undefined) {
     throw new Error(`${label} must specify 'cron' or 'interval_secs'`);
+  }
+  if (sched.cron !== undefined && sched.interval_secs !== undefined) {
+    throw new Error(`${label} cannot specify both 'cron' and 'interval_secs'`);
   }
   if (sched.cron !== undefined) {
     if (typeof sched.cron !== "string" || sched.cron.trim().length === 0) {
@@ -406,7 +547,19 @@ function __validateScheduleSpec(label, sched) {
   }
 }
 
+function __serializePipelineExport(val) {
+  if (val === null || typeof val !== "object" || Array.isArray(val)) {
+    throw new Error("pipeline default export must be a plain object");
+  }
+  const encoded = JSON.stringify(val);
+  if (typeof encoded !== "string") {
+    throw new Error("pipeline default export must be JSON-serializable");
+  }
+  return encoded;
+}
+
 function step(id, config) {
+  __validateIdentifier("step id", id);
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${id}' config must be an object`);
   }
@@ -433,6 +586,8 @@ function step(id, config) {
     }
   }
   __validateStaticEnv(id, config.env);
+  __validateResources(id, config.resources);
+  __validateFlakiness(id, config.flakiness);
   if (config.concurrency_group !== undefined) {
     __validateConcurrencyGroupName(`step '${id}' concurrency_group`, config.concurrency_group);
   }
@@ -458,11 +613,12 @@ function step(id, config) {
 }
 
 function definePipeline(config) {
-  if (config !== null && typeof config === "object" && !Array.isArray(config)) {
-    __validateConcurrencyLimits(config.concurrency_limits);
-    if (config.schedule !== undefined) {
-      __validateScheduleSpec("pipeline schedule", config.schedule);
-    }
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("pipeline config must be an object");
+  }
+  __validateConcurrencyLimits(config.concurrency_limits);
+  if (config.schedule !== undefined) {
+    __validateScheduleSpec("pipeline schedule", config.schedule);
   }
   return Object.assign({}, config, { schema_version: "1.0" });
 }
@@ -472,6 +628,29 @@ function parallel(steps) {
 }
 
 function evalStep(id, config) {
+  __validateIdentifier("eval id", id);
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`eval '${id}' config must be an object`);
+  }
+  if (typeof config.rubric !== "string" || config.rubric.trim().length === 0) {
+    throw new Error(`eval '${id}' rubric must be a non-empty string`);
+  }
+  if (config.depends_on !== undefined) {
+    if (!Array.isArray(config.depends_on)) {
+      throw new Error(`eval '${id}' depends_on must be an array of strings`);
+    }
+    for (const dep of config.depends_on) {
+      if (typeof dep !== "string" || dep.trim().length === 0) {
+        throw new Error(`eval '${id}' depends_on entries must be non-empty strings`);
+      }
+    }
+  }
+  if (config.model_profile !== undefined && typeof config.model_profile !== "string") {
+    throw new Error(`eval '${id}' model_profile must be a string`);
+  }
+  if (config.blocking !== undefined && typeof config.blocking !== "boolean") {
+    throw new Error(`eval '${id}' blocking must be a boolean`);
+  }
   return Object.assign({}, config, { id: id });
 }
 
@@ -727,6 +906,16 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
         }
     }
 
+    if module_record
+        .indirect_export_entries
+        .iter()
+        .any(|e| !e.is_type && e.export_name.default_export_span().is_some())
+    {
+        return Err(DslError::SandboxError(
+            "re-exports are not permitted in pipeline".to_string(),
+        ));
+    }
+
     let comment_spans: Vec<(usize, usize)> = parser_ret
         .program
         .comments
@@ -735,6 +924,8 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
         .collect();
 
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut has_direct_default_export = false;
+    let mut named_default_local: Option<String> = None;
     for stmt in &parser_ret.program.body {
         if !stmt.is_module_declaration() {
             continue;
@@ -800,6 +991,7 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
             if !js.get(decl_end..stmt_end).unwrap_or_default().contains(';') {
                 edits.push((stmt_end, stmt_end, ";".to_string()));
             }
+            has_direct_default_export = true;
             continue;
         }
 
@@ -808,6 +1000,14 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
                 return Err(DslError::SandboxError(
                     "re-exports are not permitted in pipeline".to_string(),
                 ));
+            }
+            if let Some(entry) = module_record.local_export_entries.iter().find(|e| {
+                e.statement_span == stmt_span
+                    && !e.is_type
+                    && e.export_name.default_export_span().is_some()
+            }) && let Some(local) = entry.local_name.name()
+            {
+                named_default_local = Some(local.as_str().to_string());
             }
             let after_export =
                 skip_ws_and_comments(js, &comment_spans, stmt_start + "export".len());
@@ -825,8 +1025,16 @@ fn wrap_for_sandbox(js: &str) -> Result<String, DslError> {
         body.replace_range(start..end, &replacement);
     }
 
+    let footer = if has_direct_default_export {
+        "return __serializePipelineExport(__SUMEX_EXPORT__);".to_string()
+    } else if let Some(local) = named_default_local {
+        format!("return __serializePipelineExport({local});")
+    } else {
+        "throw new Error(\"pipeline must export a default pipeline object via 'export default ...' or 'export { name as default }'\");".to_string()
+    };
+
     Ok(format!(
-        "{SDK_PRELUDE}\n(function() {{\n{body}\nreturn JSON.stringify(__SUMEX_EXPORT__);\n}})()"
+        "{SDK_PRELUDE}\n(function() {{\n{body}\n{footer}\n}})()"
     ))
 }
 
@@ -2481,6 +2689,302 @@ export default definePipeline({ name: "cap", steps: [step("ok", { command: ["tru
                     Err(DslError::SandboxError(_))
                 ),
                 "expected SandboxError for: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_424_date_utc_methods_match_utc_in_current_tz() {
+        let ts = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const d = new Date(Date.UTC(2025, 0, 2, 3, 4, 5, 678));
+            const pairs = [
+                ["getFullYear", d.getFullYear(), d.getUTCFullYear()],
+                ["getMonth", d.getMonth(), d.getUTCMonth()],
+                ["getDate", d.getDate(), d.getUTCDate()],
+                ["getDay", d.getDay(), d.getUTCDay()],
+                ["getHours", d.getHours(), d.getUTCHours()],
+                ["getMinutes", d.getMinutes(), d.getUTCMinutes()],
+                ["getSeconds", d.getSeconds(), d.getUTCSeconds()],
+                ["getMilliseconds", d.getMilliseconds(), d.getUTCMilliseconds()],
+                ["getYear", d.getYear(), 125],
+                ["offset", d.getTimezoneOffset(), 0],
+                ["toLocaleString", d.toLocaleString(), d.toUTCString()],
+                ["toLocaleDateString", d.toLocaleDateString(), d.toUTCString().slice(0, 16)],
+                ["toLocaleTimeString", d.toLocaleTimeString(), d.toUTCString().slice(17, 25) + " GMT+0000 (Coordinated Universal Time)"],
+            ];
+            for (const [label, got, want] of pairs) {
+                if (got !== want) {
+                    throw new Error(`${label}: got=${got} want=${want}`);
+                }
+            }
+            const s = new Date(0);
+            s.setFullYear(2026);
+            s.setMonth(6);
+            s.setDate(15);
+            s.setHours(23);
+            s.setMinutes(45);
+            s.setSeconds(12);
+            s.setMilliseconds(345);
+            if (s.toISOString() !== "2026-07-15T23:45:12.345Z") {
+                throw new Error(`setters drifted: ${s.toISOString()}`);
+            }
+            s.setYear(99);
+            if (s.getUTCFullYear() !== 1999) {
+                throw new Error(`setYear(99): ${s.getUTCFullYear()}`);
+            }
+            s.setYear(2030);
+            if (s.getUTCFullYear() !== 2030) {
+                throw new Error(`setYear(2030): ${s.getUTCFullYear()}`);
+            }
+            const inv = new Date(NaN);
+            if (
+                !Number.isNaN(inv.getYear()) ||
+                inv.toString() !== "Invalid Date" ||
+                inv.toDateString() !== "Invalid Date" ||
+                inv.toTimeString() !== "Invalid Date" ||
+                inv.toLocaleString() !== "Invalid Date" ||
+                inv.toLocaleDateString() !== "Invalid Date" ||
+                inv.toLocaleTimeString() !== "Invalid Date"
+            ) {
+                throw new Error("Invalid Date formatting mismatch");
+            }
+            inv.setYear(NaN);
+            if (!Number.isNaN(inv.getTime())) {
+                throw new Error("setYear(NaN) should stay invalid");
+            }
+            inv.setYear(50);
+            if (inv.getUTCFullYear() !== 1950) {
+                throw new Error(`Invalid.setYear(50): ${inv.getUTCFullYear()}`);
+            }
+            const parseChecks = [
+                ["iso-dt-t", Date.parse("2025-06-15T12:30:45"), Date.UTC(2025, 5, 15, 12, 30, 45)],
+                ["iso-dt-space", Date.parse("2025-06-15 12:30:45"), Date.UTC(2025, 5, 15, 12, 30, 45)],
+                ["iso-date-only", Date.parse("2025-06-15"), Date.UTC(2025, 5, 15, 0, 0, 0)],
+                ["explicit-tz", Date.parse("2025-06-15T12:30:45+02:00"), Date.UTC(2025, 5, 15, 10, 30, 45)],
+                ["explicit-gmt", Date.parse("15 Jun 2025 12:30:45 GMT"), Date.UTC(2025, 5, 15, 12, 30, 45)],
+                ["legacy-no-tz", Date.parse("June 15, 2025 12:30:45"), Date.UTC(2025, 5, 15, 12, 30, 45)],
+                ["ctor-iso-dt", new Date("2025-06-15T12:30:45").getTime(), Date.UTC(2025, 5, 15, 12, 30, 45)],
+                ["ctor-legacy", new Date("June 15, 2025 12:30:45").getTime(), Date.UTC(2025, 5, 15, 12, 30, 45)],
+            ];
+            for (const [label, got, want] of parseChecks) {
+                if (got !== want) {
+                    throw new Error(`parse ${label}: got=${got} want=${want}`);
+                }
+            }
+            export default definePipeline({
+                name: d.toISOString(),
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(ts).expect("UTC Date checks should pass");
+        assert_eq!(dag.name, "2025-01-02T03:04:05.678Z");
+    }
+
+    #[test]
+    fn issue_424_date_utc_pinned_across_non_utc_timezones() {
+        if std::env::var_os("SUMEX_DSL_TZ_CHILD").is_some() {
+            return;
+        }
+        let exe = std::env::current_exe().expect("current_exe");
+        for tz in [
+            "UTC",
+            "America/Sao_Paulo",
+            "Asia/Tokyo",
+            "Pacific/Chatham",
+            "BRT3",
+            "JST-9",
+            "IST-5:30",
+        ] {
+            let output = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::issue_424_date_utc_methods_match_utc_in_current_tz",
+                    "--nocapture",
+                ])
+                .env("TZ", tz)
+                .env("SUMEX_DSL_TZ_CHILD", "1")
+                .output()
+                .expect("spawn tz child test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "TZ={tz} failed: status={:?} stdout={stdout} stderr={stderr}",
+                output.status
+            );
+        }
+    }
+
+    #[test]
+    fn issue_424_export_named_default_reexport_rejection_and_missing_export_error() {
+        let named = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const cfg = definePipeline({
+                name: "named-default",
+                steps: [step("ok", { command: ["true"] })],
+            });
+            export { cfg as default };
+        "#;
+        assert_eq!(evaluate_pipeline_ts(named).unwrap().name, "named-default");
+
+        let quoted = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const cfg = definePipeline({
+                name: "quoted-default",
+                steps: [step("ok", { command: ["true"] })],
+            });
+            export { cfg as "default" };
+        "#;
+        assert_eq!(evaluate_pipeline_ts(quoted).unwrap().name, "quoted-default");
+
+        let hoisted = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export { cfg as default };
+            const cfg = definePipeline({
+                name: "hoisted-default",
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        assert_eq!(
+            evaluate_pipeline_ts(hoisted).unwrap().name,
+            "hoisted-default"
+        );
+
+        let multi = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const helper = "h";
+            const cfg = definePipeline({
+                name: "multi-default",
+                steps: [step(helper, { command: ["true"] })],
+            });
+            export { helper, cfg as default };
+        "#;
+        assert_eq!(evaluate_pipeline_ts(multi).unwrap().name, "multi-default");
+
+        let indirect_reexport = r#"
+            import { definePipeline } from "@sumex/sdk";
+            export { definePipeline as default };
+        "#;
+        let err = evaluate_pipeline_ts(indirect_reexport).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "JS sandbox execution error: re-exports are not permitted in pipeline"
+        );
+
+        let indirect_non_default = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            export { definePipeline };
+            export default definePipeline({
+                name: "indirect-non-default",
+                steps: [step("ok", { command: ["true"] })],
+            });
+        "#;
+        assert_eq!(
+            evaluate_pipeline_ts(indirect_non_default).unwrap().name,
+            "indirect-non-default"
+        );
+
+        let missing_export = r#"
+            import { definePipeline, step } from "@sumex/sdk";
+            const cfg = definePipeline({
+                name: "no-export",
+                steps: [step("ok", { command: ["true"] })],
+            });
+            void cfg;
+        "#;
+        let missing_err = evaluate_pipeline_ts(missing_export).unwrap_err();
+        assert!(
+            missing_err
+                .to_string()
+                .contains("pipeline must export a default pipeline object"),
+            "unexpected missing export error: {missing_err}"
+        );
+
+        for bad_export in [
+            "export default null;",
+            "export default 42;",
+            "export default [];",
+            "export default undefined;",
+        ] {
+            let err = evaluate_pipeline_ts(bad_export).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("pipeline default export must be a plain object"),
+                "unexpected error for {bad_export}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn issue_424_validation_parity_step_eval_schedule_resources_flakiness() {
+        let valid = r#"
+            import { definePipeline, evalStep, step } from "@sumex/sdk";
+            export default definePipeline({
+                name: "valid-424",
+                steps: [
+                    step("ok:step_1.0", {
+                        command: ["true"],
+                        resources: { vcpus: 1, memory_mb: 16, timeout_ms: 1 },
+                        flakiness: { retry_on_fail: false, max_retries: 0 },
+                    }),
+                    step("ok-max", {
+                        command: ["true"],
+                        resources: { vcpus: 128, memory_mb: 524288, timeout_ms: 86400000 },
+                        flakiness: { retry_on_fail: true, max_retries: 10 },
+                    }),
+                ],
+                evals: [
+                    evalStep("judge:1", {
+                        depends_on: ["ok:step_1.0"],
+                        model_profile: "",
+                        rubric: "Check invariants",
+                        blocking: false,
+                    }),
+                ],
+            });
+        "#;
+        let dag = evaluate_pipeline_ts(valid).unwrap();
+        assert_eq!(dag.name, "valid-424");
+        assert_eq!(dag.steps.len(), 2);
+        assert_eq!(dag.evals.len(), 1);
+
+        let long_id = "a".repeat(129);
+        let invalid_cases = [
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("", { command: ["true"] })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("-bad", { command: ["true"] })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step(".bad", { command: ["true"] })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("bad id", { command: ["true"] })] });"#.to_string(),
+            format!(
+                r#"import {{ definePipeline, step }} from "@sumex/sdk"; export default definePipeline({{ name: "x", steps: [step("{long_id}", {{ command: ["true"] }})] }});"#
+            ),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: null as any })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: { vcpus: 0 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: { vcpus: 129 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: { memory_mb: 15 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: { memory_mb: 524289 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: { timeout_ms: 0 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], resources: { timeout_ms: 86400001 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], flakiness: [] as any })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], flakiness: { retry_on_fail: "yes" as any } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], flakiness: { retry_on_fail: true, max_retries: -1 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"], flakiness: { retry_on_fail: true, max_retries: 11 } })] });"#.to_string(),
+            r#"import { definePipeline, step } from "@sumex/sdk"; export default definePipeline({ name: "x", schedule: { cron: "0 3 * * *", interval_secs: 60 }, steps: [step("a", { command: ["true"] })] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("-bad", { rubric: "ok" })] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("e", null as any)] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("e", { rubric: "   " })] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("e", { rubric: "ok", depends_on: "a" as any })] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("e", { rubric: "ok", depends_on: [""] })] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("e", { rubric: "ok", model_profile: 1 as any })] });"#.to_string(),
+            r#"import { definePipeline, evalStep, step } from "@sumex/sdk"; export default definePipeline({ name: "x", steps: [step("a", { command: ["true"] })], evals: [evalStep("e", { rubric: "ok", blocking: "no" as any })] });"#.to_string(),
+            r#"import { definePipeline } from "@sumex/sdk"; export default definePipeline(null as any);"#.to_string(),
+            r#"import { definePipeline } from "@sumex/sdk"; export default definePipeline([] as any);"#.to_string(),
+            r#"import { definePipeline } from "@sumex/sdk"; export default definePipeline("bad" as any);"#.to_string(),
+        ];
+        for case in invalid_cases {
+            assert!(
+                matches!(evaluate_pipeline_ts(&case), Err(DslError::SandboxError(_))),
+                "expected SandboxError for: {case}"
             );
         }
     }
