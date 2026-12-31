@@ -474,6 +474,11 @@ impl K8sSandboxPoolRunner {
         self.run_leases.lock().await.contains_key(run_id)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn hold_run_leases_lock_for_test(&self) -> impl Drop {
+        Arc::clone(&self.run_leases).lock_owned().await
+    }
+
     /// Temporarily evicts active cached `SandboxClaim`s for `run_id` without marking the
     /// run lease permanently released, avoiding mixed-wave poisoning when a strict step needs
     /// the sole concurrency permit.
@@ -608,7 +613,8 @@ impl K8sSandboxPoolRunner {
                         "Pool B run-scoped lease for run '{run_id}' was already released"
                     )));
                 }
-                if !inner.waiter_queue.is_empty() {
+                let has_concurrency_permit = held_concurrency_permit.is_some();
+                if !has_concurrency_permit && !inner.waiter_queue.is_empty() {
                     waiter_ticket.ensure_enqueued(
                         &mut inner,
                         step.resources.timeout_ms,
@@ -617,7 +623,7 @@ impl K8sSandboxPoolRunner {
                 }
                 let turn_ok = select_next_waiter_ticket(&inner.waiter_queue)
                     .is_none_or(|next| waiter_ticket.ticket == Some(next));
-                if turn_ok
+                if (has_concurrency_permit || turn_ok)
                     && let Some((candidate, permit)) = select_claim_with_free_slot(&inner.active)
                 {
                     let has_more = waiter_ticket.clear(&mut inner);
@@ -974,7 +980,6 @@ impl K8sSandboxPoolRunner {
                 },
             )
             .await;
-        drop(held_concurrency_permit);
         drop(_active_long_guard);
         rpc_cancel_guard.armed = false;
         drop(rpc_cancel_guard);
@@ -1000,11 +1005,13 @@ impl K8sSandboxPoolRunner {
                 }
                 slot_guard.suppress_notify();
                 drop(slot_guard);
+                drop(held_concurrency_permit);
                 drop(active);
                 cleanup_active_claim_arc(evicted).await;
                 lease.notify.notify_waiters();
             } else {
                 drop(slot_guard);
+                drop(held_concurrency_permit);
                 drop(active);
             }
         } else {
@@ -1036,11 +1043,13 @@ impl K8sSandboxPoolRunner {
                 }
                 slot_guard.suppress_notify();
                 drop(slot_guard);
+                drop(held_concurrency_permit);
                 drop(active);
                 cleanup_active_claim_arc(evicted).await;
                 lease.notify.notify_waiters();
             } else {
                 drop(slot_guard);
+                drop(held_concurrency_permit);
             }
         }
         exec_res.map_err(|e| e.err)

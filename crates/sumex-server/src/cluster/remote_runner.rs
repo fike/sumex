@@ -399,7 +399,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             let mut held_concurrency_permit: Option<sumex_runner::ConcurrencyPermitGuard> = None;
             let lease = loop {
                 if let Some(permit) = held_concurrency_permit.take() {
-                    if let Some(reserved) = self.registry.try_reserve_fast_path(
+                    if let Some(reserved) = self.registry.try_reserve_resources_excluding(
                         &self.pool,
                         &ctx.repo_id,
                         demand,
@@ -475,15 +475,20 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     allow_post_dispatch_retry,
                 )
                 .await;
-            drop(held_concurrency_permit);
             match rpc_res {
                 Ok(ok) => {
                     self.registry
                         .reset_worker_transport_failures(&lease.worker_id, lease.generation);
+                    drop(lease);
+                    drop(held_concurrency_permit);
                     resp = Some(ok);
                     break;
                 }
-                Err(DispatchFailure::Fatal(err)) => return Err(err),
+                Err(DispatchFailure::Fatal(err)) => {
+                    drop(lease);
+                    drop(held_concurrency_permit);
+                    return Err(err);
+                }
                 Err(DispatchFailure::DrainingPeer(err)) => {
                     let failed_wid = lease.worker_id.clone();
                     let failed_gen = lease.generation;
@@ -492,6 +497,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     self.registry
                         .deregister_worker_if_generation(&failed_wid, failed_gen);
                     drop(lease);
+                    drop(held_concurrency_permit);
                     if is_last {
                         return Err(err);
                     }
@@ -510,6 +516,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     self.registry
                         .record_worker_transport_failure(&failed_wid, failed_gen);
                     drop(lease);
+                    drop(held_concurrency_permit);
                     return Err(err);
                 }
                 Err(DispatchFailure::RetryablePeer(err)) => {
@@ -521,6 +528,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                         .record_worker_transport_failure(&failed_wid, failed_gen);
                     excluded_workers.insert(failed_wid.clone());
                     drop(lease);
+                    drop(held_concurrency_permit);
                     if is_last {
                         return Err(err);
                     }

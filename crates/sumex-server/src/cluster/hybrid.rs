@@ -200,12 +200,16 @@ impl LocalScheduler {
         }
     }
 
-    pub(super) fn try_acquire_fast(self: &Arc<Self>, req_vcpus: u32) -> Option<LocalPermitGuard> {
+    fn try_acquire_inner(
+        self: &Arc<Self>,
+        req_vcpus: u32,
+        respect_wait_queue: bool,
+    ) -> Option<LocalPermitGuard> {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if !st.wait_queue.is_empty() {
+        if respect_wait_queue && !st.wait_queue.is_empty() {
             return None;
         }
         if st.used_slots < st.max_slots && st.used_vcpus.saturating_add(req_vcpus) <= st.max_vcpus {
@@ -217,6 +221,17 @@ impl LocalScheduler {
             });
         }
         None
+    }
+
+    pub(super) fn try_acquire_fast(self: &Arc<Self>, req_vcpus: u32) -> Option<LocalPermitGuard> {
+        self.try_acquire_inner(req_vcpus, true)
+    }
+
+    pub(super) fn try_acquire_immediate(
+        self: &Arc<Self>,
+        req_vcpus: u32,
+    ) -> Option<LocalPermitGuard> {
+        self.try_acquire_inner(req_vcpus, false)
     }
 
     pub(super) async fn acquire_queued(self: &Arc<Self>, req_vcpus: u32) -> LocalPermitGuard {
@@ -382,7 +397,7 @@ impl HybridSpilloverRunner {
             let lp = match current_local.take() {
                 Some(p) => p,
                 None => match held_concurrency_permit.take() {
-                    Some(cp) => match self.local_scheduler.try_acquire_fast(req_vcpus) {
+                    Some(cp) => match self.local_scheduler.try_acquire_immediate(req_vcpus) {
                         Some(p) => {
                             held_concurrency_permit = Some(cp);
                             break p;
