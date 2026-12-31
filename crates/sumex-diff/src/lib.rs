@@ -134,16 +134,15 @@ pub fn parse_diff_git_paths(rest: &str) -> Vec<String> {
         }
     }
     if rest.starts_with("a/") {
-        let mut matches = rest.match_indices(" b/");
-        if let Some((idx, _)) = matches.next()
-            && matches.next().is_none()
-        {
+        for (idx, _) in rest.match_indices(" b/") {
             let l = rest.get(..idx).unwrap_or_default();
             let r = rest
                 .get(idx..)
                 .and_then(|s| s.strip_prefix(' '))
                 .unwrap_or_default();
             push_unique_p1_pair(&mut out, l, r);
+        }
+        if !out.is_empty() {
             return out;
         }
     }
@@ -153,6 +152,15 @@ pub fn parse_diff_git_paths(rest: &str) -> Vec<String> {
         push_unique_p1_pair(&mut out, l, r);
     }
     out
+}
+
+/// Returns `true` if a diff header line indicates an opaque binary patch
+/// (`GIT binary patch` or `Binary files ... and ... differ`).
+pub fn is_binary_diff_header(line: &str) -> bool {
+    line == "GIT binary patch"
+        || (line.starts_with("Binary files ")
+            && line.ends_with(" differ")
+            && line.contains(" and "))
 }
 
 /// Parses a unified-diff hunk header (`@@ -old[,count] +new[,count] @@`), returning `(old_count, new_count)`.
@@ -330,7 +338,27 @@ mod tests {
             parse_diff_git_paths("a/old name.rs b/new name.rs"),
             vec!["old name.rs".to_string(), "new name.rs".to_string()]
         );
-        assert_eq!(parse_diff_git_paths("a/x b/y b/z"), Vec::<String>::new());
+        assert_eq!(
+            parse_diff_git_paths("a/x b/y b/z"),
+            vec![
+                "x".to_string(),
+                "y b/z".to_string(),
+                "x b/y".to_string(),
+                "z".to_string()
+            ]
+        );
+        assert_eq!(
+            parse_diff_git_paths("a/old.rs c/new.rs"),
+            vec!["old.rs".to_string(), "new.rs".to_string()]
+        );
+        assert!(
+            parse_diff_git_paths("a/.sumex/pipeline.ts b/x b/y")
+                .contains(&".sumex/pipeline.ts".to_string())
+        );
+        assert!(
+            parse_diff_git_paths("a/x b/y b/.sumex/pipeline.ts")
+                .contains(&".sumex/pipeline.ts".to_string())
+        );
         assert_eq!(
             parse_diff_git_paths("x/old.rs y/new.rs"),
             vec!["old.rs".to_string(), "new.rs".to_string()]
@@ -456,5 +484,18 @@ mod tests {
         });
         assert!(trunc_seen.contains(&("GIT binary patch".to_string(), false)));
         assert!(trunc_seen.contains(&("--- a/real.rs".to_string(), false)));
+    }
+
+    #[test]
+    fn is_binary_diff_header_matches_git_binary_and_summary_lines() {
+        assert!(is_binary_diff_header("GIT binary patch"));
+        assert!(is_binary_diff_header("Binary files a/x and b/y differ"));
+        assert!(is_binary_diff_header(
+            "Binary files /dev/null and b/img.png differ"
+        ));
+        assert!(!is_binary_diff_header("Binary files a/x or b/y differ"));
+        assert!(!is_binary_diff_header("Binary files a/x and b/y same"));
+        assert!(!is_binary_diff_header("files a/x and b/y differ"));
+        assert!(!is_binary_diff_header(""));
     }
 }
