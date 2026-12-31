@@ -437,6 +437,10 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         assert init_state["clearHidden"] is True, init_state
         assert init_state["activeId"] == "bearer-token", init_state
 
+        # Dismiss button hides the error banner cleanly.
+        eval_js(cdp, sid, "document.getElementById('dismiss-error').click()")
+        assert eval_js(cdp, sid, "document.getElementById('error-banner').hidden") is True
+
         # 2. Authenticate, empty-Apply preservation, desktop layout, and Light WCAG 2.1 AA contrast.
         cdp.events.clear()
         eval_js(
@@ -492,20 +496,45 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         assert after_empty == {"authStatus": "Token active", "clearHidden": False, "errorHidden": True}, after_empty
         assert_no_contrast_failures(cdp, sid, "1440x900 light Runs")
 
-        # 3. Dark mode WCAG 2.1 AA contrast.
-        cdp.call(
-            "Emulation.setEmulatedMedia",
-            {"features": [{"name": "prefers-color-scheme", "value": "dark"}]},
-            session_id=sid,
-        )
+        # 3. Manual theme toggle (pure in-memory <meta name="color-scheme">) + Dark/Light contrast.
+        eval_js(cdp, sid, "document.getElementById('theme-toggle').click()")
         wait_for_frames(cdp, sid)
-        assert_no_contrast_failures(cdp, sid, "1440x900 dark Runs")
-        cdp.call(
-            "Emulation.setEmulatedMedia",
-            {"features": [{"name": "prefers-color-scheme", "value": "light"}]},
-            session_id=sid,
-        )
+        meta_after_toggle = eval_js(cdp, sid, "document.querySelector('meta[name=\"color-scheme\"]').getAttribute('content')")
+        assert meta_after_toggle == "dark", meta_after_toggle
+        assert_no_contrast_failures(cdp, sid, "1440x900 forced dark Runs")
+        eval_js(cdp, sid, "document.getElementById('theme-toggle').click()")
         wait_for_frames(cdp, sid)
+        meta_after_restore = eval_js(cdp, sid, "document.querySelector('meta[name=\"color-scheme\"]').getAttribute('content')")
+        assert meta_after_restore == "light dark", meta_after_restore
+
+        # Auto-refresh toggle sets aria-pressed cleanly.
+        eval_js(cdp, sid, "document.getElementById('auto-refresh-toggle').click()")
+        assert eval_js(cdp, sid, "document.getElementById('auto-refresh-toggle').getAttribute('aria-pressed')") == "true"
+        eval_js(cdp, sid, "document.getElementById('auto-refresh-toggle').click()")
+        assert eval_js(cdp, sid, "document.getElementById('auto-refresh-toggle').getAttribute('aria-pressed')") == "false"
+
+        # Runs limit selector and Run ID client filter.
+        eval_js(
+            cdp,
+            sid,
+            f"""(() => {{
+              const inp = document.getElementById('filter-run-id');
+              inp.value = {json.dumps(completed_run_id)};
+              inp.dispatchEvent(new Event('input', {{ bubbles: true }}));
+            }})()""",
+        )
+        assert eval_js(cdp, sid, "document.querySelectorAll('#runs-tbody tr').length") == 1
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const inp = document.getElementById('filter-run-id');
+              inp.value = '';
+              inp.dispatchEvent(new Event('input', { bubbles: true }));
+            })()""",
+        )
+        assert eval_js(cdp, sid, "document.querySelectorAll('#runs-tbody tr').length") >= 2
+        assert eval_js(cdp, sid, "document.getElementById('runs-limit').value") == "50"
 
         # 4. Run Detail, a11y landmarks, redacted step logs, and popstate reset.
         eval_js(
@@ -533,7 +562,10 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
               const lookupRect = lookup.getBoundingClientRect();
               const parentRect = lookup.parentElement.getBoundingClientRect();
               const btns = Array.from(document.querySelectorAll('#steps-tbody button'));
-              const labels = btns.map(b => b.getAttribute('aria-label') || '');
+              const allLabels = btns.map(b => b.getAttribute('aria-label') || '');
+              const logLabels = btns
+                .filter(b => b.textContent.trim() === 'View Logs')
+                .map(b => b.getAttribute('aria-label') || '');
               return {
                 title: document.title,
                 runSummaryAriaLive: document.getElementById('run-summary').getAttribute('aria-live'),
@@ -541,8 +573,10 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
                 logLabel: document.getElementById('log-viewer').getAttribute('aria-label') || '',
                 lookupVal: lookup.value,
                 lookupFits: lookupRect.right <= parentRect.right + 1,
-                stepLabels: labels,
-                uniqueCount: new Set(labels).size,
+                allStepLabels: allLabels,
+                allUniqueCount: new Set(allLabels).size,
+                stepLabels: logLabels,
+                uniqueCount: new Set(logLabels).size,
               };
             })()""",
         )
@@ -552,8 +586,33 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         assert detail_a11y["logLabel"].strip() != "", detail_a11y
         assert detail_a11y["lookupVal"] == completed_run_id, detail_a11y
         assert detail_a11y["lookupFits"] is True, detail_a11y
+        assert detail_a11y["allUniqueCount"] == len(detail_a11y["allStepLabels"]), detail_a11y
+        assert all(lbl.strip() != "" for lbl in detail_a11y["allStepLabels"]), detail_a11y
         assert detail_a11y["uniqueCount"] == len(detail_a11y["stepLabels"]) and detail_a11y["uniqueCount"] >= 2, detail_a11y
         assert all(lbl.startswith("View logs for step ") for lbl in detail_a11y["stepLabels"]), detail_a11y
+
+        detail_telemetry = eval_js(
+            cdp,
+            sid,
+            """({
+              summaryText: document.getElementById('run-summary').textContent,
+              stepsText: document.getElementById('steps-tbody').textContent,
+              diagText: document.getElementById('diagnostics-list').textContent,
+              hasPermalink: Boolean(document.querySelector('#steps-tbody a.step-permalink')),
+              hasDiagBadge: Boolean(document.querySelector('#diagnostics-list .badge')),
+              hasStackTrace: Boolean(document.querySelector('#diagnostics-list ol.diag-stack li')),
+              copyCount: document.querySelectorAll('#panel-run-detail button[aria-label^="Copy "]').length,
+            })""",
+        )
+        for needle in ("claude-code-agent", "claude-sonnet", "sess-408", "4200", "sha256:completed"):
+            assert needle in detail_telemetry["summaryText"], f"missing {needle!r}: {detail_telemetry}"
+        for needle in ("w-ready", "[flaky]", "queue 45 ms", "boot 110 ms"):
+            assert needle in detail_telemetry["stepsText"], f"missing {needle!r}: {detail_telemetry}"
+        assert detail_telemetry["hasPermalink"] is True, detail_telemetry
+        assert detail_telemetry["hasDiagBadge"] is True, detail_telemetry
+        assert detail_telemetry["hasStackTrace"] is True, detail_telemetry
+        assert "ERROR" in detail_telemetry["diagText"] and "src/service.rs:42" in detail_telemetry["diagText"], detail_telemetry
+        assert detail_telemetry["copyCount"] >= 4, detail_telemetry
 
         eval_js(
             cdp,
@@ -573,6 +632,36 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         log_text = eval_js(cdp, sid, "document.getElementById('log-viewer').textContent")
         assert "[REDACTED_BY_SUMEX]" in log_text, f"expected redaction marker in log: {log_text!r}"
         assert fake_secret not in log_text, "secret leaked unredacted in log viewer!"
+
+        # Log toolbar controls: tail_bytes reload, search filter, line numbers, wrap toggle, download.
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const sel = document.getElementById('log-tail-bytes');
+              sel.value = '16384';
+              sel.dispatchEvent(new Event('change', { bubbles: true }));
+            })()""",
+        )
+        cdp.pump_events(0.15)
+        eval_js(
+            cdp,
+            sid,
+            """(() => {
+              const s = document.getElementById('log-search');
+              s.value = 'last-err';
+              s.dispatchEvent(new Event('input', { bubbles: true }));
+            })()""",
+        )
+        filtered_log = eval_js(cdp, sid, "document.getElementById('log-viewer').textContent")
+        assert "last-err-line" in filtered_log and "prefix-line" not in filtered_log, filtered_log
+        eval_js(cdp, sid, "document.getElementById('log-line-numbers').click()")
+        assert eval_js(cdp, sid, "document.getElementById('log-viewer').textContent").startswith("3: last-err-line")
+        eval_js(cdp, sid, "document.getElementById('log-wrap-toggle').click()")
+        assert eval_js(cdp, sid, "document.getElementById('log-viewer').classList.contains('log-viewer-nowrap')") is True
+        eval_js(cdp, sid, "document.getElementById('log-download-btn').click()")
+        eval_js(cdp, sid, "document.getElementById('log-line-numbers').click()")
+        eval_js(cdp, sid, "document.getElementById('log-wrap-toggle').click()")
 
         # History back resets Run Detail state cleanly.
         eval_js(cdp, sid, "window.history.back()")
@@ -649,21 +738,52 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         )
         wait_for_frames(cdp, sid)
 
-        # 6. Queue tab (QueueItemStatus badges).
-        eval_js(cdp, sid, "document.getElementById('tab-queue').click()")
+        # 5b. FinOps tab (Abandonment Rate, Avg Convergence Loops, Compiler Cache, By Agent).
+        eval_js(cdp, sid, "document.getElementById('tab-finops').click()")
         wait_for_frames(cdp, sid)
-        queue_badges = eval_js(
+        finops_info = eval_js(
             cdp,
             sid,
-            """Array.from(document.querySelectorAll('#queue-tbody .badge')).map(b => ({
-              cls: b.className,
-              text: b.textContent.trim(),
-            }))""",
+            """({
+              metricsText: document.getElementById('finops-metrics').textContent,
+              ccText: document.getElementById('finops-compiler-cache').textContent,
+              agentText: document.getElementById('finops-agent-tbody').textContent,
+            })""",
         )
-        q_pairs = {(b["cls"], b["text"]) for b in queue_badges}
+        assert "Abandonment Rate" in finops_info["metricsText"], finops_info
+        assert "Avg Convergence Loops" in finops_info["metricsText"], finops_info
+        assert "Step Hits / Misses" in finops_info["ccText"], finops_info
+        assert "claude-code-agent" in finops_info["agentText"] and "claude-sonnet" in finops_info["agentText"], finops_info
+
+        # 6. Queue tab (QueueItemStatus badges + merged/rejected patch IDs).
+        eval_js(cdp, sid, "document.getElementById('tab-queue').click()")
+        wait_for_frames(cdp, sid)
+        queue_info = eval_js(
+            cdp,
+            sid,
+            """({
+              badges: Array.from(document.querySelectorAll('#queue-tbody .badge')).map(b => ({
+                cls: b.className,
+                text: b.textContent.trim(),
+              })),
+              mergedText: document.getElementById('queue-merged-list').textContent,
+              rejectedText: document.getElementById('queue-rejected-list').textContent,
+            })""",
+        )
+        q_pairs = {(b["cls"], b["text"]) for b in queue_info["badges"]}
         assert ("badge badge-info", "SPECULATING") in q_pairs, q_pairs
         assert ("badge badge-info", "PENDING") in q_pairs, q_pairs
         assert ("badge badge-ok", "PASSED_WAITING_HEAD") in q_pairs, q_pairs
+        assert "patch-merged-ok" in queue_info["mergedText"], queue_info
+        assert "patch-rejected-fail" in queue_info["rejectedText"], queue_info
+
+        # 6b. Poller & Scheduler tabs (disabled status cleanly rendered).
+        eval_js(cdp, sid, "document.getElementById('tab-poller').click()")
+        wait_for_frames(cdp, sid)
+        assert "Disabled" in eval_js(cdp, sid, "document.getElementById('poller-summary').textContent")
+        eval_js(cdp, sid, "document.getElementById('tab-scheduler').click()")
+        wait_for_frames(cdp, sid)
+        assert "Disabled" in eval_js(cdp, sid, "document.getElementById('scheduler-summary').textContent")
 
         # 7. Live SSE stream, tab-switch abort, reconnect, and run_completed.
         eval_js(cdp, sid, "document.getElementById('tab-runs').click()")
@@ -749,10 +869,21 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
         )
         assert mobile_lookup["right"] <= mobile_lookup["clientW"] + 1, f"mobile lookup overflow: {mobile_lookup}"
 
-        # 10. Verify zero errors/bad HTTP responses across all authenticated phases (2-8).
+        # 10. Verify zero errors/bad HTTP responses and zero automatic /audit/verify requests.
         assert_clean_auth_events(cdp.events, sid, "authenticated /ui flow")
 
-        # 9. Clear Token UX.
+        # 10b. On-demand Audit tab verifies the SHA-256 chain only when clicked.
+        eval_js(cdp, sid, "document.getElementById('tab-audit').click()")
+        wait_for_frames(cdp, sid)
+        eval_js(cdp, sid, "document.getElementById('verify-audit-btn').click()")
+        wait_for(
+            cdp,
+            sid,
+            "document.getElementById('audit-result').textContent.includes('VALID') && document.getElementById('audit-result').textContent.includes('1')",
+            "on-demand audit verification completed",
+        )
+
+        # 9. Clear Token UX + Escape dismisses the error banner.
         eval_js(cdp, sid, "document.getElementById('clear-token').click()")
         wait_for(
             cdp,
@@ -760,6 +891,8 @@ def run(chrome_bin: str, base_url: str, completed_run_id: str, live_run_id: str)
             "document.getElementById('auth-status').textContent.trim() === 'No token' && document.getElementById('clear-token').hidden && !document.getElementById('error-banner').hidden && document.getElementById('error-banner').textContent.includes('Unauthorized (401)')",
             "clear token returned to unauthenticated 401 state",
         )
+        eval_js(cdp, sid, "document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+        assert eval_js(cdp, sid, "document.getElementById('error-banner').hidden") is True
         print("OK: Headless Chrome CDP UI/a11y/SSE checks passed")
     finally:
         if cdp is not None:

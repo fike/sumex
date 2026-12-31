@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sumex_core::CasStore;
 use sumex_core::cas::StoredRun;
 use sumex_core::merge_queue::{QueueItemStatus, QueuedPatch};
-use sumex_policy::{AuditLog, SecretVault};
+use sumex_policy::{AuditActor, AuditLog, AuditRecord, SecretVault};
 use sumex_runner::LocalIsolatedRunner;
 use sumex_server::cluster::WorkerRegistry;
 use sumex_server::engine::{SumexEngine, pb};
@@ -172,6 +172,16 @@ fn seed_merge_queue(engine: &SumexEngine) -> Result<()> {
         extra_files: Vec::new(),
         status: QueueItemStatus::Pending,
     };
+    if !mq.enqueue(mk_patch("patch-merged-ok", "src/merged.rs")) {
+        bail!("failed to enqueue patch-merged-ok");
+    }
+    let _ = mq.plan_speculative_batches(4);
+    mq.report_outcome("patch-merged-ok", true);
+    if !mq.enqueue(mk_patch("patch-rejected-fail", "src/rejected.rs")) {
+        bail!("failed to enqueue patch-rejected-fail");
+    }
+    let _ = mq.plan_speculative_batches(4);
+    mq.report_outcome("patch-rejected-fail", false);
     if !mq.enqueue(mk_patch("patch-head-spec", "src/head.rs")) {
         bail!("failed to enqueue patch-head-spec");
     }
@@ -218,7 +228,28 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
     let cas = CasStore::open(dir.path().join("data"))
         .await
         .context("open cas")?;
-    let audit = AuditLog::open(dir.path().join("data/audit.jsonl")).context("open audit")?;
+    let mut audit = AuditLog::open(dir.path().join("data/audit.jsonl")).context("open audit")?;
+    audit
+        .append(AuditRecord {
+            timestamp_unix_ms: 1_744_122_130_000,
+            actor: AuditActor {
+                kind: "AGENT".into(),
+                identity: "claude-code-agent".into(),
+                model_name: Some("claude-sonnet".into()),
+                model_version: None,
+                session_id: Some("sess-408".into()),
+                origin_ref: None,
+            },
+            run_id: COMPLETED_RUN_ID.into(),
+            repo_id: "acme/platform-service".into(),
+            base_commit: "deadbeef1234".into(),
+            virtual_tree_hash: "sha256:completed".into(),
+            run_state: "BLOCKED_BY_POLICY".into(),
+            policy_decision: "HUMAN_REVIEW_REQUIRED".into(),
+            risk_level: "HIGH".into(),
+            provenance_cas_hash: String::new(),
+        })
+        .context("append audit record")?;
     let token = format!("sumex-ui-cdp-{}", "t".repeat(16));
     let fake_secret = format!("ghp_{}", "z".repeat(36));
     let mut vault = SecretVault::new();
@@ -265,8 +296,11 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
             "cache_hit": "NONE",
             "duration_ms": 1300,
             "exit_code": 1,
-            "flaky_detected": false,
+            "flaky_detected": true,
             "runner_backend": "overlay",
+            "worker_id": "w-ready",
+            "queue_wait_ms": 45,
+            "vm_boot_ms": 110,
             "raw_log_cas_hash": fail_log_hash
         }
     ])
@@ -293,6 +327,11 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
         diagnostics_json: sample_diagnostics_json(COMPLETED_RUN_ID, &fail_log_hash),
         actor_id: "claude-code-agent".into(),
         actor_kind: "AGENT".into(),
+        model_name: Some("claude-sonnet".into()),
+        session_id: Some("sess-408".into()),
+        attempt_number: 2,
+        tokens_saved: 4200,
+        compute_vcpu_ms: 9800,
         cache_hits_exact: 3,
         cache_hits_ast: 2,
         cache_misses: 1,
