@@ -1542,7 +1542,7 @@ async fn run_server_with_shutdown(
     )
     .with_runtime_secrets(runtime_secrets)
     .with_worker_auth_tokens(
-        effective_worker_token.clone(),
+        args.worker_auth_token.clone(),
         args.kata_worker_auth_token.clone(),
     )
     .with_compiler_cache_auth_tokens(
@@ -3720,5 +3720,79 @@ secrets_file = "{}"
             .expect("shutdown must finish promptly once active run drains")
             .unwrap();
         assert!(finished.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn issue_455_run_server_rejects_admin_auth_token_on_compiler_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let admin_tok = format!("adm_{}", "z".repeat(24));
+        let mut args = Args::parse_from([
+            "sumex-server",
+            "--grpc-addr",
+            "127.0.0.1:0",
+            "--http-addr",
+            &http_addr.to_string(),
+            "--auth-token",
+            &admin_tok,
+            "--runner",
+            "local",
+            "--gc-interval-secs",
+            "0",
+            "--scheduler-tick-secs",
+            "0",
+        ]);
+        args.data_dir = dir.path().join("data");
+        args.repo_root = Some(dir.path().to_path_buf());
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(run_server_with_shutdown(args, Some(rx)));
+
+        let client = reqwest::Client::new();
+        let cache_url = format!("http://{http_addr}/cache/sccache/probe/key1");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let put_status = loop {
+            match client
+                .put(&cache_url)
+                .header("authorization", format!("Bearer {admin_tok}"))
+                .body("payload")
+                .send()
+                .await
+            {
+                Ok(resp) => break resp.status(),
+                Err(_) if std::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(e) => panic!("server did not listen in time: {e}"),
+            }
+        };
+        assert_eq!(put_status, reqwest::StatusCode::UNAUTHORIZED);
+
+        let get_status = client
+            .get(&cache_url)
+            .header("authorization", format!("Bearer {admin_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(get_status, reqwest::StatusCode::UNAUTHORIZED);
+
+        let runs_status = client
+            .get(format!("http://{http_addr}/runs"))
+            .header("authorization", format!("Bearer {admin_tok}"))
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(runs_status, reqwest::StatusCode::OK);
+
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
     }
 }

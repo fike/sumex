@@ -72,7 +72,10 @@ pub struct HttpState {
     pub github_poller: Option<Arc<GitHubPoller>>,
     pub scheduler: Option<Arc<PipelineScheduler>>,
     pub(super) rate_limiter: HttpRateLimiter,
+    pub(super) compiler_cache_rate_limiter: HttpRateLimiter,
+    pub(super) ui_rate_limiter: HttpRateLimiter,
     pub(super) http_concurrency: Arc<tokio::sync::Semaphore>,
+    pub(super) ui_concurrency: Arc<tokio::sync::Semaphore>,
     pub(super) compiler_cache_concurrency: Arc<tokio::sync::Semaphore>,
     pub(super) sse_semaphore: Arc<tokio::sync::Semaphore>,
     pub(super) sse_idle_timeout: Duration,
@@ -90,7 +93,13 @@ pub fn build_http_router(
         github_poller,
         scheduler,
         rate_limiter: HttpRateLimiter::new(sec.rate_limit_per_sec, sec.rate_limit_burst),
+        compiler_cache_rate_limiter: HttpRateLimiter::new(
+            sec.compiler_cache_rate_limit_per_sec,
+            sec.compiler_cache_rate_limit_burst,
+        ),
+        ui_rate_limiter: HttpRateLimiter::new(sec.ui_rate_limit_per_sec, sec.ui_rate_limit_burst),
         http_concurrency: Arc::new(tokio::sync::Semaphore::new(sec.max_http_concurrency.max(1))),
+        ui_concurrency: Arc::new(tokio::sync::Semaphore::new(sec.max_ui_concurrency.max(1))),
         compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(
             sec.max_http_concurrency.max(64),
         )),
@@ -197,7 +206,9 @@ pub(super) async fn ui_public_guard_middleware(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Result<Response, StatusCode> {
-    if request.uri().path().starts_with("/runs/") && !ui::prefers_html(request.headers()) {
+    let is_authenticated_api =
+        request.uri().path().starts_with("/runs/") && !ui::prefers_html(request.headers());
+    if is_authenticated_api {
         let auth = request
             .headers()
             .get("authorization")
@@ -215,11 +226,15 @@ pub(super) async fn ui_public_guard_middleware(
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty()),
     )?;
-    if !state.rate_limiter.allow() {
+    let (limiter, concurrency) = if is_authenticated_api {
+        (&state.rate_limiter, &state.http_concurrency)
+    } else {
+        (&state.ui_rate_limiter, &state.ui_concurrency)
+    };
+    if !limiter.allow() {
         return Err(StatusCode::TOO_MANY_REQUESTS);
     }
-    let _http_permit = state
-        .http_concurrency
+    let _http_permit = concurrency
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -2381,7 +2396,12 @@ export default definePipeline({
             expected_scheme: "http".into(),
             rate_limit_per_sec: 1,
             rate_limit_burst: 20,
+            compiler_cache_rate_limit_per_sec: 600,
+            compiler_cache_rate_limit_burst: 1200,
+            ui_rate_limit_per_sec: 30,
+            ui_rate_limit_burst: 60,
             max_http_concurrency: 16,
+            max_ui_concurrency: 32,
             max_sse_connections: 1,
             sse_idle_timeout: Duration::from_millis(80),
         };
@@ -3623,7 +3643,10 @@ export default definePipeline({
             github_poller: None,
             scheduler: None,
             rate_limiter: HttpRateLimiter::new(100, 100),
+            compiler_cache_rate_limiter: HttpRateLimiter::new(100, 100),
+            ui_rate_limiter: HttpRateLimiter::new(100, 100),
             http_concurrency: Arc::new(tokio::sync::Semaphore::new(0)),
+            ui_concurrency: Arc::new(tokio::sync::Semaphore::new(8)),
             compiler_cache_concurrency: Arc::new(tokio::sync::Semaphore::new(64)),
             sse_semaphore: Arc::new(tokio::sync::Semaphore::new(10)),
             sse_idle_timeout: Duration::from_secs(5),
@@ -3994,7 +4017,12 @@ export default definePipeline({
             expected_scheme: "http".into(),
             rate_limit_per_sec: 100,
             rate_limit_burst: 100,
+            compiler_cache_rate_limit_per_sec: 600,
+            compiler_cache_rate_limit_burst: 1200,
+            ui_rate_limit_per_sec: 30,
+            ui_rate_limit_burst: 60,
             max_http_concurrency: 16,
+            max_ui_concurrency: 32,
             max_sse_connections: 8,
             sse_idle_timeout: Duration::from_millis(60),
         };
