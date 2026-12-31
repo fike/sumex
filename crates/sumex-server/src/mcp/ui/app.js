@@ -3,7 +3,14 @@
 (() => {
   // Stored strictly in page memory; never persisted to browser storage, cookies, or URLs.
   let bearerToken = "";
+  let authState = "none";
+  let authEpoch = 0;
   let activeRunId = "";
+  let runDetailAbort = null;
+  let runDetailRequestSeq = 0;
+  let refreshAbort = null;
+  let refreshSeq = 0;
+  let refreshInFlight = false;
   let streamAbort = null;
   let streamTimer = null;
   let streamDetailTimer = null;
@@ -24,6 +31,7 @@
   let autoRefreshTimer = null;
   let lastCopyAnnouncement = "";
   const copyTimers = new WeakMap();
+  const copyOriginalLabels = new WeakMap();
 
   const RUNS_PAGE_SIZE = 25;
   const AUTO_REFRESH_MS = 15000;
@@ -175,12 +183,21 @@
     if (button) {
       const prevTimer = copyTimers.get(button);
       if (prevTimer !== undefined) window.clearTimeout(prevTimer);
+      if (!copyOriginalLabels.has(button)) {
+        copyOriginalLabels.set(button, button.textContent || "Copy");
+      }
       button.removeAttribute("data-copied");
       button.removeAttribute("data-failed");
       button.setAttribute(ok ? "data-copied" : "data-failed", "");
+      button.textContent = ok ? "Copied" : "Failed";
       const timer = window.setTimeout(() => {
         button.removeAttribute("data-copied");
         button.removeAttribute("data-failed");
+        const originalLabel = copyOriginalLabels.get(button);
+        if (originalLabel !== undefined) {
+          button.textContent = originalLabel;
+          copyOriginalLabels.delete(button);
+        }
         copyTimers.delete(button);
       }, 2000);
       copyTimers.set(button, timer);
@@ -254,19 +271,107 @@
     autoRefreshBtn.setAttribute("aria-pressed", "true");
     autoRefreshBtn.textContent = "Auto-refresh: On";
     autoRefreshTimer = window.setInterval(() => {
-      if (!document.hidden) refreshAll();
+      if (!document.hidden) refreshAll({ auto: true });
     }, AUTO_REFRESH_MS);
     setStatus("Auto-refresh enabled (15s interval; Audit remains on demand).");
   }
 
   function updateAuthStatus() {
-    if (bearerToken) {
+    if (bearerToken && authState === "active") {
       authStatus.textContent = "Token active";
       clearTokenBtn.hidden = false;
+    } else if (bearerToken && authState === "checking") {
+      authStatus.textContent = "Checking token...";
+      clearTokenBtn.hidden = false;
+    } else if (!bearerToken && authState === "rejected") {
+      authStatus.textContent = "Token rejected";
+      clearTokenBtn.hidden = true;
     } else {
       authStatus.textContent = "No token";
       clearTokenBtn.hidden = true;
     }
+  }
+
+  function makeAbortError() {
+    if (typeof DOMException === "function") {
+      return new DOMException("Aborted", "AbortError");
+    }
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    return err;
+  }
+
+  function isAbortError(err) {
+    return Boolean(err && err.name === "AbortError");
+  }
+
+  function abortRunDetailRequest() {
+    runDetailRequestSeq += 1;
+    if (runDetailAbort) {
+      runDetailAbort.abort();
+      runDetailAbort = null;
+    }
+  }
+
+  function clearRenderedTelemetry() {
+    stopStream();
+    abortRunDetailRequest();
+    resetRunDetailState();
+
+    allFetchedRuns = [];
+    runsPage = 1;
+    runsTbody.replaceChildren();
+    runsPagination.hidden = true;
+    runsPageInfo.textContent = "Page 1 of 1";
+    runsPagePrev.disabled = true;
+    runsPageNext.disabled = true;
+    runsEmpty.hidden = true;
+
+    finopsMetrics.replaceChildren();
+    finopsCompilerCache.replaceChildren();
+    finopsRepoTbody.replaceChildren();
+    finopsEmpty.hidden = true;
+    finopsAgentTbody.replaceChildren();
+    finopsAgentEmpty.hidden = true;
+
+    clusterSummary.replaceChildren();
+    clusterTbody.replaceChildren();
+    clusterEmpty.hidden = true;
+
+    queueSummary.replaceChildren();
+    queueTbody.replaceChildren();
+    queueEmpty.hidden = true;
+    queueMergedList.replaceChildren();
+    queueMergedEmpty.hidden = true;
+    queueRejectedList.replaceChildren();
+    queueRejectedEmpty.hidden = true;
+
+    pollerSummary.replaceChildren();
+    pollerPrsTbody.replaceChildren();
+    pollerPrsEmpty.hidden = true;
+    pollerEventsTbody.replaceChildren();
+    pollerEventsEmpty.hidden = true;
+
+    schedulerSummary.replaceChildren();
+    schedulerRunsTbody.replaceChildren();
+    schedulerEmpty.hidden = true;
+
+    auditResult.replaceChildren(
+      el("p", "empty-state", "Click Verify Audit Chain to validate the audit log."),
+    );
+  }
+
+  function handleUnauthorized() {
+    stopAutoRefresh();
+    stopStream();
+    if (bearerToken) {
+      bearerToken = "";
+      authState = "rejected";
+      authEpoch += 1;
+      clearRenderedTelemetry();
+    }
+    updateAuthStatus();
+    tokenInput.focus();
   }
 
   function authHeaders(accept) {
@@ -283,6 +388,7 @@
   }
 
   async function apiGetJson(url, signal) {
+    const reqEpoch = authEpoch;
     const resp = await fetch(url, {
       method: "GET",
       headers: authHeaders("application/json"),
@@ -290,9 +396,9 @@
       credentials: "same-origin",
       signal,
     });
+    if (reqEpoch !== authEpoch) throw makeAbortError();
     if (resp.status === 401) {
-      stopAutoRefresh();
-      tokenInput.focus();
+      handleUnauthorized();
       throw httpError(
         "Unauthorized (401). Enter a valid Bearer token above and click Apply.",
         401,
@@ -307,7 +413,13 @@
     if (!resp.ok) {
       throw httpError("Request failed (" + resp.status + "): " + url, resp.status);
     }
-    return resp.json();
+    const data = await resp.json();
+    if (reqEpoch !== authEpoch) throw makeAbortError();
+    if (bearerToken && authState !== "active") {
+      authState = "active";
+      updateAuthStatus();
+    }
+    return data;
   }
 
   function isTerminalRunState(state) {
@@ -420,6 +532,7 @@
       try {
         await openRunDetail(id, true);
       } catch (err) {
+        if (isAbortError(err)) return;
         setError(err instanceof Error ? err.message : String(err));
       }
     });
@@ -489,6 +602,8 @@
       streamAbort.abort();
       streamAbort = null;
     }
+    streamRunId = "";
+    streamAttempt = 0;
     streamToggleBtn.textContent = "Stream Events";
   }
 
@@ -613,6 +728,7 @@
     streamToggleBtn.textContent = "Stop Stream";
     setStatus("Streaming live events for " + runId + "...");
     try {
+      const reqEpoch = authEpoch;
       const resp = await fetch("/runs/" + encodeURIComponent(runId) + "/events", {
         method: "GET",
         headers: authHeaders("text/event-stream"),
@@ -620,9 +736,11 @@
         credentials: "same-origin",
         signal: myAbort.signal,
       });
+      if (reqEpoch !== authEpoch || streamAbort !== myAbort || streamUserStopped) {
+        return;
+      }
       if (resp.status === 401) {
-        tokenInput.focus();
-        stopStream();
+        handleUnauthorized();
         setError("Unauthorized (401) opening event stream. Enter a valid Bearer token and click Apply.");
         return;
       }
@@ -639,11 +757,18 @@
       if (!resp.ok || !resp.body) {
         throw new Error("Event stream failed (" + resp.status + ")");
       }
+      if (bearerToken && authState !== "active") {
+        authState = "active";
+        updateAuthStatus();
+      }
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let buffer = "";
       while (true) {
         const chunk = await reader.read();
+        if (reqEpoch !== authEpoch || streamAbort !== myAbort || streamUserStopped) {
+          return;
+        }
         if (chunk.done) break;
         buffer += decoder.decode(chunk.value, { stream: true });
         const parts = buffer.split(/\r?\n\r?\n/);
@@ -661,7 +786,7 @@
         scheduleStreamReconnect(runId);
       }
     } catch (err) {
-      if (err && err.name === "AbortError") return;
+      if (isAbortError(err)) return;
       if (streamRunId === runId && !streamUserStopped) {
         setError(err instanceof Error ? err.message : String(err));
         stopStream();
@@ -731,7 +856,7 @@
     renderFilteredRuns();
   }
 
-  async function loadRuns() {
+  async function loadRuns(signal) {
     const params = new URLSearchParams();
     const repo = filterRepoInput.value.trim();
     const state = filterStateSelect.value.trim();
@@ -743,11 +868,11 @@
     if (state) params.set("state", state);
     params.set("limit", String(clampedLimit));
     const qs = params.toString();
-    const data = await apiGetJson("/runs" + (qs ? "?" + qs : ""));
+    const data = await apiGetJson("/runs" + (qs ? "?" + qs : ""), signal);
     renderRuns(data);
   }
 
-  function highlightStepFromHash() {
+  function highlightStepFromHash(shouldScroll) {
     const hash = window.location.hash || "";
     const rawStep = hash.startsWith("#step-") ? hash.slice("#step-".length) : "";
     let targetStep = "";
@@ -764,7 +889,7 @@
       const sid = tr.getAttribute("data-step-id") || "";
       const matched = Boolean(targetStep) && sid === targetStep;
       tr.classList.toggle("step-highlighted", matched);
-      if (matched && typeof tr.scrollIntoView === "function") {
+      if (Boolean(shouldScroll) && matched && typeof tr.scrollIntoView === "function") {
         tr.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
       }
     }
@@ -872,16 +997,23 @@
   }
 
   function clearActiveLog() {
+    logRequestSeq += 1;
+    if (logAbort) {
+      logAbort.abort();
+      logAbort = null;
+    }
     activeLogStepId = "";
     activeLogRawText = "";
     activeLogMetaBase = "";
+    logViewer.removeAttribute("aria-busy");
     logMeta.textContent = "Select a step log button above to view redacted output.";
     logViewer.textContent = "";
   }
 
   async function loadStepLogs(runId, stepId) {
     if (logAbort) logAbort.abort();
-    logAbort = new AbortController();
+    const myAbort = new AbortController();
+    logAbort = myAbort;
     const seq = (logRequestSeq += 1);
     const tailBytes = Number(logTailSelect.value || 65536);
     const clampedTail = Number.isFinite(tailBytes)
@@ -896,8 +1028,8 @@
       String(clampedTail);
     logViewer.setAttribute("aria-busy", "true");
     try {
-      const data = await apiGetJson(url, logAbort.signal);
-      if (seq !== logRequestSeq) return;
+      const data = await apiGetJson(url, myAbort.signal);
+      if (seq !== logRequestSeq || runId !== activeRunId) return;
       activeLogStepId = String(data.step_id || stepId);
       activeLogRawText = String(data.log || "");
       activeLogMetaBase =
@@ -913,8 +1045,8 @@
         (data.truncated ? " (tail truncated)" : "");
       renderLogViewer();
     } catch (err) {
-      if (err && err.name === "AbortError") return;
-      if (seq !== logRequestSeq) return;
+      if (isAbortError(err)) return;
+      if (seq !== logRequestSeq || runId !== activeRunId) return;
       activeLogStepId = "";
       activeLogRawText = "";
       activeLogMetaBase = "";
@@ -922,6 +1054,9 @@
       logMeta.textContent = "Failed to load logs for step " + stepId + ".";
       throw err;
     } finally {
+      if (logAbort === myAbort) {
+        logAbort = null;
+      }
       if (seq === logRequestSeq) {
         logViewer.removeAttribute("aria-busy");
       }
@@ -1146,6 +1281,7 @@
         try {
           await loadStepLogs(activeRunId, sid);
         } catch (err) {
+          if (isAbortError(err)) return;
           setError(err instanceof Error ? err.message : String(err));
         }
       });
@@ -1165,13 +1301,14 @@
     }
     stepsTbody.replaceChildren(...stepRows);
     stepsEmpty.hidden = stepRows.length > 0;
-    highlightStepFromHash();
+    highlightStepFromHash(false);
     renderDiagnostics(run.diagnostics, advisorySteps);
   }
 
   async function openRunDetail(runId, pushHistory) {
     if (!runId) return;
-    stopStream();
+    const loaded = await loadRunDetail(runId, { clearLog: true });
+    if (!loaded) return;
     lookupRunInput.value = runId;
     selectTab(document.getElementById("tab-run-detail"), false);
     if (pushHistory && window.history && typeof window.history.pushState === "function") {
@@ -1180,21 +1317,56 @@
         window.history.pushState({ runId }, "", targetPath);
       }
     }
-    await loadRunDetail(runId, true);
+    highlightStepFromHash(true);
   }
 
-  async function loadRunDetail(runId, clearLog) {
-    if (!runId) return;
-    if (clearLog) {
-      logSearchInput.value = "";
-      clearActiveLog();
+  async function loadRunDetail(runId, options) {
+    if (!runId) return false;
+    const clearLog =
+      typeof options === "boolean" ? options : Boolean(options && options.clearLog);
+    const externalSignal =
+      options && typeof options === "object" ? options.signal : undefined;
+    if (runDetailAbort) runDetailAbort.abort();
+    const myAbort = new AbortController();
+    runDetailAbort = myAbort;
+    const seq = (runDetailRequestSeq += 1);
+    let onExternalAbort = null;
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        myAbort.abort();
+      } else {
+        onExternalAbort = () => myAbort.abort();
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
     }
-    const run = await apiGetJson("/runs/" + encodeURIComponent(runId));
-    renderRunDetail(run);
+    try {
+      const run = await apiGetJson(
+        "/runs/" + encodeURIComponent(runId),
+        myAbort.signal,
+      );
+      if (seq !== runDetailRequestSeq || myAbort.signal.aborted) return false;
+      if (clearLog) {
+        stopStream();
+        logSearchInput.value = "";
+        clearActiveLog();
+      }
+      renderRunDetail(run);
+      return true;
+    } catch (err) {
+      if (isAbortError(err) || seq !== runDetailRequestSeq) return false;
+      throw err;
+    } finally {
+      if (externalSignal && onExternalAbort) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+      if (runDetailAbort === myAbort) {
+        runDetailAbort = null;
+      }
+    }
   }
 
-  async function loadFinOps() {
-    const data = await apiGetJson("/finops");
+  async function loadFinOps(signal) {
+    const data = await apiGetJson("/finops", signal);
     finopsMetrics.replaceChildren();
     appendStat(finopsMetrics, "Total Runs", data.total_runs ?? 0);
     appendStat(
@@ -1327,8 +1499,8 @@
     finopsAgentEmpty.hidden = agentRows.length > 0;
   }
 
-  async function loadCluster() {
-    const data = await apiGetJson("/cluster/status");
+  async function loadCluster(signal) {
+    const data = await apiGetJson("/cluster/status", signal);
     clusterSummary.replaceChildren();
     if (!data || !data.enabled) {
       appendStat(clusterSummary, "Cluster Mode", "Disabled");
@@ -1406,8 +1578,8 @@
     emptyEl.hidden = items.length > 0;
   }
 
-  async function loadQueue() {
-    const data = await apiGetJson("/queue");
+  async function loadQueue(signal) {
+    const data = await apiGetJson("/queue", signal);
     const active = Array.isArray(data && data.active) ? data.active : [];
     const merged = Array.isArray(data && data.merged) ? data.merged : [];
     const rejected = Array.isArray(data && data.rejected) ? data.rejected : [];
@@ -1437,8 +1609,8 @@
     renderIdList(queueRejectedList, queueRejectedEmpty, rejected);
   }
 
-  async function loadPoller() {
-    const data = await apiGetJson("/github/status");
+  async function loadPoller(signal) {
+    const data = await apiGetJson("/github/status", signal);
     pollerSummary.replaceChildren();
     if (!data || !data.enabled) {
       appendStat(pollerSummary, "Poller Mode", "Disabled");
@@ -1506,8 +1678,8 @@
     pollerEventsEmpty.hidden = evRows.length > 0;
   }
 
-  async function loadScheduler() {
-    const data = await apiGetJson("/scheduler/status");
+  async function loadScheduler(signal) {
+    const data = await apiGetJson("/scheduler/status", signal);
     schedulerSummary.replaceChildren();
     if (!data || !data.enabled) {
       appendStat(schedulerSummary, "Scheduler Mode", "Disabled");
@@ -1563,37 +1735,60 @@
       }
       auditResult.replaceChildren(...nodes);
     } catch (err) {
+      if (isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       auditResult.replaceChildren(el("p", "meta-line", "Verification failed: " + msg));
       setError(msg);
     }
   }
 
-  async function refreshAll() {
-    clearBanner(errorBanner);
+  async function refreshAll(options) {
+    const opts = options && typeof options === "object" ? options : {};
+    const isAuto = Boolean(opts.auto);
+    const force = Boolean(opts.force);
+    if (refreshInFlight && !force) return;
+    if (refreshAbort) refreshAbort.abort();
+    const myAbort = new AbortController();
+    refreshAbort = myAbort;
+    const seq = (refreshSeq += 1);
+    refreshInFlight = true;
+    const reqEpoch = authEpoch;
+    const streamActive = Boolean(streamAbort || streamTimer !== null);
+    if (!isAuto) {
+      clearBanner(errorBanner);
+    }
     mainContent.setAttribute("aria-busy", "true");
     try {
       const tasks = [
-        loadRuns(),
-        loadFinOps(),
-        loadCluster(),
-        loadQueue(),
-        loadPoller(),
-        loadScheduler(),
+        loadRuns(myAbort.signal),
+        loadFinOps(myAbort.signal),
+        loadCluster(myAbort.signal),
+        loadQueue(myAbort.signal),
+        loadPoller(myAbort.signal),
+        loadScheduler(myAbort.signal),
       ];
-      if (activeRunId) {
-        tasks.push(loadRunDetail(activeRunId, false));
+      if (activeRunId && !(isAuto && streamActive)) {
+        tasks.push(
+          loadRunDetail(activeRunId, { clearLog: false, signal: myAbort.signal }),
+        );
       }
       const results = await Promise.allSettled(tasks);
+      if (seq !== refreshSeq || myAbort.signal.aborted) {
+        return;
+      }
       const failures = [];
       let sawUnauthorized = false;
       for (const r of results) {
         if (r.status === "rejected") {
+          if (isAbortError(r.reason)) continue;
           if (r.reason && r.reason.status === 401) {
             sawUnauthorized = true;
           }
           failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
         }
+      }
+      if (reqEpoch !== authEpoch && !sawUnauthorized) {
+        return;
       }
       if (failures.length > 0) {
         setError(
@@ -1602,10 +1797,19 @@
             : failures[0],
         );
       } else {
-        setStatus("Telemetry refreshed at " + new Date().toISOString().slice(11, 19) + "Z.");
+        const streamStillActive = Boolean(streamAbort || streamTimer !== null);
+        if (!(isAuto && streamStillActive)) {
+          setStatus("Telemetry refreshed at " + new Date().toISOString().slice(11, 19) + "Z.");
+        }
       }
     } finally {
-      mainContent.removeAttribute("aria-busy");
+      if (refreshAbort === myAbort) {
+        refreshAbort = null;
+      }
+      if (seq === refreshSeq) {
+        refreshInFlight = false;
+        mainContent.removeAttribute("aria-busy");
+      }
     }
   }
 
@@ -1613,18 +1817,23 @@
     ev.preventDefault();
     const candidate = tokenInput.value.trim();
     if (!candidate) return;
+    authEpoch += 1;
     bearerToken = candidate;
+    authState = "checking";
     tokenInput.value = "";
     updateAuthStatus();
-    refreshAll();
+    refreshAll({ force: true });
   });
 
   clearTokenBtn.addEventListener("click", () => {
+    authEpoch += 1;
     stopAutoRefresh();
     bearerToken = "";
+    authState = "none";
     tokenInput.value = "";
+    clearRenderedTelemetry();
     updateAuthStatus();
-    refreshAll();
+    refreshAll({ force: true });
   });
 
   refreshAllBtn.addEventListener("click", () => refreshAll());
@@ -1644,6 +1853,7 @@
     try {
       await loadRuns();
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   });
@@ -1659,6 +1869,7 @@
     try {
       await loadRuns();
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   });
@@ -1681,6 +1892,7 @@
     try {
       await loadStepLogs(activeRunId, activeLogStepId);
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   });
@@ -1731,11 +1943,13 @@
     try {
       await openRunDetail(id, true);
     } catch (err) {
+      if (isAbortError(err)) return;
       setError(err instanceof Error ? err.message : String(err));
     }
   });
 
   function resetRunDetailState() {
+    abortRunDetailRequest();
     activeRunId = "";
     document.title = "Sumex Run Inspector";
     lookupRunInput.value = "";
@@ -1759,6 +1973,7 @@
       try {
         await openRunDetail(id, false);
       } catch (err) {
+        if (isAbortError(err)) return;
         setError(err instanceof Error ? err.message : String(err));
       }
     } else {
@@ -1768,7 +1983,7 @@
   });
 
   streamToggleBtn.addEventListener("click", () => {
-    if (streamAbort) {
+    if (streamAbort || streamTimer !== null) {
       stopStream();
       setStatus("Live event stream stopped.");
     } else if (activeRunId) {
@@ -1776,7 +1991,7 @@
     }
   });
 
-  window.addEventListener("hashchange", highlightStepFromHash);
+  window.addEventListener("hashchange", () => highlightStepFromHash(true));
 
   // Route deep links (/runs/<id> or /ui/runs/<id>) straight to Run Detail.
   function detectInitialRunId() {
@@ -1806,5 +2021,9 @@
     lookupRunInput.value = initialRunId;
     selectTab(document.getElementById("tab-run-detail"), false);
   }
-  refreshAll();
+  refreshAll().then(() => {
+    if (initialRunId && activeRunId === initialRunId) {
+      highlightStepFromHash(true);
+    }
+  });
 })();

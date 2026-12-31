@@ -21,6 +21,7 @@ use tokio::process::Command;
 
 const COMPLETED_RUN_ID: &str = "run_01JABC0123456789ABCDEFGHJK";
 const LIVE_RUN_ID: &str = "run_01JLIVE0000000000000000001";
+const BACKOFF_RUN_ID: &str = "run_01JBACKOFF00000000000001";
 
 fn find_executable_in_path(name: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
@@ -458,6 +459,68 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
         true
     });
 
+    let backoff_steps = json!([
+        {
+            "step_id": "compile",
+            "state": "RUNNING",
+            "cache_hit": "NONE",
+            "duration_ms": 0,
+            "exit_code": 0,
+            "flaky_detected": false,
+            "runner_backend": "overlay",
+            "raw_log_cas_hash": ""
+        }
+    ])
+    .to_string();
+
+    cas.upsert_run(&StoredRun {
+        run_id: BACKOFF_RUN_ID.into(),
+        repo_id: "acme/platform-service".into(),
+        base_commit: "faceb00c9999".into(),
+        virtual_tree_hash: "sha256:backoff".into(),
+        state: "RUNNING".into(),
+        patch_to_feedback_ms: 0,
+        policy_json: json!({
+            "risk_level": "LOW",
+            "decision": "AUTO_MERGE",
+            "violations": [],
+            "blast_radius_score": 0.1
+        })
+        .to_string(),
+        steps_json: backoff_steps,
+        diagnostics_json: "[]".into(),
+        actor_id: "dev".into(),
+        actor_kind: "HUMAN".into(),
+        ..Default::default()
+    })
+    .await
+    .context("seed backoff run")?;
+
+    let backoff_tx = engine.register_events(BACKOFF_RUN_ID);
+    let backoff_engine = Arc::clone(&engine);
+    let backoff_task = tokio::spawn(async move {
+        let timeout = Duration::from_secs(20);
+        if !wait_for_receiver_count(&backoff_tx, |n| n > 0, timeout).await {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = backoff_tx.send(pb::RunEvent {
+            run_id: BACKOFF_RUN_ID.into(),
+            timestamp_unix_ms: 1_744_122_195_000,
+            payload: Some(pb::run_event::Payload::StepStarted(pb::StepStartedEvent {
+                step_id: "compile".into(),
+                runner_backend: "overlay".into(),
+                vm_boot_ms: 0,
+                worker_id: "w-ready".into(),
+                queue_wait_ms: 0,
+            })),
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        backoff_engine.unregister_events(BACKOFF_RUN_ID);
+        drop(backoff_tx);
+        true
+    });
+
     let app = build_http_router(Arc::clone(&engine), None, None);
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -475,6 +538,7 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
         .arg(&base_url)
         .arg(COMPLETED_RUN_ID)
         .arg(LIVE_RUN_ID)
+        .arg(BACKOFF_RUN_ID)
         .env("SUMEX_UI_TEST_TOKEN", &token)
         .env("SUMEX_UI_TEST_SECRET", &fake_secret)
         .kill_on_drop(true)
@@ -484,10 +548,11 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
 
     server_task.abort();
     let sse_observed = sse_task.await.unwrap_or(false);
+    let backoff_observed = backoff_task.await.unwrap_or(false);
 
     if !output.status.success() {
         bail!(
-            "CDP UI verifier failed (status={:?}, sse_observed={sse_observed})\nstdout:\n{}\nstderr:\n{}",
+            "CDP UI verifier failed (status={:?}, sse_observed={sse_observed}, backoff_observed={backoff_observed})\nstdout:\n{}\nstderr:\n{}",
             output.status.code(),
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
@@ -497,6 +562,9 @@ async fn issue_407_428_embedded_ui_cdp_a11y_and_sse() -> Result<()> {
         bail!(
             "SSE driver task did not observe both tab-switch disconnect and reconnect completion"
         );
+    }
+    if !backoff_observed {
+        bail!("Backoff SSE driver task did not observe client connection and EOF drop");
     }
     Ok(())
 }

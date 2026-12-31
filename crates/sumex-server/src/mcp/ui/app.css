@@ -247,6 +247,7 @@ body {
 }
 
 .header-actions {
+  min-inline-size: 0;
   max-inline-size: 100%;
 }
 
@@ -254,11 +255,14 @@ body {
   display: flex;
   align-items: center;
   gap: 0.75rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .brand-mark {
   display: inline-grid;
   place-items: center;
+  flex: none;
   inline-size: 2.5rem;
   block-size: 2.5rem;
   border-radius: 0.5rem;
@@ -266,6 +270,11 @@ body {
   color: var(--color-accent-contrast);
   font-weight: 800;
   font-size: 1.25rem;
+}
+
+.brand-copy {
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .brand-copy h1 {
@@ -285,6 +294,13 @@ body {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+#bearer-token {
+  inline-size: min(14rem, 100%);
+  min-inline-size: 0;
 }
 
 .token-label {
@@ -306,6 +322,7 @@ select,
 button {
   font: inherit;
   min-block-size: 2.5rem;
+  max-inline-size: 100%;
   padding: 0.375rem 0.75rem;
   border-radius: 0.375rem;
   border: 1px solid var(--color-control-border);
@@ -339,6 +356,7 @@ button[data-copied] {
 
 button[data-failed] {
   border-color: var(--color-err);
+  border-style: dashed;
   color: var(--color-err);
 }
 
@@ -358,7 +376,7 @@ button[data-failed] {
 
 [role="tablist"] {
   display: flex;
-  overflow-x: auto;
+  flex-wrap: wrap;
   gap: 0.25rem;
 }
 
@@ -395,6 +413,7 @@ button[data-failed] {
   border: 1px solid var(--color-border);
   border-radius: 0.5rem;
   padding: 1rem 1.25rem;
+  min-inline-size: 0;
 }
 
 .panel-toolbar {
@@ -428,13 +447,22 @@ button[data-failed] {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  min-inline-size: 0;
   max-inline-size: 100%;
 }
 
 .field-inline {
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+#log-search {
+  inline-size: min(14rem, 100%);
+  min-inline-size: 0;
 }
 
 #lookup-run-id {
@@ -458,6 +486,7 @@ button[data-failed] {
   border-radius: 0.5rem;
   border: 1px solid var(--color-border);
   background: var(--color-surface);
+  overflow-wrap: anywhere;
 }
 
 .banner-error {
@@ -483,14 +512,14 @@ button[data-failed] {
 
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(11.5rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(11.5rem, 100%), 1fr));
   gap: 0.75rem;
   margin-block-end: 1rem;
 }
 
 .split-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(16rem, 100%), 1fr));
   gap: 0.75rem;
   margin-block-start: 1rem;
 }
@@ -501,6 +530,7 @@ button[data-failed] {
   border: 1px solid var(--color-border);
   border-radius: 0.5rem;
   padding: 0.75rem 1rem;
+  min-inline-size: 0;
 }
 
 .stat-label {
@@ -867,6 +897,7 @@ button[data-failed] {
   margin: 0 0 0.25rem;
   font-weight: 700;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  overflow-wrap: anywhere;
 }
 
 .diag-message {
@@ -887,6 +918,7 @@ button[data-failed] {
 .log-viewer {
   margin: 0.5rem 0 0;
   padding: 0.75rem;
+  max-inline-size: 100%;
   border-radius: 0.375rem;
   background: var(--color-code-bg);
   color: var(--code-fg);
@@ -913,6 +945,8 @@ button[data-failed] {
   align-items: center;
   gap: 0.5rem;
   margin-block-end: 0.5rem;
+  min-inline-size: 0;
+  max-inline-size: 100%;
 }
 
 .id-list {
@@ -927,6 +961,7 @@ button[data-failed] {
 .empty-state {
   color: var(--color-text-muted);
   margin: 0.5rem 0;
+  overflow-wrap: anywhere;
 }
 
 .site-footer {
@@ -935,6 +970,25 @@ button[data-failed] {
   padding: 1rem 1.25rem 2rem;
   font-size: 0.875rem;
   color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+  .header-inner,
+  .tabs-bar,
+  .container,
+  .site-footer {
+    padding-inline: 0.75rem;
+  }
+
+  .panel-body {
+    padding: 0.75rem;
+  }
+
+  [role="tab"] {
+    padding: 0.625rem 0.65rem;
+    min-block-size: 2.75rem;
+  }
 }
 
 @media (forced-colors: active) {

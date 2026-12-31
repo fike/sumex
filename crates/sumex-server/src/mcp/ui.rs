@@ -1281,4 +1281,83 @@ mod tests {
         assert_eq!(body["cache_hits_ast"], 1);
         assert_eq!(body["cache_misses"], 2);
     }
+
+    #[test]
+    fn issue_456_embedded_ui_assets_wcag_and_race_guards() {
+        for needle in [
+            "copyOriginalLabels = new WeakMap()",
+            r#"button.textContent = ok ? "Copied" : "Failed";"#,
+            r#"let authState = "none";"#,
+            "let authEpoch = 0;",
+            "let runDetailAbort = null;",
+            "let runDetailRequestSeq = 0;",
+            "let refreshAbort = null;",
+            "let refreshSeq = 0;",
+            "let refreshInFlight = false;",
+            "function abortRunDetailRequest()",
+            "function clearRenderedTelemetry()",
+            "function handleUnauthorized()",
+            r#""Checking token...""#,
+            r#""Token rejected""#,
+            "if (streamAbort || streamTimer !== null)",
+            "highlightStepFromHash(false);",
+            "highlightStepFromHash(true);",
+            "refreshAll({ auto: true })",
+            "refreshAll({ force: true })",
+            "isAbortError(",
+        ] {
+            assert!(
+                APP_JS.contains(needle),
+                "ui/app.js missing #456 guard: {needle}"
+            );
+        }
+
+        let (_, tablist_rest) = APP_CSS
+            .split_once("[role=\"tablist\"] {")
+            .expect("[role=\"tablist\"] rule present");
+        let (tablist_rule, _) = tablist_rest.split_once('}').expect("tablist rule closes");
+        assert!(
+            tablist_rule.contains("flex-wrap: wrap;"),
+            "[role=\"tablist\"] must wrap on narrow viewports"
+        );
+        assert!(
+            !tablist_rule.contains("overflow-x: auto;"),
+            "[role=\"tablist\"] must not rely on overflow-x: auto"
+        );
+
+        let (_, failed_rest) = APP_CSS
+            .split_once("button[data-failed] {")
+            .expect("button[data-failed] rule present");
+        let (failed_rule, _) = failed_rest.split_once('}').expect("failed rule closes");
+        assert!(
+            failed_rule.contains("border-style: dashed;"),
+            "button[data-failed] must include non-color dashed border cue"
+        );
+
+        for css_needle in [
+            "minmax(min(11.5rem, 100%), 1fr)",
+            "minmax(min(16rem, 100%), 1fr)",
+            "#bearer-token",
+            "#log-search",
+            "overflow-wrap: anywhere;",
+            "min-inline-size: 0;",
+            "@media (max-width: 480px)",
+            "min-block-size: 2.75rem;",
+        ] {
+            assert!(
+                APP_CSS.contains(css_needle),
+                "ui/app.css missing #456 rule: {css_needle}"
+            );
+        }
+        let mobile_idx = APP_CSS
+            .find("@media (max-width: 480px)")
+            .expect("mobile media query present");
+        let forced_idx = APP_CSS
+            .find("@media (forced-colors: active)")
+            .expect("forced-colors media query present");
+        assert!(
+            mobile_idx < forced_idx,
+            "@media (max-width: 480px) must appear before @media (forced-colors: active)"
+        );
+    }
 }
