@@ -642,12 +642,64 @@ fn has_stale_temp_prefix(name: &str) -> bool {
     STALE_TEMP_PREFIXES.iter().any(|p| name.starts_with(p))
 }
 
-/// Removes stale Sumex temporary directories under `base_dir` owned by the current UID, skipping
-/// directories whose owner process is alive or whose `merged` subdirectory is still mounted.
-pub fn sweep_stale_temp_dirs_in(
+fn is_active_env_dir_with(
+    dir: &Path,
+    active_tmpdir: Option<&std::ffi::OsStr>,
+    active_sccache_uds: Option<&std::ffi::OsStr>,
+) -> bool {
+    if active_tmpdir
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| Path::new(v) == dir)
+    {
+        return true;
+    }
+    if active_sccache_uds
+        .filter(|v| !v.is_empty())
+        .is_some_and(|v| Path::new(v).starts_with(dir))
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn is_live_socket_connect_error(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::WouldBlock | ErrorKind::PermissionDenied | ErrorKind::TimedOut
+    )
+}
+
+fn is_live_sccache_socket_dir(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+
+        let sock = dir.join("s.sock");
+        let Ok(meta) = std::fs::symlink_metadata(&sock) else {
+            return false;
+        };
+        if !meta.file_type().is_socket() {
+            return false;
+        }
+        match std::os::unix::net::UnixStream::connect(&sock) {
+            Ok(_) => true,
+            Err(err) => is_live_socket_connect_error(err.kind()),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        false
+    }
+}
+
+fn sweep_stale_temp_dirs_with_env(
     base_dir: &Path,
     min_age: Duration,
     mounted_work_roots: &HashSet<PathBuf>,
+    active_tmpdir: Option<&std::ffi::OsStr>,
+    active_sccache_uds: Option<&std::ffi::OsStr>,
 ) -> usize {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
@@ -658,11 +710,14 @@ pub fn sweep_stale_temp_dirs_in(
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        if !has_stale_temp_prefix(&name.to_string_lossy()) {
+        let name_str = name.to_string_lossy();
+        if !has_stale_temp_prefix(&name_str) {
             continue;
         }
         let path = entry.path();
-        if mounted_work_roots.contains(&path) {
+        if mounted_work_roots.contains(&path)
+            || is_active_env_dir_with(&path, active_tmpdir, active_sccache_uds)
+        {
             continue;
         }
         let Ok(meta) = std::fs::symlink_metadata(&path) else {
@@ -675,6 +730,9 @@ pub fn sweep_stale_temp_dirs_in(
         if meta.uid() != current_euid() {
             continue;
         }
+        if name_str.starts_with("sxsc-") && is_live_sccache_socket_dir(&path) {
+            continue;
+        }
         if !is_stale_dir_for_reap(&path, min_age) {
             continue;
         }
@@ -683,6 +741,23 @@ pub fn sweep_stale_temp_dirs_in(
         }
     }
     removed
+}
+
+/// Removes stale Sumex temporary directories under `base_dir` owned by the current UID, skipping
+/// directories whose owner process is alive, whose `merged` subdirectory is still mounted, that
+/// match active `TMPDIR`/`SCCACHE_SERVER_UDS` env vars, or that host a live `sccache` socket.
+pub fn sweep_stale_temp_dirs_in(
+    base_dir: &Path,
+    min_age: Duration,
+    mounted_work_roots: &HashSet<PathBuf>,
+) -> usize {
+    sweep_stale_temp_dirs_with_env(
+        base_dir,
+        min_age,
+        mounted_work_roots,
+        std::env::var_os("TMPDIR").as_deref(),
+        std::env::var_os("SCCACHE_SERVER_UDS").as_deref(),
+    )
 }
 
 /// Reaps orphaned tracked processes, stale `fuse-overlayfs` mounts, stale Sumex temp directories,
@@ -912,6 +987,132 @@ mod tests {
         assert!(!dead_ro.exists());
         assert!(live_ovl.exists());
         assert!(still_mounted.exists());
+
+        // 4. Unmarked legacy `sxsc-*` dir with a live listening UDS socket MUST NOT be deleted;
+        //    once the listener closes, it becomes eligible for sweeping.
+        let sxsc_live = base.path().join("sxsc-live");
+        std::fs::create_dir_all(&sxsc_live).unwrap();
+        let sock_path = sxsc_live.join("s.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        std::fs::File::open(&sxsc_live)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(10))
+            .unwrap();
+        assert!(is_live_sccache_socket_dir(&sxsc_live));
+        assert_eq!(
+            sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(0), &mounted_set),
+            0
+        );
+        assert!(sxsc_live.exists());
+        drop(listener);
+        // Under parallel `cargo test`, sibling tests calling `fork()` can hold a brief
+        // inherited reference to `listener`'s `SOCK_CLOEXEC` fd until `execve()` completes.
+        let close_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_live_sccache_socket_dir(&sxsc_live) && std::time::Instant::now() < close_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!is_live_sccache_socket_dir(&sxsc_live));
+        assert_eq!(
+            sweep_stale_temp_dirs_in(base.path(), Duration::from_secs(0), &mounted_set),
+            1
+        );
+        assert!(!sxsc_live.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_419_active_env_dir_and_socket_probe_guards() {
+        assert!(is_live_socket_connect_error(ErrorKind::WouldBlock));
+        assert!(is_live_socket_connect_error(ErrorKind::PermissionDenied));
+        assert!(is_live_socket_connect_error(ErrorKind::TimedOut));
+        assert!(!is_live_socket_connect_error(ErrorKind::ConnectionRefused));
+        assert!(!is_live_socket_connect_error(ErrorKind::NotFound));
+
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let external_sock = outside.path().join("external.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&external_sock).unwrap();
+
+        // Missing s.sock -> false
+        let sxsc_missing = base.path().join("sxsc-missing");
+        std::fs::create_dir_all(&sxsc_missing).unwrap();
+        assert!(!is_live_sccache_socket_dir(&sxsc_missing));
+
+        // Regular file s.sock -> false
+        let sxsc_file = base.path().join("sxsc-file");
+        std::fs::create_dir_all(&sxsc_file).unwrap();
+        std::fs::write(sxsc_file.join("s.sock"), b"not-a-socket").unwrap();
+        assert!(!is_live_sccache_socket_dir(&sxsc_file));
+
+        // Symlink s.sock pointing to a live external socket -> false (must not follow symlinks)
+        let sxsc_symlink = base.path().join("sxsc-symlink");
+        std::fs::create_dir_all(&sxsc_symlink).unwrap();
+        std::os::unix::fs::symlink(&external_sock, sxsc_symlink.join("s.sock")).unwrap();
+        assert!(!is_live_sccache_socket_dir(&sxsc_symlink));
+
+        // Active TMPDIR and SCCACHE_SERVER_UDS skip stale matching dirs, ignore empty values,
+        // and allow sweeping once unset or pointing elsewhere.
+        let env_base = tempfile::tempdir().unwrap();
+        let tmp_dir = env_base.path().join("sumex-sandbox-tmp-active");
+        let uds_dir = env_base.path().join("sxsc-active");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        std::fs::create_dir_all(&uds_dir).unwrap();
+        let aged = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::File::open(&tmp_dir)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        std::fs::File::open(&uds_dir)
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        let uds_sock = uds_dir.join("s.sock");
+        let empty = std::ffi::OsStr::new("");
+        let other = outside.path().join("other");
+        let mounted_set = HashSet::new();
+
+        assert!(is_active_env_dir_with(
+            &tmp_dir,
+            Some(tmp_dir.as_os_str()),
+            None
+        ));
+        assert!(is_active_env_dir_with(
+            &uds_dir,
+            None,
+            Some(uds_sock.as_os_str())
+        ));
+        assert!(!is_active_env_dir_with(&tmp_dir, Some(empty), Some(empty)));
+        assert!(!is_active_env_dir_with(
+            &tmp_dir,
+            Some(other.as_os_str()),
+            Some(other.as_os_str())
+        ));
+
+        assert_eq!(
+            sweep_stale_temp_dirs_with_env(
+                env_base.path(),
+                Duration::from_secs(0),
+                &mounted_set,
+                Some(tmp_dir.as_os_str()),
+                Some(uds_sock.as_os_str()),
+            ),
+            0
+        );
+        assert!(tmp_dir.exists());
+        assert!(uds_dir.exists());
+
+        assert_eq!(
+            sweep_stale_temp_dirs_with_env(
+                env_base.path(),
+                Duration::from_secs(0),
+                &mounted_set,
+                Some(empty),
+                Some(other.as_os_str()),
+            ),
+            2
+        );
+        assert!(!tmp_dir.exists());
+        assert!(!uds_dir.exists());
     }
 
     #[cfg(unix)]

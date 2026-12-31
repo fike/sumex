@@ -1297,7 +1297,7 @@ async fn run_server_with_shutdown(
             tracing::warn!(error = %e, "failed clearing stale step_queue_entries rows during startup");
         }
     }
-    let swept_runner = sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(300));
+    let swept_runner = sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(6 * 3600));
     if swept_runner.any_reaped() {
         tracing::info!(
             reaped_processes = swept_runner.reaped_processes,

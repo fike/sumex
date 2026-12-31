@@ -904,6 +904,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    fn mock_sccache_python_uds_snippet(max_runtime_secs: u64) -> String {
+        format!(
+            r#"import ctypes, os, signal, socket, sys, time
+orig_ppid = os.getppid()
+deadline = time.monotonic() + {max_runtime_secs}
+try:
+    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
+except Exception:
+    pass
+if os.getppid() != orig_ppid or os.getppid() == 1:
+    sys.exit(0)
+p = os.environ["SCCACHE_SERVER_UDS"]
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(p); s.listen(8); s.settimeout(0.1)
+run = True
+def stop(*_):
+    global run
+    run = False
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+while run and os.path.exists(p) and time.monotonic() < deadline and os.getppid() == orig_ppid:
+    try:
+        c, _ = s.accept(); c.close()
+    except socket.timeout:
+        pass
+    except OSError:
+        break
+s.close()
+if os.path.exists(p):
+    os.unlink(p)"#
+        )
+    }
+
     #[test]
     fn validates_max_size_binary_read_only_and_stats_json() {
         for ok in [
@@ -1040,40 +1074,6 @@ mod tests {
         strip_sccache_env(&mut env);
         assert_eq!(env.len(), 1);
         assert_eq!(env.get("KEEP").map(String::as_str), Some("1"));
-    }
-
-    #[cfg(unix)]
-    fn mock_sccache_python_uds_snippet(max_runtime_secs: u64) -> String {
-        format!(
-            r#"import ctypes, os, signal, socket, sys, time
-orig_ppid = os.getppid()
-deadline = time.monotonic() + {max_runtime_secs}
-try:
-    ctypes.CDLL("libc.so.6").prctl(1, signal.SIGTERM)
-except Exception:
-    pass
-if os.getppid() != orig_ppid or os.getppid() == 1:
-    sys.exit(0)
-p = os.environ["SCCACHE_SERVER_UDS"]
-s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-s.bind(p); s.listen(8); s.settimeout(0.1)
-run = True
-def stop(*_):
-    global run
-    run = False
-signal.signal(signal.SIGTERM, stop)
-signal.signal(signal.SIGINT, stop)
-while run and os.path.exists(p) and time.monotonic() < deadline and os.getppid() == orig_ppid:
-    try:
-        c, _ = s.accept(); c.close()
-    except socket.timeout:
-        pass
-    except OSError:
-        break
-s.close()
-if os.path.exists(p):
-    os.unlink(p)"#
-        )
     }
 
     #[cfg(unix)]

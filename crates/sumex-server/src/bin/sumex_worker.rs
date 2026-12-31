@@ -1658,7 +1658,7 @@ async fn run_worker_with_shutdown(
             "reaped stale worker artifacts from prior run"
         );
     }
-    let swept_runner = sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(300));
+    let swept_runner = sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(6 * 3600));
     if swept_runner.any_reaped() {
         tracing::info!(
             reaped_processes = swept_runner.reaped_processes,
@@ -1983,7 +1983,7 @@ async fn run_worker_with_shutdown(
                         );
                     }
                     if let Ok(runner_rep) = tokio::task::spawn_blocking(|| {
-                        sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(300))
+                        sumex_runner::sweep_stale_runner_artifacts(Duration::from_secs(6 * 3600))
                     })
                     .await
                         && runner_rep.any_reaped()
