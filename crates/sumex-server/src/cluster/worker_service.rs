@@ -954,3 +954,252 @@ pub(super) fn create_relative_symlink(target: &Path, dst: &Path) -> Result<(), S
 pub(super) fn create_relative_symlink(_target: &Path, _dst: &Path) -> Result<(), Status> {
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::pb::worker_node_service_server::WorkerNodeService;
+    use sumex_runner::LocalIsolatedRunner;
+
+    fn mk_service(dir: &Path) -> WorkerNodeServiceImpl {
+        let l1 = Arc::new(L1CasStore::open(dir.join("l1")).unwrap());
+        WorkerNodeServiceImpl::new("worker-test".into(), Arc::new(LocalIsolatedRunner), l1, 2)
+    }
+
+    #[test]
+    fn retryable_fetch_blobs_codes_cover_all_categories() {
+        for code in [
+            tonic::Code::Unavailable,
+            tonic::Code::DeadlineExceeded,
+            tonic::Code::ResourceExhausted,
+            tonic::Code::Aborted,
+            tonic::Code::Internal,
+        ] {
+            assert!(is_retryable_fetch_blobs_code(code), "code={code:?}");
+        }
+        for code in [
+            tonic::Code::InvalidArgument,
+            tonic::Code::NotFound,
+            tonic::Code::PermissionDenied,
+            tonic::Code::FailedPrecondition,
+            tonic::Code::Ok,
+        ] {
+            assert!(!is_retryable_fetch_blobs_code(code), "code={code:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_endpoints_dedup_empty_skip_and_graceful_drain() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = mk_service(dir.path())
+            .with_allowed_control_plane_endpoints(&[
+                "".into(),
+                "   ".into(),
+                "http://127.0.0.1:50051".into(),
+                "http://127.0.0.1:50051/".into(),
+            ])
+            .unwrap();
+        assert_eq!(svc.allowed_control_plane_origins.len(), 1);
+        assert!(
+            mk_service(dir.path())
+                .with_allowed_control_plane_endpoints(&["ftp://bad".into()])
+                .is_err()
+        );
+
+        assert!(svc.graceful_drain(None, Duration::from_millis(20)).await);
+        assert!(svc.is_draining());
+        assert!(
+            svc.graceful_drain(Some("http://127.0.0.1:1"), Duration::from_millis(20))
+                .await
+        );
+
+        // Hold an active slot so drain times out and returns false.
+        let svc_busy = mk_service(dir.path());
+        let _active = ActiveSlotCounterGuard::enter_with_release_notify(
+            &svc_busy.active_slots,
+            &svc_busy.drain_notify,
+            None,
+        );
+        assert!(
+            !svc_busy
+                .graceful_drain(None, Duration::from_millis(15))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn materialize_workspace_rejects_dup_invalid_sha_empty_cp_and_symlink_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = mk_service(dir.path());
+        let valid_hex = hex::encode(Sha256::digest(b"hello"));
+        svc.l1_cas.put_verified(&valid_hex, b"hello").unwrap();
+
+        let dup_req = pb::ExecuteRemoteStepRequest {
+            files: vec![
+                pb::WorkspaceFileEntry {
+                    path: "a.txt".into(),
+                    sha256: valid_hex.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                },
+                pb::WorkspaceFileEntry {
+                    path: "a.txt".into(),
+                    sha256: valid_hex.clone(),
+                    mode: 0o644,
+                    symlink_target: String::new(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.materialize_workspace(&dup_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let bad_sha_req = pb::ExecuteRemoteStepRequest {
+            files: vec![pb::WorkspaceFileEntry {
+                path: "b.txt".into(),
+                sha256: "not-a-sha".into(),
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.materialize_workspace(&bad_sha_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let missing_hex = "0".repeat(64);
+        let empty_cp_req = pb::ExecuteRemoteStepRequest {
+            files: vec![pb::WorkspaceFileEntry {
+                path: "missing.txt".into(),
+                sha256: missing_hex,
+                mode: 0o644,
+                symlink_target: String::new(),
+            }],
+            control_plane_endpoint: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.materialize_workspace(&empty_cp_req)
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+
+        #[cfg(unix)]
+        {
+            let collision_req = pb::ExecuteRemoteStepRequest {
+                files: vec![
+                    pb::WorkspaceFileEntry {
+                        path: "x".into(),
+                        sha256: valid_hex,
+                        mode: 0o644,
+                        symlink_target: String::new(),
+                    },
+                    pb::WorkspaceFileEntry {
+                        path: "x/link".into(),
+                        sha256: String::new(),
+                        mode: SYMLINK_UNIX_MODE,
+                        symlink_target: "../other".into(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let collision_err = svc.materialize_workspace(&collision_req).await.unwrap_err();
+            assert_eq!(collision_err.code(), tonic::Code::Internal);
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_remote_step_rejects_bad_json_non_utf8_diff_and_oversized_seed() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = mk_service(dir.path());
+
+        let bad_json = pb::ExecuteRemoteStepRequest {
+            step_spec_json: "{invalid".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.execute_remote_step(Request::new(bad_json))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let valid_step_json = serde_json::json!({
+            "id": "s",
+            "command": ["true"]
+        })
+        .to_string();
+
+        let non_utf8 = pb::ExecuteRemoteStepRequest {
+            step_spec_json: valid_step_json.clone(),
+            has_unified_diff: true,
+            unified_diff: vec![0xff, 0xfe],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.execute_remote_step(Request::new(non_utf8))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        let big_seed = pb::ExecuteRemoteStepRequest {
+            step_spec_json: valid_step_json,
+            has_mutant_cache: true,
+            mutant_cache_seed: vec![0u8; sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES + 1],
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.execute_remote_step(Request::new(big_seed))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+    }
+
+    #[test]
+    fn collect_declared_outputs_with_limit_covers_empty_bad_glob_dir_skip_and_dedup() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            collect_declared_outputs_with_limit(dir.path(), &[], 1024).unwrap(),
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            collect_declared_outputs_with_limit(dir.path(), &["../escape".into()], 1024)
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        std::fs::create_dir_all(dir.path().join("out/nested")).unwrap();
+        std::fs::write(dir.path().join("out/a.bin"), b"dup-bytes").unwrap();
+        std::fs::write(dir.path().join("out/nested/b.bin"), b"dup-bytes").unwrap();
+        let (files, blobs) =
+            collect_declared_outputs_with_limit(dir.path(), &["out/**".into()], 1024).unwrap();
+        assert_eq!(files.len(), 2);
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(files.first().map(|f| f.path.as_str()), Some("out/a.bin"));
+        assert_eq!(
+            files.get(1).map(|f| f.path.as_str()),
+            Some("out/nested/b.bin")
+        );
+        assert_eq!(
+            files.first().map(|f| f.sha256.as_str()),
+            files.get(1).map(|f| f.sha256.as_str())
+        );
+    }
+}

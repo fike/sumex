@@ -392,4 +392,58 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_snapshot_dir_rejects_special_files_collisions_and_readonly_reflink() {
+        let root = tempfile::tempdir().unwrap();
+
+        // Unix socket inside src must be rejected as unsupported special file.
+        let sock_src = root.path().join("sock_src");
+        fs::create_dir_all(&sock_src).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(sock_src.join("svc.sock")).unwrap();
+        assert!(matches!(
+            clone_snapshot_dir(&sock_src, &root.path().join("sock_dst")),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("special file")
+        ));
+
+        // dst under a regular file fails to create target dir.
+        let blocker = root.path().join("blocker");
+        fs::write(&blocker, b"x").unwrap();
+        let empty_src = root.path().join("empty_src");
+        fs::create_dir_all(&empty_src).unwrap();
+        assert!(matches!(
+            clone_snapshot_dir(&empty_src, &blocker.join("child")),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("snapshot target")
+        ));
+
+        // File/dir collisions at dst/sub and dst/file.bin fail cleanly.
+        let src_dir = root.path().join("src_dir");
+        fs::create_dir_all(src_dir.join("sub")).unwrap();
+        fs::write(src_dir.join("file.bin"), b"payload").unwrap();
+
+        let dst_sub_file = root.path().join("dst_sub_file");
+        fs::create_dir_all(&dst_sub_file).unwrap();
+        fs::write(dst_sub_file.join("sub"), b"block").unwrap();
+        assert!(matches!(
+            clone_snapshot_dir(&src_dir, &dst_sub_file),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("create dir")
+        ));
+
+        let dst_file_dir = root.path().join("dst_file_dir");
+        fs::create_dir_all(dst_file_dir.join("file.bin")).unwrap();
+        assert!(matches!(
+            clone_snapshot_dir(&src_dir, &dst_file_dir),
+            Err(RunnerError::ServiceFailed(msg)) if msg.contains("clone snapshot file")
+        ));
+
+        // try_reflink_files on a read-only destination descriptor returns an io::Error.
+        let ro_src = root.path().join("ro_src");
+        let ro_dst = root.path().join("ro_dst");
+        fs::write(&ro_src, b"abc").unwrap();
+        fs::write(&ro_dst, b"xyz").unwrap();
+        let src_f = File::open(&ro_src).unwrap();
+        let dst_ro_f = File::open(&ro_dst).unwrap();
+        assert!(try_reflink_files(&src_f, &dst_ro_f).is_err());
+    }
 }

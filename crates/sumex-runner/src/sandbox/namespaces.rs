@@ -143,7 +143,29 @@ unsafe fn write_proc_bytes(path: &std::ffi::CStr, bytes: &[u8]) -> std::io::Resu
     Ok(())
 }
 
+/// Classifies the `waitpid` result of the one-time unprivileged userns fork probe.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_userns_probe_status(exited: bool, exit_code: i32) -> Result<(), String> {
+    if exited && exit_code == 0 {
+        Ok(())
+    } else if exited {
+        let detail = match exit_code {
+            10 => "unshare(CLONE_NEWUSER) denied",
+            11 => "write /proc/self/setgroups denied",
+            12 => "write /proc/self/uid_map denied",
+            _ => "probe exited non-zero",
+        };
+        Err(detail.into())
+    } else {
+        Err("userns probe terminated abnormally".into())
+    }
+}
+
 /// Performs a one-time forked child probe to verify `unshare(CLONE_NEWUSER)` + `uid_map`.
+///
+/// Note: LLVM coverage instrumentation cannot flush profraw counters across `_exit()` in the
+/// forked child, and AppArmor-restricted hosts reject unprivileged userns paths inside
+/// `apply_namespaces_pre_exec`.
 ///
 /// # Safety
 /// The forked child runs only async-signal-safe syscalls and exits immediately via `_exit`.
@@ -188,19 +210,7 @@ unsafe fn probe_userns_via_fork() -> Result<(), String> {
         }
         break;
     }
-    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
-        Ok(())
-    } else if libc::WIFEXITED(status) {
-        let detail = match libc::WEXITSTATUS(status) {
-            10 => "unshare(CLONE_NEWUSER) denied",
-            11 => "write /proc/self/setgroups denied",
-            12 => "write /proc/self/uid_map denied",
-            _ => "probe exited non-zero",
-        };
-        Err(detail.into())
-    } else {
-        Err("userns probe terminated abnormally".into())
-    }
+    classify_userns_probe_status(libc::WIFEXITED(status), libc::WEXITSTATUS(status))
 }
 
 #[cfg(target_os = "linux")]
@@ -389,5 +399,60 @@ mod tests {
         );
         assert_eq!(user_net.uid_map_bytes, b"1000 1000 1\n");
         assert_eq!(user_net.gid_map_bytes, b"1001 1001 1\n");
+    }
+
+    #[test]
+    fn classifies_all_userns_probe_exit_statuses() {
+        assert_eq!(classify_userns_probe_status(true, 0), Ok(()));
+        assert_eq!(
+            classify_userns_probe_status(true, 10),
+            Err("unshare(CLONE_NEWUSER) denied".into())
+        );
+        assert_eq!(
+            classify_userns_probe_status(true, 11),
+            Err("write /proc/self/setgroups denied".into())
+        );
+        assert_eq!(
+            classify_userns_probe_status(true, 12),
+            Err("write /proc/self/uid_map denied".into())
+        );
+        assert_eq!(
+            classify_userns_probe_status(true, 99),
+            Err("probe exited non-zero".into())
+        );
+        assert_eq!(
+            classify_userns_probe_status(false, 0),
+            Err("userns probe terminated abnormally".into())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn write_proc_bytes_and_namespace_probes_behave_cleanly_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("proc-sim");
+        std::fs::write(&target, b"").unwrap();
+        let target_c = std::ffi::CString::new(target.to_str().unwrap()).unwrap();
+        // SAFETY: `target_c` is a valid NUL-terminated path to our temp file.
+        unsafe { write_proc_bytes(&target_c, b"deny") }.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"deny");
+
+        let missing_c =
+            std::ffi::CString::new(dir.path().join("missing").to_str().unwrap()).unwrap();
+        assert_eq!(
+            // SAFETY: `missing_c` is a valid NUL-terminated path.
+            unsafe { write_proc_bytes(&missing_c, b"deny") }
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotFound
+        );
+
+        let priv_res = probe_namespace_privilege();
+        let plan_res = prepare_namespace_plan(false);
+        assert_eq!(priv_res.is_ok(), plan_res.is_ok());
+        match plan_res {
+            Ok(plan) => assert!(plan.summary().contains("mnt+uts+ipc")),
+            Err(reason) => assert!(!reason.trim().is_empty()),
+        }
     }
 }

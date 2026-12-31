@@ -299,3 +299,128 @@ pub fn sweep_stale_snapshot_temps(snapshot_dir: &Path, min_age: Duration) -> usi
     }
     removed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+    use tokio::process::Command;
+
+    #[test]
+    fn temp_files_cleanup_guard_removes_when_armed_and_keeps_when_disarmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let f_armed = dir.path().join("armed.tmp");
+        let f_disarmed = dir.path().join("disarmed.tmp");
+        std::fs::write(&f_armed, b"a").unwrap();
+        std::fs::write(&f_disarmed, b"d").unwrap();
+
+        {
+            let _guard = TempFilesCleanupGuard::new(vec![f_armed.clone()]);
+        }
+        assert!(!f_armed.exists());
+
+        {
+            let mut guard = TempFilesCleanupGuard::new(vec![f_disarmed.clone()]);
+            guard.disarm();
+        }
+        assert!(f_disarmed.exists());
+    }
+
+    #[test]
+    fn vm_socket_dir_manual_drop_removes_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let manual_path = dir.path().join("manual-sfx");
+        std::fs::create_dir_all(&manual_path).unwrap();
+        std::fs::write(manual_path.join("sock"), b"x").unwrap();
+        {
+            let sd = VmSocketDir::Manual(manual_path.clone());
+            assert_eq!(sd.path(), manual_path.as_path());
+            assert!(manual_path.exists());
+        }
+        assert!(!manual_path.exists());
+    }
+
+    #[tokio::test]
+    async fn firecracker_vm_guard_shutdown_kills_child_and_removes_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let api_sock = dir.path().join("api.sock");
+        let vsock_path = dir.path().join("vsock.sock");
+        std::fs::write(&api_sock, b"a").unwrap();
+        std::fs::write(&vsock_path, b"v").unwrap();
+
+        let child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let guard = FirecrackerVmGuard::new(child, api_sock.clone(), vsock_path.clone());
+        assert!(guard.tracked_child.is_some());
+        guard.shutdown().await;
+        assert!(!api_sock.exists());
+        assert!(!vsock_path.exists());
+    }
+
+    #[test]
+    fn sweep_helpers_cover_missing_non_matching_dir_tmp_and_symlink_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("does-not-exist");
+        assert_eq!(sweep_stale_socket_dirs_in(&missing, Duration::ZERO), 0);
+        assert_eq!(sweep_stale_snapshot_temps(&missing, Duration::ZERO), 0);
+
+        let old_time = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let non_sfx = dir.path().join("other-dir");
+        let aged_sfx = dir.path().join("sfx-old");
+        let fresh_sfx = dir.path().join("sfx-fresh");
+        std::fs::create_dir_all(&non_sfx).unwrap();
+        std::fs::create_dir_all(&aged_sfx).unwrap();
+        std::fs::create_dir_all(&fresh_sfx).unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::fs::File::open(&aged_sfx)
+                .unwrap()
+                .set_modified(old_time);
+            std::os::unix::fs::symlink(&non_sfx, dir.path().join("sfx-link")).unwrap();
+        }
+        assert_eq!(
+            sweep_stale_socket_dirs_in(dir.path(), Duration::from_secs(60)),
+            1
+        );
+        assert!(!aged_sfx.exists());
+        assert!(fresh_sfx.exists());
+        assert!(non_sfx.exists());
+
+        let snap_root = dir.path().join("snaps");
+        let not_slot = snap_root.join("other_0");
+        let slot = snap_root.join("slot_0");
+        let dir_tmp = slot.join("nested.tmp");
+        let aged_file = slot.join("old.tmp");
+        let fresh_file = slot.join("new.tmp");
+        std::fs::create_dir_all(&not_slot).unwrap();
+        std::fs::create_dir_all(&dir_tmp).unwrap();
+        std::fs::write(not_slot.join("keep.tmp"), b"k").unwrap();
+        std::fs::write(&aged_file, b"o").unwrap();
+        std::fs::write(&fresh_file, b"n").unwrap();
+        #[cfg(unix)]
+        {
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&aged_file)
+                .unwrap()
+                .set_modified(old_time);
+            let _ = std::fs::File::open(&dir_tmp)
+                .unwrap()
+                .set_modified(old_time);
+            std::os::unix::fs::symlink(&fresh_file, slot.join("sym.tmp")).unwrap();
+        }
+        assert_eq!(
+            sweep_stale_snapshot_temps(&snap_root, Duration::from_secs(60)),
+            1
+        );
+        assert!(!aged_file.exists());
+        assert!(fresh_file.exists());
+        assert!(dir_tmp.exists());
+        assert!(not_slot.join("keep.tmp").exists());
+    }
+}
