@@ -1158,10 +1158,7 @@ fn count_test_integrity_scoped_inner(
                 "assertion" => {
                     let is_trivial = is_trivial_assertion_node(&pack.language_id, cap.node, bytes)
                         || is_unreachable_assertion_node(cap.node, bytes);
-                    assertions
-                        .entry(span)
-                        .and_modify(|prev| *prev |= is_trivial)
-                        .or_insert(is_trivial);
+                    assertions.entry(span).or_insert(is_trivial);
                 }
                 "suppression" => {
                     suppressions.insert(span);
@@ -3092,6 +3089,44 @@ xdescribe("suite_x", () => {
             })
         );
         assert_eq!(ts_xf_scoped.unscoped.suppressions, 2, "{ts_xf_scoped:?}");
+
+        // 4b. Non-describe wrappers, describe.only, and non-identifier/non-describe member & call receivers
+        let ts_wrappers = r#"
+wrapper("wrap", () => {
+  it("plain", () => { expect(a).toBe(1); });
+});
+describe.only("only_suite", () => {
+  it("only_leaf", () => { expect(b).toBe(2); });
+});
+other.only("bad_obj", () => {
+  it("bad_leaf", () => { expect(c).toBe(3); });
+});
+getSuite().only("dyn_obj", () => {
+  it("dyn_leaf", () => { expect(d).toBe(4); });
+});
+other.each([1])("bad_each", () => {
+  it("each_leaf", () => { expect(e).toBe(5); });
+});
+getSuite().each([1])("dyn_each", () => {
+  it("dyn_each_leaf", () => { expect(f).toBe(6); });
+});
+"#;
+        let ts_wrap_scoped =
+            count_test_integrity_scoped_strict(AstLanguage::TypeScript, ts_wrappers).unwrap();
+        for expected_key in [
+            "plain",
+            "only_suite::only_leaf",
+            "bad_leaf",
+            "dyn_leaf",
+            "each_leaf",
+            "dyn_each_leaf",
+        ] {
+            assert!(
+                ts_wrap_scoped.per_fn.contains_key(expected_key),
+                "missing expected scope '{expected_key}' in {:?}",
+                ts_wrap_scoped.per_fn.keys().collect::<Vec<_>>()
+            );
+        }
 
         // 5. Python: decorated_definition promotion + class prefix
         let py = r#"class TestMath:

@@ -4053,6 +4053,29 @@ mod tests {
         assert!(ev_ctx_sup.violations.is_empty(), "{ev_ctx_sup:?}");
         assert_eq!(ev_ctx_sup.decision, PolicyDecision::AutoMerge);
 
+        // 8b. Renaming a suppressed test fn (total suppressions unchanged) -> LINT_OR_TEST_SUPPRESSION_ADDED
+        let old_ren_sup = b"#[test]\n#[ignore]\nfn old_skip() {\n    assert_eq!(a, 1);\n}\n";
+        let new_ren_sup = b"#[test]\n#[ignore]\nfn new_skip() {\n    assert_eq!(a, 1);\n}\n";
+        let ev_ren_sup = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("tests/a.rs", new_ren_sup)
+                .with_previous_content(Some(old_ren_sup.to_vec()))],
+        );
+        assert!(
+            ev_ren_sup
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+            "{ev_ren_sup:?}"
+        );
+        assert!(
+            ev_ren_sup
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "{ev_ren_sup:?}"
+        );
+
         // 9. TS it.each cross-fn assertion move -> TEST_ASSERTIONS_REMOVED
         let old_ts = b"it.each([1])(\"a\", () => {\n  expect(x).toBe(1);\n});\nit.each([1])(\"b\", () => {\n  expect(y).toBe(2);\n});\n";
         let new_ts = b"it.each([1])(\"a\", () => {\n  const v = x;\n});\nit.each([1])(\"b\", () => {\n  expect(y).toBe(2);\n  expect(z).toBe(3);\n});\n";
