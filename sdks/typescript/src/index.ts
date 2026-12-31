@@ -184,6 +184,108 @@ export interface PipelineSpec {
 /** Configuration accepted by {@link definePipeline}. */
 export type PipelineInput = Omit<PipelineSpec, "schema_version">;
 
+// --- Runtime validation & helpers ---
+
+function validateIdentifier(label: string, id: unknown): void {
+  if (typeof id !== "string" || id.trim().length === 0) {
+    throw new Error(`${label} must be a non-empty string`);
+  }
+  if (id.length > 128) {
+    throw new Error(`${label} '${id}' exceeds maximum length of 128 bytes`);
+  }
+  if (id.startsWith("-") || id.startsWith(".")) {
+    throw new Error(`${label} '${id}' must not start with '-' or '.'`);
+  }
+  if (!/^[A-Za-z0-9._:-]+$/.test(id)) {
+    throw new Error(`${label} '${id}' contains invalid characters`);
+  }
+}
+
+function validateResources(stepId: string, resources: unknown): void {
+  if (resources === undefined) {
+    return;
+  }
+  if (resources === null || typeof resources !== "object" || Array.isArray(resources)) {
+    throw new Error(`step '${stepId}' resources must be an object`);
+  }
+  const r = resources as Record<string, unknown>;
+  if (r.vcpus !== undefined) {
+    if (typeof r.vcpus !== "number" || !Number.isInteger(r.vcpus) || r.vcpus < 1 || r.vcpus > 128) {
+      throw new Error(`step '${stepId}' resources.vcpus must be an integer between 1 and 128`);
+    }
+  }
+  if (r.memory_mb !== undefined) {
+    if (
+      typeof r.memory_mb !== "number" ||
+      !Number.isInteger(r.memory_mb) ||
+      r.memory_mb < 16 ||
+      r.memory_mb > 524288
+    ) {
+      throw new Error(`step '${stepId}' resources.memory_mb must be an integer between 16 and 524288`);
+    }
+  }
+  if (r.timeout_ms !== undefined) {
+    if (
+      typeof r.timeout_ms !== "number" ||
+      !Number.isInteger(r.timeout_ms) ||
+      r.timeout_ms < 1 ||
+      r.timeout_ms > 86400000
+    ) {
+      throw new Error(`step '${stepId}' resources.timeout_ms must be an integer between 1 and 86400000`);
+    }
+  }
+}
+
+function validateFlakiness(stepId: string, flakiness: unknown): void {
+  if (flakiness === undefined) {
+    return;
+  }
+  if (flakiness === null || typeof flakiness !== "object" || Array.isArray(flakiness)) {
+    throw new Error(`step '${stepId}' flakiness must be an object`);
+  }
+  const f = flakiness as Record<string, unknown>;
+  if (f.retry_on_fail !== undefined && typeof f.retry_on_fail !== "boolean") {
+    throw new Error(`step '${stepId}' flakiness.retry_on_fail must be a boolean`);
+  }
+  if (f.max_retries !== undefined) {
+    if (
+      typeof f.max_retries !== "number" ||
+      !Number.isInteger(f.max_retries) ||
+      f.max_retries < 0 ||
+      f.max_retries > 10
+    ) {
+      throw new Error(`step '${stepId}' flakiness.max_retries must be an integer between 0 and 10`);
+    }
+  }
+}
+
+function validateEvalConfig(evalId: string, config: unknown): void {
+  validateIdentifier("eval id", evalId);
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error(`eval '${evalId}' config must be an object`);
+  }
+  const c = config as Record<string, unknown>;
+  if (typeof c.rubric !== "string" || c.rubric.trim().length === 0) {
+    throw new Error(`eval '${evalId}' rubric must be a non-empty string`);
+  }
+  if (c.depends_on !== undefined) {
+    if (!Array.isArray(c.depends_on)) {
+      throw new Error(`eval '${evalId}' depends_on must be an array of strings`);
+    }
+    for (const dep of c.depends_on) {
+      if (typeof dep !== "string" || dep.trim().length === 0) {
+        throw new Error(`eval '${evalId}' depends_on entries must be non-empty strings`);
+      }
+    }
+  }
+  if (c.model_profile !== undefined && typeof c.model_profile !== "string") {
+    throw new Error(`eval '${evalId}' model_profile must be a string`);
+  }
+  if (c.blocking !== undefined && typeof c.blocking !== "boolean") {
+    throw new Error(`eval '${evalId}' blocking must be a boolean`);
+  }
+}
+
 function validateArgv(stepId: string, argv: unknown, label: string): void {
   if (!Array.isArray(argv) || argv.length === 0) {
     throw new Error(`step '${stepId}' has empty ${label}`);
@@ -491,6 +593,9 @@ function validateScheduleSpec(label: string, sched: unknown): void {
   if (s.cron === undefined && s.interval_secs === undefined) {
     throw new Error(`${label} must specify 'cron' or 'interval_secs'`);
   }
+  if (s.cron !== undefined && s.interval_secs !== undefined) {
+    throw new Error(`${label} cannot specify both 'cron' and 'interval_secs'`);
+  }
   if (s.cron !== undefined) {
     if (typeof s.cron !== "string" || s.cron.trim().length === 0) {
       throw new Error(`${label} cron expression must be a non-empty string`);
@@ -512,10 +617,11 @@ function validateScheduleSpec(label: string, sched: unknown): void {
 }
 
 function validateStepConfig(stepId: string, config: StepInput): void {
+  validateIdentifier("step id", stepId);
   if (config === null || typeof config !== "object" || Array.isArray(config)) {
     throw new Error(`step '${stepId}' config must be an object`);
   }
-  const raw = config as StepBaseInput & { command?: unknown; commands?: unknown };
+  const raw = config as Record<string, unknown>;
   if (raw.command !== undefined && !Array.isArray(raw.command)) {
     throw new Error(`step '${stepId}' command must be an array of strings`);
   }
@@ -539,6 +645,8 @@ function validateStepConfig(stepId: string, config: StepInput): void {
     }
   }
   validateStaticEnv(stepId, raw.env);
+  validateResources(stepId, raw.resources);
+  validateFlakiness(stepId, raw.flakiness);
   if (raw.concurrency_group !== undefined) {
     validateConcurrencyGroupName(`step '${stepId}' concurrency_group`, raw.concurrency_group);
   }
@@ -578,11 +686,15 @@ export function parallel(steps: StepSpec[]): StepSpec[] {
 
 /** Defines an LLM-as-a-Judge evaluation gate in the pipeline DAG. */
 export function evalStep(id: string, config: EvalInput): EvalSpec {
+  validateEvalConfig(id, config);
   return { ...config, id };
 }
 
 /** Defines a versioned Sumex pipeline configuration. */
 export function definePipeline(config: PipelineInput): PipelineSpec {
+  if (config === null || typeof config !== "object" || Array.isArray(config)) {
+    throw new Error("pipeline config must be an object");
+  }
   validateConcurrencyLimits(config.concurrency_limits);
   if (config.schedule !== undefined) {
     validateScheduleSpec("pipeline schedule", config.schedule);

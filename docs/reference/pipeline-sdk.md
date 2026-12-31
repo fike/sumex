@@ -2,7 +2,7 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Sumex pipelines live in `.sumex/pipeline.ts` and are evaluated deterministically by `sumex-dsl` using an embedded `oxc` TypeScript-to-JavaScript transpiler and an isolated `rquickjs` QuickJS sandbox (`16 MiB` heap limit, `512 KiB` max stack, `200 ms` evaluation timeout, deterministic `Math.random() -> 0` and `Date.now() -> 0`, zero host filesystem or network APIs). No Node.js, Bun, or Deno runtime is required on the control plane or workers. *(For conceptual background, see [Speculative Engine](../explanation/speculative-engine.md), [Caching & AST Early Cutoff](../explanation/caching-and-ast-cutoff.md), [Execution Tiers & MicroVMs](../explanation/isolation-and-execution-tiers.md), and [AI Agents, Distillation & FinOps](../explanation/agent-workflows-distillation-finops.md).)*
+Sumex pipelines live in `.sumex/pipeline.ts` and are evaluated deterministically by `sumex-dsl` via an embedded `oxc` transpiler and isolated `rquickjs` sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout, `Math.random() -> 0`, `Date.now() -> 0`, UTC-pinned `Date` methods/`Date.parse`, zero host I/O or network). No Node.js, Bun, or Deno runtime is needed. *(See [Speculative Engine](../explanation/speculative-engine.md), [Caching & AST Early Cutoff](../explanation/caching-and-ast-cutoff.md), [Execution Tiers & MicroVMs](../explanation/isolation-and-execution-tiers.md), and [AI Agents, Distillation & FinOps](../explanation/agent-workflows-distillation-finops.md).)*
 
 ## SDK Helpers
 
@@ -91,7 +91,7 @@ export default definePipeline({
 
 **`evalStep`, `schedule` & `import-gha` caveats:**
 - **`evalStep`:** Without `--eval-endpoint`, `blocking: true` evals fail closed as `SKIPPED (unconfigured)`; advisory evals emit `SKIPPED (unconfigured)` without failing. `model_profile` allows only `--eval-model` and `--eval-allowed-model`.
-- **`schedule`:** `schedule.cron` / `interval_secs` validate on background scheduler ticks (not in `sumex-dsl`), with `cron` taking precedence over `interval_secs`.
+- **`schedule`:** `cron` (5 fields) and `interval_secs` (`60..=31536000`) are mutually exclusive and validated eagerly by `@sumex/sdk`, `sumex-dsl`, and `DagSpec::validate_and_plan`.
 - **`import-gha`:** Imported `run:` blocks emit `sh -ec` / `bash -eo pipefail -c` commands. `${{ secrets.* }}` entries land in `env_allowlist`, where standard credential names are stripped by the denylist below.
 
 ## DAG Dependency & Stage Validation Rules
