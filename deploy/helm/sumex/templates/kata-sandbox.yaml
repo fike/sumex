@@ -72,6 +72,34 @@
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- if and (not (empty .Values.kataPool.cacheVolumeOverride)) (eq .Values.kataPool.cacheMedium "Memory") -}}
+{{- fail "kataPool.cacheVolumeOverride and kataPool.cacheMedium=\"Memory\" are mutually exclusive" -}}
+{{- end -}}
+{{- $cacheMemOn := and (empty .Values.kataPool.cacheVolumeOverride) (eq .Values.kataPool.cacheMedium "Memory") -}}
+{{- $tmpMemOn := eq .Values.kataPool.tmpMedium "Memory" -}}
+{{- if or $cacheMemOn $tmpMemOn -}}
+{{- $memLimitRaw := "" -}}
+{{- if and .Values.kataPool.resources .Values.kataPool.resources.limits .Values.kataPool.resources.limits.memory -}}
+{{- $memLimitRaw = toString .Values.kataPool.resources.limits.memory -}}
+{{- end -}}
+{{- if empty $memLimitRaw -}}
+{{- fail "kataPool.resources.limits.memory is required when kataPool.cacheMedium=\"Memory\" or kataPool.tmpMedium=\"Memory\" under Kata sandbox_cgroup_only=true" -}}
+{{- end -}}
+{{- $limitBytes := int64 (include "sumex.quantityToBytes" $memLimitRaw) -}}
+{{- $volBytes := int64 0 -}}
+{{- if $cacheMemOn -}}
+{{- $volBytes = add $volBytes (int64 (include "sumex.quantityToBytes" .Values.kataPool.cacheSizeLimit)) -}}
+{{- end -}}
+{{- if $tmpMemOn -}}
+{{- $volBytes = add $volBytes (int64 (include "sumex.quantityToBytes" .Values.kataPool.tmpSizeLimit)) -}}
+{{- end -}}
+{{- $overheadMi := int64 .Values.kataPool.memoryEmptyDirOverheadMi -}}
+{{- $overheadBytes := mul $overheadMi 1048576 -}}
+{{- $requiredBytes := add $volBytes $overheadBytes -}}
+{{- if not (gt $limitBytes $requiredBytes) -}}
+{{- fail (printf "kataPool.resources.limits.memory (%s = %d bytes) must be strictly greater than memory-backed emptyDir sizeLimits (%d bytes) + memoryEmptyDirOverheadMi (%d MiB = %d bytes) under Kata sandbox_cgroup_only=true to prevent #420 OOMKilled" $memLimitRaw $limitBytes $volBytes $overheadMi $overheadBytes) -}}
+{{- end -}}
+{{- end -}}
 apiVersion: extensions.agents.x-k8s.io/v1beta1
 kind: SandboxTemplate
 metadata:
@@ -419,10 +447,20 @@ spec:
             {{- end }}
       volumes:
         - name: l1-cas
+          {{- if .Values.kataPool.cacheVolumeOverride }}
+          {{- toYaml .Values.kataPool.cacheVolumeOverride | nindent 10 }}
+          {{- else }}
           emptyDir:
+            {{- if .Values.kataPool.cacheMedium }}
+            medium: {{ .Values.kataPool.cacheMedium | quote }}
+            {{- end }}
             sizeLimit: {{ .Values.kataPool.cacheSizeLimit | quote }}
+          {{- end }}
         - name: tmp
           emptyDir:
+            {{- if .Values.kataPool.tmpMedium }}
+            medium: {{ .Values.kataPool.tmpMedium | quote }}
+            {{- end }}
             sizeLimit: {{ .Values.kataPool.tmpSizeLimit | quote }}
         {{- if .Values.kataPool.offlineCache.enabled }}
         - name: offline-cache

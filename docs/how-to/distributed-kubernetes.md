@@ -189,6 +189,10 @@ Under concurrent multi-PR Rust bursts (`cargo llvm-cov`, mutation sweeps, or E2E
    - `workerPool.capacityMemoryMb` (`--capacity-memory-mb` / `SUMEX_WORKER_CAPACITY_MEMORY_MB`)
    - `workerPool.cargoBuildJobs` (`--cargo-build-jobs` / `SUMEX_WORKER_CARGO_BUILD_JOBS`) — enforced in runner `extra_env` so untrusted `step.env` cannot override it.
    - To isolate heavy jobs completely from general warm workers, deploy a second release/pool with a dedicated `workerPool.pool` name and size `capacityVcpus`, `capacityMemoryMb`, and `cargoBuildJobs` (for example `maxSlots: 2`, `capacityVcpus: 8`, `capacityMemoryMb: 16384`, `cargoBuildJobs: 4`).
+4. **Reducing Pool B NVMe write wear on ephemeral Kata pods (`kataPool.cacheMedium`, `tmpMedium`, `cacheVolumeOverride`):**
+   - By default, `l1-cas` and `tmp` remain disk-backed `emptyDir` volumes (`cacheMedium: ""`, `tmpMedium: ""`) for backwards compatibility.
+   - On high-RAM hosts experiencing NVMe write amplification from consecutive Rust CI runs, set `kataPool.cacheMedium: "Memory"` and/or `kataPool.tmpMedium: "Memory"`, or mount a dedicated secondary scratch disk via `kataPool.cacheVolumeOverride` (mutually exclusive with `cacheMedium: "Memory"`).
+   - **Memory-accounting trade-off & fail-closed guard:** Under Kata `sandbox_cgroup_only = true`, `tmpfs` pages count directly against Pod `memory.max` alongside guest RAM, `cloud-hypervisor`, and `virtiofsd`. Helm fails closed unless `kataPool.resources.limits.memory > sum(memory-backed emptyDir sizeLimits) + kataPool.memoryEmptyDirOverheadMi` (default `1024` MiB).
 
 ## 3. Bare-Metal `systemd` & Raw Kubernetes Manifests
 
