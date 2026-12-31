@@ -127,32 +127,35 @@ pub struct SumexEngine {
 
 pub(in crate::engine) const DEFAULT_GC_WATERMARK_DEBOUNCE_MS: u64 = 30_000;
 
-/// Returns `true` when approximate L2 CAS usage reaches 95% of the active byte cap
-/// and the debounce window has elapsed since the previous watermark wakeup.
+fn exceeds_watermark_cap(approx_bytes: u64, cap: Option<u64>) -> bool {
+    let Some(cap) = cap.filter(|&c| c > 0) else {
+        return false;
+    };
+    let threshold = ((u128::from(cap) * 95) / 100).max(1) as u64;
+    approx_bytes >= threshold
+}
+
+/// Returns `true` when approximate compiler-cache or total L2 CAS usage reaches 95% of its own
+/// active byte cap and the debounce window has elapsed since the previous watermark wakeup.
 pub(in crate::engine) fn should_trigger_watermark_gc(
-    approx_bytes: u64,
+    approx_compiler_bytes: u64,
+    approx_total_bytes: u64,
     compiler_cap: Option<u64>,
     total_cap: Option<u64>,
     last_trigger_ms: u64,
     now_ms: u64,
     debounce_ms: u64,
 ) -> bool {
-    let active_cap = [compiler_cap, total_cap]
-        .into_iter()
-        .flatten()
-        .filter(|&c| c > 0)
-        .min();
-    let Some(cap) = active_cap else {
-        return false;
-    };
-    let threshold = ((u128::from(cap) * 95) / 100).max(1) as u64;
-    approx_bytes >= threshold && now_ms.saturating_sub(last_trigger_ms) >= debounce_ms
+    let over_cap = exceeds_watermark_cap(approx_compiler_bytes, compiler_cap)
+        || exceeds_watermark_cap(approx_total_bytes, total_cap);
+    over_cap && now_ms.saturating_sub(last_trigger_ms) >= debounce_ms
 }
 
 pub(in crate::engine) struct GcWatermarkState {
     compiler_cache_max_bytes: AtomicU64,
     max_bytes: AtomicU64,
-    approx_cas_bytes: AtomicU64,
+    approx_compiler_cache_bytes: AtomicU64,
+    approx_total_cas_bytes: AtomicU64,
     last_trigger_ms: AtomicU64,
     debounce_ms: AtomicU64,
     pub(in crate::engine) wakeup: Arc<tokio::sync::Notify>,
@@ -164,7 +167,8 @@ impl GcWatermarkState {
         Self {
             compiler_cache_max_bytes: AtomicU64::new(0),
             max_bytes: AtomicU64::new(0),
-            approx_cas_bytes: AtomicU64::new(0),
+            approx_compiler_cache_bytes: AtomicU64::new(0),
+            approx_total_cas_bytes: AtomicU64::new(0),
             last_trigger_ms: AtomicU64::new(0),
             debounce_ms: AtomicU64::new(DEFAULT_GC_WATERMARK_DEBOUNCE_MS),
             wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -181,22 +185,29 @@ impl GcWatermarkState {
             .set_l2_cas_quotas(compiler_cache_max_bytes, max_bytes);
     }
 
-    fn set_approx_bytes(&self, bytes: u64) {
-        self.approx_cas_bytes.store(bytes, Ordering::Relaxed);
+    fn set_approx_bytes(&self, compiler_cache_bytes: u64, total_cas_bytes: u64) {
+        self.approx_compiler_cache_bytes
+            .store(compiler_cache_bytes, Ordering::Relaxed);
+        self.approx_total_cas_bytes
+            .store(total_cas_bytes, Ordering::Relaxed);
     }
 
     fn set_debounce_ms(&self, debounce_ms: u64) {
         self.debounce_ms.store(debounce_ms, Ordering::Relaxed);
     }
 
-    pub(in crate::engine) fn note_write(&self, bytes: u64) {
-        if bytes == 0 {
+    pub(in crate::engine) fn note_write(&self, compiler_cache_bytes: u64, total_cas_bytes: u64) {
+        if compiler_cache_bytes == 0 && total_cas_bytes == 0 {
             return;
         }
-        let approx = self
-            .approx_cas_bytes
-            .fetch_add(bytes, Ordering::Relaxed)
-            .saturating_add(bytes);
+        let approx_cc = self
+            .approx_compiler_cache_bytes
+            .fetch_add(compiler_cache_bytes, Ordering::Relaxed)
+            .saturating_add(compiler_cache_bytes);
+        let approx_total = self
+            .approx_total_cas_bytes
+            .fetch_add(total_cas_bytes, Ordering::Relaxed)
+            .saturating_add(total_cas_bytes);
         let cc_cap = match self.compiler_cache_max_bytes.load(Ordering::Relaxed) {
             0 => None,
             v => Some(v),
@@ -208,11 +219,18 @@ impl GcWatermarkState {
         let debounce_ms = self.debounce_ms.load(Ordering::Relaxed);
         let now_ms = unix_now_ms();
         let last = self.last_trigger_ms.load(Ordering::Relaxed);
-        if should_trigger_watermark_gc(approx, cc_cap, total_cap, last, now_ms, debounce_ms)
-            && self
-                .last_trigger_ms
-                .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
+        if should_trigger_watermark_gc(
+            approx_cc,
+            approx_total,
+            cc_cap,
+            total_cap,
+            last,
+            now_ms,
+            debounce_ms,
+        ) && self
+            .last_trigger_ms
+            .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
         {
             self.metrics.record_l2_cas_watermark_trigger();
             self.wakeup.notify_one();
@@ -249,12 +267,16 @@ impl SumexEngine {
             .build();
 
         let runtime_secrets = Arc::new(std::sync::RwLock::new(secrets.clone()));
+        let metrics = Arc::new(MetricsRegistry::new());
+        let gc_watermark = Arc::new(GcWatermarkState::new(Arc::clone(&metrics)));
+        let gc_watermark_obs = Arc::clone(&gc_watermark);
+        let cas = cas.with_write_observer(Arc::new(move |delta| {
+            gc_watermark_obs.note_write(delta.compiler_cache_bytes, delta.total_cas_bytes);
+        }));
         let step_queue = Arc::new(StepConcurrencyQueue::new(
             StepQueueConfig::default(),
             Arc::new(SqliteStepQueueStore(cas.clone())),
         ));
-        let metrics = Arc::new(MetricsRegistry::new());
-        let gc_watermark = Arc::new(GcWatermarkState::new(Arc::clone(&metrics)));
         Self {
             cas,
             runner,
@@ -473,7 +495,7 @@ impl SumexEngine {
     }
 
     pub fn note_cas_write_bytes(&self, bytes: u64) {
-        self.gc_watermark.note_write(bytes);
+        self.gc_watermark.note_write(0, bytes);
     }
 
     /// Returns the most recently cached non-converged attempt number for `session_id`, if fresh.
@@ -498,7 +520,8 @@ impl SumexEngine {
                 gc_max_bytes: self.gc_max_bytes,
             })
             .await?;
-        self.gc_watermark.set_approx_bytes(stats.cas_objects_bytes);
+        self.gc_watermark
+            .set_approx_bytes(stats.compiler_cache_distinct_bytes, stats.cas_objects_bytes);
         self.metrics.record_l2_cas_gc(&stats);
         info!(
             removed_cache_entries = stats.removed_cache_entries,
@@ -879,7 +902,8 @@ impl SumexEngine {
         let cas_objects_bytes = self.cas.cas_objects_disk_bytes().await?;
         let cc_distinct_bytes = self.cas.compiler_cache_distinct_bytes().await?;
         self.metrics.seed_from_finops(&finops);
-        self.gc_watermark.set_approx_bytes(cas_objects_bytes);
+        self.gc_watermark
+            .set_approx_bytes(cc_distinct_bytes, cas_objects_bytes);
         self.metrics
             .set_l2_cas_usage(cas_objects_bytes, cc_distinct_bytes);
         self.metrics

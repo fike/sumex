@@ -222,18 +222,8 @@ pub(super) async fn collect_and_store_outputs(
     ws_root: &Path,
     outputs: &[String],
 ) -> Result<Vec<sumex_core::cas::CachedOutputFile>> {
-    Ok(collect_and_store_outputs_with_bytes(cas, ws_root, outputs)
-        .await?
-        .0)
-}
-
-pub(super) async fn collect_and_store_outputs_with_bytes(
-    cas: &CasStore,
-    ws_root: &Path,
-    outputs: &[String],
-) -> Result<(Vec<sumex_core::cas::CachedOutputFile>, u64)> {
     if outputs.is_empty() {
-        return Ok((Vec::new(), 0));
+        return Ok(Vec::new());
     }
     let ws_root_buf = ws_root.to_path_buf();
     let outputs_owned = outputs.to_vec();
@@ -243,9 +233,7 @@ pub(super) async fn collect_and_store_outputs_with_bytes(
     .await
     .map_err(|e| anyhow::anyhow!("collect declared outputs task panicked: {e}"))??;
     let mut cached_outputs = Vec::with_capacity(collected.len());
-    let mut total_bytes = 0u64;
     for out in collected {
-        total_bytes = total_bytes.saturating_add(out.bytes.len() as u64);
         let cas_hash = cas.put_blob(&out.bytes).await?;
         cached_outputs.push(sumex_core::cas::CachedOutputFile {
             path: out.rel_path,
@@ -253,7 +241,7 @@ pub(super) async fn collect_and_store_outputs_with_bytes(
             mode: out.mode,
         });
     }
-    Ok((cached_outputs, total_bytes))
+    Ok(cached_outputs)
 }
 
 pub(super) fn eval_should_run(

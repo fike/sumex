@@ -501,7 +501,6 @@ impl SumexEngine {
                         let runtime_secrets = self.runtime_secrets.clone();
                         let step_queue = self.step_queue.clone();
                         let metrics_step = self.metrics.clone();
-                        let gc_watermark_step = Arc::clone(&self.gc_watermark);
                         let cancel_rx_step = options.clone();
                         let repo_id_step = sub.repo_id.clone();
                         let pr_key_step = step_pr_key.clone();
@@ -1120,7 +1119,6 @@ impl SumexEngine {
                         }
                         buf
                     };
-                    let raw_log_len = raw_combined.len() as u64;
                     let raw_log_hash = cas.put_blob(&raw_combined).await?;
 
                     let passed = exec.exit_code == 0;
@@ -1194,9 +1192,8 @@ impl SumexEngine {
                             && step.cache_policy == CachePolicy::ReadWrite
                             && !flaky_detected
                         {
-                            let (cached_outputs, output_bytes) =
-                                collect_and_store_outputs_with_bytes(&cas, &ws_root, &step.outputs)
-                                    .await?;
+                            let cached_outputs =
+                                collect_and_store_outputs(&cas, &ws_root, &step.outputs).await?;
                             let entry = ActionCacheEntry {
                                 action_key,
                                 exit_code: exec.exit_code,
@@ -1212,9 +1209,6 @@ impl SumexEngine {
                                     error = %err,
                                     "failed persisting exact action cache entry"
                                 );
-                            } else {
-                                gc_watermark_step
-                                    .note_write(raw_log_len.saturating_add(output_bytes));
                             }
 
                             if let Some(ast_key) = ast_action_key {
