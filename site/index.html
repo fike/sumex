@@ -227,7 +227,7 @@
           <article class="calibration-plate speculative-card">
             <div class="plate-header">
               <span class="plate-title">LOOP 1 · PRE-COMMIT &amp; MCP</span>
-              <span class="plate-status">v0.2.0 SHIPPED</span>
+              <span class="plate-status" data-release-badge="current">v0.2.0 SHIPPED</span>
             </div>
             <p class="speculative-body">
               <code>sumex run</code>, <code>sumex watch</code>, and MCP <code>submit_patch</code> send uncommitted <code>unified_diff</code> + <code>extra_files</code> into an isolated <code>VirtualWorkspace</code> (<code>git archive</code> + <code>git apply</code> + <code>cap-std</code>). Sumex runs <code>sumex-dsl</code>, <code>PolicyEngine</code>, <code>EXACT_CAS</code> / <code>AST_EARLY_CUTOFF</code>, and <code>SecretVault</code> with <strong>zero Git commits or working-tree mutations</strong>&mdash;returning compact JSON diagnostics and SLSA v1.0 provenance (with optional DSSE/Cosign signing) before you commit.
@@ -241,7 +241,7 @@
           <article class="calibration-plate speculative-card">
             <div class="plate-header">
               <span class="plate-title">LOOP 2 · OCC MERGE QUEUE</span>
-              <span class="plate-status">v0.2.0 SHIPPED</span>
+              <span class="plate-status" data-release-badge="current">v0.2.0 SHIPPED</span>
             </div>
             <p class="speculative-body">
               Opt-in gRPC/MCP <code>speculative_queue: true</code> and outbound <code>GitHubPoller</code> PR lane stacking (<code>--github-speculative-queue</code>) group concurrent patches on <code>(repo_id, base_commit)</code> lanes via <code>has_path_conflict</code> toward <code>O(T&nbsp;+&nbsp;log&nbsp;N)</code> parallel validation. Shipped in <code>v0.2.0</code>, <code>SpeculativeMergeQueue</code> executes stacked <code>[P1+P2]</code> virtual trees via <code>VirtualWorkspace::materialize_stack</code>, supports out-of-order <code>PassedWaitingHead</code> promotions, automatically re-speculates after mid-queue ejection, and offers opt-in <code>--auto-merge-mode</code> (<code>git-ff</code> or <code>github</code>) after combined policy re-evaluation (<a href="https://github.com/fike/sumex/issues/67">#67</a>, <a href="https://github.com/fike/sumex/issues/303">#303</a>).

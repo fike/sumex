@@ -28,9 +28,32 @@ jobs:
       - name: Verify Dockerfile digests match helper scripts
         run: ./deploy/scripts/check-image-digests.sh
 
+  verify-versions:
+    name: Verify version alignment
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify version manifests and drift checks
+        env:
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "${IS_TAG}" = "true" ]; then
+            ./deploy/scripts/verify-versions.sh --tag "${REF_NAME}"
+          else
+            ./deploy/scripts/verify-versions.sh
+          fi
+          ./deploy/scripts/test-verify-versions.sh
+
   build-and-publish-images:
     name: Multi-arch container (${{ matrix.artifact }})
-    needs: verify-image-digests
+    needs: [verify-image-digests, verify-versions]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -130,7 +153,7 @@ jobs:
 
   publish-helm-chart:
     name: Package & publish OCI Helm chart
-    needs: verify-image-digests
+    needs: [verify-image-digests, verify-versions]
     runs-on: ubuntu-latest
     permissions:
       contents: read
