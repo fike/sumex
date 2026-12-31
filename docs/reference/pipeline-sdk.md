@@ -92,7 +92,7 @@ export default definePipeline({
 **`evalStep`, `schedule` & `import-gha` caveats:**
 - **`evalStep`:** Without `--eval-endpoint`, `blocking: true` evals fail closed as `SKIPPED (unconfigured)`; advisory evals emit `SKIPPED (unconfigured)` without failing. `model_profile` allows only `--eval-model` and `--eval-allowed-model`.
 - **`schedule`:** `cron` (5 fields) and `interval_secs` (`60..=31536000`) are mutually exclusive and validated eagerly by `@sumex/sdk`, `sumex-dsl`, and `DagSpec::validate_and_plan`.
-- **`import-gha`:** Imported `run:` blocks emit `sh -ec` / `bash -eo pipefail -c` commands. `${{ secrets.* }}` entries land in `env_allowlist`, where standard credential names are stripped by the denylist below.
+- **`import-gha`:** Emits direct `command`/`commands` arrays and declarative `env` for simple `run:` steps, falling back to `sh -ec` / `bash -eo pipefail -c` for shell syntax or dynamic `env`. Validates `on.schedule` (assigning `stage: "scheduled"` for schedule-only workflows), maps leaf `continue-on-error: true` to `blocking: false`, auto-bounds Jest `--maxWorkers`, and escapes unsupported `${{ ... }}` with `// TODO(import-gha)` comments. `${{ secrets.* }}` entries still land in `env_allowlist` subject to the denylist below.
 
 ## DAG Dependency & Stage Validation Rules
 
