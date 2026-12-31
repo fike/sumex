@@ -45,12 +45,23 @@
 {{- fail "kataPool.compileCacheSeed.existingClaim and kataPool.compileCacheSeed.imageVolume.image are mutually exclusive" -}}
 {{- end -}}
 {{- end -}}
+{{- $kataCcSecret := default .Values.controlPlane.auth.compilerCacheRoExistingSecret .Values.kataPool.compilerCache.remote.existingSecret -}}
+{{- $kataCcKey := .Values.kataPool.compilerCache.remote.secretKey -}}
+{{- if and (empty .Values.kataPool.compilerCache.remote.existingSecret) (not (empty .Values.controlPlane.auth.compilerCacheRoExistingSecret)) -}}
+{{- $kataCcKey = .Values.controlPlane.auth.compilerCacheRoSecretKey -}}
+{{- end -}}
 {{- if .Values.kataPool.compilerCache.enabled -}}
 {{- $ccHasPvc := not (empty .Values.kataPool.compilerCache.existingClaim) -}}
 {{- $ccHasImg := not (empty .Values.kataPool.compilerCache.imageVolume.image) -}}
 {{- if .Values.kataPool.compilerCache.remote.enabled -}}
 {{- if or $ccHasPvc $ccHasImg -}}
 {{- fail "kataPool.compilerCache.remote.enabled cannot be combined with existingClaim or imageVolume.image" -}}
+{{- end -}}
+{{- if and $hasCpAuth (empty $kataCcSecret) -}}
+{{- fail "kataPool.compilerCache.remote.existingSecret (or controlPlane.auth.compilerCacheRoExistingSecret) is required when kataPool remote compilerCache is enabled with auth" -}}
+{{- end -}}
+{{- if and (not (empty $kataCcSecret)) (not (empty .Values.controlPlane.auth.compilerCacheRwExistingSecret)) (eq $kataCcSecret .Values.controlPlane.auth.compilerCacheRwExistingSecret) (eq $kataCcKey .Values.controlPlane.auth.compilerCacheRwSecretKey) -}}
+{{- fail "kataPool remote compilerCache secret must be separate from controlPlane.auth.compilerCacheRwExistingSecret so Pool B never holds a read-write cache token" -}}
 {{- end -}}
 {{- else -}}
 {{- if and (not $ccHasPvc) (not $ccHasImg) -}}
@@ -326,6 +337,14 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.kataPool.auth.existingSecret }}
                   key: {{ .Values.kataPool.auth.secretKey }}
+                  optional: false
+            {{- end }}
+            {{- if and .Values.kataPool.compilerCache.enabled .Values.kataPool.compilerCache.remote.enabled $kataCcSecret }}
+            - name: SUMEX_WORKER_SCCACHE_REMOTE_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $kataCcSecret }}
+                  key: {{ $kataCcKey }}
                   optional: false
             {{- end }}
           ports:

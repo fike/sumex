@@ -242,6 +242,22 @@ spec:
                   name: {{ .Values.kataPool.auth.existingSecret }}
                   key: {{ .Values.kataPool.auth.secretKey }}
             {{- end }}
+            {{- if .Values.controlPlane.auth.compilerCacheRwExistingSecret }}
+            - name: SUMEX_COMPILER_CACHE_RW_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.auth.compilerCacheRwExistingSecret }}
+                  key: {{ .Values.controlPlane.auth.compilerCacheRwSecretKey }}
+                  optional: false
+            {{- end }}
+            {{- if .Values.controlPlane.auth.compilerCacheRoExistingSecret }}
+            - name: SUMEX_COMPILER_CACHE_RO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.controlPlane.auth.compilerCacheRoExistingSecret }}
+                  key: {{ .Values.controlPlane.auth.compilerCacheRoSecretKey }}
+                  optional: false
+            {{- end }}
             {{- if .Values.controlPlane.github.existingSecret }}
             - name: GITHUB_TOKEN
               valueFrom:

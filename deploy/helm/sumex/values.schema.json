@@ -97,6 +97,10 @@
             "workerExistingSecret": { "type": "string" },
             "workerSecretKey": { "type": "string", "minLength": 1 },
             "workerToken": { "type": "string" },
+            "compilerCacheRwExistingSecret": { "type": "string" },
+            "compilerCacheRwSecretKey": { "type": "string", "minLength": 1 },
+            "compilerCacheRoExistingSecret": { "type": "string" },
+            "compilerCacheRoSecretKey": { "type": "string", "minLength": 1 },
             "allowedWorkerHosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "httpAllowedHosts": { "type": "array", "items": { "type": "string", "minLength": 1 } },
             "httpAllowedOrigins": { "type": "array", "items": { "type": "string", "minLength": 1 } },
@@ -296,7 +300,9 @@
               "properties": {
                 "enabled": { "type": "boolean" },
                 "endpoint": { "type": "string" },
-                "keyPrefix": { "type": "string" }
+                "keyPrefix": { "type": "string" },
+                "existingSecret": { "type": "string" },
+                "secretKey": { "type": "string", "minLength": 1 }
               }
             }
           }
@@ -536,7 +542,9 @@
               "properties": {
                 "enabled": { "type": "boolean" },
                 "endpoint": { "type": "string" },
-                "keyPrefix": { "type": "string" }
+                "keyPrefix": { "type": "string" },
+                "existingSecret": { "type": "string" },
+                "secretKey": { "type": "string", "minLength": 1 }
               }
             }
           }

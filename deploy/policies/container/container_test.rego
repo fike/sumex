@@ -78,3 +78,14 @@ test_compose_missing_tini_entrypoint_denied if {
 	some msg in res
 	contains(msg, "tini")
 }
+
+test_dockerfile_wildcard_safe_directory_denied if {
+	res := deny with input as [[
+		{"Cmd": "from", "Stage": 0, "Value": ["debian:bookworm-slim", "AS", "runtime"]},
+		{"Cmd": "run", "Stage": 0, "Value": ["git config --system --add safe.directory '*'"]},
+		{"Cmd": "user", "Stage": 0, "Value": ["10001:10001"]},
+		{"Cmd": "entrypoint", "Stage": 0, "Value": ["/usr/bin/tini", "--", "/usr/local/bin/sumex-server"]},
+	]]
+	some msg in res
+	contains(msg, "safe.directory")
+}

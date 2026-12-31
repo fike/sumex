@@ -176,7 +176,7 @@ Keep these subtle differences in mind when moving from local binaries to Helm (`
 | **`maxCargoTargetGb`** | `0` (unlimited) | `8` GiB (Pool A) / `5` GiB (Pool B) |
 | **`compileCacheSeed.maxCopyMb`** | `2048` MiB | `4096` MiB (Pool B) |
 
-Flags present in `sumex-server` / `sumex-worker` without dedicated `values.yaml` keys yet (configure via `extraEnv` or custom args until chart keys are added): `--github-speculative-queue` (`SUMEX_GITHUB_SPECULATIVE_QUEUE`), `--compiler-cache-rw-token` (`SUMEX_COMPILER_CACHE_RW_TOKEN`), `--compiler-cache-ro-token` (`SUMEX_COMPILER_CACHE_RO_TOKEN`), and worker `--sccache-remote-token` (`SUMEX_WORKER_SCCACHE_REMOTE_TOKEN`).
+Dedicated scoped compiler-cache tokens are wired via `controlPlane.auth.compilerCacheRwExistingSecret` / `compilerCacheRoExistingSecret`, `workerPool.compilerCache.remote.existingSecret`, and `kataPool.compilerCache.remote.existingSecret` (Helm fails closed if remote caching is enabled with auth and no dedicated secret is configured, or if Pool A falls back to admin `SUMEX_AUTH_TOKEN`). For production clusters, also set `networkPolicy.enabled: true` and configure `controlPlane.auth.allowedWorkerHosts` (required for TLS worker registration). Flag present in `sumex-server` without a dedicated `values.yaml` key yet: `--github-speculative-queue` (`SUMEX_GITHUB_SPECULATIVE_QUEUE`).
 
 ### Pool Sizing, Heavy Workloads & `CARGO_BUILD_JOBS` Tuning
 

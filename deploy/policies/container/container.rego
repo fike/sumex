@@ -140,6 +140,17 @@ deny contains msg if {
 	msg := sprintf("Dockerfile stage %v must define ENTRYPOINT ['/usr/bin/tini', '--', ...]", [stage])
 }
 
+# Forbid baking wildcard git safe.directory '*' into container system config.
+deny contains msg if {
+	_is_dockerfile
+	some instr in _instructions
+	instr.Cmd == "run"
+	cmd := concat(" ", instr.Value)
+	contains(cmd, "safe.directory")
+	regex.match(`safe\.directory\s+['"]?\*['"]?`, cmd)
+	msg := sprintf("Dockerfile stage %v RUN must not set wildcard git safe.directory '*'; pass per-command -c safe.directory=<path>", [instr.Stage])
+}
+
 # Docker Compose PID 1 tini, init, and privilege escalation guards.
 deny contains msg if {
 	input.services

@@ -60,6 +60,7 @@ tests:
   - it: enables KEDA, TriggerAuthentication, PDB, and isolated worker egress NetworkPolicy
     set:
       controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
       workerPool.autoscaling.keda.enabled: true
       workerPool.pdb.enabled: true
       networkPolicy.enabled: true
@@ -425,3 +426,44 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: "--cargo-build-jobs=2"
+
+  - it: fails closed when controlPlane auth is set without workerExistingSecret
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      controlPlane.auth.existingSecret: sumex-auth
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.auth.workerExistingSecret (or workerToken) is required when workerPool.enabled and controlPlane auth is configured so workers never fall back to admin SUMEX_AUTH_TOKEN"
+
+  - it: fails closed when workerPool remote compilerCache lacks a dedicated secret with auth enabled
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
+      workerPool.compilerCache.enabled: true
+      workerPool.compilerCache.remote.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "workerPool.compilerCache.remote.existingSecret (or controlPlane.auth.compilerCacheRwExistingSecret) is required when workerPool remote compilerCache is enabled with worker auth"
+
+  - it: mounts SUMEX_WORKER_SCCACHE_REMOTE_TOKEN from dedicated RW secret
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
+      controlPlane.auth.compilerCacheRwExistingSecret: cc-rw
+      workerPool.compilerCache.enabled: true
+      workerPool.compilerCache.remote.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SUMEX_WORKER_SCCACHE_REMOTE_TOKEN
+            valueFrom:
+              secretKeyRef:
+                name: cc-rw
+                key: compiler-cache-rw-token
+                optional: false

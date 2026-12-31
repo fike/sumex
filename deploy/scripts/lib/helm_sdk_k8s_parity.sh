@@ -78,6 +78,7 @@ render_full_yaml
 
 MTLS_OPS_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
   --set controlPlane.auth.existingSecret=my-auth \
+  --set controlPlane.auth.workerExistingSecret=my-worker-auth \
   --set controlPlane.grpcTls.enabled=true \
   --set controlPlane.grpcTls.certManager.enabled=true \
   --set controlPlane.grpcTls.certManager.issuerRef.name=sumex-internal-ca \
