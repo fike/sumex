@@ -748,3 +748,55 @@ test_worker_pool_admin_auth_token_denied if {
 	some msg in res
 	contains(msg, "SUMEX_AUTH_TOKEN")
 }
+
+test_configmap_default_mode_0440_passes_and_0400_or_0666_denied if {
+	res_ok := deny with input as {
+		"apiVersion": "apps/v1",
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"automountServiceAccountToken": false,
+				"containers": [{
+					"name": "sumex-server",
+					"resources": _default_resources,
+					"securityContext": _hardened_sc,
+				}],
+				"volumes": [{
+					"name": "sumex-config",
+					"configMap": {"name": "sumex-cfg", "defaultMode": 288},
+				}],
+			}},
+		},
+	}
+	count(res_ok) == 0
+
+	res_400 := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"containers": [{"name": "sumex-server", "securityContext": _hardened_sc}],
+				"volumes": [{"name": "sumex-config", "configMap": {"defaultMode": 256}}],
+			}},
+		},
+	}
+	some msg_400 in res_400
+	contains(msg_400, "group-read")
+
+	res_666 := deny with input as {
+		"kind": "Deployment",
+		"metadata": {"name": "sumex-control-plane"},
+		"spec": {
+			"replicas": 1,
+			"template": {"spec": {
+				"containers": [{"name": "sumex-server", "securityContext": _hardened_sc}],
+				"volumes": [{"name": "sumex-config", "configMap": {"defaultMode": 438}}],
+			}},
+		},
+	}
+	some msg_666 in res_666
+	contains(msg_666, "world-writable")
+}
