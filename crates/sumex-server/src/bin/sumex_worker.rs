@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -12,13 +12,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use sumex_runner::{
     CargoTargetSeedConfig, CargoTargetSeedMode, CargoTargetSeedPublishConfig, FirecrackerConfig,
-    FirecrackerRunner, KernelIsolationMode, KernelSandboxConfig, LocalIsolatedRunner,
-    OverlayIsolatedRunner, SandboxRunner, SccacheConfig, SccacheRemoteConfig, ToolchainCacheLayout,
+    FirecrackerRunner, KernelIsolationMode, LocalIsolatedRunner, OverlayIsolatedRunner,
+    SandboxRunner, SccacheConfig, SccacheRemoteConfig, ToolchainCacheLayout,
     detect_local_rustc_toolchain_fingerprint, is_valid_sccache_bearer_token,
-    is_valid_sccache_max_size, probe_kernel_capabilities, resolve_sccache_binary,
-    validate_sccache_key_prefix, validate_sccache_remote_endpoint,
+    is_valid_sccache_max_size, resolve_sccache_binary, validate_sccache_key_prefix,
+    validate_sccache_remote_endpoint,
+};
+use sumex_server::cli_common::{
+    KernelIsolationArg, WorkerRunnerBackend, detect_secret_flags_in_argv,
+    kernel_sandbox_startup_capabilities, resolve_kernel_sandbox_config, shutdown_signal,
+    validate_auth_token_arg,
 };
 use sumex_server::cluster::{L1CasStore, WorkerNodeServiceImpl};
+use sumex_server::config::{WORKER_FORBIDDEN_SECRET_KEYS, WorkerConfigFile, load_config_file};
 use sumex_server::engine::pb;
 use sumex_server::tls::GrpcTlsOptions;
 use tonic::transport::{ClientTlsConfig, Server};
@@ -29,49 +35,6 @@ use ulid::Ulid;
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const BYTES_PER_GIB: u64 = 1_073_741_824;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum KernelIsolationArg {
-    Off,
-    BestEffort,
-    Strict,
-}
-
-fn resolve_kernel_sandbox_config(
-    explicit_mode: Option<KernelIsolationArg>,
-    default_mode: KernelIsolationMode,
-    isolate_network: bool,
-    cgroup_parent: Option<PathBuf>,
-) -> KernelSandboxConfig {
-    let mode = match explicit_mode {
-        Some(KernelIsolationArg::Off) => KernelIsolationMode::Off,
-        Some(KernelIsolationArg::BestEffort) => KernelIsolationMode::BestEffort,
-        Some(KernelIsolationArg::Strict) => KernelIsolationMode::Strict,
-        None => default_mode,
-    };
-    let mut cfg = match mode {
-        KernelIsolationMode::Off => KernelSandboxConfig::off(),
-        KernelIsolationMode::BestEffort => KernelSandboxConfig::best_effort(),
-        KernelIsolationMode::Strict => KernelSandboxConfig::strict(),
-    };
-    cfg.isolate_network = isolate_network;
-    cfg.cgroup_parent = cgroup_parent;
-    cfg
-}
-
-fn kernel_sandbox_startup_capabilities(
-    cfg: &KernelSandboxConfig,
-) -> Option<sumex_runner::KernelCapabilities> {
-    cfg.is_enabled()
-        .then(|| probe_kernel_capabilities(cfg.cgroup_parent.as_deref()))
-}
-
-#[derive(Debug, Clone, ValueEnum)]
-enum WorkerRunnerBackend {
-    Local,
-    Overlay,
-    Firecracker,
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "sumex-worker",
@@ -79,6 +42,10 @@ enum WorkerRunnerBackend {
     about = "Sumex Distributed Remote Worker Node (Pool A / Pool B Kata / Firecracker)"
 )]
 struct Args {
+    /// Path to versioned declarative TOML configuration file (`version = 1`; CLI/env override)
+    #[arg(long, env = "SUMEX_CONFIG")]
+    config: Option<PathBuf>,
+
     /// Unique worker ID (defaults to HOSTNAME or generated ULID)
     #[arg(long, env = "SUMEX_WORKER_ID")]
     worker_id: Option<String>,
@@ -1279,36 +1246,6 @@ fn sweep_cargo_target_dir(
     report
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to install SIGTERM handler; waiting on Ctrl+C only");
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
-    if auth_token.is_some_and(|t| t.trim().is_empty()) {
-        anyhow::bail!("--auth-token / SUMEX_AUTH_TOKEN must not be empty or whitespace");
-    }
-    Ok(())
-}
-
 fn validate_worker_listener_auth(
     listen_addr: SocketAddr,
     auth_token: Option<&str>,
@@ -1361,20 +1298,32 @@ fn detect_worker_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
         "--worker-auth-token",
         "--sccache-remote-token",
     ];
-    let mut found = Vec::new();
-    for arg in argv {
-        for flag in SECRET_FLAGS {
-            if (arg == flag
-                || arg
-                    .strip_prefix(flag)
-                    .is_some_and(|rest| rest.starts_with('=')))
-                && !found.contains(flag)
-            {
-                found.push(*flag);
-            }
-        }
+    detect_secret_flags_in_argv(argv, SECRET_FLAGS)
+}
+
+fn parse_args_with_config_from<I, T>(argv: I) -> Result<(Args, Option<String>)>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = Args::command().try_get_matches_from(argv)?;
+    let mut args = Args::from_arg_matches(&matches)?;
+    let mut permission_warning = None;
+    if let Some(ref config_path) = args.config {
+        let (cfg, warn): (WorkerConfigFile, Option<String>) =
+            load_config_file(config_path, WORKER_FORBIDDEN_SECRET_KEYS)?;
+        sumex_server::apply_worker_config!(&mut args, cfg, &matches);
+        permission_warning = warn;
     }
-    found
+    Ok((args, permission_warning))
+}
+
+fn parse_args_with_config() -> Result<(Args, Option<String>)> {
+    parse_args_with_config_from(std::env::args_os()).inspect_err(|err| {
+        if let Some(clap_err) = err.downcast_ref::<clap::Error>() {
+            clap_err.exit();
+        }
+    })
 }
 
 fn resolve_cargo_target_seed_config_with_fp(
@@ -1593,7 +1542,10 @@ async fn main() -> Result<()> {
             "secret passed on CLI argv is visible in process listings (/proc/<pid>/cmdline); prefer SUMEX_AUTH_TOKEN environment variable"
         );
     }
-    let args = Args::parse();
+    let (args, config_perm_warning) = parse_args_with_config()?;
+    if let Some(warning) = config_perm_warning {
+        warn!("{warning}");
+    }
     run_worker_with_shutdown(args, None).await
 }
 
@@ -3182,8 +3134,14 @@ mod tests {
             None,
         );
         assert_eq!(forced_be.mode, KernelIsolationMode::BestEffort);
-        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::off()).is_none());
-        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::best_effort()).is_some());
+        assert!(
+            kernel_sandbox_startup_capabilities(&sumex_runner::KernelSandboxConfig::off())
+                .is_none()
+        );
+        assert!(
+            kernel_sandbox_startup_capabilities(&sumex_runner::KernelSandboxConfig::best_effort())
+                .is_some()
+        );
     }
 
     #[test]
@@ -3751,5 +3709,81 @@ mod tests {
 
         let parsed = Args::try_parse_from(["sumex-worker", "--cargo-build-jobs", "2"]).unwrap();
         assert_eq!(parsed.cargo_build_jobs, Some(2));
+    }
+
+    #[test]
+    fn issue_412_worker_config_covers_all_non_secret_args_and_respects_cli_precedence() {
+        use std::collections::BTreeSet;
+        let cmd = Args::command();
+        let clap_ids: BTreeSet<String> = cmd
+            .get_arguments()
+            .map(|a| a.get_id().as_str().to_string())
+            .filter(|id| id != "help" && id != "version" && id != "config")
+            .collect();
+        let merged_ids: BTreeSet<String> = sumex_server::config::WORKER_CONFIG_FIELD_IDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let secret_ids: BTreeSet<String> = WORKER_FORBIDDEN_SECRET_KEYS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        for secret in &secret_ids {
+            assert!(
+                !merged_ids.contains(secret),
+                "forbidden secret '{secret}' must not be in WORKER_CONFIG_FIELD_IDS"
+            );
+        }
+        let expected_ids: BTreeSet<String> = clap_ids.difference(&secret_ids).cloned().collect();
+        assert_eq!(merged_ids, expected_ids);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("worker.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+version = 1
+worker_id = "w-cfg-1"
+listen_addr = "0.0.0.0:55052"
+pool = "pool-cfg"
+max_slots = 12
+runner = "overlay"
+kernel_isolation = "strict"
+share_cargo_target = true
+cargo_target_seed_mode = "overlay"
+allowed_control_plane_urls = ["http://10.0.0.1:50051"]
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        let (parsed, warn) = parse_args_with_config_from([
+            "sumex-worker",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--pool",
+            "pool-cli",
+            "--max-slots",
+            "6",
+        ])
+        .unwrap();
+        assert!(warn.is_none());
+        assert_eq!(parsed.worker_id.as_deref(), Some("w-cfg-1"));
+        assert_eq!(parsed.listen_addr, "0.0.0.0:55052".parse().unwrap());
+        assert_eq!(parsed.pool, "pool-cli");
+        assert_eq!(parsed.max_slots, 6);
+        assert_eq!(parsed.runner, WorkerRunnerBackend::Overlay);
+        assert_eq!(parsed.kernel_isolation, Some(KernelIsolationArg::Strict));
+        assert!(parsed.share_cargo_target);
+        assert_eq!(parsed.cargo_target_seed_mode, "overlay");
+        assert_eq!(
+            parsed.allowed_control_plane_urls,
+            vec!["http://10.0.0.1:50051"]
+        );
     }
 }

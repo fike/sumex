@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cli_common;
 pub mod cluster;
+pub mod config;
 pub mod engine;
 pub mod github;
 pub mod grpc;

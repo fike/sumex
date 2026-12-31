@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, FromArgMatches, Parser};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,14 +12,20 @@ use sumex_core::CasStore;
 use sumex_distill::{EvalClient, EvalConfig};
 use sumex_policy::{AuditLog, PolicyEngine, SecretVault};
 use sumex_runner::{
-    FirecrackerConfig, FirecrackerRunner, KernelIsolationMode, KernelSandboxConfig,
-    LocalIsolatedRunner, OverlayIsolatedRunner, SandboxRunner, ToolchainCacheLayout,
-    probe_kernel_capabilities,
+    FirecrackerConfig, FirecrackerRunner, KernelIsolationMode, LocalIsolatedRunner,
+    OverlayIsolatedRunner, SandboxRunner, ToolchainCacheLayout,
+};
+use sumex_server::cli_common::{
+    AutoMergeModeArg, GitHubMergeMethodArg, HybridLocalBackend, KernelIsolationArg,
+    ProvenanceSigningArg, RunnerBackend, detect_secret_flags_in_argv,
+    kernel_sandbox_startup_capabilities, resolve_kernel_sandbox_config, shutdown_signal,
+    validate_auth_token_arg,
 };
 use sumex_server::cluster::{
     HybridSpilloverConfig, HybridSpilloverRunner, K8sSandboxConfig, K8sSandboxPoolRunner,
     RemoteWorkerPoolRunner, TieredClusterRunner, WorkerRegistry, WorkerRegistryGrpcService,
 };
+use sumex_server::config::{SERVER_FORBIDDEN_SECRET_KEYS, ServerConfigFile, load_config_file};
 use sumex_server::engine::{SumexEngine, pb};
 use sumex_server::github::{GitHubAppAuth, GitHubConfig, GitHubPoller};
 use sumex_server::grpc::ControlPlaneService;
@@ -29,35 +35,6 @@ use sumex_server::tls::GrpcTlsOptions;
 use tonic::transport::{ClientTlsConfig, Server, ServerTlsConfig};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum KernelIsolationArg {
-    Off,
-    BestEffort,
-    Strict,
-}
-
-fn resolve_kernel_sandbox_config(
-    explicit_mode: Option<KernelIsolationArg>,
-    default_mode: KernelIsolationMode,
-    isolate_network: bool,
-    cgroup_parent: Option<PathBuf>,
-) -> KernelSandboxConfig {
-    let mode = match explicit_mode {
-        Some(KernelIsolationArg::Off) => KernelIsolationMode::Off,
-        Some(KernelIsolationArg::BestEffort) => KernelIsolationMode::BestEffort,
-        Some(KernelIsolationArg::Strict) => KernelIsolationMode::Strict,
-        None => default_mode,
-    };
-    let mut cfg = match mode {
-        KernelIsolationMode::Off => KernelSandboxConfig::off(),
-        KernelIsolationMode::BestEffort => KernelSandboxConfig::best_effort(),
-        KernelIsolationMode::Strict => KernelSandboxConfig::strict(),
-    };
-    cfg.isolate_network = isolate_network;
-    cfg.cgroup_parent = cgroup_parent;
-    cfg
-}
 
 fn resolve_abs_toolchains_root(root: PathBuf) -> PathBuf {
     if root.is_absolute() {
@@ -85,50 +62,6 @@ fn initialize_local_toolchain_env(
     initialize_local_toolchain_env_with(data_dir, |k| std::env::var(k).ok())
 }
 
-fn kernel_sandbox_startup_capabilities(
-    cfg: &KernelSandboxConfig,
-) -> Option<sumex_runner::KernelCapabilities> {
-    cfg.is_enabled()
-        .then(|| probe_kernel_capabilities(cfg.cgroup_parent.as_deref()))
-}
-
-#[derive(Debug, Clone, ValueEnum)]
-enum RunnerBackend {
-    Local,
-    Overlay,
-    Firecracker,
-    Cluster,
-    Hybrid,
-    K8sSandbox,
-}
-
-#[derive(Debug, Clone, ValueEnum)]
-enum HybridLocalBackend {
-    Overlay,
-    Local,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum AutoMergeModeArg {
-    Disabled,
-    GitFf,
-    Github,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-enum ProvenanceSigningArg {
-    Disabled,
-    CosignKeyless,
-    CosignKey,
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum GitHubMergeMethodArg {
-    Squash,
-    Merge,
-    Rebase,
-}
-
 #[derive(Parser, Debug)]
 #[command(
     name = "sumex-server",
@@ -136,6 +69,10 @@ enum GitHubMergeMethodArg {
     about = "Sumex Agent-Native CI/CD Control Plane"
 )]
 struct Args {
+    /// Path to versioned declarative TOML configuration file (`version = 1`; CLI/env override)
+    #[arg(long, env = "SUMEX_CONFIG")]
+    config: Option<PathBuf>,
+
     #[arg(long, env = "SUMEX_GRPC_ADDR", default_value = "127.0.0.1:50051")]
     grpc_addr: SocketAddr,
 
@@ -1021,13 +958,6 @@ fn build_secret_vault_with(
     Ok(secrets)
 }
 
-fn validate_auth_token_arg(auth_token: Option<&str>) -> Result<()> {
-    if auth_token.is_some_and(|t| t.trim().is_empty()) {
-        anyhow::bail!("--auth-token / SUMEX_AUTH_TOKEN must not be empty or whitespace");
-    }
-    Ok(())
-}
-
 fn build_http_security_config(
     http_addr: SocketAddr,
     auth_token: Option<&str>,
@@ -1096,19 +1026,32 @@ fn detect_cli_secret_flags(argv: &[String]) -> Vec<&'static str> {
         "--eval-api-key",
         "--k8s-token",
     ];
-    let mut found = Vec::new();
-    for arg in argv {
-        for flag in SECRET_FLAGS {
-            let matches_exact = arg == flag;
-            let matches_eq = arg
-                .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('='));
-            if (matches_exact || matches_eq) && !found.contains(flag) {
-                found.push(*flag);
-            }
-        }
+    detect_secret_flags_in_argv(argv, SECRET_FLAGS)
+}
+
+fn parse_args_with_config_from<I, T>(argv: I) -> Result<(Args, Option<String>)>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    let matches = Args::command().try_get_matches_from(argv)?;
+    let mut args = Args::from_arg_matches(&matches)?;
+    let mut permission_warning = None;
+    if let Some(ref config_path) = args.config {
+        let (cfg, warn): (ServerConfigFile, Option<String>) =
+            load_config_file(config_path, SERVER_FORBIDDEN_SECRET_KEYS)?;
+        sumex_server::apply_server_config!(&mut args, cfg, &matches);
+        permission_warning = warn;
     }
-    found
+    Ok((args, permission_warning))
+}
+
+fn parse_args_with_config() -> Result<(Args, Option<String>)> {
+    parse_args_with_config_from(std::env::args_os()).inspect_err(|err| {
+        if let Some(clap_err) = err.downcast_ref::<clap::Error>() {
+            clap_err.exit();
+        }
+    })
 }
 
 fn validate_cluster_timeout_args(args: &Args) -> Result<()> {
@@ -1204,29 +1147,6 @@ fn load_github_app_auth(args: &Args) -> Result<Option<GitHubAppAuth>> {
     }
 }
 
-async fn shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut sigterm) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => {}
-                    _ = sigterm.recv() => {}
-                }
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to install SIGTERM handler; waiting on Ctrl+C only");
-                let _ = tokio::signal::ctrl_c().await;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -1248,7 +1168,10 @@ async fn main() -> Result<()> {
             "secret passed on CLI argv is visible in process listings (/proc/<pid>/cmdline); prefer environment variables or secret files"
         );
     }
-    let args = Args::parse();
+    let (args, config_perm_warning) = parse_args_with_config()?;
+    if let Some(warning) = config_perm_warning {
+        tracing::warn!("{warning}");
+    }
     run_server_with_shutdown(args, None).await
 }
 
@@ -3153,8 +3076,14 @@ mod tests {
             None,
         );
         assert_eq!(forced_be.mode, KernelIsolationMode::BestEffort);
-        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::off()).is_none());
-        assert!(kernel_sandbox_startup_capabilities(&KernelSandboxConfig::best_effort()).is_some());
+        assert!(
+            kernel_sandbox_startup_capabilities(&sumex_runner::KernelSandboxConfig::off())
+                .is_none()
+        );
+        assert!(
+            kernel_sandbox_startup_capabilities(&sumex_runner::KernelSandboxConfig::best_effort())
+                .is_some()
+        );
     }
 
     #[test]
@@ -3462,5 +3391,111 @@ mod tests {
         assert!(c5.strict_loopback_host);
         assert_eq!(c5.allowed_hosts, vec!["ci.internal"]);
         assert_eq!(c5.allowed_origins, vec!["https://ui.internal"]);
+    }
+
+    #[test]
+    fn issue_412_server_config_covers_all_non_secret_args_and_respects_cli_precedence() {
+        use std::collections::BTreeSet;
+        let cmd = Args::command();
+        let clap_ids: BTreeSet<String> = cmd
+            .get_arguments()
+            .map(|a| a.get_id().as_str().to_string())
+            .filter(|id| id != "help" && id != "version" && id != "config")
+            .collect();
+        let merged_ids: BTreeSet<String> = sumex_server::config::SERVER_CONFIG_FIELD_IDS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        let secret_ids: BTreeSet<String> = SERVER_FORBIDDEN_SECRET_KEYS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        for secret in &secret_ids {
+            assert!(
+                !merged_ids.contains(secret),
+                "forbidden secret '{secret}' must not be in SERVER_CONFIG_FIELD_IDS"
+            );
+        }
+        let expected_ids: BTreeSet<String> = clap_ids.difference(&secret_ids).cloned().collect();
+        assert_eq!(merged_ids, expected_ids);
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret_val = format!("sec_{}", "z".repeat(20));
+        let secrets_path = dir.path().join("secrets.json");
+        std::fs::write(
+            &secrets_path,
+            serde_json::json!({ "API_KEY": secret_val }).to_string(),
+        )
+        .unwrap();
+        let cfg_path = dir.path().join("server.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                r#"
+version = 1
+grpc_addr = "0.0.0.0:55051"
+http_addr = "0.0.0.0:58080"
+data_dir = "/var/lib/sumex-cfg"
+runner = "hybrid"
+hybrid_local_backend = "local"
+auto_merge_mode = "github"
+github_merge_method = "rebase"
+provenance_signing = "cosign-keyless"
+kernel_isolation = "strict"
+allow_unauthenticated = true
+policy_block_secrets = false
+max_concurrent_runs = 64
+allowed_worker_hosts = ["10.0.0.0/8"]
+secrets_file = "{}"
+"#,
+                secrets_path.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // CLI overrides overlapping TOML fields while other TOML fields apply.
+        let (parsed, warn) = parse_args_with_config_from([
+            "sumex-server",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--grpc-addr",
+            "127.0.0.1:59051",
+            "--policy-block-secrets",
+            "true",
+            "--max-concurrent-runs",
+            "32",
+        ])
+        .unwrap();
+        assert!(warn.is_none());
+        assert_eq!(parsed.grpc_addr, "127.0.0.1:59051".parse().unwrap());
+        assert_eq!(parsed.http_addr, "0.0.0.0:58080".parse().unwrap());
+        assert_eq!(parsed.data_dir, PathBuf::from("/var/lib/sumex-cfg"));
+        assert_eq!(parsed.runner, RunnerBackend::Hybrid);
+        assert_eq!(parsed.hybrid_local_backend, HybridLocalBackend::Local);
+        assert_eq!(parsed.auto_merge_mode, AutoMergeModeArg::Github);
+        assert_eq!(parsed.github_merge_method, GitHubMergeMethodArg::Rebase);
+        assert_eq!(
+            parsed.provenance_signing,
+            ProvenanceSigningArg::CosignKeyless
+        );
+        assert_eq!(parsed.kernel_isolation, Some(KernelIsolationArg::Strict));
+        assert!(parsed.allow_unauthenticated);
+        assert!(parsed.policy_block_secrets);
+        assert_eq!(parsed.max_concurrent_runs, 32);
+        assert_eq!(parsed.allowed_worker_hosts, vec!["10.0.0.0/8"]);
+
+        // `secrets_file` loaded via TOML feeds cleanly into `SecretVault`.
+        let vault = SecretVault::load(parsed.secrets_file.as_deref()).unwrap();
+        assert!(
+            !vault
+                .redact_cow(&format!("leak={secret_val}"))
+                .contains(&secret_val)
+        );
     }
 }

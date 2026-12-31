@@ -59,6 +59,7 @@ sumex-runner.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-stream.workspace = true
+toml_edit.workspace = true
 tonic.workspace = true
 tonic-prost.workspace = true
 tracing.workspace = true
