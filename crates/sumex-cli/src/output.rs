@@ -345,9 +345,148 @@ fn write_provenance_and_evals(
     }
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct DiagAstContext {
+    #[serde(default)]
+    pub(crate) enclosing_symbol: Option<String>,
+    #[serde(default)]
+    pub(crate) snippet: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct DiagCardItem {
+    #[serde(default)]
+    pub(crate) severity: String,
+    #[serde(default)]
+    pub(crate) code: Option<String>,
+    #[serde(default)]
+    pub(crate) file: Option<String>,
+    #[serde(default)]
+    pub(crate) line: Option<usize>,
+    #[serde(default)]
+    pub(crate) column: Option<usize>,
+    #[serde(default)]
+    pub(crate) symbol_signature: Option<String>,
+    #[serde(default)]
+    pub(crate) ast_context: Option<DiagAstContext>,
+    #[serde(default)]
+    pub(crate) message: String,
+    #[serde(default)]
+    pub(crate) clean_stack_trace: Vec<String>,
+    #[serde(default)]
+    pub(crate) hint: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub(crate) struct DiagBundle {
+    #[serde(default)]
+    pub(crate) step_id: String,
+    #[serde(default)]
+    pub(crate) diagnostics: Vec<DiagCardItem>,
+    #[serde(default)]
+    pub(crate) truncated_count: usize,
+}
+
+pub(crate) const MAX_DIAG_STACK_FRAMES: usize = 5;
+
+pub(crate) fn format_diag_location(item: &DiagCardItem) -> String {
+    let mut parts = Vec::new();
+    if let Some(file) = item.file.as_deref().filter(|s| !s.is_empty()) {
+        let mut loc = file.to_string();
+        if let Some(line) = item.line {
+            loc.push(':');
+            loc.push_str(&line.to_string());
+            if let Some(col) = item.column {
+                loc.push(':');
+                loc.push_str(&col.to_string());
+            }
+        }
+        parts.push(loc);
+    }
+    if let Some(code) = item.code.as_deref().filter(|s| !s.is_empty()) {
+        parts.push(format!("[{code}]"));
+    }
+    parts.join(" ")
+}
+
+pub(crate) fn try_parse_diag_bundle(raw: &str) -> Option<DiagBundle> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    if !obj.get("diagnostics").is_some_and(Value::is_array) {
+        return None;
+    }
+    serde_json::from_value(val).ok()
+}
+
 pub(crate) fn write_distilled_diagnostics(out: &mut String, diagnostics: &[String]) {
-    for dj in diagnostics {
-        let _ = writeln!(out, "\nDistilled Diagnostics:\n{dj}");
+    if diagnostics.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\nDistilled Diagnostics:");
+    for (idx, dj) in diagnostics.iter().enumerate() {
+        if idx > 0 {
+            let _ = writeln!(out, "---");
+        }
+        let Some(bundle) = try_parse_diag_bundle(dj) else {
+            let _ = writeln!(out, "{dj}");
+            continue;
+        };
+        if !bundle.step_id.is_empty() {
+            let _ = writeln!(out, "Step: {}", bundle.step_id);
+        }
+        if bundle.diagnostics.is_empty() && bundle.truncated_count == 0 {
+            let _ = writeln!(out, "  (no diagnostic items)");
+            continue;
+        }
+        for item in &bundle.diagnostics {
+            let sev = if item.severity.trim().is_empty() {
+                "ERROR".to_string()
+            } else {
+                item.severity.trim().to_ascii_uppercase()
+            };
+            let loc = format_diag_location(item);
+            match (loc.is_empty(), item.message.is_empty()) {
+                (false, false) => {
+                    let _ = writeln!(out, "[{sev}] {loc} {}", item.message);
+                }
+                (false, true) => {
+                    let _ = writeln!(out, "[{sev}] {loc}");
+                }
+                (true, false) => {
+                    let _ = writeln!(out, "[{sev}] {}", item.message);
+                }
+                (true, true) => {
+                    let _ = writeln!(out, "[{sev}] (empty diagnostic)");
+                }
+            }
+            if let Some(ctx) = &item.ast_context {
+                if let Some(sym) = ctx.enclosing_symbol.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = writeln!(out, "  in {sym}");
+                }
+                for snippet_line in ctx.snippet.lines() {
+                    let _ = writeln!(out, "  │ {snippet_line}");
+                }
+            } else if let Some(sym) = item.symbol_signature.as_deref().filter(|s| !s.is_empty()) {
+                let _ = writeln!(out, "  in {sym}");
+            }
+            for frame in item.clean_stack_trace.iter().take(MAX_DIAG_STACK_FRAMES) {
+                let _ = writeln!(out, "  at {frame}");
+            }
+            if item.clean_stack_trace.len() > MAX_DIAG_STACK_FRAMES {
+                let extra = item.clean_stack_trace.len() - MAX_DIAG_STACK_FRAMES;
+                let _ = writeln!(out, "  ... (+{extra} frame(s))");
+            }
+            if let Some(hint) = item.hint.as_deref().filter(|s| !s.is_empty()) {
+                let _ = writeln!(out, "  hint: {hint}");
+            }
+        }
+        if bundle.truncated_count > 0 {
+            let _ = writeln!(
+                out,
+                "... (+{} additional diagnostic(s) truncated)",
+                bundle.truncated_count
+            );
+        }
     }
 }
 
@@ -990,5 +1129,49 @@ mod tests {
         let parsed: Value = serde_json::from_str(&format_run_json(&resp).unwrap()).unwrap();
         assert!(parsed["steps"][0].get("queue_wait_ms").is_none());
         assert_eq!(parsed["steps"][1]["queue_wait_ms"], 420);
+    }
+
+    #[test]
+    fn issue_410_write_distilled_diagnostics_renders_readable_cards_and_raw_fallback() {
+        let bundle = serde_json::json!({
+            "step_id": "test-unit",
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "code": "E0308",
+                    "file": "src/lib.rs",
+                    "line": 12,
+                    "column": 5,
+                    "symbol_signature": "compute",
+                    "ast_context": {
+                        "enclosing_symbol": "fn compute()",
+                        "snippet": "  12 |     let x: u32 = \"a\";"
+                    },
+                    "message": "mismatched types",
+                    "clean_stack_trace": ["f1", "f2", "f3", "f4", "f5", "f6", "f7"],
+                    "hint": "convert string to u32"
+                }
+            ],
+            "truncated_count": 2
+        })
+        .to_string();
+        let mut out = String::new();
+        write_distilled_diagnostics(&mut out, &[bundle, "{\"error\":\"E0001\"}".into()]);
+        assert!(out.contains("Step: test-unit"), "{out}");
+        assert!(
+            out.contains("[ERROR] src/lib.rs:12:5 [E0308] mismatched types"),
+            "{out}"
+        );
+        assert!(out.contains("  in fn compute()"), "{out}");
+        assert!(out.contains("  │   12 |     let x: u32 = \"a\";"), "{out}");
+        assert!(out.contains("  at f5"), "{out}");
+        assert!(!out.contains("  at f6"), "{out}");
+        assert!(out.contains("  ... (+2 frame(s))"), "{out}");
+        assert!(out.contains("  hint: convert string to u32"), "{out}");
+        assert!(
+            out.contains("... (+2 additional diagnostic(s) truncated)"),
+            "{out}"
+        );
+        assert!(out.contains("---\n{\"error\":\"E0001\"}"), "{out}");
     }
 }

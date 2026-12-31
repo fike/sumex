@@ -137,8 +137,17 @@ pub(crate) fn derive_http_url(grpc_server: &str, override_http_url: Option<&str>
     if let Some(ov) = override_http_url.map(str::trim).filter(|s| !s.is_empty()) {
         return ov.trim_end_matches('/').to_string();
     }
+    let scheme = if grpc_server
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("https://")
+    {
+        "https"
+    } else {
+        "http"
+    };
     let host = extract_host_from_url(grpc_server).unwrap_or_else(|| "127.0.0.1".to_string());
-    format!("http://{host}:{DEFAULT_HTTP_PORT}")
+    format!("{scheme}://{host}:{DEFAULT_HTTP_PORT}")
 }
 
 fn parse_host_port_base(url: &str, default_port: u16) -> Option<(String, u16, String)> {
@@ -474,8 +483,32 @@ async fn probe_grpc_control_plane(
     }
 }
 
-fn check_git_binary() -> DoctorCheck {
-    match Command::new("git").args(["--version"]).output() {
+enum ProbeOutput {
+    Found(String),
+    Missing,
+    TimedOut(Duration),
+}
+
+async fn run_command_with_timeout(
+    prog: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> std::result::Result<std::process::Output, ProbeOutput> {
+    let mut cmd = tokio::process::Command::new(prog);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(_)) => Err(ProbeOutput::Missing),
+        Err(_) => Err(ProbeOutput::TimedOut(timeout)),
+    }
+}
+
+async fn check_git_binary() -> DoctorCheck {
+    match run_command_with_timeout("git", &["--version"], PROBE_TIMEOUT).await {
         Ok(out) if out.status.success() => {
             let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
             pass("git_binary", "git", format!("found {ver}"))
@@ -486,10 +519,16 @@ fn check_git_binary() -> DoctorCheck {
             format!("`git --version` exited with {}", out.status),
             "reinstall Git and ensure it is on PATH",
         ),
-        Err(e) => fail(
+        Err(ProbeOutput::TimedOut(d)) => fail(
             "git_binary",
             "git",
-            format!("`git` not found: {e}"),
+            format!("`git --version` timed out after {} ms", d.as_millis()),
+            "check whether the `git` binary or PATH filesystem is stalled",
+        ),
+        Err(_) => fail(
+            "git_binary",
+            "git",
+            "`git` not found".to_string(),
             "install Git and ensure it is available on PATH",
         ),
     }
@@ -652,33 +691,51 @@ pub(crate) fn check_auth_and_tls(
     pass("auth_tls", "security", format!("{mode} ({auth_state})"))
 }
 
-fn check_command_version(prog: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(prog).args(args).output().ok()?;
+async fn check_command_version(prog: &str, args: &[&str]) -> ProbeOutput {
+    let out = match run_command_with_timeout(prog, args, PROBE_TIMEOUT).await {
+        Ok(o) => o,
+        Err(err) => return err,
+    };
     if !out.status.success() {
-        return None;
+        return ProbeOutput::Missing;
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
     let line = stdout.lines().next().unwrap_or("").trim();
     if !line.is_empty() {
-        return Some(line.to_string());
+        return ProbeOutput::Found(line.to_string());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     let err_line = stderr.lines().next().unwrap_or("").trim();
-    (!err_line.is_empty()).then(|| err_line.to_string())
+    if !err_line.is_empty() {
+        ProbeOutput::Found(err_line.to_string())
+    } else {
+        ProbeOutput::Missing
+    }
 }
 
-fn check_runner_overlay() -> DoctorCheck {
-    let has_bin = check_command_version("fuse-overlayfs", &["--version"]);
+async fn check_runner_overlay() -> DoctorCheck {
+    let has_bin = check_command_version("fuse-overlayfs", &["--version"]).await;
     let has_dev = Path::new("/dev/fuse").exists();
     match (has_bin, has_dev) {
-        (Some(ver), true) => pass("runner_overlay", "runners", format!("{ver} + /dev/fuse")),
-        (Some(_), false) => warn(
+        (ProbeOutput::Found(ver), true) => {
+            pass("runner_overlay", "runners", format!("{ver} + /dev/fuse"))
+        }
+        (ProbeOutput::Found(_), false) => warn(
             "runner_overlay",
             "runners",
             "fuse-overlayfs found, but /dev/fuse is missing",
             "use `--runner local` or enable FUSE device access",
         ),
-        (None, _) => warn(
+        (ProbeOutput::TimedOut(d), _) => warn(
+            "runner_overlay",
+            "runners",
+            format!(
+                "fuse-overlayfs --version timed out after {} ms",
+                d.as_millis()
+            ),
+            "check whether `fuse-overlayfs` is stalled",
+        ),
+        (ProbeOutput::Missing, _) => warn(
             "runner_overlay",
             "runners",
             "fuse-overlayfs not found (optional; `overlay` falls back to filtered copy)",
@@ -687,25 +744,33 @@ fn check_runner_overlay() -> DoctorCheck {
     }
 }
 
-fn check_runner_firecracker() -> DoctorCheck {
+async fn check_runner_firecracker() -> DoctorCheck {
     let fc_bin = std::env::var("SUMEX_FC_BIN").unwrap_or_else(|_| "firecracker".to_string());
-    let has_fc = check_command_version(&fc_bin, &["--version"]);
+    let has_fc = check_command_version(&fc_bin, &["--version"]).await;
     let has_kvm = Path::new("/dev/kvm").exists();
     match (has_fc, has_kvm) {
-        (Some(ver), true) => pass("runner_firecracker", "runners", format!("{ver} + /dev/kvm")),
-        (Some(_), false) => warn(
+        (ProbeOutput::Found(ver), true) => {
+            pass("runner_firecracker", "runners", format!("{ver} + /dev/kvm"))
+        }
+        (ProbeOutput::Found(_), false) => warn(
             "runner_firecracker",
             "runners",
             "firecracker found, but /dev/kvm is unavailable",
             "use `--runner overlay` or `--runner local` on hosts without KVM",
         ),
-        (None, true) => warn(
+        (ProbeOutput::TimedOut(d), _) => warn(
+            "runner_firecracker",
+            "runners",
+            format!("firecracker --version timed out after {} ms", d.as_millis()),
+            "check whether `SUMEX_FC_BIN` is stalled",
+        ),
+        (ProbeOutput::Missing, true) => warn(
             "runner_firecracker",
             "runners",
             "/dev/kvm available, but firecracker binary not found (optional)",
             "set `SUMEX_FC_BIN` or install Firecracker to enable `--runner firecracker`",
         ),
-        (None, false) => warn(
+        (ProbeOutput::Missing, false) => warn(
             "runner_firecracker",
             "runners",
             "Firecracker and /dev/kvm not available (optional microVM backend)",
@@ -822,28 +887,51 @@ fn check_kernel_sandbox() -> DoctorCheck {
     }
 }
 
-fn check_container_and_k8s_tools() -> Vec<DoctorCheck> {
-    let docker = match check_command_version("docker", &["--version"]) {
-        Some(ver) => pass("tool_docker", "runners", ver),
-        None => warn(
+async fn check_container_and_k8s_tools() -> Vec<DoctorCheck> {
+    let (docker_res, kubectl_res, cosign_res) = tokio::join!(
+        check_command_version("docker", &["--version"]),
+        check_command_version("kubectl", &["version", "--client"]),
+        check_command_version("cosign", &["version"]),
+    );
+    let docker = match docker_res {
+        ProbeOutput::Found(ver) => pass("tool_docker", "runners", ver),
+        ProbeOutput::TimedOut(d) => warn(
+            "tool_docker",
+            "runners",
+            format!("docker --version timed out after {} ms", d.as_millis()),
+            "check whether Docker CLI is stalled",
+        ),
+        ProbeOutput::Missing => warn(
             "tool_docker",
             "runners",
             "docker CLI not found (optional)",
             "install Docker only if using compose/container builds",
         ),
     };
-    let kubectl = match check_command_version("kubectl", &["version", "--client"]) {
-        Some(ver) => pass("tool_kubectl", "runners", ver),
-        None => warn(
+    let kubectl = match kubectl_res {
+        ProbeOutput::Found(ver) => pass("tool_kubectl", "runners", ver),
+        ProbeOutput::TimedOut(d) => warn(
+            "tool_kubectl",
+            "runners",
+            format!("kubectl version timed out after {} ms", d.as_millis()),
+            "check whether kubectl is stalled",
+        ),
+        ProbeOutput::Missing => warn(
             "tool_kubectl",
             "runners",
             "kubectl not found (optional)",
             "install kubectl only if operating `--runner k8s-sandbox` clusters",
         ),
     };
-    let cosign = match check_command_version("cosign", &["version"]) {
-        Some(ver) => pass("tool_cosign", "security", ver),
-        None => warn(
+    let cosign = match cosign_res {
+        ProbeOutput::Found(ver) => pass("tool_cosign", "security", ver),
+        ProbeOutput::TimedOut(d) => warn(
+            "tool_cosign",
+            "security",
+            format!("cosign version timed out after {} ms", d.as_millis()),
+            "check whether cosign is stalled",
+        ),
+        ProbeOutput::Missing => warn(
             "tool_cosign",
             "security",
             "cosign not found (optional)",
@@ -862,7 +950,7 @@ pub(crate) async fn run_doctor(
 ) -> DoctorReport {
     let resolved_http = derive_http_url(server, http_url);
     let mut checks = Vec::new();
-    checks.push(check_git_binary());
+    checks.push(check_git_binary().await);
 
     let (repo_check, repo_root) = check_git_workspace(cwd);
     checks.push(repo_check);
@@ -897,9 +985,14 @@ pub(crate) async fn run_doctor(
     checks.push(http_check);
 
     checks.push(check_kernel_sandbox());
-    checks.push(check_runner_overlay());
-    checks.push(check_runner_firecracker());
-    checks.extend(check_container_and_k8s_tools());
+    let (overlay, fc, tools) = tokio::join!(
+        check_runner_overlay(),
+        check_runner_firecracker(),
+        check_container_and_k8s_tools(),
+    );
+    checks.push(overlay);
+    checks.push(fc);
+    checks.extend(tools);
 
     let ok = !checks.iter().any(|c| c.status == CheckStatus::Fail);
     DoctorReport {
@@ -981,7 +1074,7 @@ mod tests {
         );
         assert_eq!(
             derive_http_url("https://ci.example:50051", None),
-            "http://ci.example:8080"
+            "https://ci.example:8080"
         );
         assert_eq!(
             derive_http_url("http://[::1]:50051", None),
@@ -1342,7 +1435,9 @@ mod tests {
         );
         let miss_ns = kernel_sandbox_check_from_flags(true, true, false, None);
         assert_eq!(miss_ns.summary, "kernel sandbox features missing: user-ns");
-        let tools = check_container_and_k8s_tools();
+        let tools = check_container_and_k8s_tools().await;
         assert!(tools.iter().any(|c| c.id == "tool_cosign"));
+        let timed = run_command_with_timeout("sleep", &["10"], Duration::from_millis(50)).await;
+        assert!(matches!(timed, Err(ProbeOutput::TimedOut(_))));
     }
 }

@@ -113,6 +113,9 @@ pub(crate) async fn fetch_runs(
     state: Option<&str>,
     limit: usize,
 ) -> Result<Value> {
+    if !(1..=200).contains(&limit) {
+        anyhow::bail!("limit must be between 1 and 200 (got {limit})");
+    }
     let mut url = parse_base_url(http_url)?;
     {
         let mut segs = url
@@ -158,7 +161,7 @@ pub(crate) async fn fetch_finops(
     get_json(url, token, "sumex finops").await
 }
 
-pub(crate) fn format_logs_text(data: &Value) -> String {
+pub(crate) fn format_logs_header(data: &Value) -> String {
     let run_id = data.get("run_id").and_then(Value::as_str).unwrap_or("-");
     let step_id = data.get("step_id").and_then(Value::as_str).unwrap_or("-");
     let state = data.get("state").and_then(Value::as_str).unwrap_or("-");
@@ -172,20 +175,31 @@ pub(crate) fn format_logs_text(data: &Value) -> String {
         .get("truncated")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let log = data.get("log").and_then(Value::as_str).unwrap_or("");
     let trunc_label = if truncated { " (tail truncated)" } else { "" };
+    format!(
+        "# run={run_id} step={step_id} state={state} exit={exit_code} bytes={returned}/{total}{trunc_label}\n"
+    )
+}
 
+pub(crate) fn format_logs_body(data: &Value) -> String {
+    let log = data.get("log").and_then(Value::as_str).unwrap_or("");
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "# run={run_id} step={step_id} state={state} exit={exit_code} bytes={returned}/{total}{trunc_label}"
-    );
     if !log.is_empty() {
         out.push_str(log);
         if !log.ends_with('\n') {
             out.push('\n');
         }
     }
+    out
+}
+
+pub(crate) fn format_logs_raw_body(data: &Value) -> &str {
+    data.get("log").and_then(Value::as_str).unwrap_or("")
+}
+
+pub(crate) fn format_logs_text(data: &Value) -> String {
+    let mut out = format_logs_header(data);
+    out.push_str(&format_logs_body(data));
     out
 }
 
@@ -282,6 +296,46 @@ pub(crate) fn format_finops_text(data: &Value) -> String {
         "  Savings: tokens_saved={tokens_saved}, compute_vcpu_ms={vcpu_ms}, avg_feedback_ms={avg_fb:.1}"
     );
     let _ = writeln!(out, "  Cache: exact={exact}, ast={ast}, miss={miss}");
+    if let Some(cc) = data.get("compiler_cache").and_then(Value::as_object) {
+        let entries = cc.get("entries").and_then(Value::as_u64).unwrap_or(0);
+        let stored_bytes = cc.get("stored_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let step_hits = cc.get("step_hits").and_then(Value::as_u64).unwrap_or(0);
+        let step_misses = cc.get("step_misses").and_then(Value::as_u64).unwrap_or(0);
+        let remote_hits = cc.get("remote_hits").and_then(Value::as_u64).unwrap_or(0);
+        let remote_misses = cc.get("remote_misses").and_then(Value::as_u64).unwrap_or(0);
+        let pool_a_hits = cc.get("pool_a_hits").and_then(Value::as_u64).unwrap_or(0);
+        let pool_b_hits = cc.get("pool_b_hits").and_then(Value::as_u64).unwrap_or(0);
+        let _ = writeln!(
+            out,
+            "\nCompiler Cache:\n  entries={entries}, stored_bytes={stored_bytes}, step={step_hits}/{step_misses}, remote={remote_hits}/{remote_misses}, pool_a_hits={pool_a_hits}, pool_b_hits={pool_b_hits}"
+        );
+    }
+    if let Some(agents) = data.get("by_agent").and_then(Value::as_array)
+        && !agents.is_empty()
+    {
+        let _ = writeln!(out, "\nBy Agent:");
+        for a in agents {
+            let actor_id = a.get("actor_id").and_then(Value::as_str).unwrap_or("-");
+            let model = a
+                .get("model_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("-");
+            let runs = a.get("runs").and_then(Value::as_u64).unwrap_or(0);
+            let p = a.get("passed_runs").and_then(Value::as_u64).unwrap_or(0);
+            let f = a.get("failed_runs").and_then(Value::as_u64).unwrap_or(0);
+            let b = a.get("blocked_runs").and_then(Value::as_u64).unwrap_or(0);
+            let ts = a.get("tokens_saved").and_then(Value::as_u64).unwrap_or(0);
+            let vm = a
+                .get("compute_vcpu_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let _ = writeln!(
+                out,
+                "  {actor_id} (model={model}): runs={runs} (p={p}/f={f}/b={b}), tokens_saved={ts}, vcpu_ms={vm}"
+            );
+        }
+    }
     if let Some(repos) = data.get("by_repo").and_then(Value::as_array)
         && !repos.is_empty()
     {
@@ -294,9 +348,23 @@ pub(crate) fn format_finops_text(data: &Value) -> String {
                 .get("compute_vcpu_ms")
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let p = r.get("passed_runs").and_then(Value::as_u64).unwrap_or(0);
+            let f = r.get("failed_runs").and_then(Value::as_u64).unwrap_or(0);
+            let b = r.get("blocked_runs").and_then(Value::as_u64).unwrap_or(0);
+            let re = r
+                .get("cache_hits_exact")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let ra = r.get("cache_hits_ast").and_then(Value::as_u64).unwrap_or(0);
+            let rm = r.get("cache_misses").and_then(Value::as_u64).unwrap_or(0);
+            let rab = r
+                .get("abandonment_rate")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             let _ = writeln!(
                 out,
-                "  {repo_id}: runs={runs}, tokens_saved={ts}, vcpu_ms={vm}"
+                "  {repo_id}: runs={runs}, tokens_saved={ts}, vcpu_ms={vm} (p={p}/f={f}/b={b}, cache={re}/{ra}/{rm}, abandon={:.1}%)",
+                rab * 100.0
             );
         }
     }
@@ -402,6 +470,70 @@ mod tests {
         assert!(finops_txt.contains("abandonment_rate=25.0%"));
         assert!(finops_txt.contains("acme/app: runs=2, tokens_saved=500, vcpu_ms=1200"));
         assert!(format_json_pretty(&finops).unwrap().ends_with('\n'));
+
+        let rich_finops = serde_json::json!({
+            "total_runs": 3,
+            "passed_runs": 2,
+            "failed_runs": 1,
+            "blocked_runs": 0,
+            "compiler_cache": {
+                "entries": 10,
+                "stored_bytes": 2048,
+                "step_hits": 4,
+                "step_misses": 2,
+                "remote_hits": 3,
+                "remote_misses": 1,
+                "pool_a_hits": 2,
+                "pool_b_hits": 1
+            },
+            "by_agent": [
+                {
+                    "actor_id": "agent-1",
+                    "model_name": "gemini",
+                    "runs": 3,
+                    "passed_runs": 2,
+                    "failed_runs": 1,
+                    "blocked_runs": 0,
+                    "tokens_saved": 900,
+                    "compute_vcpu_ms": 1500
+                }
+            ],
+            "by_repo": [
+                {
+                    "repo_id": "acme/app",
+                    "runs": 3,
+                    "passed_runs": 2,
+                    "failed_runs": 1,
+                    "blocked_runs": 0,
+                    "tokens_saved": 900,
+                    "compute_vcpu_ms": 1500,
+                    "cache_hits_exact": 5,
+                    "cache_hits_ast": 2,
+                    "cache_misses": 1,
+                    "abandonment_rate": 0.1
+                }
+            ]
+        });
+        let rich_txt = format_finops_text(&rich_finops);
+        assert!(rich_txt.contains("Compiler Cache:"), "{rich_txt}");
+        assert!(
+            rich_txt.contains("entries=10, stored_bytes=2048"),
+            "{rich_txt}"
+        );
+        assert!(rich_txt.contains("By Agent:"), "{rich_txt}");
+        assert!(
+            rich_txt.contains("agent-1 (model=gemini): runs=3"),
+            "{rich_txt}"
+        );
+        assert!(
+            rich_txt.contains("cache=5/2/1, abandon=10.0%"),
+            "{rich_txt}"
+        );
+        assert_eq!(format_logs_raw_body(&logs), "boom!");
+        assert!(format_logs_header(&logs).starts_with("# run=r1 "));
+        assert_eq!(format_logs_body(&logs), "boom!\n");
+        assert!(fetch_runs(&base, None, None, None, 0).await.is_err());
+        assert!(fetch_runs(&base, None, None, None, 201).await.is_err());
 
         let e401 = fetch_runs(&base, None, None, None, 25)
             .await

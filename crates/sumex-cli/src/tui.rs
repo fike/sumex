@@ -10,7 +10,7 @@ use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{Frame, Terminal};
 use std::io::{self, IsTerminal};
 use std::panic::PanicHookInfo;
@@ -18,8 +18,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::UnicodeWidthChar;
 
+use crate::output::{
+    DiagBundle, DiagCardItem, MAX_DIAG_STACK_FRAMES, format_diag_location, try_parse_diag_bundle,
+};
 use crate::pb;
 
 /// Returns true only when both stdout and stdin are attached to interactive terminals.
@@ -48,18 +51,45 @@ pub fn is_terminal_state(state: i32) -> bool {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TuiTheme {
     pub no_color: bool,
+    pub light_bg: bool,
+}
+
+fn detect_light_terminal_bg(theme_override: Option<&str>, colorfgbg: Option<&str>) -> bool {
+    if let Some(ov) = theme_override.map(str::trim) {
+        if ov.eq_ignore_ascii_case("light") {
+            return true;
+        }
+        if ov.eq_ignore_ascii_case("dark") {
+            return false;
+        }
+    }
+    if let Some(val) = colorfgbg
+        && let Some(bg_str) = val.rsplit(';').next()
+        && let Ok(bg_idx) = bg_str.trim().parse::<u16>()
+    {
+        return bg_idx >= 7 && bg_idx != 8;
+    }
+    false
 }
 
 impl TuiTheme {
     pub fn from_env() -> Self {
+        let theme_override = std::env::var("SUMEX_TUI_THEME").ok();
+        let colorfgbg = std::env::var("COLORFGBG").ok();
         Self {
             no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
+            light_bg: detect_light_terminal_bg(theme_override.as_deref(), colorfgbg.as_deref()),
         }
     }
 
     fn badge_style(&self) -> Style {
         if self.no_color {
             Style::default().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+        } else if self.light_bg {
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default()
                 .fg(Color::Black)
@@ -71,12 +101,33 @@ impl TuiTheme {
     fn tone_style(&self, tone: StatusTone) -> Style {
         if self.no_color {
             Style::default().add_modifier(Modifier::BOLD)
+        } else if self.light_bg {
+            let fg = match tone {
+                StatusTone::Ok => Color::Indexed(28),
+                StatusTone::Info => Color::Blue,
+                StatusTone::Warn => Color::Indexed(130),
+                StatusTone::Danger => Color::Red,
+            };
+            Style::default().fg(fg).add_modifier(Modifier::BOLD)
         } else {
             let fg = match tone {
                 StatusTone::Ok => Color::Green,
                 StatusTone::Info => Color::Cyan,
                 StatusTone::Warn => Color::Yellow,
                 StatusTone::Danger => Color::Red,
+            };
+            Style::default().fg(fg).add_modifier(Modifier::BOLD)
+        }
+    }
+
+    pub(crate) fn focused_border_style(&self) -> Style {
+        if self.no_color {
+            Style::default().add_modifier(Modifier::BOLD)
+        } else {
+            let fg = if self.light_bg {
+                Color::Blue
+            } else {
+                Color::Cyan
             };
             Style::default().fg(fg).add_modifier(Modifier::BOLD)
         }
@@ -94,9 +145,10 @@ pub enum FocusPane {
     #[default]
     Diagnostics,
     Steps,
+    Policy,
 }
 
-/// Mutable UI state tracked across redraws (scroll offset, color mode, and streaming badge).
+/// Mutable UI state tracked across redraws (scroll offset, color mode, filter, and streaming badge).
 #[derive(Debug, Clone, Default)]
 pub struct TuiState {
     pub diag_scroll: u16,
@@ -105,10 +157,21 @@ pub struct TuiState {
     pub step_scroll: usize,
     pub step_max_scroll: usize,
     pub step_page_step: usize,
+    pub policy_scroll: u16,
+    pub policy_max_scroll: u16,
     pub focus: FocusPane,
     pub theme: TuiTheme,
     pub live_streaming: bool,
     pub status_note: Option<String>,
+    pub diag_filter: String,
+    pub filter_editing: bool,
+    pub confirm_cancel: bool,
+}
+
+/// User-triggered outbound control actions emitted from the interactive TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TuiAction {
+    CancelRun,
 }
 
 /// Incremental update delivered to the live TUI loop from background gRPC tasks.
@@ -116,6 +179,8 @@ pub struct TuiState {
 pub enum LiveUpdate {
     Event(pb::RunEvent),
     Snapshot(pb::SubmitPatchResponse),
+    NewRun(pb::SubmitPatchResponse),
+    StatusNote(Option<String>),
     StreamClosed(Option<String>),
 }
 
@@ -417,48 +482,6 @@ fn format_eval_verdicts_section(verdicts: &[pb::EvalVerdictSummary]) -> String {
     out
 }
 
-#[derive(Debug, serde::Deserialize)]
-struct DiagAstContext {
-    #[serde(default)]
-    enclosing_symbol: Option<String>,
-    #[serde(default)]
-    snippet: String,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct DiagCardItem {
-    #[serde(default)]
-    severity: String,
-    #[serde(default)]
-    code: Option<String>,
-    #[serde(default)]
-    file: Option<String>,
-    #[serde(default)]
-    line: Option<usize>,
-    #[serde(default)]
-    column: Option<usize>,
-    #[serde(default)]
-    ast_context: Option<DiagAstContext>,
-    #[serde(default)]
-    message: String,
-    #[serde(default)]
-    clean_stack_trace: Vec<String>,
-    #[serde(default)]
-    hint: Option<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct DiagBundle {
-    #[serde(default)]
-    step_id: String,
-    #[serde(default)]
-    diagnostics: Vec<DiagCardItem>,
-    #[serde(default)]
-    truncated_count: usize,
-}
-
-const MAX_TUI_STACK_FRAMES: usize = 5;
-
 fn diag_severity_tone(severity: &str) -> StatusTone {
     let lower = severity.trim().to_ascii_lowercase();
     if lower.contains("warn") {
@@ -470,48 +493,48 @@ fn diag_severity_tone(severity: &str) -> StatusTone {
     }
 }
 
-fn format_diag_location(item: &DiagCardItem) -> String {
-    let mut parts = Vec::new();
-    if let Some(file) = item.file.as_deref().filter(|s| !s.is_empty()) {
-        let mut loc = file.to_string();
-        if let Some(line) = item.line {
-            loc.push(':');
-            loc.push_str(&line.to_string());
-            if let Some(col) = item.column {
-                loc.push(':');
-                loc.push_str(&col.to_string());
-            }
-        }
-        parts.push(loc);
+fn diag_matches_filter(item: &DiagCardItem, step_id: &str, filter_lower: &str) -> bool {
+    if filter_lower.is_empty() {
+        return true;
     }
-    if let Some(code) = item.code.as_deref().filter(|s| !s.is_empty()) {
-        parts.push(format!("[{code}]"));
-    }
-    parts.join(" ")
+    let fields = [
+        step_id,
+        item.file.as_deref().unwrap_or(""),
+        item.code.as_deref().unwrap_or(""),
+        item.symbol_signature.as_deref().unwrap_or(""),
+        item.message.as_str(),
+        item.hint.as_deref().unwrap_or(""),
+    ];
+    fields
+        .iter()
+        .any(|f| f.to_ascii_lowercase().contains(filter_lower))
 }
 
-fn try_format_diag_bundle(raw: &str, theme: TuiTheme) -> Option<Vec<Line<'static>>> {
-    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-    let obj = val.as_object()?;
-    if !obj
-        .get("diagnostics")
-        .is_some_and(serde_json::Value::is_array)
-    {
-        return None;
-    }
-    let bundle: DiagBundle = serde_json::from_value(val).ok()?;
+fn try_format_diag_bundle(
+    raw: &str,
+    theme: TuiTheme,
+    filter_lower: &str,
+) -> Option<Vec<Line<'static>>> {
+    let bundle: DiagBundle = try_parse_diag_bundle(raw)?;
     let mut lines = Vec::new();
-    if !bundle.step_id.is_empty() {
+    let matched: Vec<&DiagCardItem> = bundle
+        .diagnostics
+        .iter()
+        .filter(|item| diag_matches_filter(item, &bundle.step_id, filter_lower))
+        .collect();
+    if !bundle.step_id.is_empty() && (!matched.is_empty() || filter_lower.is_empty()) {
         lines.push(Line::from(Span::styled(
             format!("Step: {}", bundle.step_id),
             Style::default().add_modifier(Modifier::BOLD),
         )));
     }
     if bundle.diagnostics.is_empty() && bundle.truncated_count == 0 {
-        lines.push(Line::from("  (no diagnostic items)"));
+        if filter_lower.is_empty() {
+            lines.push(Line::from("  (no diagnostic items)"));
+        }
         return Some(lines);
     }
-    for item in &bundle.diagnostics {
+    for item in matched {
         let tone = diag_severity_tone(&item.severity);
         let loc = format_diag_location(item);
         let loc_empty = loc.is_empty();
@@ -547,11 +570,11 @@ fn try_format_diag_bundle(raw: &str, theme: TuiTheme) -> Option<Vec<Line<'static
                 ]));
             }
         }
-        for frame in item.clean_stack_trace.iter().take(MAX_TUI_STACK_FRAMES) {
+        for frame in item.clean_stack_trace.iter().take(MAX_DIAG_STACK_FRAMES) {
             lines.push(Line::from(format!("  at {frame}")));
         }
-        if item.clean_stack_trace.len() > MAX_TUI_STACK_FRAMES {
-            let extra = item.clean_stack_trace.len() - MAX_TUI_STACK_FRAMES;
+        if item.clean_stack_trace.len() > MAX_DIAG_STACK_FRAMES {
+            let extra = item.clean_stack_trace.len() - MAX_DIAG_STACK_FRAMES;
             lines.push(Line::from(format!("  ... (+{extra} frame(s))")));
         }
         if let Some(hint) = item.hint.as_deref().filter(|s| !s.is_empty()) {
@@ -561,7 +584,7 @@ fn try_format_diag_bundle(raw: &str, theme: TuiTheme) -> Option<Vec<Line<'static
             ]));
         }
     }
-    if bundle.truncated_count > 0 {
+    if bundle.truncated_count > 0 && filter_lower.is_empty() {
         lines.push(Line::from(format!(
             "... (+{} additional diagnostic(s) truncated)",
             bundle.truncated_count
@@ -570,37 +593,79 @@ fn try_format_diag_bundle(raw: &str, theme: TuiTheme) -> Option<Vec<Line<'static
     Some(lines)
 }
 
+fn format_diagnostics_lines_filtered(
+    resp: &pb::SubmitPatchResponse,
+    tone: StatusTone,
+    theme: TuiTheme,
+    filter: &str,
+) -> Vec<Line<'static>> {
+    let filter_lower = filter.trim().to_ascii_lowercase();
+    if resp.distilled_diagnostics_json.is_empty() {
+        let base: Vec<Line<'static>> = format_diagnostics_fallback(resp, tone)
+            .split('\n')
+            .filter(|l| filter_lower.is_empty() || l.to_ascii_lowercase().contains(&filter_lower))
+            .map(|l| Line::from(l.to_string()))
+            .collect();
+        if base.is_empty() && !filter_lower.is_empty() {
+            return vec![Line::from(format!(
+                "(no diagnostics matching filter '{filter}')"
+            ))];
+        }
+        return base;
+    }
+    let mut out = Vec::new();
+    for (idx, entry) in resp.distilled_diagnostics_json.iter().enumerate() {
+        if let Some(card_lines) = try_format_diag_bundle(entry, theme, &filter_lower) {
+            if !card_lines.is_empty() {
+                if idx > 0 && !out.is_empty() {
+                    out.push(Line::from("---"));
+                }
+                out.extend(card_lines);
+            }
+        } else {
+            let matched_raw: Vec<Line<'static>> = entry
+                .split('\n')
+                .filter(|l| {
+                    filter_lower.is_empty() || l.to_ascii_lowercase().contains(&filter_lower)
+                })
+                .map(|l| Line::from(l.to_string()))
+                .collect();
+            if !matched_raw.is_empty() {
+                if idx > 0 && !out.is_empty() {
+                    out.push(Line::from("---"));
+                }
+                out.extend(matched_raw);
+            }
+        }
+    }
+    if !resp.eval_verdicts.is_empty() {
+        let eval_lines: Vec<Line<'static>> = format_eval_verdicts_section(&resp.eval_verdicts)
+            .split('\n')
+            .filter(|l| filter_lower.is_empty() || l.to_ascii_lowercase().contains(&filter_lower))
+            .map(|l| Line::from(l.to_string()))
+            .collect();
+        if !eval_lines.is_empty() {
+            if !out.is_empty() {
+                out.push(Line::from(""));
+            }
+            out.extend(eval_lines);
+        }
+    }
+    if out.is_empty() && !filter_lower.is_empty() {
+        out.push(Line::from(format!(
+            "(no diagnostics matching filter '{filter}')"
+        )));
+    }
+    out
+}
+
+#[cfg(test)]
 fn format_diagnostics_lines(
     resp: &pb::SubmitPatchResponse,
     tone: StatusTone,
     theme: TuiTheme,
 ) -> Vec<Line<'static>> {
-    if resp.distilled_diagnostics_json.is_empty() {
-        return format_diagnostics_fallback(resp, tone)
-            .split('\n')
-            .map(|l| Line::from(l.to_string()))
-            .collect();
-    }
-    let mut out = Vec::new();
-    for (idx, entry) in resp.distilled_diagnostics_json.iter().enumerate() {
-        if idx > 0 {
-            out.push(Line::from("---"));
-        }
-        if let Some(card_lines) = try_format_diag_bundle(entry, theme) {
-            out.extend(card_lines);
-        } else {
-            for raw_line in entry.split('\n') {
-                out.push(Line::from(raw_line.to_string()));
-            }
-        }
-    }
-    if !resp.eval_verdicts.is_empty() {
-        out.push(Line::from(""));
-        for eval_line in format_eval_verdicts_section(&resp.eval_verdicts).split('\n') {
-            out.push(Line::from(eval_line.to_string()));
-        }
-    }
-    out
+    format_diagnostics_lines_filtered(resp, tone, theme, "")
 }
 
 fn format_diagnostics_fallback(resp: &pb::SubmitPatchResponse, tone: StatusTone) -> String {
@@ -675,11 +740,103 @@ fn count_wrapped_lines(text: &str, width: u16) -> u16 {
     let cols = usize::from(width.max(1));
     let mut total = 0usize;
     for line in text.split('\n') {
-        let len = UnicodeWidthStr::width(line);
-        let wrapped = if len == 0 { 1 } else { len.div_ceil(cols) };
-        total = total.saturating_add(wrapped);
+        if line.is_empty() {
+            total = total.saturating_add(1);
+            continue;
+        }
+        let mut rows = 1usize;
+        let mut cur_col = 0usize;
+        let mut chars = line.chars().peekable();
+        while let Some(&first_ch) = chars.peek() {
+            let is_ws = first_ch.is_whitespace();
+            let mut token = String::new();
+            let mut token_w = 0usize;
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() != is_ws {
+                    break;
+                }
+                token.push(ch);
+                token_w = token_w.saturating_add(UnicodeWidthChar::width(ch).unwrap_or(0));
+                let _ = chars.next();
+            }
+            if !is_ws && cur_col > 0 && cur_col.saturating_add(token_w) > cols {
+                rows = rows.saturating_add(1);
+                cur_col = 0;
+            }
+            if token_w <= cols.saturating_sub(cur_col) {
+                cur_col = cur_col.saturating_add(token_w);
+            } else {
+                for ch in token.chars() {
+                    let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
+                    if cur_col > 0 && cur_col.saturating_add(cw) > cols {
+                        rows = rows.saturating_add(1);
+                        cur_col = 0;
+                    }
+                    cur_col = cur_col.saturating_add(cw);
+                }
+            }
+        }
+        total = total.saturating_add(rows);
     }
     u16::try_from(total).unwrap_or(u16::MAX)
+}
+
+fn handle_filter_key(state: &mut TuiState, key: &KeyEvent) -> bool {
+    if key.kind == KeyEventKind::Release {
+        return false;
+    }
+    if state.filter_editing {
+        match key.code {
+            KeyCode::Enter | KeyCode::Esc => {
+                state.filter_editing = false;
+                return true;
+            }
+            KeyCode::Backspace => {
+                state.diag_filter.pop();
+                state.diag_scroll = 0;
+                return true;
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                state.diag_filter.push(c);
+                state.diag_scroll = 0;
+                return true;
+            }
+            _ => return true,
+        }
+    }
+    false
+}
+
+fn handle_action_key(state: &mut TuiState, key: &KeyEvent, run_state: i32) -> Option<TuiAction> {
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    if state.confirm_cancel {
+        match key.code {
+            KeyCode::Char('y' | 'Y') => {
+                state.confirm_cancel = false;
+                state.status_note = Some("cancellation requested...".into());
+                return Some(TuiAction::CancelRun);
+            }
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                state.confirm_cancel = false;
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    match key.code {
+        KeyCode::Char('/') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+            state.filter_editing = true;
+            state.focus = FocusPane::Diagnostics;
+            None
+        }
+        KeyCode::Char('x') if !is_terminal_state(run_state) => {
+            state.confirm_cancel = true;
+            None
+        }
+        _ => None,
+    }
 }
 
 fn handle_scroll_key(state: &mut TuiState, key: &KeyEvent, page_step: u16) -> bool {
@@ -690,7 +847,8 @@ fn handle_scroll_key(state: &mut TuiState, key: &KeyEvent, page_step: u16) -> bo
         KeyCode::Tab => {
             state.focus = match state.focus {
                 FocusPane::Diagnostics => FocusPane::Steps,
-                FocusPane::Steps => FocusPane::Diagnostics,
+                FocusPane::Steps if state.policy_max_scroll > 0 => FocusPane::Policy,
+                FocusPane::Steps | FocusPane::Policy => FocusPane::Diagnostics,
             };
             return true;
         }
@@ -760,6 +918,29 @@ fn handle_scroll_key(state: &mut TuiState, key: &KeyEvent, page_step: u16) -> bo
                 _ => return false,
             };
             state.step_scroll = next;
+            true
+        }
+        FocusPane::Policy => {
+            let page = page_step.max(1);
+            let max_s = state.policy_max_scroll;
+            let next = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => state.policy_scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.policy_scroll.saturating_add(1).min(max_s)
+                }
+                KeyCode::PageUp => state.policy_scroll.saturating_sub(page),
+                KeyCode::PageDown => state.policy_scroll.saturating_add(page).min(max_s),
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.policy_scroll.saturating_sub(page)
+                }
+                KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    state.policy_scroll.saturating_add(page).min(max_s)
+                }
+                KeyCode::Home | KeyCode::Char('g') => 0,
+                KeyCode::End | KeyCode::Char('G') => max_s,
+                _ => return false,
+            };
+            state.policy_scroll = next;
             true
         }
     }
@@ -887,11 +1068,22 @@ pub fn apply_run_event(resp: &mut pb::SubmitPatchResponse, event: pb::RunEvent) 
 
 pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, state: &mut TuiState) {
     let area = f.area();
+    let (status_tone, header_status) = classify_run_status(resp);
+    if area.width < 40 || area.height < 12 {
+        let msg = format!(
+            "Run: {}\nStatus: {header_status}\nTerminal {}x{} < min 40x12.\nResize or press q to exit.",
+            resp.run_id, area.width, area.height
+        );
+        let notice = Paragraph::new(msg)
+            .wrap(Wrap { trim: false })
+            .style(state.theme.footer_style())
+            .block(Block::default().borders(Borders::ALL).title("Sumex TUI"));
+        f.render_widget(notice, area);
+        return;
+    }
     let compact = area.width < 80;
     let short = area.height < 24;
     let inner_width = area.width.saturating_sub(2).max(1);
-
-    let (status_tone, header_status) = classify_run_status(resp);
     let policy_lines = if let Some(pol) = &resp.policy {
         let violations = if pol.violations.is_empty() {
             "none".to_string()
@@ -1015,22 +1207,52 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     );
     f.render_widget(header, header_area);
 
+    let policy_inner_h = policy_area.height.saturating_sub(2);
+    state.policy_max_scroll = policy_text_lines.saturating_sub(policy_inner_h);
+    state.policy_scroll = state.policy_scroll.min(state.policy_max_scroll);
+    if state.policy_max_scroll == 0 && state.focus == FocusPane::Policy {
+        state.focus = FocusPane::Diagnostics;
+    }
+    let policy_focused = state.focus == FocusPane::Policy;
+    let policy_focus_mark = if policy_focused { " *" } else { "" };
+    let policy_title = if state.policy_max_scroll > 0 {
+        let remaining = state.policy_max_scroll.saturating_sub(state.policy_scroll);
+        if remaining > 0 {
+            format!("Policy Verdict{policy_focus_mark} (+{remaining} more)")
+        } else {
+            format!("Policy Verdict{policy_focus_mark} [end]")
+        }
+    } else {
+        format!("Policy Verdict{policy_focus_mark}")
+    };
+    let mut policy_block = Block::default().borders(Borders::ALL).title(policy_title);
+    if policy_focused {
+        policy_block = policy_block
+            .border_type(BorderType::Thick)
+            .border_style(state.theme.focused_border_style());
+    }
     let policy_widget = Paragraph::new(policy_lines)
         .wrap(Wrap { trim: false })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title("Policy Verdict"),
-        );
+        .scroll((state.policy_scroll, 0))
+        .block(policy_block);
     f.render_widget(policy_widget, policy_area);
 
     let rows = resp.steps.iter().map(|s| {
-        let st = format_step_state_label(s.state, compact);
+        let st = if s.advisory && s.state == pb::RunState::Passed as i32 {
+            if compact { "Pass*" } else { "Passed (adv)" }
+        } else {
+            format_step_state_label(s.state, compact)
+        };
         let ch = format_cache_hit_label(s.cache_hit, compact);
         let dur = if compact {
             format!("{}ms", s.duration_ms)
         } else {
             format!("{} ms", s.duration_ms)
+        };
+        let step_label = if s.flaky_detected {
+            format!("{} [flaky]", s.step_id)
+        } else {
+            s.step_id.clone()
         };
         let state_style = state.theme.tone_style(classify_step_state(s.state));
         let cache_style = classify_cache_hit(s.cache_hit)
@@ -1046,7 +1268,7 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
             Style::default()
         };
         Row::new(vec![
-            Cell::from(s.step_id.clone()),
+            Cell::from(step_label),
             Cell::from(Span::styled(st, state_style)),
             Cell::from(Span::styled(ch, cache_style)),
             Cell::from(dur),
@@ -1076,15 +1298,40 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
             ],
         )
     };
-    let table_visible_rows = usize::from(table_area.height.saturating_sub(3)).max(1);
+    let telemetry_line = resp.steps.get(state.step_scroll).and_then(|s| {
+        let mut parts = Vec::new();
+        if !s.runner_backend.is_empty() {
+            parts.push(format!("backend={}", s.runner_backend));
+        }
+        if !s.worker_id.is_empty() {
+            parts.push(format!("worker={}", s.worker_id));
+        }
+        if s.queue_wait_ms > 0 {
+            parts.push(format!("queue={}ms", s.queue_wait_ms));
+        }
+        if s.vm_boot_ms > 0 {
+            parts.push(format!("boot={}ms", s.vm_boot_ms));
+        }
+        if s.flaky_detected {
+            parts.push("flaky=true".into());
+        }
+        (!parts.is_empty()).then(|| format!("{} -> {}", s.step_id, parts.join(" ")))
+    });
+    let show_telemetry = telemetry_line.is_some() && table_area.height >= 5;
+    let table_inner_area = if show_telemetry {
+        ratatui::layout::Rect {
+            height: table_area.height.saturating_sub(1),
+            ..table_area
+        }
+    } else {
+        table_area
+    };
+    let table_visible_rows = usize::from(table_inner_area.height.saturating_sub(3)).max(1);
     state.step_page_step = table_visible_rows;
     state.step_max_scroll = resp.steps.len().saturating_sub(table_visible_rows);
     state.step_scroll = state.step_scroll.min(state.step_max_scroll);
-    let steps_focus_mark = if state.focus == FocusPane::Steps {
-        " *"
-    } else {
-        ""
-    };
+    let steps_focused = state.focus == FocusPane::Steps;
+    let steps_focus_mark = if steps_focused { " *" } else { "" };
     let steps_title = if state.step_max_scroll > 0 {
         format!(
             "DAG Steps{steps_focus_mark} [{}/{} ↑/↓]",
@@ -1094,13 +1341,33 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     } else {
         format!("DAG Steps{steps_focus_mark}")
     };
+    let mut steps_block = Block::default().borders(Borders::ALL).title(steps_title);
+    if steps_focused {
+        steps_block = steps_block
+            .border_type(BorderType::Thick)
+            .border_style(state.theme.focused_border_style());
+    }
     let table = Table::new(rows, widths)
         .header(Row::new(headers).style(Style::default().add_modifier(Modifier::BOLD)))
-        .block(Block::default().borders(Borders::ALL).title(steps_title));
+        .block(steps_block);
     let mut table_state = TableState::default().with_offset(state.step_scroll);
-    f.render_stateful_widget(table, table_area, &mut table_state);
+    f.render_stateful_widget(table, table_inner_area, &mut table_state);
+    if let Some(tel) = telemetry_line
+        && show_telemetry
+    {
+        let tel_area = ratatui::layout::Rect {
+            y: table_area.y.saturating_add(table_inner_area.height),
+            height: 1,
+            ..table_area
+        };
+        f.render_widget(
+            Paragraph::new(tel).style(state.theme.footer_style()),
+            tel_area,
+        );
+    }
 
-    let diag_lines_vec = format_diagnostics_lines(resp, status_tone, state.theme);
+    let diag_lines_vec =
+        format_diagnostics_lines_filtered(resp, status_tone, state.theme, &state.diag_filter);
     let diag_inner_w = diag_area.width.saturating_sub(2).max(1);
     let diag_inner_h = diag_area.height.saturating_sub(2).max(1);
     state.diag_page_step = diag_inner_h;
@@ -1114,30 +1381,44 @@ pub fn draw_run_ui_with_state(f: &mut Frame, resp: &pb::SubmitPatchResponse, sta
     state.diag_max_scroll = diag_lines.saturating_sub(diag_inner_h);
     state.diag_scroll = state.diag_scroll.min(state.diag_max_scroll);
 
-    let diag_focus_mark = if state.focus == FocusPane::Diagnostics {
-        " *"
+    let diag_focused = state.focus == FocusPane::Diagnostics;
+    let diag_focus_mark = if diag_focused { " *" } else { "" };
+    let filter_tag = if state.filter_editing {
+        format!(" [/ {}_]", state.diag_filter)
+    } else if !state.diag_filter.is_empty() {
+        format!(" [filter: {}]", state.diag_filter)
     } else {
-        ""
+        String::new()
     };
     let diag_title = if state.diag_max_scroll > 0 {
         format!(
-            "Distilled Diagnostics{diag_focus_mark} [{}/{} ↑/↓]",
+            "Distilled Diagnostics{diag_focus_mark}{filter_tag} [{}/{} ↑/↓]",
             state.diag_scroll.saturating_add(1),
             state.diag_max_scroll.saturating_add(1)
         )
     } else {
-        format!("Distilled Diagnostics{diag_focus_mark}")
+        format!("Distilled Diagnostics{diag_focus_mark}{filter_tag}")
     };
+    let mut diag_block = Block::default().borders(Borders::ALL).title(diag_title);
+    if diag_focused {
+        diag_block = diag_block
+            .border_type(BorderType::Thick)
+            .border_style(state.theme.focused_border_style());
+    }
     let diag = Paragraph::new(diag_lines_vec)
         .wrap(Wrap { trim: false })
         .scroll((state.diag_scroll, 0))
-        .block(Block::default().borders(Borders::ALL).title(diag_title));
+        .block(diag_block);
     f.render_widget(diag, diag_area);
 
-    let footer_text = if compact {
-        "Tab pane | [/] steps | j/k scroll | q exit"
+    let footer_text = if state.confirm_cancel {
+        "Cancel active run? Press [y] to confirm, [n]/[Esc] to keep running"
+    } else if state.filter_editing {
+        "Filter diagnostics: type text | Backspace delete | Enter/Esc done"
+    } else if compact {
+        "Tab pane | [/] steps | j/k g/G | q/Esc/^C"
     } else {
-        "Tab switch pane | [/] scroll steps | ↑/↓/j/k/PgUp/PgDn scroll | q, Esc, or Ctrl+C to exit"
+        "Tab pane | [/] steps | j/k/PgUp/PgDn/Ctrl+u/d/g/G/Home/End | / filter | x cancel | q/Esc/^C"
     };
     let footer = Paragraph::new(footer_text).style(state.theme.footer_style());
     f.render_widget(footer, footer_area);
@@ -1186,11 +1467,12 @@ where
     run_tui_loop_with_state(terminal, resp, &mut state, poll_event)
 }
 
-fn run_live_tui_loop<B: Backend, P>(
+fn run_live_tui_loop_with_actions<B: Backend, P>(
     terminal: &mut Terminal<B>,
     resp: &mut pb::SubmitPatchResponse,
     state: &mut TuiState,
     rx: &mut mpsc::Receiver<LiveUpdate>,
+    action_tx: Option<&mpsc::UnboundedSender<TuiAction>>,
     mut poll_event: P,
 ) -> Result<()>
 where
@@ -1203,14 +1485,34 @@ where
                 LiveUpdate::Event(ev) => {
                     if apply_run_event(resp, ev) {
                         state.live_streaming = false;
+                        state.confirm_cancel = false;
                     }
                 }
-                LiveUpdate::Snapshot(snap) => {
+                LiveUpdate::Snapshot(mut snap) => {
+                    if snap.virtual_tree_hash.is_empty() && !resp.virtual_tree_hash.is_empty() {
+                        snap.virtual_tree_hash = std::mem::take(&mut resp.virtual_tree_hash);
+                    }
+                    if snap.accepted_at_unix_ms == 0 && resp.accepted_at_unix_ms != 0 {
+                        snap.accepted_at_unix_ms = resp.accepted_at_unix_ms;
+                    }
                     let done = is_terminal_state(snap.state);
                     *resp = snap;
                     if done {
                         state.live_streaming = false;
+                        state.confirm_cancel = false;
                     }
+                }
+                LiveUpdate::NewRun(next) => {
+                    let done = is_terminal_state(next.state);
+                    *resp = next;
+                    state.diag_scroll = 0;
+                    state.step_scroll = 0;
+                    state.policy_scroll = 0;
+                    state.confirm_cancel = false;
+                    state.live_streaming = !done;
+                }
+                LiveUpdate::StatusNote(note) => {
+                    state.status_note = note;
                 }
                 LiveUpdate::StreamClosed(note) => {
                     state.live_streaming = false;
@@ -1220,8 +1522,32 @@ where
         }
         terminal.draw(|f| draw_run_ui_with_state(f, resp, state))?;
         if let Some(Event::Key(k)) = poll_event()? {
+            let is_ctrl_c =
+                matches!(k.code, KeyCode::Char('c')) && k.modifiers.contains(KeyModifiers::CONTROL);
+            if is_ctrl_c {
+                break;
+            }
+            if handle_filter_key(state, &k) {
+                continue;
+            }
+            if state.confirm_cancel {
+                if let Some(action) = handle_action_key(state, &k, resp.state)
+                    && let Some(tx) = action_tx
+                {
+                    let _ = tx.send(action);
+                }
+                continue;
+            }
             if is_exit_key(&k) {
                 break;
+            }
+            if let Some(action) = handle_action_key(state, &k, resp.state)
+                && let Some(tx) = action_tx
+            {
+                let _ = tx.send(action);
+            }
+            if state.filter_editing || state.confirm_cancel {
+                continue;
             }
             let _ = handle_scroll_key(state, &k, 5);
         }
@@ -1229,10 +1555,26 @@ where
     Ok(())
 }
 
-/// Renders an interactive live TUI that consumes `StreamRunEvents` updates until exit.
-pub fn render_live_run_tui(
+#[cfg(test)]
+fn run_live_tui_loop<B: Backend, P>(
+    terminal: &mut Terminal<B>,
+    resp: &mut pb::SubmitPatchResponse,
+    state: &mut TuiState,
+    rx: &mut mpsc::Receiver<LiveUpdate>,
+    poll_event: P,
+) -> Result<()>
+where
+    <B as Backend>::Error: Send + Sync + 'static,
+    P: FnMut() -> io::Result<Option<Event>>,
+{
+    run_live_tui_loop_with_actions(terminal, resp, state, rx, None, poll_event)
+}
+
+/// Renders an interactive live TUI that consumes `StreamRunEvents` updates and optionally emits cancel actions.
+pub(crate) fn render_live_run_tui_with_actions(
     mut initial: pb::SubmitPatchResponse,
     mut rx: mpsc::Receiver<LiveUpdate>,
+    action_tx: Option<mpsc::UnboundedSender<TuiAction>>,
 ) -> Result<pb::SubmitPatchResponse> {
     let mut guard = TerminalGuard::enter(Arc::new(CrosstermLifecycle))?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -1243,13 +1585,20 @@ pub fn render_live_run_tui(
         ..TuiState::default()
     };
 
-    run_live_tui_loop(&mut terminal, &mut initial, &mut state, &mut rx, || {
-        if event::poll(Duration::from_millis(50))? {
-            Ok(Some(event::read()?))
-        } else {
-            Ok(None)
-        }
-    })?;
+    run_live_tui_loop_with_actions(
+        &mut terminal,
+        &mut initial,
+        &mut state,
+        &mut rx,
+        action_tx.as_ref(),
+        || {
+            if event::poll(Duration::from_millis(50))? {
+                Ok(Some(event::read()?))
+            } else {
+                Ok(None)
+            }
+        },
+    )?;
 
     guard.restore()?;
     Ok(initial)
@@ -1616,7 +1965,10 @@ mod tests {
 
         let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut color_state = TuiState {
-            theme: TuiTheme { no_color: false },
+            theme: TuiTheme {
+                no_color: false,
+                light_bg: false,
+            },
             ..TuiState::default()
         };
         term.draw(|f| draw_run_ui_with_state(f, &auto_merge_failed, &mut color_state))
@@ -1652,7 +2004,10 @@ mod tests {
 
         // 3. NO_COLOR emits zero non-Reset colors
         let mut no_color_state = TuiState {
-            theme: TuiTheme { no_color: true },
+            theme: TuiTheme {
+                no_color: true,
+                light_bg: false,
+            },
             ..TuiState::default()
         };
         term.draw(|f| draw_run_ui_with_state(f, &auto_merge_failed, &mut no_color_state))
@@ -1676,7 +2031,10 @@ mod tests {
         // 4. 60x20 compact layout + diagnostics scrolling (Down/j/PgDn/End/Up/k/Home)
         let mut small_term = Terminal::new(TestBackend::new(60, 20)).unwrap();
         let mut small_state = TuiState {
-            theme: TuiTheme { no_color: false },
+            theme: TuiTheme {
+                no_color: false,
+                light_bg: false,
+            },
             ..TuiState::default()
         };
         small_term
@@ -2490,8 +2848,14 @@ mod tests {
             ..Default::default()
         };
 
-        let color_lines =
-            format_diagnostics_lines(&resp, StatusTone::Danger, TuiTheme { no_color: false });
+        let color_lines = format_diagnostics_lines(
+            &resp,
+            StatusTone::Danger,
+            TuiTheme {
+                no_color: false,
+                light_bg: false,
+            },
+        );
         let joined: String = color_lines
             .iter()
             .map(|l| {
@@ -2549,7 +2913,10 @@ mod tests {
         // Verify color vs NO_COLOR rendering on table cells (including exact Exit cell fg colors).
         let mut term_color = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut st_color = TuiState {
-            theme: TuiTheme { no_color: false },
+            theme: TuiTheme {
+                no_color: false,
+                light_bg: false,
+            },
             ..TuiState::default()
         };
         term_color
@@ -2581,7 +2948,10 @@ mod tests {
 
         let mut term_nc = Terminal::new(TestBackend::new(100, 30)).unwrap();
         let mut st_nc = TuiState {
-            theme: TuiTheme { no_color: true },
+            theme: TuiTheme {
+                no_color: true,
+                light_bg: false,
+            },
             ..TuiState::default()
         };
         term_nc
@@ -2605,7 +2975,10 @@ mod tests {
             "truncated_count": 0
         })
         .to_string();
-        let theme = TuiTheme { no_color: true };
+        let theme = TuiTheme {
+            no_color: true,
+            light_bg: false,
+        };
 
         let without_evals = pb::SubmitPatchResponse {
             state: pb::RunState::Failed as i32,
@@ -2800,5 +3173,249 @@ mod tests {
             found_red_exit,
             "expected blocking failure exit code cell to render in Danger red"
         );
+    }
+
+    #[test]
+    fn issue_410_word_wrap_light_theme_focus_policy_scroll_snapshot_tiny_filter_and_cancel() {
+        use ratatui::backend::TestBackend;
+
+        // 1. Word-wrap line counting matches Paragraph::wrap(Wrap { trim: false }).
+        let long_path = "prefix crates/sumex-cli/src/very_long_module_name_for_wrapping.rs end";
+        assert!(count_wrapped_lines(long_path, 30) >= 3);
+        assert_eq!(count_wrapped_lines("ab cdefg", 5), 2);
+        assert_eq!(count_wrapped_lines("", 20), 1);
+
+        // 2. Light terminal background detection + contrast styles + NO_COLOR border safety.
+        assert!(detect_light_terminal_bg(Some("light"), None));
+        assert!(!detect_light_terminal_bg(Some("dark"), Some("0;15")));
+        assert!(detect_light_terminal_bg(None, Some("0;15")));
+        assert!(!detect_light_terminal_bg(None, Some("15;0")));
+        assert!(!detect_light_terminal_bg(None, Some("15;8")));
+        let light = TuiTheme {
+            no_color: false,
+            light_bg: true,
+        };
+        assert_eq!(light.tone_style(StatusTone::Info).fg, Some(Color::Blue));
+        assert_eq!(light.badge_style().fg, Some(Color::White));
+        let nc = TuiTheme {
+            no_color: true,
+            light_bg: true,
+        };
+        assert_eq!(nc.focused_border_style().fg, None);
+        assert!(
+            nc.focused_border_style()
+                .add_modifier
+                .contains(Modifier::BOLD)
+        );
+
+        // 3. Tiny terminal (< 40x12) renders friendly notice.
+        let tiny_resp = pb::SubmitPatchResponse {
+            run_id: "r-tiny".into(),
+            state: pb::RunState::Running as i32,
+            ..Default::default()
+        };
+        let mut tiny_term = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        let mut tiny_st = TuiState::default();
+        tiny_term
+            .draw(|f| draw_run_ui_with_state(f, &tiny_resp, &mut tiny_st))
+            .unwrap();
+        let tiny_buf = tiny_term.backend().buffer();
+        let tiny_txt: String = (0..8)
+            .map(|y| {
+                (0..30)
+                    .map(|x| tiny_buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tiny_txt.contains("30x8"), "{tiny_txt}");
+        assert!(tiny_txt.contains("40x12"), "{tiny_txt}");
+
+        // 4. Policy overflow shows (+N more) and enters Tab cycle when policy_max_scroll > 0;
+        //    passed-advisory, flaky, telemetry bar, thick focused border, and long-path scroll reach sentinel.
+        let sentinel = "FINAL_SENTINEL_LINE_410";
+        let diag_json = serde_json::json!({
+            "step_id": "unit",
+            "diagnostics": [
+                {
+                    "severity": "error",
+                    "code": "E0308",
+                    "file": "crates/very/deep/path/that/forces/word_wrap_break.rs",
+                    "line": 10,
+                    "message": format!("alpha beta gamma delta epsilon {sentinel}")
+                },
+                {
+                    "severity": "warning",
+                    "file": "src/other.rs",
+                    "line": 2,
+                    "message": "secondary-warning-item"
+                }
+            ]
+        })
+        .to_string();
+        let resp = pb::SubmitPatchResponse {
+            run_id: "run-410".into(),
+            virtual_tree_hash: "sha256:keep-me".into(),
+            state: pb::RunState::Running as i32,
+            policy: Some(pb::PolicySummary {
+                risk_level: "HIGH".into(),
+                decision: "HUMAN_REVIEW_REQUIRED".into(),
+                violations: vec![
+                    "violation_one".into(),
+                    "violation_two".into(),
+                    "violation_three".into(),
+                    "violation_four".into(),
+                ],
+                blast_radius_score: 0.9,
+                blast_radius_contributors: vec![
+                    "a".into(),
+                    "b".into(),
+                    "c".into(),
+                    "d".into(),
+                    "e".into(),
+                    "f".into(),
+                ],
+            }),
+            provenance_bundle_cas_hash: "sha256:bundle-very-long-hash-value".into(),
+            steps: vec![pb::StepSummary {
+                step_id: "adv-ok".into(),
+                state: pb::RunState::Passed as i32,
+                cache_hit: pb::CacheHitKind::CacheHitNone as i32,
+                duration_ms: 42,
+                exit_code: 0,
+                flaky_detected: true,
+                runner_backend: "overlay".into(),
+                worker_id: "w-1".into(),
+                queue_wait_ms: 15,
+                vm_boot_ms: 120,
+                advisory: true,
+                ..Default::default()
+            }],
+            distilled_diagnostics_json: vec![diag_json],
+            ..Default::default()
+        };
+        let mut term = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut st = TuiState {
+            theme: TuiTheme {
+                no_color: true,
+                light_bg: false,
+            },
+            ..TuiState::default()
+        };
+        term.draw(|f| draw_run_ui_with_state(f, &resp, &mut st))
+            .unwrap();
+        assert!(st.policy_max_scroll > 0);
+        // Thick border character appears on focused pane even with NO_COLOR.
+        let buf_text: String = (0..20)
+            .map(|y| {
+                (0..60)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            buf_text.contains('┏'),
+            "expected thick focus border:\n{buf_text}"
+        );
+        assert!(buf_text.contains("more)"), "{buf_text}");
+        assert!(buf_text.contains("Pass*"), "{buf_text}");
+        assert!(buf_text.contains("[flaky]"), "{buf_text}");
+        assert!(buf_text.contains("backend=overlay"), "{buf_text}");
+        assert!(buf_text.contains("worker=w-1"), "{buf_text}");
+        assert!(buf_text.contains("q/Esc/^C"), "{buf_text}");
+
+        // Scroll diagnostics to bottom and confirm final sentinel line is rendered.
+        st.diag_scroll = st.diag_max_scroll;
+        term.draw(|f| draw_run_ui_with_state(f, &resp, &mut st))
+            .unwrap();
+        let scrolled_txt: String = (0..20)
+            .map(|y| {
+                (0..60)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            scrolled_txt.contains(sentinel),
+            "sentinel clipped at max_scroll={}: \n{scrolled_txt}",
+            st.diag_max_scroll
+        );
+
+        // Conditional 3-pane Tab cycle when policy_max_scroll > 0.
+        assert_eq!(st.focus, FocusPane::Diagnostics);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.focus, FocusPane::Steps);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.focus, FocusPane::Policy);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.policy_scroll, 1);
+        assert!(handle_scroll_key(
+            &mut st,
+            &KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            2
+        ));
+        assert_eq!(st.focus, FocusPane::Diagnostics);
+
+        // 5. Filter editing, cancel confirmation, LiveUpdate::Snapshot preserving virtual_tree_hash,
+        //    and LiveUpdate::StatusNote + NewRun in run_live_tui_loop_with_actions.
+        let (tx, mut rx) = mpsc::channel(8);
+        let (atx, mut arx) = mpsc::unbounded_channel();
+        tx.try_send(LiveUpdate::StatusNote(Some("polling fallback".into())))
+            .unwrap();
+        tx.try_send(LiveUpdate::Snapshot(pb::SubmitPatchResponse {
+            run_id: "run-410".into(),
+            virtual_tree_hash: String::new(),
+            accepted_at_unix_ms: 0,
+            state: pb::RunState::Running as i32,
+            distilled_diagnostics_json: resp.distilled_diagnostics_json.clone(),
+            ..Default::default()
+        }))
+        .unwrap();
+        let mut live_resp = pb::SubmitPatchResponse {
+            run_id: "run-410".into(),
+            virtual_tree_hash: "sha256:keep-me".into(),
+            accepted_at_unix_ms: 12345,
+            state: pb::RunState::Running as i32,
+            ..Default::default()
+        };
+        let mut keys = vec![
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+        ]
+        .into_iter();
+        let mut live_st = TuiState::default();
+        run_live_tui_loop_with_actions(
+            &mut term,
+            &mut live_resp,
+            &mut live_st,
+            &mut rx,
+            Some(&atx),
+            || Ok(keys.next().map(Event::Key)),
+        )
+        .unwrap();
+        assert_eq!(live_resp.virtual_tree_hash, "sha256:keep-me");
+        assert_eq!(live_resp.accepted_at_unix_ms, 12345);
+        assert_eq!(live_st.diag_filter, "sec");
+        assert_eq!(arx.try_recv().ok(), Some(TuiAction::CancelRun));
     }
 }
