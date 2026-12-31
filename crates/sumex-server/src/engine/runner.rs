@@ -710,6 +710,9 @@ impl SumexEngine {
                 }
                 self.engine.unregister_cancellation(&self.run_id);
                 self.engine.unregister_events(&self.run_id);
+                self.engine
+                    .merge_coordinator
+                    .unregister_waiter(&self.run_id);
                 if self.queued_in_mq {
                     let lane_key = self
                         .engine
@@ -913,6 +916,39 @@ impl SumexEngine {
 
         // Speculative OCC merge queue execution path: `[P1]`, `[P1+P2]`, `[P1..Pk]`.
         let lane_key = (sub.repo_id.clone(), sub.base_commit.clone());
+        let mut ext_cancel_rx = options.cancel_rx.clone();
+        let wait_timeout = self.merge_queue_config.effective_wait_timeout();
+        let wait_deadline = tokio::time::Instant::now() + wait_timeout;
+        // Backpressure new admissions when `lane_promoted` reaches depth 64 instead of silently
+        // truncating layers required by in-flight patches on this lane.
+        loop {
+            let notified = self.merge_coordinator.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.merge_coordinator.promoted_layer_count(&lane_key)
+                < crate::engine::merge_queue_exec::MAX_PROMOTED_LAYERS_PER_LANE
+            {
+                break;
+            }
+            drop(run_permit.take());
+            match await_merge_queue_signal(&mut ext_cancel_rx, notified, wait_deadline).await {
+                QueueWaitOutcome::Notified => continue,
+                QueueWaitOutcome::Cancelled => {
+                    return Err(anyhow::Error::new(RunCancelledError {
+                        reason:
+                            "run cancelled while waiting for merge queue promoted lane depth to drain"
+                                .to_string(),
+                    }));
+                }
+                QueueWaitOutcome::TimedOut => {
+                    return Err(anyhow::anyhow!(
+                        "speculative merge queue lane promoted layer depth ({}) reached for base_commit '{}'; rebase onto latest head or retry after lane drains",
+                        crate::engine::merge_queue_exec::MAX_PROMOTED_LAYERS_PER_LANE,
+                        sub.base_commit
+                    ));
+                }
+            }
+        }
         let enqueued = {
             let mut mq = self
                 .merge_queue
@@ -964,10 +1000,7 @@ impl SumexEngine {
         );
 
         let mut initial_ws_opt = Some(initial_ws);
-        let mut ext_cancel_rx = options.cancel_rx.clone();
         let mut respec_retries: usize = 0;
-        let wait_timeout = self.merge_queue_config.effective_wait_timeout();
-        let wait_deadline = tokio::time::Instant::now() + wait_timeout;
 
         'spec: loop {
             let notified = self.merge_coordinator.notify.notified();
@@ -1833,6 +1866,7 @@ impl SumexEngine {
         expected_epoch: Option<u64>,
         queued_in_mq: &mut bool,
     ) {
+        self.merge_coordinator.unregister_waiter(run_id);
         if !*queued_in_mq {
             return;
         }

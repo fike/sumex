@@ -476,8 +476,12 @@ async fn register_with_retry(
         if node.is_draining() {
             return None;
         }
+        let sleep_dur = sumex_server::http_util::jittered_backoff(
+            Duration::from_millis((attempt * 150).min(1500)),
+            Duration::from_millis(1500),
+        );
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis((attempt * 150).min(1500))) => {}
+            () = tokio::time::sleep(sleep_dur) => {}
             () = sumex_server::engine::wait_for_shutdown(shutdown_rx) => return None,
         }
     }

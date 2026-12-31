@@ -54,7 +54,8 @@ pub(super) fn format_queue_timeout_error(
 
 /// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
 pub(super) fn retry_jitter_ms(attempt: usize) -> u64 {
-    50 + ((attempt as u64) * 25).min(100)
+    let base = 50u64.saturating_add(((attempt as u64).saturating_mul(25)).min(100));
+    crate::http_util::add_bounded_jitter_ms(base, 25)
 }
 
 pub struct RemoteWorkerPoolRunner {

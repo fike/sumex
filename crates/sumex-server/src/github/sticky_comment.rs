@@ -1346,7 +1346,11 @@ impl GitHubPoller {
                         self.check_run_retry_base_ms,
                         attempt,
                     );
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                    tokio::time::sleep(crate::http_util::jittered_backoff(
+                        std::time::Duration::from_millis(delay),
+                        std::time::Duration::from_millis(2_500),
+                    ))
+                    .await;
                     continue;
                 }
             };
@@ -1404,7 +1408,11 @@ impl GitHubPoller {
                 }
                 let delay =
                     super::checks::check_run_retry_delay_ms(self.check_run_retry_base_ms, attempt);
-                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                tokio::time::sleep(crate::http_util::jittered_backoff(
+                    std::time::Duration::from_millis(delay),
+                    std::time::Duration::from_millis(2_500),
+                ))
+                .await;
                 continue;
             }
             return StickyCommentWriteOutcome::HttpError { status, sanitized };

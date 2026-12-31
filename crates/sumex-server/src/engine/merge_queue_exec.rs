@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -621,8 +621,26 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                         && let Some(&delay_ms) = TRANSIENT_MERGE_BACKOFF_MS.get(transient_retries)
                     {
                         transient_retries = transient_retries.saturating_add(1);
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        let jittered_ms =
+                            crate::http_util::add_bounded_jitter_ms(delay_ms, delay_ms / 2);
+                        tokio::time::sleep(std::time::Duration::from_millis(jittered_ms)).await;
                         continue;
+                    }
+                    if (status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+                        || status == reqwest::StatusCode::CONFLICT
+                        || status.is_server_error())
+                        && let Some(merged_receipt) = self
+                            .verify_pr_already_merged(
+                                &req.repo_id,
+                                pr_number,
+                                head_sha,
+                                is_app,
+                                &mut active_token,
+                                &mut refreshed_token,
+                            )
+                            .await
+                    {
+                        return merged_receipt;
                     }
                     return MergeExecutionReceipt {
                         status: MergeExecutionStatus::Failed,
@@ -635,6 +653,19 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                     };
                 }
                 Err(e) => {
+                    if let Some(merged_receipt) = self
+                        .verify_pr_already_merged(
+                            &req.repo_id,
+                            pr_number,
+                            head_sha,
+                            is_app,
+                            &mut active_token,
+                            &mut refreshed_token,
+                        )
+                        .await
+                    {
+                        return merged_receipt;
+                    }
                     return MergeExecutionReceipt {
                         status: MergeExecutionStatus::Failed,
                         commit_oid: None,
@@ -683,6 +714,74 @@ impl MergeExecutor for GitHubApiMergeExecutor {
                 ),
             },
         }
+    }
+}
+
+impl GitHubApiMergeExecutor {
+    async fn verify_pr_already_merged(
+        &self,
+        repo_id: &str,
+        pr_number: u64,
+        expected_head_sha: &str,
+        is_app: bool,
+        active_token: &mut String,
+        refreshed_token: &mut bool,
+    ) -> Option<MergeExecutionReceipt> {
+        #[derive(Deserialize)]
+        struct PullHead {
+            sha: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct PullState {
+            merged: Option<bool>,
+            merge_commit_sha: Option<String>,
+            head: Option<PullHead>,
+        }
+
+        let url = format!("{}/repos/{repo_id}/pulls/{pr_number}", self.api_base_url);
+        for _ in 0..2 {
+            let resp = self
+                .client
+                .get(&url)
+                .header("Accept", "application/vnd.github+json")
+                .header("X-GitHub-Api-Version", "2022-11-28")
+                .bearer_auth(&*active_token)
+                .send()
+                .await
+                .ok()?;
+            if !*refreshed_token && resp.status() == reqwest::StatusCode::UNAUTHORIZED && is_app {
+                *refreshed_token = true;
+                self.invalidate_cached_token(repo_id).await;
+                *active_token = self.resolve_bearer_token(repo_id, true).await.ok()?;
+                continue;
+            }
+            if !resp.status().is_success() {
+                return None;
+            }
+            let parsed = crate::http_util::read_capped_json::<PullState>(
+                resp,
+                crate::http_util::MAX_API_RESPONSE_BYTES,
+            )
+            .await
+            .ok()?;
+            if parsed.merged != Some(true) {
+                return None;
+            }
+            let head_matches = parsed
+                .head
+                .and_then(|h| h.sha)
+                .is_none_or(|sha| sha.is_empty() || sha.eq_ignore_ascii_case(expected_head_sha));
+            if !head_matches {
+                return None;
+            }
+            let commit_oid = parsed.merge_commit_sha.filter(|s| is_valid_git_oid(s));
+            return Some(MergeExecutionReceipt {
+                status: MergeExecutionStatus::Merged,
+                commit_oid,
+                message: format!("GitHub PR #{pr_number} confirmed already merged on {repo_id}"),
+            });
+        }
+        None
     }
 }
 
@@ -842,6 +941,7 @@ pub(in crate::engine) struct MergeEntryMeta {
 #[derive(Debug, Default)]
 struct CoordinatorState {
     entries: HashMap<String, MergeEntryMeta>,
+    live_waiters: HashSet<String>,
     lane_promoted: HashMap<(String, String), VecDeque<PromotedLayer>>,
     lane_head_oid: HashMap<(String, String), String>,
     lane_merge_locks: HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>,
@@ -863,6 +963,7 @@ impl SpeculativeQueueCoordinator {
 
     pub fn register_entry(&self, patch_id: String, meta: MergeEntryMeta) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.live_waiters.insert(patch_id.clone());
         st.entries.insert(patch_id, meta);
         self.notify.notify_waiters();
     }
@@ -923,23 +1024,31 @@ impl SpeculativeQueueCoordinator {
             .unwrap_or_default()
     }
 
+    pub fn promoted_layer_count(&self, lane_key: &(String, String)) -> usize {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.lane_promoted.get(lane_key).map_or(0, VecDeque::len)
+    }
+
     pub fn record_promoted_layers(
         &self,
         lane_key: &(String, String),
         layers: Vec<PromotedLayer>,
         lane_has_more: bool,
     ) {
-        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        if !lane_has_more {
-            st.lane_promoted.remove(lane_key);
-            return;
+        let drained = {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !lane_has_more {
+                st.lane_promoted.remove(lane_key);
+                true
+            } else {
+                let buf = st.lane_promoted.entry(lane_key.clone()).or_default();
+                buf.extend(layers);
+                false
+            }
+        };
+        if drained {
+            self.notify.notify_waiters();
         }
-        let buf = st.lane_promoted.entry(lane_key.clone()).or_default();
-        for layer in layers {
-            buf.push_back(layer);
-        }
-        let excess = buf.len().saturating_sub(MAX_PROMOTED_LAYERS_PER_LANE);
-        buf.drain(..excess);
     }
 
     pub fn lane_head_oid(&self, lane_key: &(String, String)) -> Option<String> {
@@ -965,25 +1074,43 @@ impl SpeculativeQueueCoordinator {
 
     pub fn clear_lane_if_empty(&self, lane_key: &(String, String), lane_has_more: bool) {
         if !lane_has_more {
-            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            st.lane_promoted.remove(lane_key);
-            st.lane_head_oid.remove(lane_key);
-            if let Some(lock) = st.lane_merge_locks.get(lane_key)
-                && Arc::strong_count(lock) == 1
             {
-                st.lane_merge_locks.remove(lane_key);
+                let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.lane_promoted.remove(lane_key);
+                st.lane_head_oid.remove(lane_key);
+                if let Some(lock) = st.lane_merge_locks.get(lane_key)
+                    && Arc::strong_count(lock) == 1
+                {
+                    st.lane_merge_locks.remove(lane_key);
+                }
             }
+            self.notify.notify_waiters();
         }
+    }
+
+    pub fn unregister_waiter(&self, patch_id: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.live_waiters.remove(patch_id);
+        st.promoted_outcomes.remove(patch_id);
     }
 
     pub fn record_promoted_outcome(&self, patch_id: String, status: MergeExecutionStatus) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        st.promoted_outcomes.insert(patch_id, status);
+        if st.live_waiters.contains(&patch_id) {
+            st.promoted_outcomes.insert(patch_id, status);
+        }
     }
 
     pub fn take_promoted_outcome(&self, patch_id: &str) -> Option<MergeExecutionStatus> {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.live_waiters.remove(patch_id);
         st.promoted_outcomes.remove(patch_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn promoted_outcomes_len(&self) -> usize {
+        let st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.promoted_outcomes.len()
     }
 
     #[cfg(test)]
@@ -1618,8 +1745,12 @@ mod tests {
             .collect();
         coord.record_promoted_layers(&lane, many, true);
         let kept = coord.promoted_layers(&lane);
-        assert_eq!(kept.len(), MAX_PROMOTED_LAYERS_PER_LANE);
-        assert_eq!(kept[0].patch_id, "L2");
+        assert_eq!(kept.len(), MAX_PROMOTED_LAYERS_PER_LANE + 2);
+        assert_eq!(
+            coord.promoted_layer_count(&lane),
+            MAX_PROMOTED_LAYERS_PER_LANE + 2
+        );
+        assert_eq!(kept[0].patch_id, "L0");
 
         coord.set_lane_head_oid(&lane, Some("b".repeat(40)), true);
         assert_eq!(
@@ -1630,12 +1761,13 @@ mod tests {
         coord.clear_lane_if_empty(&lane, true);
         assert_eq!(
             coord.promoted_layers(&lane).len(),
-            MAX_PROMOTED_LAYERS_PER_LANE
+            MAX_PROMOTED_LAYERS_PER_LANE + 2
         );
         assert!(coord.lane_head_oid(&lane).is_some());
 
         coord.clear_lane_if_empty(&lane, false);
         assert!(coord.promoted_layers(&lane).is_empty());
+        assert_eq!(coord.promoted_layer_count(&lane), 0);
         assert!(coord.lane_head_oid(&lane).is_none());
 
         let meta_untrusted = MergeEntryMeta {
@@ -3798,5 +3930,240 @@ mod tests {
         ));
 
         server.abort();
+    }
+
+    #[test]
+    fn issue_406_promoted_outcomes_cleaned_on_cancel_and_post_exit_record_ignored() {
+        let coord = SpeculativeQueueCoordinator::new();
+        let lane = ("org/repo".to_string(), "a".repeat(40));
+        let meta = MergeEntryMeta {
+            lane_key: lane.clone(),
+            apply_unified_diff: true,
+            is_agent: true,
+            force_high_risk_isolation: false,
+            trusted_pipeline_ts: None,
+            base_repo: None,
+            touched_paths: vec![],
+            policy_files: vec![],
+            individual_policy: PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                risk_level: RiskLevel::Low,
+                blast_radius_score: 0.0,
+                blast_radius_contributors: vec![],
+                violations: vec![],
+            },
+            pr_number: None,
+            head_sha: None,
+            epoch_cancel_tx: None,
+        };
+        coord.register_entry("P2".into(), meta.clone());
+        coord.record_promoted_outcome("P2".into(), MergeExecutionStatus::Merged);
+        assert_eq!(coord.promoted_outcomes_len(), 1);
+        coord.unregister_waiter("P2");
+        assert_eq!(coord.promoted_outcomes_len(), 0);
+
+        // Simulate waiter cancelling while head is executing promoted merges (`take_entry` ran,
+        // waiter exited and called `unregister_waiter`, then head calls `record_promoted_outcome`).
+        coord.register_entry("P3".into(), meta);
+        assert!(coord.take_entry("P3").is_some());
+        coord.unregister_waiter("P3");
+        coord.record_promoted_outcome("P3".into(), MergeExecutionStatus::Failed);
+        assert_eq!(coord.promoted_outcomes_len(), 0);
+    }
+
+    #[tokio::test]
+    async fn issue_406_github_merge_executor_confirms_already_merged_pr_after_5xx_or_405() {
+        use axum::extract::State;
+        use axum::http::StatusCode;
+        use axum::routing::{get, put};
+        use axum::{Json, Router};
+        use std::collections::VecDeque;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct MockState {
+            put_responses: Arc<Mutex<VecDeque<(StatusCode, &'static str)>>>,
+            get_response: Arc<Mutex<(StatusCode, serde_json::Value)>>,
+        }
+
+        let head_sha = "1".repeat(40);
+        let merge_oid = "2".repeat(40);
+        let st = MockState {
+            put_responses: Arc::new(Mutex::new(VecDeque::from([
+                (StatusCode::INTERNAL_SERVER_ERROR, "oops"),
+                (StatusCode::BAD_GATEWAY, "gw"),
+                (StatusCode::BAD_GATEWAY, "still down"),
+            ]))),
+            get_response: Arc::new(Mutex::new((
+                StatusCode::OK,
+                serde_json::json!({
+                    "merged": true,
+                    "merge_commit_sha": merge_oid,
+                    "head": { "sha": head_sha },
+                }),
+            ))),
+        };
+        let app = Router::new()
+            .route(
+                "/repos/org/repo/pulls/42/merge",
+                put(|State(s): State<MockState>| async move {
+                    let (code, body) = s
+                        .put_responses
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or((StatusCode::BAD_GATEWAY, "exhausted"));
+                    (code, body)
+                }),
+            )
+            .route(
+                "/repos/org/repo/pulls/42",
+                get(|State(s): State<MockState>| async move {
+                    let (code, body) = s.get_response.lock().unwrap().clone();
+                    (code, Json(body))
+                }),
+            )
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let exec = GitHubApiMergeExecutor::new(
+            format!("http://{addr}"),
+            format!("ghp_{}", "a".repeat(36)),
+            GitHubMergeMethod::Squash,
+        )
+        .unwrap();
+        let req = MergeCommitRequest {
+            patch_id: "P42".into(),
+            repo_id: "org/repo".into(),
+            base_commit: "a".repeat(40),
+            base_repo: None,
+            unified_diff: String::new(),
+            extra_files: vec![],
+            apply_unified_diff: false,
+            target_branch: "main".into(),
+            pr_number: Some(42),
+            head_sha: Some(head_sha.clone()),
+            virtual_tree_hash: "sha256:42".into(),
+        };
+
+        // 1. Exhausted 5xx confirmed merged via GET returns Merged with merge_commit_sha.
+        let r1 = exec.execute_merge(&req).await;
+        assert_eq!(r1.status, MergeExecutionStatus::Merged);
+        assert_eq!(r1.commit_oid.as_deref(), Some(merge_oid.as_str()));
+
+        // 2. Non-transient 405 confirmed merged via GET returns Merged.
+        *st.put_responses.lock().unwrap() = VecDeque::from([(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "Pull Request already merged",
+        )]);
+        let r2 = exec.execute_merge(&req).await;
+        assert_eq!(r2.status, MergeExecutionStatus::Merged);
+
+        // 3. Mismatched head SHA preserves original PUT error receipt.
+        *st.put_responses.lock().unwrap() =
+            VecDeque::from([(StatusCode::CONFLICT, "Head branch was modified")]);
+        *st.get_response.lock().unwrap() = (
+            StatusCode::OK,
+            serde_json::json!({
+                "merged": true,
+                "merge_commit_sha": merge_oid,
+                "head": { "sha": "3".repeat(40) },
+            }),
+        );
+        let r3 = exec.execute_merge(&req).await;
+        assert_eq!(r3.status, MergeExecutionStatus::Failed);
+        assert!(r3.message.contains("409"));
+
+        // 4. `merged: false` preserves original PUT error receipt.
+        *st.put_responses.lock().unwrap() =
+            VecDeque::from([(StatusCode::CONFLICT, "Conflict here")]);
+        *st.get_response.lock().unwrap() = (
+            StatusCode::OK,
+            serde_json::json!({
+                "merged": false,
+                "head": { "sha": head_sha },
+            }),
+        );
+        let r4 = exec.execute_merge(&req).await;
+        assert_eq!(r4.status, MergeExecutionStatus::Failed);
+        assert!(r4.message.contains("409"));
+
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn issue_406_lane_promoted_depth_64_backpressure_unblocks_on_drain_and_errors_on_timeout()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo-depth64");
+        std::fs::create_dir_all(&repo).unwrap();
+        let base_oid = seed_pipeline_repo(&repo, "check");
+
+        let cfg = MergeQueueConfig {
+            auto_merge_mode: AutoMergeMode::GitFastForward,
+            wait_timeout_ms: 120,
+            ..Default::default()
+        };
+        let (eng, _) = mk_engine(
+            dir.path(),
+            &dir.path().join("data-depth64"),
+            Arc::new(sumex_runner::LocalIsolatedRunner),
+            cfg,
+            Arc::new(GitFastForwardMergeExecutor),
+        );
+        let lane = (repo.to_string_lossy().to_string(), base_oid.clone());
+        let mk_layer = |id: &str| PromotedLayer {
+            patch_id: id.into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            apply_unified_diff: false,
+            is_agent: false,
+            force_high_risk_isolation: false,
+            trusted_pipeline_ts: None,
+            touched_paths: vec![],
+            policy_files: vec![],
+        };
+        let fill: Vec<PromotedLayer> = (0..MAX_PROMOTED_LAYERS_PER_LANE)
+            .map(|i| mk_layer(&format!("L{i}")))
+            .collect();
+        eng.merge_coordinator
+            .record_promoted_layers(&lane, fill, true);
+
+        // 1. Timeout when lane does not drain returns an explicit rebase-required error.
+        let err = eng
+            .execute_patch_with_events_and_id(
+                mk_submission(&repo, &base_oid, "a1", "", vec![mk_upsert("p1.txt", "1\n")]),
+                None,
+                Some("P_TIMEOUT".into()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("promoted layer depth (64)"),
+            "unexpected error: {err}"
+        );
+        assert!(err.to_string().contains("rebase"));
+
+        // 2. Draining the lane (`lane_has_more = false`) wakes a waiting admission cleanly.
+        let drain_coord = eng.merge_coordinator.clone();
+        let drain_lane = lane.clone();
+        let drainer = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            drain_coord.record_promoted_layers(&drain_lane, vec![], false);
+        });
+        let res = eng
+            .execute_patch_with_events_and_id(
+                mk_submission(&repo, &base_oid, "a2", "", vec![mk_upsert("p2.txt", "2\n")]),
+                None,
+                Some("P_UNBLOCKED".into()),
+            )
+            .await;
+        drainer.await.unwrap();
+        assert_eq!(res.unwrap().state, "PASSED");
+        assert_eq!(eng.merge_coordinator.promoted_layer_count(&lane), 0);
     }
 }

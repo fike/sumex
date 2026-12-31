@@ -2,8 +2,46 @@
 
 use anyhow::{Context, Result};
 use serde::de::DeserializeOwned;
-use std::time::Duration;
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt};
+
+static JITTER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn random_u64() -> u64 {
+    let seq = JITTER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(seq);
+    hasher.write_u128(nanos);
+    hasher.finish()
+}
+
+/// Adds uniform-ish bounded jitter in `[0, max_jitter_ms]` to `base_ms` without extra crates.
+pub fn add_bounded_jitter_ms(base_ms: u64, max_jitter_ms: u64) -> u64 {
+    if max_jitter_ms == 0 {
+        return base_ms;
+    }
+    let span = max_jitter_ms.saturating_add(1);
+    base_ms.saturating_add(random_u64() % span)
+}
+
+/// Adds bounded positive jitter in `[0, max(base / 4, 1ms)]` clamped to `max`.
+pub fn jittered_backoff(base: Duration, max: Duration) -> Duration {
+    let floor = base.min(max);
+    if base.is_zero() || max.is_zero() {
+        return floor;
+    }
+    let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
+    let max_ms = u64::try_from(max.as_millis()).unwrap_or(u64::MAX);
+    let jitter_cap_ms = (base_ms / 4).max(1);
+    Duration::from_millis(add_bounded_jitter_ms(base_ms, jitter_cap_ms).min(max_ms))
+}
 
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -167,5 +205,26 @@ mod tests {
             .unwrap();
         assert_eq!(capped, b"0123");
         assert!(trunc_capped);
+    }
+
+    #[test]
+    fn issue_406_jittered_backoff_stays_bounded_and_spreads() {
+        assert_eq!(add_bounded_jitter_ms(100, 0), 100);
+        assert_eq!(
+            jittered_backoff(Duration::ZERO, Duration::from_secs(1)),
+            Duration::ZERO
+        );
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..32 {
+            let v = add_bounded_jitter_ms(100, 40);
+            assert!((100..=140).contains(&v), "out of bounds: {v}");
+            seen.insert(v);
+            let d = jittered_backoff(Duration::from_millis(200), Duration::from_millis(220));
+            assert!(
+                (Duration::from_millis(200)..=Duration::from_millis(220)).contains(&d),
+                "backoff out of bounds: {d:?}"
+            );
+        }
+        assert!(seen.len() > 1, "expected non-constant jitter spread");
     }
 }

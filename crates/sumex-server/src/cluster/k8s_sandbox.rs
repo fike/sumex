@@ -319,7 +319,11 @@ pub(super) async fn delete_claim_request(
                         error = %redacted_err,
                         "transient error deleting SandboxClaim; retrying"
                     );
-                    tokio::time::sleep(backoff).await;
+                    tokio::time::sleep(crate::http_util::jittered_backoff(
+                        backoff,
+                        DELETE_CLAIM_MAX_RETRY_AFTER,
+                    ))
+                    .await;
                     backoff = backoff.saturating_mul(2).min(DELETE_CLAIM_MAX_RETRY_AFTER);
                     continue;
                 }
@@ -341,7 +345,9 @@ pub(super) async fn delete_claim_request(
         let retry_after = parse_retry_after(resp.headers());
         if !is_last && is_retryable_k8s_delete_status(status) {
             let sleep_for = retry_after
-                .unwrap_or(backoff)
+                .unwrap_or_else(|| {
+                    crate::http_util::jittered_backoff(backoff, DELETE_CLAIM_MAX_RETRY_AFTER)
+                })
                 .min(DELETE_CLAIM_MAX_RETRY_AFTER);
             warn!(
                 claim = %claim_name,
@@ -1702,7 +1708,9 @@ impl K8sSandboxPoolRunner {
                         error = %self.tokens.redact(&e.to_string()),
                         "transient transport error polling SandboxClaim; retrying with backoff"
                     );
-                    let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+                    let sleep_for =
+                        crate::http_util::jittered_backoff(backoff, CLAIM_POLL_MAX_BACKOFF)
+                            .min(deadline.saturating_duration_since(now));
                     tokio::select! {
                         biased;
                         () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {
@@ -1815,7 +1823,9 @@ impl K8sSandboxPoolRunner {
                     deadline
                 };
             let sleep_for = retry_after
-                .unwrap_or(backoff)
+                .unwrap_or_else(|| {
+                    crate::http_util::jittered_backoff(backoff, CLAIM_POLL_MAX_BACKOFF)
+                })
                 .min(effective_deadline.saturating_duration_since(now));
             tokio::select! {
                 biased;
@@ -1945,7 +1955,9 @@ impl K8sSandboxPoolRunner {
                     if now >= deadline {
                         break;
                     }
-                    let sleep_for = backoff.min(deadline.saturating_duration_since(now));
+                    let sleep_for =
+                        crate::http_util::jittered_backoff(backoff, Duration::from_secs(1))
+                            .min(deadline.saturating_duration_since(now));
                     tokio::select! {
                         biased;
                         () = crate::engine::wait_for_shutdown(&mut shutdown_rx) => {

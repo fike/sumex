@@ -7259,11 +7259,11 @@ async fn pr_r1_l1_pin_boot_nonce_heartbeat_fifo_drain_and_pool_b_guards() {
     assert_eq!(rep_unpinned.entries_removed, 1);
     assert_eq!(l1.blob_count(), 0);
 
-    // retry_jitter_ms progression and cap.
-    assert_eq!(remote_runner::retry_jitter_ms(0), 50);
-    assert_eq!(remote_runner::retry_jitter_ms(1), 75);
-    assert_eq!(remote_runner::retry_jitter_ms(2), 100);
-    assert_eq!(remote_runner::retry_jitter_ms(5), 150);
+    // retry_jitter_ms progression, bounded jitter, and cap.
+    assert!((50..=75).contains(&remote_runner::retry_jitter_ms(0)));
+    assert!((75..=100).contains(&remote_runner::retry_jitter_ms(1)));
+    assert!((100..=125).contains(&remote_runner::retry_jitter_ms(2)));
+    assert!((150..=175).contains(&remote_runner::retry_jitter_ms(5)));
 
     // register_worker boot_nonce rotation prunes ONLY (worker_id, prev_gen) leases.
     let reg_rot = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
