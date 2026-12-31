@@ -139,6 +139,7 @@ Source definitions live in [integrations/agent-pack/](https://github.com/fike/su
 {
   "mcpServers": {
     "sumex": {
+      "type": "http",
       "url": "http://127.0.0.1:8080/mcp"
     }
   }
@@ -149,7 +150,7 @@ If `--auth-token` (`SUMEX_AUTH_TOKEN`) is configured on `sumex-server`, pass `Au
 
 - **`submit_patch`**: Materializes a virtual workspace over `base_commit` from a `unified_diff` and optional `extra_files` (with optional POSIX `mode`), evaluates `PolicyEngine` rules, runs the DAG, and returns distilled diagnostics + SLSA v1.0 provenance hash. Set `wait_for_completion: false` for an immediate `QUEUED` response with `events_url`, or send `Accept: text/event-stream` with `params._meta.progressToken` to stream `notifications/progress` SSE events until completion.
 - **`get_run_status`**: Queries step execution state, cache hits, latency, and policy verdict for a `run_id`.
-- **`get_distilled_diagnostics`**: Retrieves compact structured JSON diagnostics and `tree-sitter` line snippets for failed steps (`>80%–98%` fewer tokens than raw logs, bounded by `max_diagnostics` and optional `max_tokens`, while full secret-scrubbed logs remain stored in CAS).
+- **`get_distilled_diagnostics`**: Retrieves compact structured JSON diagnostics and `tree-sitter` line snippets for failed steps (`75%–96%` fewer tokens than raw logs, bounded by `max_diagnostics` and optional `max_tokens`, while full secret-scrubbed logs remain stored in CAS).
 - **`get_finops`**: Queries persistent SQLite FinOps convergence metrics, abandonment rate, tokens saved, compute vCPU-ms, and per-repo / per-agent rollups.
 - **`cancel_run`**: Cooperatively cancels an active speculative or asynchronous run (or reports the terminal state if it already finished).
 - **`get_step_logs`**: Retrieves secret-redacted raw CAS logs for `(run_id, step_id)` sliced by optional `tail_lines` and approximate `max_tokens` (4 bytes/token).

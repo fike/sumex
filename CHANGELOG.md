@@ -9,6 +9,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Declarative TOML Config (`sumex-server`, `sumex-worker`, `deploy/helm/sumex`):** Versioned `--config` TOML loading with strict CLI > env > TOML precedence, secret-in-TOML rejection, and Helm `ConfigMap` support (`#412`/`#442`).
+- **L2 CAS LRU Quotas & Watermark GC (`sumex-core`, `sumex-server`, `deploy/helm/sumex`):** Size-bounded `--compiler-cache-max-bytes` and `--gc-max-bytes` quotas (SQLite migration v9), debounced 95% watermark GC wakeup, Prometheus/OTel metrics, and Helm values (`#418`/`#434`).
+- **Pool B Scratch & Memory Guards (`deploy/helm/sumex`):** Configurable Pool B `emptyDir` medium, scratch volume override, and fail-closed memory-budget guard (`#421`/`#439`).
+- **Cross-Run Concurrency & Fast-Lane SJF Scheduling (`sumex-core`, `sumex-server`, `sumex-worker`):** Per-step `concurrency` limits, fast-lane SJF priority scheduling with multi-worker backfill, and `--cargo-build-jobs` tuning (`#373`/`#396`).
+- **Zero-Shell `sumex import-gha` (`sumex-cli`):** Emits shell-free `command`/`commands` with declarative `env`, `stage: "scheduled"`, leaf `blocking: false`, language-sized `resources`, and auto Jest `--maxWorkers` (`#422`/`#445`).
+- **Docs Parity & Style Gates (`deploy/scripts/`):** Blocking `verify-docs-parity.sh --mode parity` and advisory `--mode style` CI checks with regression tests (`#391`/`#397`).
+
+### Security
+
+- **Sandbox, Proxy & Trust-Boundary Hardening (`sumex-runner`, `sumex-server`, `sumex-core`, `deploy/helm/sumex`):** Sandboxed `sccache` via host WebDAV proxy, restricted Landlock socket masks, tightened `compiler_cache` trust boundaries, worker host/identity checks, MCP origin scheme validation, `O_NOFOLLOW` outputs, removed wildcard `safe.directory`, and dedicated Helm secrets (`#403`/`#437`).
+- **AST *Test Integrity Delta* & Suppression Hardening (`sumex-core`, `sumex-policy`):** Per-function AST checking closing cross-hunk, tautology, dead-branch, post-return, and polyglot suppression evasions (`#[cfg(false|any())]`, `.only`, `@pytest.mark.xfail`, JUnit `Assume`/`Assumptions`) plus regex fallback hardening (`#404`/`#432`).
+- **Diff Parsing, Sensitive Paths & TDD Gate (`sumex-diff`, `sumex-policy`, `sumex-core`):** Ambiguous rename & binary patch detection, nested sensitive path segments, expanded `is_prod_code_path`, atomic `CasGrammarCache` writes, stricter DAG validation, and merge-queue promotion guard (`#425`/`#433`).
+
+### Fixed
+
+- **Embedded `/ui` Inspector (`sumex-server`):** WCAG 2.1 AA contrast and accessibility fixes, responsive desktop/mobile layouts, `WorkerStatusDto`/`QueueItemStatus` fidelity, auth UX, line-based SSE streaming, and Headless Chrome CDP regression test (`#407`, `#428`/`#448`).
+- **CLI & TUI Parity (`sumex-cli`, `docs/`):** Word-wrap/light-theme/3-pane scroll/filter/cancel TUI parity, `global = true` flags, `sumex watch --tui|--json|--speculative-queue`, async timeout-bounded `doctor` probes & HTTPS derivation, `logs --raw`, `runs --limit` guard, and strict-isolation doctor hint (`#410`/`#447`, `#402`).
+- **Polyglot Distillers (`sumex-distill`):** Hardened JUnit XML/CDATA scanner, JUnit 5 regexes, stderr fallback, Go panics/subpackages, titleless Jest `FAIL`, multiline `tsc`, `nextest` headers, shared `SnippetCache`, and `parse_with_limit` across non-SARIF parsers (`#423`/`#446`).
+- **DSL & SDK Parity (`sumex-dsl`, `sdks/typescript`):** Pinned `rquickjs` `Date` UTC getters/`Date.parse`, named default export support, derived `@sumex/sdk` `dist/` from `src/index.ts`, and aligned validators/docs (`#424`/`#444`).
+- **Pool B OOM, Firecracker & Resilience (`sumex-runner`, `sumex-server`, `sumex-cli`, `deploy/`):** Kata Pool B `OOMKilled` diagnostics/8Gi default/probes (`#420`/`#440`), bounded git/tar timeouts & atomic conditional run updates & `lane_promoted` backpressure & fast-fail claims (`#406`/`#438`), Firecracker `setpriv`/`0600` script staging/vsock shutdown/`--fc-guest-uid` & cgroup OOM note (`#427`/`#436`), leaked `fuse-overlayfs`/mock cleanup (`#419`/`#435`), SQLite `BEGIN IMMEDIATE` & L1 `pinned_digests` TOCTOU (`#405`/`#431`), queued Check Runs until claim (`#372`/`#386`), and nested `**/target` skipping (`#384`/`#385`).
+- **Docs, Site & Lightbox (`site/`, `docs/`, `README.md`, `integrations/agent-pack/`):** Site button border WCAG 1.4.11 token (`#417`), mdBook SVG lightbox fixes (`#415`/`#416`, `#429`), post-audit fixes (`#414`), roadmap realignment to GitHub Milestones, `75%–96%` compression alignment (`#402`, `#429`), and Agent Pack `.mcp.json` `"type": "http"` parity (`#429`).
+
+### Performance
+
+- **Workspace Scanning, GC & Same-FS CoW (`sumex-core`, `sumex-cli`, `sumex-runner`):** Pruned nested `node_modules`/`.sumex-data`, streamed SHA-256 scans, `Arc`-shared `WorkspaceFileIndex`, compacted GC hashes, coalesced base misses, same-FS CoW service tempdirs, and non-UTF-8 tracked diffs (`#426`/`#441`).
+- **Security-First `pre_pr` Mutation (`deploy/`):** Diff-scoped mutation filtering (`--file` globs, `--lcov-out`) moving full sweeps to `scheduled` (`#381`).
+
+### Changed
+
+- **Modularization, Coverage & CI Hygiene (`crates/`, `.sumex/`, `deploy/`):** Modularized runner/k8s hotspots with storage/forge trait seams, lifted line coverage `>= 80%`, expanded nightly mutant sweeps (`#413`/`#443`, `#319`/`#387`), refactored `.sumex/pipeline.ts` with locked builds and trimmed `Cargo.lock`/`tokio` features (`#411`/`#430`), and updated v0.2.0+ docs & glossary (`#393`–`#395`, `#399`).
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

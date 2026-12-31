@@ -31,7 +31,7 @@ Sumex instead builds on **Content-Addressed Storage (CAS)**—storing immutable 
 ### Shift 3 — Pipeline Config & Output: Hermetic TypeScript + Distilled JSON vs. YAML + Raw Logs
 
 - **Pipeline as Code without Node.js:** `.sumex/pipeline.ts` gives editors full TypeScript autocomplete via optional `@sumex/sdk`, while `sumex import-gha` translates existing `.github/workflows/*.yml` `run:` jobs. At runtime, `sumex-server` transpiles TypeScript via `oxc` and evaluates it in an embedded `rquickjs` sandbox (`16 MiB` heap, `512 KiB` stack, `200 ms` timeout, zero host filesystem/network APIs)—delivering hermetic, reproducible **Starlark-class determinism** (like Bazel's config language) without installing Node.js, Bun, or Deno.
-- **Keep full logs, return compact diagnostics:** Full secret-scrubbed stdout/stderr is always persisted in CAS and posted to GitHub Check Runs. In parallel, `sumex-distill` extracts structured error JSON + source snippets (`cargo`, `tsc`, `jest`/`vitest`, `pytest`, `go`, `junit`/`maven`/`gradle`/`javac`, `sarif`, generic), reducing tokens sent to TUI humans and MCP agents by **>80%–98%**.
+- **Keep full logs, return compact diagnostics:** Full secret-scrubbed stdout/stderr is always persisted in CAS and posted to GitHub Check Runs. In parallel, `sumex-distill` extracts structured error JSON + source snippets (`cargo`, `tsc`, `jest`/`vitest`, `pytest`, `go`, `junit`/`maven`/`gradle`/`javac`, `sarif`, generic), reducing tokens sent to TUI humans and MCP agents by **75%–96%**.
 
 ---
 
@@ -78,7 +78,7 @@ You do not need an all-or-nothing migration on day one:
 | `on: [pull_request, push, release, schedule]` | `stage`: `"pre_pr"`, `"post_merge"`, `"release"`, `"scheduled"`, `"eval"` | Single pipeline file selects steps per lifecycle stage (open PRs run `pre_pr`; default-branch pushes run `pre_pr` + `post_merge`; `v*` tags run `release`) |
 | Ephemeral runner VM / Tekton Pod | Risk-tiered `--runner` (`local`, `overlay`, `firecracker`, `hybrid`, `cluster` Pool A, `k8s-sandbox` Pool B) | Routine `pre_pr` loops run in `5.6–25 ms` via warm Pool A Pods or OverlayFS; `HIGH`-risk diffs and `release` builds isolate inside Firecracker (`61 ms`) or Kata microVMs (`114 ms`, `0 ms` claim on steps 2..N via run-scoped leases) |
 | `CODEOWNERS` on `.github/workflows/` + secret scanners + `attest-build-provenance` | `PolicyEngine` + `SecretVault` + SLSA v1.0 build provenance + `audit.jsonl` | Hard-blocks leaked credentials pre-run, catches deleted tests/suppressions (`Test Integrity Delta`), scrubs secrets before CAS writes, and logs hash-chained provenance |
-| Raw 10,000-line ANSI (colored terminal) build logs | `sumex-distill` + GitHub Checks Annotations | Preserves full scrubbed logs in CAS while returning structured compiler/test JSON (`>80%–98%` smaller) and up to 50 inline PR diff annotations |
+| Raw 10,000-line ANSI (colored terminal) build logs | `sumex-distill` + GitHub Checks Annotations | Preserves full scrubbed logs in CAS while returning structured compiler/test JSON (`75%–96%` smaller) and up to 50 inline PR diff annotations |
 
 ### Execution Topologies & Pools (Laptop to Kubernetes)
 
