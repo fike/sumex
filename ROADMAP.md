@@ -13,9 +13,9 @@ For the full Diátaxis roadmap explanation and current `v0.2.0` implementation b
 | **`v0.1.0`** | Released (`2026-12-11`) | Speculative `VirtualWorkspace`, L2 CAS + SQLite Action Cache, `oxc` + `rquickjs` TypeScript DSL, `LocalIsolatedRunner` / `OverlayIsolatedRunner` / `FirecrackerRunner` / Pool A `L1CasStore` + Pool B Kata `SandboxWarmPool`, Phase 1 `sumex-distill` + `evalStep`, `PolicyEngine` + `SecretVault` + unsigned SLSA v1.0 JSON + `audit.jsonl`, CLI/TUI, `/mcp`, outbound GitHub App ETag `304` poller, Helm & Docker Compose | [`CHANGELOG.md`](./CHANGELOG.md) |
 | **`v0.2.0`** | Released (`2026-12-27`) | Sound upstream `AST_EARLY_CUTOFF`, polyglot `.scm` packs & distillers ([`#63`](https://github.com/fike/sumex/issues/63), [`#68`](https://github.com/fike/sumex/issues/68)); stacked `SpeculativeMergeQueue` & auto-merge ([`#67`](https://github.com/fike/sumex/issues/67), [`#303`](https://github.com/fike/sumex/issues/303)); Linux kernel confinement & `services` ([`#69`](https://github.com/fike/sumex/issues/69)); signed SLSA/DSSE & review synthesis ([`#70`](https://github.com/fike/sumex/issues/70)); async MCP, `/ui`, remote `sccache`, ready-queue, schedules/on-demand/advisory steps, mutant cache/ratchet & hardening ([`#200`](https://github.com/fike/sumex/issues/200)–[`#378`](https://github.com/fike/sumex/pull/378)). | [`CHANGELOG.md`](./CHANGELOG.md), [`#63`](https://github.com/fike/sumex/issues/63)–[`#70`](https://github.com/fike/sumex/issues/70), [`#259`](https://github.com/fike/sumex/issues/259) |
 | **`v0.3.0`** | **Next (Current Hardening)** | Declarative TOML `--config` ([`#412`](https://github.com/fike/sumex/issues/412)); `/ui` & WCAG 2.1 AA polish ([`#407`](https://github.com/fike/sumex/issues/407)–[`#408`](https://github.com/fike/sumex/issues/408), [`#428`](https://github.com/fike/sumex/issues/428)); CLI/TUI, `import-gha` & distill fixes ([`#410`](https://github.com/fike/sumex/issues/410), [`#422`](https://github.com/fike/sumex/issues/422)–[`#424`](https://github.com/fike/sumex/issues/424)); L2 CAS/Pool B resilience & quotas ([`#405`](https://github.com/fike/sumex/issues/405)–[`#406`](https://github.com/fike/sumex/issues/406), [`#418`](https://github.com/fike/sumex/issues/418)–[`#421`](https://github.com/fike/sumex/issues/421)); security/AST *Test Integrity* ([`#402`](https://github.com/fike/sumex/issues/402)–[`#404`](https://github.com/fike/sumex/issues/404), [`#425`](https://github.com/fike/sumex/issues/425), [`#427`](https://github.com/fike/sumex/issues/427)); performance & modularization ([`#413`](https://github.com/fike/sumex/issues/413), [`#426`](https://github.com/fike/sumex/issues/426)). | [Milestone `v0.3.0`](https://github.com/fike/sumex/milestone/2) |
-| **`v0.4.0`** | Planned | **Cedar Runtime PEP (`cedar-policy` 4.x, Apache-2.0)** in `sumex-policy` (`sumex.cedarschema`, `default-deny.cedar`, `--policy-dir`, `ValidationMode::Strict`), RBAC/ABAC & SPIFFE/mTLS control-plane identity, `sumex policy check\|eval` CLI + fuzz target, and **Air-Gapped Pool B Locked Dependency Pre-Fetching**. | [`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349) |
-| **`v0.5.0`** | Planned | **Pluggable S3/OCI L2 CAS object storage**, **Granular Test Impact Analysis (TIA)**, **Warm Browser Pool + DOM/A11y E2E Distiller**, **Lazy VFS / Sparse Materialization** (`>100k`-file monorepos), and experimental **`--runner ibitus`** integration (`IbitusOS` `ocad`/`quatiara`). | Monorepo Scale, E2E & Ecosystem |
-| **`v1.0.0`** | **GA** | SemVer & contract freeze (`.sumex/pipeline.ts` v1, `@sumex/sdk`, `proto/sumex/v1/*`, `sumex-distill` JSON, `sumex.cedarschema`, MCP/HTTP), pluggable **HA Control Plane** (PostgreSQL for `replicas > 1` on top of `v0.5.0` S3/OCI L2 CAS), **`ForgeProvider`** (GitLab / Forgejo / Gitea), and reproducible SLSA L3 / SBOM / OpenVEX + 24h soak + OpenSSF Gold. | Production GA & Stability Freeze |
+| **`v0.4.0`** | Planned | **Cedar Runtime PEP** (`cedar-policy` 4.x), RBAC/ABAC & SPIFFE/mTLS, `sumex policy check\|eval`, **Air-Gapped Pool B Pre-Fetching**, **S3/OCI L2 CAS**, **HA Multi-Replica Control Plane (PostgreSQL)**, and **multi-node K8s / `/cache/sccache` listener**. | [Milestone `v0.4.0`](https://github.com/fike/sumex/milestone/3), [`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349), [`#460`](https://github.com/fike/sumex/issues/460)–[`#462`](https://github.com/fike/sumex/issues/462) |
+| **`v0.5.0`** | Planned | **Granular Test Impact Analysis (TIA)**, **Warm Browser Pool + DOM/A11y E2E Distiller**, **Lazy VFS / Sparse Materialization** (`>100k`-file monorepos), and experimental **`--runner ibitus`** (`IbitusOS` `ocad`/`quatiara`). | [Milestone `v0.5.0`](https://github.com/fike/sumex/milestone/4) |
+| **`v1.0.0`** | **GA** | SemVer & contract freeze (`.sumex/pipeline.ts` v1, `@sumex/sdk`, `proto/sumex/v1/*`, `sumex-distill` JSON, `sumex.cedarschema`, MCP/HTTP), **`ForgeProvider`** (GitLab / Forgejo / Gitea), and reproducible SLSA L3 / SBOM / OpenVEX + 24h soak + OpenSSF Gold. | [Milestone `v1.0.0`](https://github.com/fike/sumex/milestone/5) |
 
 ---
 
@@ -55,7 +55,7 @@ For the full Diátaxis roadmap explanation and current `v0.2.0` implementation b
 
 ---
 
-## Planned: `v0.4.0` — Cedar Runtime PEP, Identity & Air-Gapped Pool B ([`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349))
+## Planned: `v0.4.0` — Cedar PEP, Identity, Air-Gapped Pool B, S3/OCI CAS & HA ([`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349), [`#460`](https://github.com/fike/sumex/issues/460)–[`#462`](https://github.com/fike/sumex/issues/462))
 
 - **Embedded Cedar Runtime PEP (`sumex-policy`):**
   Adopt `cedar-policy` 4.x (pure Rust, Apache-2.0) with typed Rust diff signals, `sumex.cedarschema`, embedded `default-deny.cedar`, and `--policy-dir` (`ValidationMode::Strict`), recording determining `policy_id`s in `audit.jsonl` and `Sumex Policy` Check Runs.
@@ -65,6 +65,12 @@ For the full Diátaxis roadmap explanation and current `v0.2.0` implementation b
   Add `sumex policy check` and `sumex policy eval` CLI subcommands to validate and dry-run `.cedar` policies before deployment, plus a dedicated `cargo-fuzz` target for Cedar schema/policy evaluation.
 - **Air-Gapped Pool B Locked Dependency Pre-Fetching ([`#349`](https://github.com/fike/sumex/issues/349)):**
   Pre-fetch and verify locked dependency archives outside ephemeral Pool B Kata microVMs so air-gapped sandboxes build deterministically with zero runtime internet egress.
+- **Pluggable S3/OCI L2 CAS Object Storage ([`#460`](https://github.com/fike/sumex/issues/460)):**
+  Offload content-addressed blobs from single-node local PVCs to S3-compatible or OCI object storage to decouple Control Plane storage from local disks.
+- **HA Multi-Replica Control Plane with PostgreSQL ([`#461`](https://github.com/fike/sumex/issues/461)):**
+  Add optional PostgreSQL metadata and distributed poller/scheduler locking on top of S3/OCI L2 CAS for `replicas > 1`, keeping zero-ops SQLite WAL as the default.
+- **Multi-Node Kubernetes Ergonomics & Dedicated `/cache/sccache` Listener ([`#462`](https://github.com/fike/sumex/issues/462)):**
+  Harden multi-node worker deployment ergonomics and isolate `/cache/sccache` onto a dedicated listener with tightened network policies.
 - **CI IaC Gate Consolidation (Optional):**
   Evaluate migrating static K8s/Helm/Dockerfile checks from `deploy/policies/*.rego` (`conftest`) to native `uirapia` rules to remove external Go/OPA tooling from CI.
 
@@ -72,7 +78,6 @@ For the full Diátaxis roadmap explanation and current `v0.2.0` implementation b
 
 ## Planned: `v0.5.0` — Monorepo Scale, Frontend E2E & Sovereign Runtime Ecosystem
 
-- **Pluggable S3/OCI L2 CAS Object Storage:** Offload content-addressed blobs from single-node local PVCs to S3-compatible or OCI object storage ahead of full HA Control Plane clustering.
 - **Granular Test Impact Analysis (TIA):** Map symbol/file coverage edges across test targets so incremental diffs execute only the impacted test cases rather than entire package or workspace suites.
 - **Warm Browser Pool + DOM/A11y E2E Distiller:** Provision pre-warmed headless browser pools for Playwright/WebDriver E2E suites paired with a structured DOM, console, network, and accessibility (`a11y`) failure distiller for AI agents and GitHub Check Runs.
 - **Lazy VFS / Sparse Materialization:** Extend `WorkspaceProvider` with `git sparse-checkout` and on-demand FUSE/VFS projection so `>100k`-file monorepos avoid full `git archive` extraction and full-tree SHA-256 walks.
@@ -80,10 +85,9 @@ For the full Diátaxis roadmap explanation and current `v0.2.0` implementation b
 
 ---
 
-## Target: `v1.0.0` — Production GA, HA Control Plane & Schema Freeze
+## Target: `v1.0.0` — Production GA, Multi-Forge & Schema Freeze
 
 - **SemVer & Contract Freeze:** Freeze `.sumex/pipeline.ts` (`schema_version: "1.0"`), `@sumex/sdk`, `proto/sumex/v1/*`, `sumex-distill` JSON, `sumex.cedarschema`, and MCP/HTTP response contracts.
-- **HA Control Plane Metadata & Coordination (PostgreSQL):** Add optional PostgreSQL metadata + distributed poller/scheduler locking on top of `v0.5.0` S3/OCI L2 CAS to enable multi-replica HA deployments (`replicas > 1`), while keeping zero-ops SQLite WAL as the default.
 - **Multi-Forge Outbound Polling (`ForgeProvider`):** Abstract outbound ETag polling beyond GitHub Apps to support GitLab, Forgejo, and Gitea without inbound webhooks.
 - **GA Release & Supply-Chain Assurance:** Bit-for-bit reproducible release archives (`SOURCE_DATE_EPOCH`), signed SLSA Level 3 provenance + CycloneDX SBOM + OpenVEX, 24-hour multi-PR cluster soak tests, and OpenSSF Best Practices Gold alignment.
 
