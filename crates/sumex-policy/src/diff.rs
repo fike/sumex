@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::mask::{MaskLang, mask_lang_for_path, mask_strings_and_comments};
-use super::signals::{is_doc_or_non_code_path, is_test_path, normalize_policy_path};
+use super::signals::{
+    code_lang_family, is_doc_or_non_code_path, is_test_path, normalize_policy_path,
+};
 use sumex_diff::{
     parse_diff_git_paths, parse_diff_header_path, parse_hunk_header, strip_p1_prefix,
 };
@@ -13,8 +15,6 @@ pub(super) struct DiffHunk {
     pub(super) new_is_rust: bool,
     pub(super) old_raw: String,
     pub(super) new_raw: String,
-    pub(super) framed_hunk: bool,
-    pub(super) hunk_context: Option<String>,
     pub(super) added_code: String,
     pub(super) removed_code: String,
     pub(super) added_comments: String,
@@ -33,7 +33,6 @@ impl DiffHunk {
         new_path: Option<String>,
         old_text: &str,
         new_text: &str,
-        framed_hunk: bool,
     ) -> Self {
         let old_lang = old_path
             .as_deref()
@@ -52,18 +51,11 @@ impl DiffHunk {
             new_is_rust: new_lang == MaskLang::Rust,
             old_raw: old_text.to_string(),
             new_raw: new_text.to_string(),
-            framed_hunk,
-            hunk_context: None,
             added_code: new_masked.code,
             removed_code: old_masked.code,
             added_comments: new_masked.comments,
             removed_comments: old_masked.comments,
         }
-    }
-
-    pub(super) fn with_hunk_context(mut self, hunk_context: Option<String>) -> Self {
-        self.hunk_context = hunk_context;
-        self
     }
 }
 
@@ -72,19 +64,6 @@ pub(super) struct PendingHunk {
     old_lines: Vec<String>,
     new_lines: Vec<String>,
     has_changes: bool,
-    framed: bool,
-    hunk_context: Option<String>,
-}
-
-fn extract_hunk_context(line: &str) -> Option<String> {
-    let after_first = line.strip_prefix("@@")?;
-    let (_, trailing) = after_first.split_once("@@")?;
-    let trimmed = trailing.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
 }
 pub(super) struct UnifiedDiffOutput<'a> {
     pub(super) all_touched_paths: &'a mut std::collections::BTreeSet<String>,
@@ -103,7 +82,7 @@ pub(super) fn record_test_rename(
 ) {
     if let (Some(old_p), Some(new_p)) = (rename_from, rename_to)
         && is_test_path(old_p)
-        && !is_test_path(new_p)
+        && (!is_test_path(new_p) || code_lang_family(old_p) != code_lang_family(new_p))
     {
         *deleted_test_file = true;
         deleted_map.insert(old_p.to_string(), true);
@@ -126,10 +105,9 @@ pub(super) fn flush_pending_hunk(
         };
         let old_text = pending.old_lines.join("\n");
         let new_text = pending.new_lines.join("\n");
-        hunks.push(
-            DiffHunk::from_texts(old_path, new_path, &old_text, &new_text, pending.framed)
-                .with_hunk_context(pending.hunk_context.take()),
-        );
+        hunks.push(DiffHunk::from_texts(
+            old_path, new_path, &old_text, &new_text,
+        ));
     }
     *pending = PendingHunk::default();
 }
@@ -201,8 +179,6 @@ pub(super) fn parse_unified_diff(
                 );
                 old_rem = o;
                 new_rem = n;
-                pending.framed = true;
-                pending.hunk_context = extract_hunk_context(line);
                 continue;
             } else if let Some(added) = line.strip_prefix('+') {
                 added_lines.push(added.to_string());
@@ -281,8 +257,6 @@ pub(super) fn parse_unified_diff(
             seen_any_hunk = true;
             old_rem = o;
             new_rem = n;
-            pending.framed = true;
-            pending.hunk_context = extract_hunk_context(line);
             continue;
         }
 

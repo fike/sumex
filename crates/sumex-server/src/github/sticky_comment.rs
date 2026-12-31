@@ -30,7 +30,6 @@ pub(super) fn is_sumex_comment_marker_body(body: &str) -> bool {
 pub(super) fn is_sumex_authored_comment_with_marker(
     comment: &serde_json::Value,
     identity: Option<&SumexBotIdentity>,
-    is_app_auth: bool,
     marker: &str,
 ) -> bool {
     let Some(body) = comment.get("body").and_then(|b| b.as_str()) else {
@@ -39,55 +38,41 @@ pub(super) fn is_sumex_authored_comment_with_marker(
     if !body.contains(marker) {
         return false;
     }
+    let Some(id) = identity else {
+        return false;
+    };
     let comment_app_id = comment
         .get("performed_via_github_app")
         .and_then(|a| a.get("id"))
         .and_then(|v| v.as_u64());
+    if let (Some(expected_app), Some(actual_app)) = (id.app_id, comment_app_id) {
+        return expected_app == actual_app;
+    }
     let comment_app_slug = comment
         .get("performed_via_github_app")
         .and_then(|a| a.get("slug"))
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_ascii_lowercase());
-    let user_obj = comment.get("user").filter(|v| !v.is_null());
-    let user_login = user_obj
+    if let Some(slug) = &comment_app_slug
+        && id
+            .logins
+            .iter()
+            .any(|l| l == slug || l == &format!("{slug}[bot]"))
+    {
+        return true;
+    }
+    let user_login = comment
+        .get("user")
+        .filter(|v| !v.is_null())
         .and_then(|u| u.get("login"))
         .and_then(|l| l.as_str())
         .map(|s| s.trim().to_ascii_lowercase());
-    let user_type = user_obj
-        .and_then(|u| u.get("type"))
-        .and_then(|t| t.as_str())
-        .map(|s| s.trim().to_ascii_lowercase());
-
-    if let Some(id) = identity {
-        if let (Some(expected_app), Some(actual_app)) = (id.app_id, comment_app_id)
-            && expected_app == actual_app
-        {
-            return true;
-        }
-        if let Some(slug) = &comment_app_slug
-            && id
-                .logins
-                .iter()
-                .any(|l| l == slug || l == &format!("{slug}[bot]"))
-        {
-            return true;
-        }
-        if let Some(login) = &user_login {
-            if !id.logins.is_empty() {
-                return id.logins.iter().any(|l| l == login);
-            }
-            if is_app_auth {
-                return user_type.as_deref() == Some("bot") || login.ends_with("[bot]");
-            }
-        }
+    if let Some(login) = &user_login
+        && !id.logins.is_empty()
+    {
+        return id.logins.iter().any(|l| l == login);
     }
-
-    if is_app_auth && let Some(login) = &user_login {
-        return (user_type.as_deref() == Some("bot") || login.ends_with("[bot]"))
-            && body.trim_start().starts_with(marker);
-    }
-
-    user_login.is_none() || (identity.is_none() && body.trim_start().starts_with(marker))
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1176,7 +1161,6 @@ impl GitHubPoller {
         );
         let token = self.resolve_auth_token(repo).await.ok().flatten();
         let identity = self.resolve_auth_identity(token.as_deref()).await;
-        let is_app_auth = self.config.app_auth.is_some();
         let mut existing_comment: Option<(u64, String)> = None;
         match self
             .fetch_paginated_json_with_401_retry::<serde_json::Value>(
@@ -1207,12 +1191,7 @@ impl GitHubPoller {
                         max_trusted_recheck_id = max_trusted_recheck_id.max(parsed.id);
                     }
                     if existing_comment.is_none()
-                        && is_sumex_authored_comment_with_marker(
-                            &c,
-                            identity.as_ref(),
-                            is_app_auth,
-                            marker,
-                        )
+                        && is_sumex_authored_comment_with_marker(&c, identity.as_ref(), marker)
                         && let Some(cid) = c.get("id").and_then(|i| i.as_u64())
                     {
                         let old_body = c

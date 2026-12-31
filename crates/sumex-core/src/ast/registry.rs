@@ -5,7 +5,7 @@ use super::queries;
 use super::{AstLanguage, ExtractedApi, parse_ast};
 use cap_std::ambient_authority;
 use cap_std::fs::Dir;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -304,6 +304,15 @@ fn read_confined_scm_with_limit(
 
 fn within_ast_source_limit(len: usize, max_bytes: usize) -> bool {
     len <= max_bytes
+}
+
+/// Scoped counts of test functions, assertions, trivial assertions, and suppressions
+/// partitioned by enclosing test function name (`unscoped` holds file-level items).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopedTestIntegrityCounts {
+    pub total: TestIntegrityCounts,
+    pub unscoped: TestIntegrityCounts,
+    pub per_fn: HashMap<String, TestIntegrityCounts>,
 }
 
 /// Counts of test functions, assertions, trivial assertions, and suppressions extracted via `test_integrity.scm`.
@@ -899,6 +908,124 @@ fn is_unreachable_assertion_node(node: Node<'_>, bytes: &[u8]) -> bool {
     false
 }
 
+fn extract_ts_first_arg_label(raw: &str) -> Option<String> {
+    let first = extract_call_inner(raw)
+        .and_then(|(_, inner)| split_top_level_args(inner).into_iter().next())?;
+    let t = first.trim();
+    let label = if is_quoted_string_literal(t) {
+        t.get(1..t.len().saturating_sub(1)).unwrap_or(t)
+    } else {
+        t
+    }
+    .trim();
+    (!label.is_empty()).then(|| label.to_string())
+}
+
+fn ts_test_fn_scope_node(node: Node<'_>) -> Node<'_> {
+    if let Some(parent) = node.parent()
+        && parent.kind() == "call_expression"
+        && parent
+            .child_by_field_name("function")
+            .is_some_and(|f| f.id() == node.id())
+    {
+        return parent;
+    }
+    node
+}
+
+fn is_ts_describe_ident(name: &str) -> bool {
+    matches!(name, "describe" | "xdescribe" | "fdescribe")
+}
+
+fn ts_describe_title(call: Node<'_>, bytes: &[u8]) -> Option<String> {
+    if call.kind() != "call_expression" {
+        return None;
+    }
+    let func = call.child_by_field_name("function")?;
+    let matches_describe = match func.kind() {
+        "identifier" => is_ts_describe_ident(&node_code(func, bytes)),
+        "member_expression" => func.child_by_field_name("object").is_some_and(|obj| {
+            obj.kind() == "identifier" && is_ts_describe_ident(&node_code(obj, bytes))
+        }),
+        "call_expression" => func
+            .child_by_field_name("function")
+            .filter(|f| f.kind() == "member_expression")
+            .and_then(|f| f.child_by_field_name("object"))
+            .is_some_and(|obj| {
+                obj.kind() == "identifier" && is_ts_describe_ident(&node_code(obj, bytes))
+            }),
+        _ => false,
+    };
+    if !matches_describe {
+        return None;
+    }
+    let args = call.child_by_field_name("arguments")?;
+    extract_ts_first_arg_label(&node_code(args, bytes))
+}
+
+fn resolve_test_fn_scope(
+    lang_id: &str,
+    cap_node: Node<'_>,
+    bytes: &[u8],
+) -> ((usize, usize), String) {
+    if matches!(lang_id, "typescript" | "tsx") {
+        let scope_node = ts_test_fn_scope_node(cap_node);
+        let fn_label = scope_node
+            .child_by_field_name("arguments")
+            .and_then(|args| extract_ts_first_arg_label(&node_code(args, bytes)))
+            .unwrap_or_else(|| node_code(cap_node, bytes));
+        let mut parts = Vec::new();
+        let mut cur = scope_node.parent();
+        while let Some(node) = cur {
+            if let Some(title) = ts_describe_title(node, bytes) {
+                parts.push(title);
+            }
+            cur = node.parent();
+        }
+        parts.reverse();
+        parts.push(fn_label);
+        return (
+            (scope_node.start_byte(), scope_node.end_byte()),
+            parts.join("::"),
+        );
+    }
+
+    let mut scope_node = cap_node.parent().unwrap_or(cap_node);
+    if lang_id == "python"
+        && let Some(parent) = scope_node.parent()
+        && parent.kind() == "decorated_definition"
+    {
+        scope_node = parent;
+    }
+    let mut scope_start = scope_node.start_byte();
+    let scope_end = scope_node.end_byte();
+    if lang_id == "rust" {
+        let mut sib = scope_node;
+        while let Some(prev) = sib.prev_named_sibling() {
+            if prev.kind() != "attribute_item" {
+                break;
+            }
+            scope_start = prev.start_byte();
+            sib = prev;
+        }
+    }
+    let mut parts = Vec::new();
+    let mut cur = scope_node.parent();
+    while let Some(node) = cur {
+        if matches!(
+            node.kind(),
+            "mod_item" | "class_definition" | "class_declaration"
+        ) && let Some(name_node) = node.child_by_field_name("name")
+        {
+            parts.push(node_code(name_node, bytes));
+        }
+        cur = node.parent();
+    }
+    parts.reverse();
+    parts.push(node_code(cap_node, bytes));
+    ((scope_start, scope_end), parts.join("::"))
+}
+
 /// Extracts test function names captured by `@test_fn` for scoping cross-hunk integrity checks.
 pub fn extract_test_fn_names(lang: AstLanguage, source: &str) -> Vec<String> {
     if !within_ast_source_limit(source.len(), super::MAX_AST_SOURCE_BYTES) {
@@ -926,21 +1053,13 @@ pub fn extract_test_fn_names(lang: AstLanguage, source: &str) -> Vec<String> {
             if capture_names.get(cap.index as usize) != Some(&"test_fn") {
                 continue;
             }
-            let raw = node_code(cap.node, bytes);
             let name = if matches!(lang, AstLanguage::TypeScript | AstLanguage::Tsx) {
-                extract_call_inner(&raw)
-                    .and_then(|(_, inner)| split_top_level_args(inner).into_iter().next())
-                    .map(|first| {
-                        let t = first.trim();
-                        if is_quoted_string_literal(t) {
-                            t.get(1..t.len().saturating_sub(1)).unwrap_or(t).to_string()
-                        } else {
-                            t.to_string()
-                        }
-                    })
-                    .unwrap_or(raw)
+                ts_test_fn_scope_node(cap.node)
+                    .child_by_field_name("arguments")
+                    .and_then(|args| extract_ts_first_arg_label(&node_code(args, bytes)))
+                    .unwrap_or_default()
             } else {
-                raw
+                node_code(cap.node, bytes)
             };
             let trimmed = name.trim().to_string();
             if !trimmed.is_empty() && seen.insert(trimmed.clone()) {
@@ -965,6 +1084,16 @@ pub fn count_test_integrity_strict(lang: AstLanguage, source: &str) -> Option<Te
     count_test_integrity_strict_with_pack(pack, source)
 }
 
+/// Counts test functions, assertions, and suppressions scoped per test function for a built-in
+/// language, returning `None` if Tree-sitter reports any syntax error.
+pub fn count_test_integrity_scoped_strict(
+    lang: AstLanguage,
+    source: &str,
+) -> Option<ScopedTestIntegrityCounts> {
+    let pack = LanguagePackRegistry::builtin().get_by_name(lang.canonical_name())?;
+    count_test_integrity_scoped_inner(pack, source, true)
+}
+
 /// Counts test functions, assertions, and suppressions using a compiled `.scm` language pack.
 pub fn count_test_integrity_with_pack(
     pack: &CompiledLanguagePack,
@@ -987,6 +1116,14 @@ fn count_test_integrity_inner(
     source: &str,
     reject_parse_errors: bool,
 ) -> Option<TestIntegrityCounts> {
+    count_test_integrity_scoped_inner(pack, source, reject_parse_errors).map(|s| s.total)
+}
+
+fn count_test_integrity_scoped_inner(
+    pack: &CompiledLanguagePack,
+    source: &str,
+    reject_parse_errors: bool,
+) -> Option<ScopedTestIntegrityCounts> {
     if !within_ast_source_limit(source.len(), super::MAX_AST_SOURCE_BYTES) {
         return None;
     }
@@ -1001,10 +1138,9 @@ fn count_test_integrity_inner(
     let mut cursor = QueryCursor::new();
     cursor.set_match_limit(QUERY_MATCH_LIMIT);
 
-    let mut test_fns = HashSet::new();
-    let mut assertions = HashSet::new();
-    let mut trivial_assertions = HashSet::new();
-    let mut suppressions = HashSet::new();
+    let mut fn_scopes: BTreeMap<(usize, usize), String> = BTreeMap::new();
+    let mut assertions: HashMap<(usize, usize), bool> = HashMap::new();
+    let mut suppressions: HashSet<(usize, usize)> = HashSet::new();
 
     let mut matches = cursor.matches(&pack.test_integrity, tree.root_node(), bytes);
     while let Some(m) = matches.next() {
@@ -1015,15 +1151,14 @@ fn count_test_integrity_inner(
             let span = (cap.node.start_byte(), cap.node.end_byte());
             match name {
                 "test_fn" => {
-                    test_fns.insert(span);
+                    let (scope_span, scope_name) =
+                        resolve_test_fn_scope(&pack.language_id, cap.node, bytes);
+                    fn_scopes.entry(scope_span).or_insert(scope_name);
                 }
                 "assertion" => {
-                    assertions.insert(span);
-                    if is_trivial_assertion_node(&pack.language_id, cap.node, bytes)
-                        || is_unreachable_assertion_node(cap.node, bytes)
-                    {
-                        trivial_assertions.insert(span);
-                    }
+                    let is_trivial = is_trivial_assertion_node(&pack.language_id, cap.node, bytes)
+                        || is_unreachable_assertion_node(cap.node, bytes);
+                    assertions.entry(span).or_insert(is_trivial);
                 }
                 "suppression" => {
                     suppressions.insert(span);
@@ -1037,11 +1172,51 @@ fn count_test_integrity_inner(
         return None;
     }
 
-    Some(TestIntegrityCounts {
-        test_fns: test_fns.len(),
-        assertions: assertions.len(),
-        trivial_assertions: trivial_assertions.len(),
-        suppressions: suppressions.len(),
+    let mut total = TestIntegrityCounts::default();
+    let mut unscoped = TestIntegrityCounts::default();
+    let mut per_fn: HashMap<String, TestIntegrityCounts> = HashMap::new();
+
+    for name in fn_scopes.values() {
+        total.test_fns += 1;
+        per_fn.entry(name.clone()).or_default().test_fns += 1;
+    }
+
+    let find_scope = |span: (usize, usize)| -> Option<&str> {
+        fn_scopes
+            .iter()
+            .filter(|&(&(s, e), _)| s <= span.0 && span.1 <= e)
+            .min_by_key(|&(&(s, e), _)| e.saturating_sub(s))
+            .map(|(_, name)| name.as_str())
+    };
+
+    for (span, is_trivial) in assertions {
+        total.assertions += 1;
+        if is_trivial {
+            total.trivial_assertions += 1;
+        }
+        let target = match find_scope(span) {
+            Some(name) => per_fn.entry(name.to_string()).or_default(),
+            None => &mut unscoped,
+        };
+        target.assertions += 1;
+        if is_trivial {
+            target.trivial_assertions += 1;
+        }
+    }
+
+    for span in suppressions {
+        total.suppressions += 1;
+        let target = match find_scope(span) {
+            Some(name) => per_fn.entry(name.to_string()).or_default(),
+            None => &mut unscoped,
+        };
+        target.suppressions += 1;
+    }
+
+    Some(ScopedTestIntegrityCounts {
+        total,
+        unscoped,
+        per_fn,
     })
 }
 
@@ -2742,5 +2917,287 @@ fn outer() {
                 "expected exact hash for directive: {directive:?}"
             );
         }
+    }
+
+    #[test]
+    fn issue_454_scoped_test_integrity_and_missing_suppressions() {
+        // 1. Rust: mod prefix, contiguous attribute_item promotion, cfg(not(test)), unscoped attrs, nested innermost fn
+        let rs = r#"#![cfg(not(test))]
+#[cfg_attr(unix, allow(dead_code))]
+fn helper() {}
+
+#[cfg(not(test))]
+fn gated() {}
+
+mod tests {
+    #[test]
+    #[ignore]
+    fn alpha() {
+        assert_eq!(a, 1);
+        assert!(true);
+    }
+
+    #[test]
+    fn beta() {
+        assert_eq!(b, 2);
+        #[test]
+        fn inner() {
+            assert_eq!(c, 3);
+        }
+    }
+
+    #[test]
+    #[rstest]
+    fn dup_attr() {
+        assert_eq!(d, 4);
+    }
+}
+"#;
+        let rs_scoped = count_test_integrity_scoped_strict(AstLanguage::Rust, rs).unwrap();
+        assert_eq!(rs_scoped.total.test_fns, 4, "{rs_scoped:?}");
+        assert_eq!(rs_scoped.total.assertions, 5, "{rs_scoped:?}");
+        assert_eq!(rs_scoped.total.trivial_assertions, 1, "{rs_scoped:?}");
+        assert_eq!(rs_scoped.total.suppressions, 4, "{rs_scoped:?}");
+        assert_eq!(
+            rs_scoped.unscoped,
+            TestIntegrityCounts {
+                test_fns: 0,
+                assertions: 0,
+                trivial_assertions: 0,
+                suppressions: 3,
+            }
+        );
+        assert_eq!(
+            rs_scoped.per_fn.get("tests::alpha").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 2,
+                trivial_assertions: 1,
+                suppressions: 1,
+            })
+        );
+        assert_eq!(
+            rs_scoped.per_fn.get("tests::beta").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 0,
+            })
+        );
+        assert_eq!(
+            rs_scoped.per_fn.get("tests::inner").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 0,
+            })
+        );
+        assert_eq!(
+            rs_scoped.per_fn.get("tests::dup_attr").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 0,
+            })
+        );
+        assert!(count_test_integrity_scoped_strict(AstLanguage::Rust, "fn broken( {").is_none());
+
+        // 2. Rust cfg(not(test)) whitespace variants
+        for src in [
+            "#[cfg( not ( test ) )]\nfn f() {}",
+            "#![cfg( not ( test ) )]\n",
+        ] {
+            let c = count_test_integrity_strict(AstLanguage::Rust, src).unwrap();
+            assert_eq!(c.suppressions, 1, "expected suppression for {src:?}: {c:?}");
+        }
+
+        // 3. TS/TSX: describe/describe.each prefix, it.each scope promotion, fit/xit/xtest/xdescribe/fdescribe
+        let ts = r#"
+describe("outer", () => {
+  describe.each([1])("inner", () => {
+    it.each([1, 2])("param", () => {
+      expect(x).toBe(1);
+    });
+    fit("focused", () => {
+      expect(y).toBe(2);
+    });
+  });
+});
+xdescribe("xd", () => {});
+fdescribe("fd", () => {});
+xit("xi", () => {});
+xtest("xt", () => {});
+"#;
+        let ts_scoped = count_test_integrity_scoped_strict(AstLanguage::TypeScript, ts).unwrap();
+        assert_eq!(ts_scoped.total.test_fns, 2, "{ts_scoped:?}");
+        assert_eq!(ts_scoped.total.assertions, 2, "{ts_scoped:?}");
+        assert_eq!(ts_scoped.total.suppressions, 5, "{ts_scoped:?}");
+        assert_eq!(
+            ts_scoped.per_fn.get("outer::inner::param").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 0,
+            })
+        );
+        assert_eq!(
+            ts_scoped.per_fn.get("outer::inner::focused").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 1,
+            })
+        );
+        assert_eq!(
+            ts_scoped.unscoped,
+            TestIntegrityCounts {
+                test_fns: 0,
+                assertions: 0,
+                trivial_assertions: 0,
+                suppressions: 4,
+            }
+        );
+        assert_eq!(
+            extract_test_fn_names(AstLanguage::TypeScript, ts),
+            vec!["focused", "param"]
+        );
+
+        // 4. TS xdescribe/fdescribe ancestor titles + bare identifier without call
+        let ts_xf = r#"
+xdescribe("suite_x", () => {
+  fdescribe("suite_f", () => {
+    test("nested", () => {
+      expect(a).toBe(b);
+    });
+  });
+});
+"#;
+        let ts_xf_scoped =
+            count_test_integrity_scoped_strict(AstLanguage::TypeScript, ts_xf).unwrap();
+        assert_eq!(
+            ts_xf_scoped.per_fn.get("suite_x::suite_f::nested").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 0,
+            })
+        );
+        assert_eq!(ts_xf_scoped.unscoped.suppressions, 2, "{ts_xf_scoped:?}");
+
+        // 4b. Non-describe wrappers, describe.only, and non-identifier/non-describe member & call receivers
+        let ts_wrappers = r#"
+wrapper("wrap", () => {
+  it("plain", () => { expect(a).toBe(1); });
+});
+describe.only("only_suite", () => {
+  it("only_leaf", () => { expect(b).toBe(2); });
+});
+other.only("bad_obj", () => {
+  it("bad_leaf", () => { expect(c).toBe(3); });
+});
+getSuite().only("dyn_obj", () => {
+  it("dyn_leaf", () => { expect(d).toBe(4); });
+});
+other.each([1])("bad_each", () => {
+  it("each_leaf", () => { expect(e).toBe(5); });
+});
+getSuite().each([1])("dyn_each", () => {
+  it("dyn_each_leaf", () => { expect(f).toBe(6); });
+});
+"#;
+        let ts_wrap_scoped =
+            count_test_integrity_scoped_strict(AstLanguage::TypeScript, ts_wrappers).unwrap();
+        for expected_key in [
+            "plain",
+            "only_suite::only_leaf",
+            "bad_leaf",
+            "dyn_leaf",
+            "each_leaf",
+            "dyn_each_leaf",
+        ] {
+            assert!(
+                ts_wrap_scoped.per_fn.contains_key(expected_key),
+                "missing expected scope '{expected_key}' in {:?}",
+                ts_wrap_scoped.per_fn.keys().collect::<Vec<_>>()
+            );
+        }
+
+        // 5. Python: decorated_definition promotion + class prefix
+        let py = r#"class TestMath:
+    @pytest.mark.skip
+    def test_skip(self):
+        assert a == b
+        pytest.skip("later")
+    def test_ok(self):
+        assert c == d
+"#;
+        let py_scoped = count_test_integrity_scoped_strict(AstLanguage::Python, py).unwrap();
+        assert_eq!(
+            py_scoped.per_fn.get("TestMath::test_skip").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 2,
+            })
+        );
+        assert_eq!(
+            py_scoped.per_fn.get("TestMath::test_ok").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 0,
+            })
+        );
+        assert_eq!(py_scoped.unscoped, TestIntegrityCounts::default());
+
+        // 6. Go: function scope
+        let go = r#"package demo
+func TestCalc(t *testing.T) {
+    assert.Equal(t, a, 1)
+    t.Skip("later")
+}
+"#;
+        let go_scoped = count_test_integrity_scoped_strict(AstLanguage::Go, go).unwrap();
+        assert_eq!(
+            go_scoped.per_fn.get("TestCalc").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 1,
+            })
+        );
+
+        // 7. Java: class prefix + @Disabled inside method_declaration
+        let java = r#"class MathTest {
+    @Test
+    @Disabled
+    void adds() {
+        assertEquals(2, x);
+    }
+}
+"#;
+        let java_scoped = count_test_integrity_scoped_strict(AstLanguage::Java, java).unwrap();
+        assert_eq!(
+            java_scoped.per_fn.get("MathTest::adds").copied(),
+            Some(TestIntegrityCounts {
+                test_fns: 1,
+                assertions: 1,
+                trivial_assertions: 0,
+                suppressions: 1,
+            })
+        );
+
+        // 8. Oversize input returns None
+        let oversized = " ".repeat(crate::ast::MAX_AST_SOURCE_BYTES + 1);
+        assert!(count_test_integrity_scoped_strict(AstLanguage::Rust, &oversized).is_none());
     }
 }

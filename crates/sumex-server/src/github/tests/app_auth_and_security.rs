@@ -968,16 +968,21 @@ async fn upsert_comment_verifies_author_identity_and_handles_403_patch_fallback(
     );
     assert_eq!(*patches2.lock().await, vec![2]);
 
-    // Part 3: 403 PATCH fallback to POST when `/user` is unavailable and existing comment lacks user
+    // Part 3: 403 PATCH fallback to POST when comment belongs to authenticated PAT user
     let posts3: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
     let posts3_r = posts3.clone();
     let app3 = Router::new()
+        .route(
+            "/user",
+            get(|| async { Json(serde_json::json!({ "login": "sumex-bot" })) }),
+        )
         .route(
             "/repos/acme/fb403/issues/{pr}/comments",
             get(|| async {
                 Json(serde_json::json!([{
                     "id": 99,
-                    "body": "<!-- sumex-ci-evidence -->\nlegacy"
+                    "body": "<!-- sumex-ci-evidence -->\nlegacy",
+                    "user": { "login": "sumex-bot" }
                 }]))
             })
             .post(move |Json(v): Json<Value>| {
@@ -1774,16 +1779,41 @@ async fn wave_a2_redaction_and_markdown_sanitization_hardening() {
     assert!(!ann_str.contains(&dyn_secret), "{ann_str}");
     assert!(ann_str.contains("[REDACTED_BY_SUMEX]"), "{ann_str}");
 
-    // 3. sanitize_untrusted_markdown strips newlines, angle brackets, and image embeds while preserving '&'.
+    // 3. sanitize_untrusted_markdown strips newlines, angle brackets, escapes links/images/backslashes,
+    //    neutralizes @mentions outside closed code spans, and preserves '&'.
     let sanitized = checks::sanitize_untrusted_markdown(
         "line1\nline2 <!-- sumex-ci-history:start --> ![img](https://evil) <script> &str",
     );
     assert!(!sanitized.contains('\n'), "{sanitized}");
     assert!(!sanitized.contains('<'), "{sanitized}");
     assert!(!sanitized.contains('>'), "{sanitized}");
-    assert!(sanitized.contains("\\!["), "{sanitized}");
+    assert!(sanitized.contains("!\\[img\\]"), "{sanitized}");
     assert!(sanitized.contains("&str"), "{sanitized}");
     assert_eq!(checks::sanitize_untrusted_markdown("bang! ok"), "bang! ok");
+    assert_eq!(
+        checks::sanitize_untrusted_markdown(r"\[click\](https://evil)"),
+        r"\\\[click\\\](https://evil)"
+    );
+    assert_eq!(
+        checks::sanitize_untrusted_markdown("`unclosed [click](https://evil) @org/team"),
+        "`unclosed \\[click\\](https://evil) @\u{200B}org/team"
+    );
+    assert_eq!(
+        checks::sanitize_untrusted_markdown("``unclosed `code` [link](https://evil)"),
+        "``unclosed `code` \\[link\\](https://evil)"
+    );
+    assert_eq!(
+        checks::sanitize_untrusted_markdown("cc @org/team and (@alice) user@example.com @ @ sp"),
+        "cc @\u{200B}org/team and (@\u{200B}alice) user@example.com @ @ sp"
+    );
+    assert_eq!(
+        checks::sanitize_untrusted_markdown("`closed [ok](x) @team <tag>\nline2\rline3`"),
+        "`closed [ok](x) @team <tag> line2 line3`"
+    );
+    assert_eq!(
+        checks::sanitize_untrusted_markdown("``double ` [ok](x) @team``"),
+        "``double ` [ok](x) @team``"
+    );
 
     // 4. append_diagnostics_markdown / format_diagnostic_bullet neutralize HTML comments, images, and code backticks.
     let mut md = String::new();
@@ -1793,7 +1823,7 @@ async fn wave_a2_redaction_and_markdown_sanitization_hardening() {
     assert!(!md.contains("<!-- sumex-ci-history:start -->"), "{md}");
     assert!(!md.contains("<script>"), "{md}");
     assert!(!md.contains("<img"), "{md}");
-    assert!(md.contains("\\![x]"), "{md}");
+    assert!(md.contains("!\\[x\\]"), "{md}");
     assert!(md.contains("&str"), "{md}");
     assert!(!md.contains("[`E001`-->"), "{md}");
 
@@ -3781,6 +3811,10 @@ async fn issue_304_terminal_check_run_retries_5_and_sticky_comment_retries_and_4
     let tc = token_calls.clone();
     let ps = patch_status.clone();
     let app = Router::new()
+        .route(
+            "/user",
+            get(|| async { axum::Json(serde_json::json!({ "login": "sumex-bot[bot]" })) }),
+        )
         .route(
             "/app/installations/{id}/access_tokens",
             post(move || {
@@ -5872,6 +5906,16 @@ async fn issue_360_on_demand_lifecycle_isolation_fifo_feedback_and_labels() {
     };
 
     let app = Router::new()
+        .route(
+            "/user",
+            get(|| async {
+                (
+                    StatusCode::OK,
+                    HeaderMap::new(),
+                    serde_json::json!({ "login": "sumex[bot]" }).to_string(),
+                )
+            }),
+        )
         .route(
             "/repos/acme/od360/pulls",
             get(|State(st): State<Od360State>| async move {

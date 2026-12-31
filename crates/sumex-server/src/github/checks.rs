@@ -406,18 +406,79 @@ pub(super) fn format_console_log_section(raw_clean_log: &str, max_bytes: usize) 
 
 pub(super) fn sanitize_untrusted_markdown(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut unmatched_tick_lens = std::collections::HashSet::new();
+    let mut idx = 0usize;
+    let mut prev_char: Option<char> = None;
+
+    while let Some(rest) = raw.get(idx..) {
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        if ch == '`' {
+            let tick_len = rest.bytes().take_while(|&b| b == b'`').count();
+            let after_open = idx + tick_len;
+            let mut close_start = None;
+            if !unmatched_tick_lens.contains(&tick_len) {
+                let mut scan = after_open;
+                while let Some(srest) = raw.get(scan..) {
+                    let Some(sc) = srest.chars().next() else {
+                        break;
+                    };
+                    if sc == '`' {
+                        let run = srest.bytes().take_while(|&b| b == b'`').count();
+                        if run == tick_len {
+                            close_start = Some(scan);
+                            break;
+                        }
+                        scan += run;
+                    } else {
+                        scan += sc.len_utf8();
+                    }
+                }
+                if close_start.is_none() {
+                    unmatched_tick_lens.insert(tick_len);
+                }
+            }
+            if let Some(end_open) = close_start {
+                let close_end = end_open + tick_len;
+                if let Some(span) = raw.get(idx..close_end) {
+                    for sc in span.chars() {
+                        if matches!(sc, '\r' | '\n') {
+                            out.push(' ');
+                        } else {
+                            out.push(sc);
+                        }
+                    }
+                }
+                prev_char = Some('`');
+                idx = close_end;
+                continue;
+            }
+            for _ in 0..tick_len {
+                out.push('`');
+            }
+            prev_char = Some('`');
+            idx = after_open;
+            continue;
+        }
+        let next_char = rest.get(ch.len_utf8()..).and_then(|s| s.chars().next());
         match ch {
             '\r' | '\n' => out.push(' '),
+            '\\' => out.push_str("\\\\"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
-            '!' if chars.peek().copied() == Some('[') => {
-                out.push_str("\\![");
-                chars.next();
+            '@' if !prev_char.is_some_and(char::is_alphanumeric)
+                && next_char.is_some_and(char::is_alphanumeric) =>
+            {
+                out.push('@');
+                out.push('\u{200B}');
             }
             _ => out.push(ch),
         }
+        prev_char = Some(ch);
+        idx += ch.len_utf8();
     }
     out
 }

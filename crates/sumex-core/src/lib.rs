@@ -18,8 +18,9 @@ pub mod schedule;
 #[cfg(feature = "engine")]
 pub use ast::registry::{
     AstRegistryError, CompiledLanguagePack, EnclosingSymbol, LanguagePackRegistry,
-    LanguagePackSource, MAX_SCM_FILE_BYTES, TestIntegrityCounts, are_distinct_const_literals,
-    count_test_integrity, count_test_integrity_strict, count_test_integrity_strict_with_pack,
+    LanguagePackSource, MAX_SCM_FILE_BYTES, ScopedTestIntegrityCounts, TestIntegrityCounts,
+    are_distinct_const_literals, count_test_integrity, count_test_integrity_scoped_strict,
+    count_test_integrity_strict, count_test_integrity_strict_with_pack,
     count_test_integrity_with_pack, extract_test_fn_names, find_enclosing_symbol,
     find_enclosing_symbol_with_pack, is_trivial_bool_expr, is_trivial_false_expr,
     load_pack_sources_from_dir,
