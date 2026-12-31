@@ -433,13 +433,16 @@ kataPool:
   extraInitContainers: []
   extraVolumes: []
   extraVolumeMounts: []
+  # Under Kata sandbox_cgroup_only=true, hypervisor + virtiofsd + guest RAM + memory-backed emptyDir
+  # share one pod cgroup (limits.memory + RuntimeClass.overhead.podFixed.memory). Set RuntimeClass
+  # overhead >= 512Mi-1Gi and consider 12Gi limits.memory for heavy Rust workspaces.
   resources:
     requests:
       cpu: 500m
-      memory: 512Mi
+      memory: 1Gi
     limits:
       cpu: "4"
-      memory: 4Gi
+      memory: 8Gi
 
 networkPolicy:
   # Keep false by default for local dev/clusters without NetworkPolicy CNI; set true in production.

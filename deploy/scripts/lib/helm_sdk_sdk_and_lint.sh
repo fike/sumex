@@ -183,6 +183,13 @@ assert kata_pod.get("automountServiceAccountToken") is False, "kata automountSer
 assert "--max-slots=1" in kata_ctr.get("args", []), f"expected default kataPool.maxSlots=1 in args: {kata_ctr.get('args', [])}"
 assert "--share-cargo-target" in kata_ctr.get("args", []), f"expected default kataPool.shareCargoTarget=true in args: {kata_ctr.get('args', [])}"
 assert_tmp_mount(kata_pod, kata_ctr, "full kata")
+for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+    assert kata_ctr.get(probe, {}).get("tcpSocket", {}).get("port") == "worker-grpc", (
+        f"kata worker missing {probe} tcpSocket on worker-grpc"
+    )
+assert kata_ctr.get("resources", {}).get("limits", {}).get("memory") == "8Gi", (
+    f"expected default kataPool.resources.limits.memory=8Gi, got: {kata_ctr.get('resources')}"
+)
 assert "SUMEX_AUTH_TOKEN" not in env_map(kata_ctr), "kata must not mount admin SUMEX_AUTH_TOKEN"
 assert env_map(kata_ctr)["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"] == {
     "name": "my-kata-auth",
