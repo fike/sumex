@@ -68,11 +68,10 @@ pub(super) fn collect_patch_signals(
                         hunk_path,
                         &prev_text,
                         &new_text,
-                        true,
                     ));
                 } else {
                     added_lines.extend(new_text.lines().map(String::from));
-                    hunks.push(DiffHunk::from_texts(None, hunk_path, "", &new_text, true));
+                    hunks.push(DiffHunk::from_texts(None, hunk_path, "", &new_text));
                 }
             }
             PolicyFileOp::Delete => {
@@ -82,7 +81,7 @@ pub(super) fn collect_patch_signals(
                 let effective_deleted = delta.previous_content.as_deref().unwrap_or(&delta.content);
                 if !effective_deleted.is_empty() {
                     let del_text = String::from_utf8_lossy(effective_deleted);
-                    hunks.push(DiffHunk::from_texts(hunk_path, None, &del_text, "", true));
+                    hunks.push(DiffHunk::from_texts(hunk_path, None, &del_text, ""));
                 }
             }
         }
@@ -159,6 +158,32 @@ pub(super) fn matches_sensitive_prefix(norm_path: &str, raw_prefix: &str) -> boo
     false
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CodeLangFamily {
+    Rust,
+    JsTs,
+    Python,
+    Go,
+    Java,
+}
+
+pub(super) fn code_lang_family(norm_path: &str) -> Option<CodeLangFamily> {
+    let file_name = norm_path.rsplit('/').next().unwrap_or("");
+    let (_, ext) = file_name.rsplit_once('.')?;
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => Some(CodeLangFamily::Rust),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => Some(CodeLangFamily::JsTs),
+        "py" | "pyi" => Some(CodeLangFamily::Python),
+        "go" => Some(CodeLangFamily::Go),
+        "java" => Some(CodeLangFamily::Java),
+        _ => None,
+    }
+}
+
+pub(super) fn is_code_path(norm_path: &str) -> bool {
+    code_lang_family(norm_path).is_some()
+}
+
 pub(super) fn is_prod_code_path(norm_path: &str) -> bool {
     if is_test_path(norm_path) || is_doc_or_non_code_path(norm_path) {
         return false;
@@ -170,15 +195,7 @@ pub(super) fn is_prod_code_path(norm_path: &str) -> bool {
     {
         return false;
     }
-    let file_name = norm_path.rsplit('/').next().unwrap_or("");
-    let lower = file_name.to_ascii_lowercase();
-    [
-        ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java",
-    ]
-    .iter()
-    .any(|ext| lower.ends_with(ext))
-        || norm_path.contains("/src/")
-        || norm_path.starts_with("src/")
+    is_code_path(norm_path) || norm_path.contains("/src/") || norm_path.starts_with("src/")
 }
 pub(super) fn is_doc_or_non_code_path(norm_path: &str) -> bool {
     let file_name = norm_path.rsplit('/').next().unwrap_or("");
@@ -192,26 +209,25 @@ pub(super) fn is_doc_or_non_code_path(norm_path: &str) -> bool {
     {
         return true;
     }
-    lower.starts_with("license")
-        && ![
-            ".rs", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".java",
-        ]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    lower.starts_with("license") && !is_code_path(norm_path)
 }
 pub(super) fn is_test_path(norm_path: &str) -> bool {
-    if is_doc_or_non_code_path(norm_path) {
+    if !is_code_path(norm_path) {
         return false;
     }
     let mut parts = norm_path.split('/');
     let file_name = parts.next_back().unwrap_or("");
-    let has_test_dir = parts.any(|seg| seg == "tests" || seg == "test");
+    let stem = file_name
+        .rsplit_once('.')
+        .map(|(s, _)| s)
+        .unwrap_or(file_name);
+    let has_test_dir = parts.any(|seg| seg == "tests" || seg == "test" || seg == "__tests__");
     has_test_dir
         || file_name == "tests.rs"
         || file_name.starts_with("test_")
-        || file_name.contains("_test.")
-        || file_name.contains(".test.")
-        || file_name.contains(".spec.")
+        || stem.ends_with("_test")
+        || stem.ends_with(".test")
+        || stem.ends_with(".spec")
         || file_name.ends_with("Test.java")
         || file_name.ends_with("Tests.java")
 }

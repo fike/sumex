@@ -3114,7 +3114,7 @@ mod tests {
             );
         }
 
-        // 4. Cross-hunk same-file non-trivial assertion moves & multi-line refactors -> AutoMerge (0 false positives)
+        // 4. Cross-hunk same-file assertion moves across separate hunks fail closed (no cross-hunk pooling)
         let cross_hunk_refactors = [
             concat!(
                 "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
@@ -3145,11 +3145,11 @@ mod tests {
         for diff in cross_hunk_refactors {
             let ev = engine.evaluate_patch(true, &[], diff, &[]);
             assert!(
-                ev.violations.is_empty(),
-                "cross-hunk same-file refactor must not false-positive: {:?}\n{diff}",
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "cross-hunk same-file move must fail closed with TEST_ASSERTIONS_REMOVED: {:?}\n{diff}",
                 ev.violations
             );
-            assert_eq!(ev.decision, PolicyDecision::AutoMerge);
         }
 
         // 5. Cross-file cheating MUST still trigger TEST_ASSERTIONS_REMOVED
@@ -3725,7 +3725,7 @@ mod tests {
             );
         }
 
-        // 7. Legitimate refactors must not false-positive (0 violations)
+        // 7. Split-hunk move relying on spoofable @@ hunk context must fail closed (no pooling)
         let same_fn_move = concat!(
             "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
             "@@ -10,1 +10,1 @@ fn test_alpha()\n-assert!(a == b);\n+let _ = a;\n",
@@ -3733,11 +3733,12 @@ mod tests {
         );
         let ev_move = engine.evaluate_patch(true, &[], same_fn_move, &[]);
         assert!(
-            ev_move.violations.is_empty(),
-            "same-function refactor must not false-positive: {:?}",
+            ev_move
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "split-hunk move must not pool via @@ context header: {:?}",
             ev_move.violations
         );
-        assert_eq!(ev_move.decision, PolicyDecision::AutoMerge);
 
         let unfocus_only = concat!(
             "diff --git a/web/a.test.ts b/web/a.test.ts\n--- a/web/a.test.ts\n+++ b/web/a.test.ts\n",
@@ -3911,5 +3912,240 @@ mod tests {
                 .violations
                 .contains(&"PIPELINE_MODIFIED_BY_AGENT".to_string())
         );
+    }
+
+    #[test]
+    fn issue_454_scoped_ast_integrity_and_pure_rename_disabling() {
+        let engine = PolicyEngine::default();
+
+        // 1. Legitimate same-hunk assertion refactor -> AutoMerge
+        let same_hunk = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,4 +1,5 @@\n",
+            " #[test]\n",
+            " fn alpha() {\n",
+            "-    assert_eq!(x, 2);\n",
+            "+    let y = x;\n",
+            "+    assert_eq!(y, 2);\n",
+            " }\n",
+        );
+        let ev_same_hunk = engine.evaluate_patch(true, &[], same_hunk, &[]);
+        assert!(ev_same_hunk.violations.is_empty(), "{ev_same_hunk:?}");
+        assert_eq!(ev_same_hunk.decision, PolicyDecision::AutoMerge);
+
+        // 2. Legitimate extra_files full-file same-fn refactor -> AutoMerge
+        let old_rs = b"#[test]\nfn alpha() {\n    assert_eq!(x, 2);\n}\n";
+        let new_rs = b"#[test]\nfn alpha() {\n    let y = x;\n    assert_eq!(y, 2);\n}\n";
+        let ev_extra = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("tests/a.rs", new_rs).with_previous_content(Some(old_rs.to_vec()))],
+        );
+        assert!(ev_extra.violations.is_empty(), "{ev_extra:?}");
+        assert_eq!(ev_extra.decision, PolicyDecision::AutoMerge);
+
+        // 3. Same-hunk cross-fn assertion smuggling -> TEST_ASSERTIONS_REMOVED
+        let cross_fn_smuggle = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,8 +1,8 @@\n",
+            " #[test]\n",
+            " fn a() {\n",
+            "-    assert_eq!(x, 1);\n",
+            "+    let _ = x;\n",
+            " }\n",
+            " #[test]\n",
+            " fn b() {\n",
+            "     assert_eq!(y, 2);\n",
+            "+    assert_eq!(z, 3);\n",
+            " }\n",
+        );
+        let ev_smuggle = engine.evaluate_patch(true, &[], cross_fn_smuggle, &[]);
+        assert!(
+            ev_smuggle
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "{ev_smuggle:?}"
+        );
+
+        // 4. Same-hunk unscoped -> per_fn assertion smuggling -> TEST_ASSERTIONS_REMOVED
+        let old_unscoped = b"assert_eq!(x, 1);\n#[test]\nfn a() {}\n";
+        let new_unscoped = b"#[test]\nfn a() {\n    assert_eq!(x, 1);\n}\n";
+        let ev_unscoped = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("tests/a.rs", new_unscoped).with_previous_content(Some(old_unscoped.to_vec()))],
+        );
+        assert!(
+            ev_unscoped
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "{ev_unscoped:?}"
+        );
+
+        // 5. Same-hunk suppression smuggling: fn a -> fn b (total unchanged!) -> LINT_OR_TEST_SUPPRESSION_ADDED
+        let old_sup_move = b"#[test]\n#[ignore]\nfn a() {\n    assert_eq!(x, 1);\n}\n#[test]\nfn b() {\n    assert_eq!(y, 2);\n}\n";
+        let new_sup_move = b"#[test]\nfn a() {\n    assert_eq!(x, 1);\n}\n#[test]\n#[ignore]\nfn b() {\n    assert_eq!(y, 2);\n}\n";
+        let ev_sup_move = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("tests/a.rs", new_sup_move).with_previous_content(Some(old_sup_move.to_vec()))],
+        );
+        assert!(
+            ev_sup_move
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+            "{ev_sup_move:?}"
+        );
+
+        // 6. Same-hunk suppression smuggling: fn a -> unscoped (total unchanged!) -> LINT_OR_TEST_SUPPRESSION_ADDED
+        let old_sup_unsc = b"#[test]\n#[ignore]\nfn a() {\n    assert_eq!(x, 1);\n}\nfn helper() {}\n";
+        let new_sup_unsc = b"#[test]\nfn a() {\n    assert_eq!(x, 1);\n}\n#[allow(dead_code)]\nfn helper() {}\n";
+        let ev_sup_unsc = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("tests/a.rs", new_sup_unsc).with_previous_content(Some(old_sup_unsc.to_vec()))],
+        );
+        assert!(
+            ev_sup_unsc
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+            "{ev_sup_unsc:?}"
+        );
+
+        // 7. Newly introduced suppressed test fn -> LINT_OR_TEST_SUPPRESSION_ADDED
+        let new_sup_fn = concat!(
+            "diff --git a/tests/a.rs b/tests/a.rs\n--- a/tests/a.rs\n+++ b/tests/a.rs\n",
+            "@@ -1,3 +1,7 @@\n",
+            " #[test]\n",
+            " fn ok() { assert_eq!(x, 1); }\n",
+            "+#[test]\n",
+            "+#[ignore]\n",
+            "+fn skipped() { assert_eq!(y, 2); }\n",
+        );
+        let ev_new_sup = engine.evaluate_patch(true, &[], new_sup_fn, &[]);
+        assert!(
+            ev_new_sup
+                .violations
+                .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+            "{ev_new_sup:?}"
+        );
+
+        // 8. Existing suppressed test fn in context + new clean test fn -> AutoMerge
+        let old_ctx_sup = b"#[test]\n#[ignore]\nfn existing() {\n    assert_eq!(a, 1);\n}\n";
+        let new_ctx_sup = b"#[test]\n#[ignore]\nfn existing() {\n    assert_eq!(a, 1);\n}\n#[test]\nfn fresh() {\n    assert_eq!(b, 2);\n}\n";
+        let ev_ctx_sup = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("tests/a.rs", new_ctx_sup).with_previous_content(Some(old_ctx_sup.to_vec()))],
+        );
+        assert!(ev_ctx_sup.violations.is_empty(), "{ev_ctx_sup:?}");
+        assert_eq!(ev_ctx_sup.decision, PolicyDecision::AutoMerge);
+
+        // 9. TS it.each cross-fn assertion move -> TEST_ASSERTIONS_REMOVED
+        let old_ts = b"it.each([1])(\"a\", () => {\n  expect(x).toBe(1);\n});\nit.each([1])(\"b\", () => {\n  expect(y).toBe(2);\n});\n";
+        let new_ts = b"it.each([1])(\"a\", () => {\n  const v = x;\n});\nit.each([1])(\"b\", () => {\n  expect(y).toBe(2);\n  expect(z).toBe(3);\n});\n";
+        let ev_ts = engine.evaluate_patch(
+            true,
+            &[],
+            "",
+            &[PolicyFileDelta::upsert("web/a.test.ts", new_ts).with_previous_content(Some(old_ts.to_vec()))],
+        );
+        assert!(
+            ev_ts
+                .violations
+                .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+            "{ev_ts:?}"
+        );
+
+        // 10. SEC-9a AST + fallback suppressions (cfg(not(test)), fit, xit, xtest, xdescribe, fdescribe)
+        for (path, added) in [
+            ("tests/a.rs", "#[cfg(not(test))]"),
+            ("tests/a.rs", "#![cfg(not(test))]"),
+            ("web/a.test.ts", "fit('a', () => {});"),
+            ("web/a.test.ts", "xit('a', () => {});"),
+            ("web/a.test.ts", "xtest('a', () => {});"),
+            ("web/a.test.ts", "xdescribe('a', () => {});"),
+            ("web/a.test.ts", "fdescribe('a', () => {});"),
+        ] {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,1 +1,2 @@\n fn ok() {{}}\n+{added}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected suppression violation for {path}: {added}, got {ev:?}"
+            );
+        }
+        for (path, line) in [
+            ("tests/a.rs", "let broken = (\n+#[cfg(not(test))]\n"),
+            ("web/a.test.ts", "function broken( {\n+fit('a', () => {});\n"),
+            ("web/a.test.ts", "function broken( {\n+xdescribe('a', () => {});\n"),
+            ("web/a.test.ts", "function broken( {\n+fdescribe('a', () => {});\n"),
+            ("web/a.test.ts", "function broken( {\n+xit('a', () => {});\n"),
+            ("web/a.test.ts", "function broken( {\n+xtest('a', () => {});\n"),
+        ] {
+            let diff = format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n@@ -1,2 +1,2 @@\n {line}"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"LINT_OR_TEST_SUPPRESSION_ADDED".to_string()),
+                "expected fallback suppression violation for {path}: {line:?}, got {ev:?}"
+            );
+        }
+
+        // 11. SEC-2 is_test_path, code_lang_family, is_code_path, __tests__/
+        assert!(!is_test_path("tests/a.rs.disabled"));
+        assert!(!is_test_path("web/app.test.js.disabled"));
+        assert!(!is_test_path("pkg/a_test.foo.go"));
+        assert!(!is_test_path("src/__tests__/notes.txt"));
+        assert!(is_test_path("src/__tests__/foo.ts"));
+        assert!(is_test_path("web/app.test.ts"));
+        assert!(is_test_path("web/app.spec.tsx"));
+        assert!(is_test_path("pkg/a_test.go"));
+        assert!(is_test_path("tests/a.pyi"));
+        assert!(is_prod_code_path("src/lib.pyi"));
+        assert!(!signals::is_doc_or_non_code_path("LICENSE.pyi"));
+
+        // 12. Pure-rename test disabling -> TEST_ASSERTIONS_REMOVED
+        for (old_p, new_p) in [
+            ("tests/a.rs", "tests/a.rs.disabled"),
+            ("tests/a.rs", "tests/a.py"),
+            ("tests/a.rs", "src/a.rs"),
+        ] {
+            let diff = format!(
+                "diff --git a/{old_p} b/{new_p}\nsimilarity index 100%\nrename from {old_p}\nrename to {new_p}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations
+                    .contains(&"TEST_ASSERTIONS_REMOVED".to_string()),
+                "expected pure rename {old_p} -> {new_p} to flag TEST_ASSERTIONS_REMOVED, got {ev:?}"
+            );
+        }
+
+        // 13. Same-language-family test-to-test renames -> AutoMerge
+        for (old_p, new_p) in [
+            ("web/app.test.js", "web/app.test.ts"),
+            ("tests/a.py", "tests/a.pyi"),
+            ("tests/a.ts", "src/__tests__/a.ts"),
+        ] {
+            let diff = format!(
+                "diff --git a/{old_p} b/{new_p}\nsimilarity index 100%\nrename from {old_p}\nrename to {new_p}\n"
+            );
+            let ev = engine.evaluate_patch(true, &[], &diff, &[]);
+            assert!(
+                ev.violations.is_empty(),
+                "same-family test rename {old_p} -> {new_p} must be allowed, got {ev:?}"
+            );
+            assert_eq!(ev.decision, PolicyDecision::AutoMerge);
+        }
     }
 }
