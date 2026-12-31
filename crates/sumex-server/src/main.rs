@@ -3406,18 +3406,19 @@ mod tests {
             .iter()
             .map(|s| (*s).to_string())
             .collect();
-        let secret_ids: BTreeSet<String> = SERVER_FORBIDDEN_SECRET_KEYS
+        let disallowed_keys: BTreeSet<String> = SERVER_FORBIDDEN_SECRET_KEYS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
 
-        for secret in &secret_ids {
+        for key in &disallowed_keys {
             assert!(
-                !merged_ids.contains(secret),
-                "forbidden secret '{secret}' must not be in SERVER_CONFIG_FIELD_IDS"
+                !merged_ids.contains(key),
+                "disallowed key '{key}' must not be in SERVER_CONFIG_FIELD_IDS"
             );
         }
-        let expected_ids: BTreeSet<String> = clap_ids.difference(&secret_ids).cloned().collect();
+        let expected_ids: BTreeSet<String> =
+            clap_ids.difference(&disallowed_keys).cloned().collect();
         assert_eq!(merged_ids, expected_ids);
 
         let dir = tempfile::tempdir().unwrap();
