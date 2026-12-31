@@ -1167,8 +1167,12 @@ export default definePipeline({
       ],
       inputs: [
         "Cargo.toml",
+        "Cargo.lock",
+        "fuzz/Cargo.lock",
         "sdks/typescript/package.json",
         "deploy/helm/sumex/Chart.yaml",
+        "deploy/k8s/sumex-daemonset.yaml",
+        "deploy/k8s/sumex-multi-tier.yaml",
         "CHANGELOG.md",
         "site/index.html",
         "site/404.html",

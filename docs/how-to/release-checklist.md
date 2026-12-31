@@ -22,21 +22,31 @@ Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`)
 
 ### Version-Bump Manifest Matrix
 
-Update all manifests atomically only during the release cut commit (`#259`), then run `./deploy/scripts/verify-versions.sh`:
+Update all manifests atomically only during the release cut commit (`#259`). Both `release-binaries.yml` and `release-containers.yml` gate publishing on `./deploy/scripts/verify-versions.sh`:
 
-| Manifest | Fields |
+| Manifest | Fields Verified |
 | :--- | :--- |
-| `Cargo.toml` / `Cargo.lock` | `[workspace.package].version` + locked crate versions |
+| `Cargo.toml` | `[workspace.package].version` and internal `[workspace.dependencies]` |
+| `Cargo.lock` | 8 workspace `sumex-*` packages |
+| `fuzz/Cargo.lock` | 7 internal `sumex-*` packages (excludes `sumex-fuzz` `0.0.0`) |
 | `sdks/typescript/package.json` | `"version"` |
 | `deploy/helm/sumex/Chart.yaml` | `version`, `appVersion` |
-| `deploy/scripts/install.sh` / docs | Release tag references (`vX.Y.Z`) |
+| `deploy/k8s/sumex-daemonset.yaml` | 1 `ghcr.io/fike/sumex-server:vX.Y.Z` image tag |
+| `deploy/k8s/sumex-multi-tier.yaml` | 3 `sumex-server`/`sumex-worker` `:vX.Y.Z` image tags |
+| `CHANGELOG.md` | Latest released `## [X.Y.Z]` heading |
+| `site/index.html` | `logo-version`, all `data-release-badge="current"` spans, `plate-title`, Changelog link |
+| `site/404.html` | `logo-version` |
+| `deploy/scripts/run-mutants.sh` | `SUMEX_MUTANTS_HELPER_VERSION` |
+| `deploy/scripts/run-mutants-diff.sh` | `SUMEX_MUTANTS_HELPER_VERSION` |
 
-1. **Formatting, Strict Lints & Workspace Tests:**
+1. **Formatting, Strict Lints, Workspace Tests & Wave 5 Feature/Perf Suites:**
 
    ```bash
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets -- -D warnings
    cargo test --workspace --locked
+   cargo test --locked -p sumex-core --features wasm-grammars --lib
+   cargo test --locked -p sumex-core --test perf_regression
    ```
 
 2. **Line Coverage (`>= 80%`) & Zero-Surviving-Mutant Gates (`cargo-mutants` mutation testing):**
@@ -67,8 +77,11 @@ Update all manifests atomically only during the release cut commit (`#259`), the
    ./deploy/scripts/lint-scripts.sh
    ./deploy/scripts/lint-scripts.sh --actions
    ./deploy/scripts/verify-versions.sh
+   ./deploy/scripts/test-verify-versions.sh
+   ./deploy/scripts/verify-docs-parity.sh --mode all
+   ./deploy/scripts/test-verify-docs-parity.sh
    ./deploy/scripts/check-image-digests.sh
-   ./deploy/scripts/test-site-build.sh
+   SUMEX_REQUIRE_BROWSER=1 ./deploy/scripts/test-site-build.sh
    ./deploy/scripts/test-sync-agents.sh
    ./deploy/scripts/test-helm-sdk.sh
    ./deploy/scripts/verify-infra-policies.sh
@@ -86,11 +99,12 @@ Update all manifests atomically only during the release cut commit (`#259`), the
    (cd dist && sha256sum -c SHA256SUMS)
    ```
 
-   - Produces reproducible `.tar.gz` archives (`gzip -n -9`, normalized mtimes, deterministic file ordering), CycloneDX 1.5 JSON SBOM (`.cdx.json`), SLSA v1.0 release provenance (`.slsa.json`), optional Cosign `.sigstore.json` bundles (with automatic Rekor v2 -> RFC 3161 TSA failover via `--tsa-url`), and consolidated `SHA256SUMS` (pass `--no-sbom` only for local smoke builds).
-   - Update `CHANGELOG.md` and ensure every commit in the release window is DCO-signed (Developer Certificate of Origin `git commit -s`) and linked to an English GitHub Issue (`Closes #<id>` or `Refs #<id>`).
-   - Create a signed annotated tag (`git tag -s vX.Y.Z -m "Release vX.Y.Z"`) and push it to trigger the Sumex `release` stage (`package-release-verify`), signed multi-platform binary releases & `@sumex/sdk` npm OIDC publishing (`.github/workflows/release-binaries.yml`), container/Chart publishing (`.github/workflows/release-containers.yml`), and the thin `.github/workflows/macos-smoke.yml` workflow for Darwin binary verification.
-   - Verify end-user installation against the signed release bundle with `./deploy/scripts/install.sh --version vX.Y.Z --components all --verify-signature`.
-   - Confirm Linux (`x86_64`, `aarch64`) and macOS (`arm64`, `x86_64`) archives, `.cdx.json` SBOMs, `.slsa.json` provenance statements, `.sigstore.json` bundles, and consolidated `SHA256SUMS` are attached to the GitHub Release.
+   - Produces reproducible `.tar.gz` archives (`gzip -n -9`), CycloneDX 1.5 SBOMs (`.cdx.json`), SLSA v1.0 statements (`.slsa.json`), optional Cosign `.sigstore.json` bundles (Rekor v2 -> TSA failover), and `SHA256SUMS`.
+   - On `v*` tags, `release-binaries.yml` runs `actions/attest-build-provenance` to publish `sumex-vX.Y.Z.intoto.jsonl` (verifiable via `gh attestation verify <archive> --repo fike/sumex`).
+   - Publishing `@sumex/sdk` requires the `NPM_TOKEN` repository secret alongside `id-token: write` for `npm publish --provenance --access public` (failing closed if unset).
+   - Update `CHANGELOG.md`; ensure commits carry DCO sign-off (`git commit -s`) and link English GitHub Issues (`Closes #<id>`).
+   - Push a signed tag (`git tag -s vX.Y.Z -m "Release vX.Y.Z"`) to trigger `package-release-verify`, `release-binaries.yml`, `release-containers.yml`, and `macos-smoke.yml`.
+   - Verify installs with `./deploy/scripts/install.sh --version vX.Y.Z --components all --verify-signature` and confirm all tarballs, `.cdx.json`, `.slsa.json`, `.sigstore.json`, `.intoto.jsonl`, and `SHA256SUMS` are attached.
 
 ---
 
@@ -100,7 +114,7 @@ Sumex operates a **Two-Plane Hybrid CI/CD Architecture**:
 
 | Plane | Schedule / Trigger | Script / Workflow | Purpose |
 | :--- | :--- | :--- | :--- |
-| **GitHub Actions OIDC Plane** | Sunday `14:15 UTC` (`15 14 * * 0`), `main` pushes, `branch_protection_rule` | [`.github/workflows/scorecard.yml`](https://github.com/fike/sumex/blob/main/.github/workflows/scorecard.yml) (`ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0`) | Publishes SARIF to GitHub Code Scanning and Scorecard API telemetry to `api.securityscorecards.dev` |
+| **GitHub Actions OIDC Plane** | Sunday `14:15 UTC` (`15 14 * * 0`), `workflow_run` after `CodeQL` on `main`, `branch_protection_rule`, `workflow_dispatch` | [`.github/workflows/scorecard.yml`](https://github.com/fike/sumex/blob/main/.github/workflows/scorecard.yml) (`ossf/scorecard-action@23f22cd43608bae7a1f1fa2603d7314dee9538a5 # v2.6.0`) | Publishes SARIF and Scorecard API telemetry (fork-safe `workflow_run` guard avoids racing `CodeQL`) |
 | **Sumex Scheduled Plane** | Sunday `14:35 UTC` (`35 14 * * 0`, 20 minutes after GHA) | [`.sumex/pipeline.ts`](https://github.com/fike/sumex/blob/main/.sumex/pipeline.ts) `ossf-scorecard` (`./deploy/scripts/run-scorecard.sh --compare-api`) | Evaluates a clean local repo snapshot, enforces 8 local checks, and checks published API JSON for staleness or divergence |
 
 ### Enforced Local Thresholds & Expected Local vs. API Variance
@@ -119,7 +133,7 @@ Sumex operates a **Two-Plane Hybrid CI/CD Architecture**:
 With `--compare-api` (or `SCORECARD_COMPARE_API=1`), `run-scorecard.sh` fetches `https://api.securityscorecards.dev/projects/github.com/fike/sumex` (configurable via `--repo` / `SCORECARD_REPO` or `--api-url` / `SCORECARD_API_URL`) and checks:
 
 1. **Publication Freshness (`<= 14` days):** Fails if the published API `date` is older than `--max-age-days` (`14` days by default) or if API JSON is missing/unreachable.
-2. **Local vs. API Parity:** Fails if any evaluated local check diverges from the published API score (`abs(local - api) >= 1`), except for the documented `License` `9/10` (local) vs. `10/10` (API) variance.
+2. **Local vs. API Parity:** Fails if any evaluated local check diverges (`abs(local - api) >= 1`), except documented `License` `9/10` vs. `10/10` and structural `SAST` commit-window lag (`local == 10`, `7 <= api < 10`, `"SAST tool detected but not run on all commits"`), which warns by default and fails closed under `--strict-api`.
 3. **API-Only Governance Baseline:** Below-target checks emit `[WARN]` in scheduled runs and hard-fail when `--strict-api` (`SCORECARD_STRICT_API=1`) is passed:
 
    | Scorecard Check | Target / Baseline Behavior |

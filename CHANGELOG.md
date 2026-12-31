@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Embedded `/ui` Telemetry & Operator Utilities (`sumex-server`):** Added `#408` FinOps/actor fields on `GET /runs/{run_id}`, 8 tabs (`Poller`, `Scheduler`, `Audit`), theme toggle, auto-refresh, run pagination/filtering, log search/line-numbers/wrap/copy/download, and expanded Headless Chrome CDP checks (`#408`/`#449`).
 - **Declarative TOML Config (`sumex-server`, `sumex-worker`, `deploy/helm/sumex`):** Versioned `--config` TOML loading with strict CLI > env > TOML precedence, secret-in-TOML rejection, and Helm `ConfigMap` support (`#412`/`#442`).
 - **L2 CAS LRU Quotas & Watermark GC (`sumex-core`, `sumex-server`, `deploy/helm/sumex`):** Size-bounded `--compiler-cache-max-bytes` and `--gc-max-bytes` quotas (SQLite migration v9), debounced 95% watermark GC wakeup, Prometheus/OTel metrics, and Helm values (`#418`/`#434`).
 - **Pool B Scratch & Memory Guards (`deploy/helm/sumex`):** Configurable Pool B `emptyDir` medium, scratch volume override, and fail-closed memory-budget guard (`#421`/`#439`).
@@ -20,12 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **AST Test-Integrity, Sticky Comments & Release Provenance (`sumex-core`, `sumex-policy`, `sumex-server`, `.github/`):** Scoped AST test-integrity checks per function, blocked pure-rename disabling, failed closed on sticky comment authorship, hardened markdown (`#454`/`#473`), gated `release-containers.yml` on `verify-versions`, switched `scorecard.yml` to `workflow_run` after `CodeQL`, and emitted `.intoto.jsonl` attestations (`#458`).
 - **Sandbox, Proxy & Trust-Boundary Hardening (`sumex-runner`, `sumex-server`, `sumex-core`, `deploy/helm/sumex`):** Sandboxed `sccache` via host WebDAV proxy, restricted Landlock socket masks, tightened `compiler_cache` trust boundaries, worker host/identity checks, MCP origin scheme validation, `O_NOFOLLOW` outputs, removed wildcard `safe.directory`, and dedicated Helm secrets (`#403`/`#437`).
 - **AST *Test Integrity Delta* & Suppression Hardening (`sumex-core`, `sumex-policy`):** Per-function AST checking closing cross-hunk, tautology, dead-branch, post-return, and polyglot suppression evasions (`#[cfg(false|any())]`, `.only`, `@pytest.mark.xfail`, JUnit `Assume`/`Assumptions`) plus regex fallback hardening (`#404`/`#432`).
 - **Diff Parsing, Sensitive Paths & TDD Gate (`sumex-diff`, `sumex-policy`, `sumex-core`):** Ambiguous rename & binary patch detection, nested sensitive path segments, expanded `is_prod_code_path`, atomic `CasGrammarCache` writes, stricter DAG validation, and merge-queue promotion guard (`#425`/`#433`).
 
 ### Fixed
 
+- **Merge Queue & Pool A/B Concurrency (`sumex-core`, `sumex-server`):** Bounded `SpeculativeMergeQueue` depth, failed closed on promotion guards, and resolved Pool A/hybrid/Pool B concurrency-gate livelocks (`#451`/`#472`).
+- **Embedded `/ui` WCAG & Races (`sumex-server`):** Resolved WCAG 1.4.1/1.4.10 violations, wiped DOM/SSE state on logout, stopped reconnect backoff on terminal state, and fixed run-detail races (`#456`/`#471`).
+- **CLI `watch --json`, Global `--http-url` & `import-gha` (`sumex-cli`, `docs/`):** Emitted single-line NDJSON in `watch --json`, made `--http-url` global, clamped/hashed step IDs (`<= 128` bytes), defaulted blank `shell:` to `bash -eo pipefail`, stripped secrets from `env_allowlist`, and mapped tag-only workflows to `stage: "release"` (`#457`/`#470`).
+- **Version Manifests, Scorecard & Docs Parity (`deploy/`, `.sumex/`, `docs/`, `site/`):** Expanded `verify-versions.sh` to `Cargo.lock`, `fuzz/Cargo.lock`, `deploy/k8s/*.yaml`, and both `data-release-badge="current"` badges, handled structural `SAST` lag in `run-scorecard.sh` (`--strict-api` fails closed), updated release/API docs, and realigned `v0.4.0` roadmap milestones (`#458`).
 - **Embedded `/ui` Inspector (`sumex-server`):** WCAG 2.1 AA contrast and accessibility fixes, responsive desktop/mobile layouts, `WorkerStatusDto`/`QueueItemStatus` fidelity, auth UX, line-based SSE streaming, and Headless Chrome CDP regression test (`#407`, `#428`/`#448`).
 - **CLI & TUI Parity (`sumex-cli`, `docs/`):** Word-wrap/light-theme/3-pane scroll/filter/cancel TUI parity, `global = true` flags, `sumex watch --tui|--json|--speculative-queue`, async timeout-bounded `doctor` probes & HTTPS derivation, `logs --raw`, `runs --limit` guard, and strict-isolation doctor hint (`#410`/`#447`, `#402`).
 - **Polyglot Distillers (`sumex-distill`):** Hardened JUnit XML/CDATA scanner, JUnit 5 regexes, stderr fallback, Go panics/subpackages, titleless Jest `FAIL`, multiline `tsc`, `nextest` headers, shared `SnippetCache`, and `parse_with_limit` across non-SARIF parsers (`#423`/`#446`).
