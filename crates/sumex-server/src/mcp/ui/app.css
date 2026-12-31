@@ -11,6 +11,8 @@
   --text-muted-dark: #9fb0c7;
   --border-light: #cbd5e1;
   --border-dark: #334155;
+  --control-border-light: #64748b;
+  --control-border-dark: #74869e;
   --accent-light: #0f4c81;
   --accent-dark: #6cb4ff;
   --accent-contrast-light: #ffffff;
@@ -39,6 +41,7 @@
   --color-text: var(--text-light);
   --color-text-muted: var(--text-muted-light);
   --color-border: var(--border-light);
+  --color-control-border: var(--control-border-light);
   --color-accent: var(--accent-light);
   --color-accent-contrast: var(--accent-contrast-light);
   --color-focus: var(--focus-light);
@@ -61,6 +64,7 @@
     --color-text: var(--text-dark);
     --color-text-muted: var(--text-muted-dark);
     --color-border: var(--border-dark);
+    --color-control-border: var(--control-border-dark);
     --color-accent: var(--accent-dark);
     --color-accent-contrast: var(--accent-contrast-dark);
     --color-focus: var(--focus-dark);
@@ -82,6 +86,7 @@
     --color-text: light-dark(var(--text-light), var(--text-dark));
     --color-text-muted: light-dark(var(--text-muted-light), var(--text-muted-dark));
     --color-border: light-dark(var(--border-light), var(--border-dark));
+    --color-control-border: light-dark(var(--control-border-light), var(--control-border-dark));
     --color-accent: light-dark(var(--accent-light), var(--accent-dark));
     --color-accent-contrast: light-dark(var(--accent-contrast-light), var(--accent-contrast-dark));
     --color-focus: light-dark(var(--focus-light), var(--focus-dark));
@@ -145,7 +150,7 @@ body {
 }
 
 .header-inner {
-  max-inline-size: 80rem;
+  max-inline-size: 88rem;
   margin-inline: auto;
   padding: 1rem 1.25rem;
   display: flex;
@@ -197,6 +202,15 @@ body {
   font-weight: 600;
 }
 
+.auth-status {
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--color-text-muted);
+  padding: 0.25rem 0.5rem;
+  border: 1px solid var(--color-control-border);
+  border-radius: 999px;
+}
+
 input,
 select,
 button {
@@ -204,7 +218,7 @@ button {
   min-block-size: 2.5rem;
   padding: 0.375rem 0.75rem;
   border-radius: 0.375rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-control-border);
   background: var(--color-surface);
   color: var(--color-text);
 }
@@ -219,7 +233,7 @@ button:hover {
 }
 
 .tabs-bar {
-  max-inline-size: 80rem;
+  max-inline-size: 88rem;
   margin-inline: auto;
   padding-inline: 1.25rem;
 }
@@ -253,7 +267,7 @@ button:hover {
 }
 
 .container {
-  max-inline-size: 80rem;
+  max-inline-size: 88rem;
   margin-inline: auto;
   padding: 1.25rem;
 }
@@ -295,6 +309,11 @@ button:hover {
   display: flex;
   flex-direction: column;
   gap: 0.25rem;
+  max-inline-size: 100%;
+}
+
+#lookup-run-id {
+  inline-size: min(24rem, 100%);
 }
 
 .field label {
@@ -371,22 +390,44 @@ button:hover {
 
 .data-table th,
 .data-table td {
-  padding: 0.625rem 0.75rem;
+  padding: 0.5rem 0.6rem;
   border-block-end: 1px solid var(--color-border);
   vertical-align: top;
+  font-size: 0.875rem;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.runs-table td:nth-child(3),
+.runs-table td:nth-child(5),
+.runs-table td:nth-child(6) {
   white-space: nowrap;
+}
+
+.runs-table tbody th button {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
 }
 
 .data-table thead {
   position: sticky;
   inset-block-start: 0;
-  z-index: 1;
+  z-index: 2;
+  background: var(--color-surface-muted);
+}
+
+.data-table thead th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 3;
   background: var(--color-surface-muted);
 }
 
 .data-table tbody th {
   position: sticky;
   inset-inline-start: 0;
+  z-index: 1;
   background: var(--color-surface);
   font-weight: 600;
 }
@@ -427,9 +468,12 @@ button:hover {
 
 .cluster-table {
   --label-2: "State";
-  --label-3: "Slots";
-  --label-4: "vCPUs";
-  --label-5: "Memory (MB)";
+  --label-3: "Pool";
+  --label-4: "Backend";
+  --label-5: "Slots (used/eff/max)";
+  --label-6: "vCPUs";
+  --label-7: "Memory (MB)";
+  --label-8: "L1 Blobs";
 }
 
 .queue-table {
@@ -441,6 +485,7 @@ button:hover {
 
 @container (width < 600px) {
   .data-table,
+  .data-table caption,
   .data-table thead,
   .data-table tbody,
   .data-table tr,
@@ -448,6 +493,10 @@ button:hover {
   .data-table td {
     display: block;
     white-space: normal;
+  }
+
+  .data-table caption {
+    inline-size: 100%;
   }
 
   .data-table thead {
@@ -463,6 +512,7 @@ button:hover {
   .data-table tbody th {
     position: sticky;
     inset-block-start: 0;
+    inset-inline-start: auto;
     z-index: 2;
     background: var(--color-surface-muted);
     border-block-end: 1px solid var(--color-border);
@@ -599,9 +649,21 @@ button:hover {
 }
 
 .site-footer {
-  max-inline-size: 80rem;
+  max-inline-size: 88rem;
   margin-inline: auto;
   padding: 1rem 1.25rem 2rem;
   font-size: 0.875rem;
   color: var(--color-text-muted);
+}
+
+@media (forced-colors: active) {
+  :where(a:any-link, button, input, select, [tabindex="0"], [tabindex="-1"]):focus-visible {
+    outline: 3px solid Highlight;
+  }
+  [role="tab"][aria-selected="true"]::after {
+    border-block-end-color: Highlight;
+  }
+  .badge {
+    border-color: CanvasText;
+  }
 }

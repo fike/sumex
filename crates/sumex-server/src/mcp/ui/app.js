@@ -5,12 +5,25 @@
   let bearerToken = "";
   let activeRunId = "";
   let streamAbort = null;
+  let streamTimer = null;
+  let streamDetailTimer = null;
+  let streamDetailInFlight = false;
+  let streamDetailPending = false;
+  let streamUserStopped = false;
+  let streamRunId = "";
+  let streamAttempt = 0;
+  let logAbort = null;
+  let logRequestSeq = 0;
 
+  const SSE_RETRY_DELAYS_MS = [1000, 2000, 4000, 8000];
+  const mainContent = document.getElementById("main-content");
   const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
   const panels = Array.from(document.querySelectorAll('[role="tabpanel"]'));
 
   const authForm = document.getElementById("auth-form");
   const tokenInput = document.getElementById("bearer-token");
+  const clearTokenBtn = document.getElementById("clear-token");
+  const authStatus = document.getElementById("auth-status");
   const refreshAllBtn = document.getElementById("refresh-all");
   const statusBanner = document.getElementById("status-banner");
   const errorBanner = document.getElementById("error-banner");
@@ -63,8 +76,19 @@
   }
 
   function setError(message) {
+    clearBanner(statusBanner);
     errorBanner.textContent = message;
     errorBanner.hidden = !message;
+  }
+
+  function updateAuthStatus() {
+    if (bearerToken) {
+      authStatus.textContent = "Token active";
+      clearTokenBtn.hidden = false;
+    } else {
+      authStatus.textContent = "No token";
+      clearTokenBtn.hidden = true;
+    }
   }
 
   function authHeaders(accept) {
@@ -74,21 +98,35 @@
     return headers;
   }
 
-  async function apiGetJson(url) {
+  function httpError(message, status) {
+    const err = new Error(message);
+    err.status = status;
+    return err;
+  }
+
+  async function apiGetJson(url, signal) {
     const resp = await fetch(url, {
       method: "GET",
       headers: authHeaders("application/json"),
       cache: "no-store",
       credentials: "same-origin",
+      signal,
     });
     if (resp.status === 401) {
-      throw new Error("Unauthorized (401). Enter a valid Bearer token above and click Apply.");
+      tokenInput.focus();
+      throw httpError(
+        "Unauthorized (401). Enter a valid Bearer token above and click Apply.",
+        401,
+      );
     }
     if (resp.status === 404) {
-      throw new Error("Resource not found (404): " + url);
+      throw httpError("Resource not found (404): " + url, 404);
+    }
+    if (resp.status === 429) {
+      throw httpError("Rate limited (429): wait briefly and retry " + url, 429);
     }
     if (!resp.ok) {
-      throw new Error("Request failed (" + resp.status + "): " + url);
+      throw httpError("Request failed (" + resp.status + "): " + url, resp.status);
     }
     return resp.json();
   }
@@ -105,13 +143,34 @@
 
   function badgeClass(state) {
     const up = String(state || "").toUpperCase();
-    if (up === "PASSED" || up === "AUTO_MERGE" || up === "HEALTHY" || up === "READY") {
+    if (
+      up === "PASSED" ||
+      up === "AUTO_MERGE" ||
+      up === "HEALTHY" ||
+      up === "READY" ||
+      up === "MERGED" ||
+      up === "PASSED_WAITING_HEAD" ||
+      up === "PASSEDWAITINGHEAD"
+    ) {
       return "badge badge-ok";
     }
-    if (up === "FAILED" || up === "BLOCKED_BY_POLICY" || up === "CRITICAL" || up === "UNHEALTHY") {
+    if (
+      up === "FAILED" ||
+      up === "BLOCKED_BY_POLICY" ||
+      up === "CRITICAL" ||
+      up === "SHEDDING" ||
+      up === "UNHEALTHY" ||
+      up === "REJECTED"
+    ) {
       return "badge badge-err";
     }
-    if (up === "RUNNING" || up === "QUEUED") {
+    if (
+      up === "RUNNING" ||
+      up === "QUEUED" ||
+      up === "PENDING" ||
+      up === "SPECULATING" ||
+      up === "BUSY"
+    ) {
       return "badge badge-info";
     }
     if (up === "CANCELLED") {
@@ -121,6 +180,16 @@
       return "badge badge-advisory";
     }
     return "badge badge-warn";
+  }
+
+  function deriveWorkerState(worker) {
+    const eff = Number(worker.effective_slots ?? 0);
+    const max = Number(worker.max_slots ?? 0);
+    const inFlight = Number(worker.in_flight ?? 0);
+    if (eff <= 0) return "SHEDDING";
+    if (max > 0 && eff < max) return "THROTTLED";
+    if (inFlight >= eff) return "BUSY";
+    return "READY";
   }
 
   function appendStat(container, label, value) {
@@ -137,6 +206,11 @@
   }
 
   function selectTab(targetTab, moveFocus) {
+    if (!targetTab) return;
+    if (targetTab.id !== "tab-run-detail" && (streamAbort || streamTimer !== null)) {
+      stopStream();
+      setStatus("Live event stream paused after leaving Run Detail.");
+    }
     tabs.forEach((tab, idx) => {
       const selected = tab === targetTab;
       tab.setAttribute("aria-selected", selected ? "true" : "false");
@@ -175,7 +249,21 @@
     }
   });
 
+  function clearStreamTimers() {
+    if (streamTimer !== null) {
+      window.clearTimeout(streamTimer);
+      streamTimer = null;
+    }
+    if (streamDetailTimer !== null) {
+      window.clearTimeout(streamDetailTimer);
+      streamDetailTimer = null;
+    }
+    streamDetailPending = false;
+  }
+
   function stopStream() {
+    streamUserStopped = true;
+    clearStreamTimers();
     if (streamAbort) {
       streamAbort.abort();
       streamAbort = null;
@@ -183,9 +271,124 @@
     streamToggleBtn.textContent = "Stream Events";
   }
 
-  async function startEventStream(runId) {
-    stopStream();
+  function parseSseFrame(rawFrame) {
+    let eventName = "message";
+    const dataLines = [];
+    for (const rawLine of rawFrame.split(/\r?\n/)) {
+      if (!rawLine || rawLine.startsWith(":")) continue;
+      const colonIdx = rawLine.indexOf(":");
+      const field = colonIdx >= 0 ? rawLine.slice(0, colonIdx) : rawLine;
+      let val = colonIdx >= 0 ? rawLine.slice(colonIdx + 1) : "";
+      if (val.startsWith(" ")) val = val.slice(1);
+      if (field === "event") eventName = val;
+      else if (field === "data") dataLines.push(val);
+    }
+    if (dataLines.length === 0 && eventName === "message") return null;
+    let payload = null;
+    if (dataLines.length > 0) {
+      const joined = dataLines.join("\n");
+      try {
+        payload = JSON.parse(joined);
+      } catch {
+        payload = joined;
+      }
+    }
+    return { event: eventName, data: payload };
+  }
+
+  function scheduleStreamDetailRefresh(runId) {
+    streamDetailPending = true;
+    if (streamDetailTimer !== null) return;
+    streamDetailTimer = window.setTimeout(async () => {
+      streamDetailTimer = null;
+      if (streamDetailInFlight || !streamDetailPending || runId !== activeRunId) return;
+      streamDetailInFlight = true;
+      streamDetailPending = false;
+      try {
+        await loadRunDetail(runId, false);
+      } catch {
+        // Transient refresh errors are surfaced on manual Refresh or terminal error.
+      } finally {
+        streamDetailInFlight = false;
+        if (streamDetailPending && runId === activeRunId && !streamUserStopped) {
+          scheduleStreamDetailRefresh(runId);
+        }
+      }
+    }, 250);
+  }
+
+  async function handleSseFrame(runId, frameText) {
+    const parsed = parseSseFrame(frameText);
+    if (!parsed) return false;
+    const evName = parsed.event;
+    const d = parsed.data && typeof parsed.data === "object" ? parsed.data : {};
+    if (evName === "run_completed") {
+      clearStreamTimers();
+      setStatus("Run completed: " + runId + (d.state ? " (" + String(d.state) + ")" : ""));
+      await loadRunDetail(runId, false);
+      stopStream();
+      return true;
+    }
+    if (evName === "step_started") {
+      setStatus("Live " + runId + ": step started " + String(d.step_id || ""));
+      scheduleStreamDetailRefresh(runId);
+    } else if (evName === "step_finished") {
+      setStatus("Live " + runId + ": step finished " + String(d.step_id || ""));
+      scheduleStreamDetailRefresh(runId);
+    } else if (evName === "step_queued") {
+      setStatus("Live " + runId + ": step queued " + String(d.step_id || ""));
+      scheduleStreamDetailRefresh(runId);
+    } else if (evName === "policy_evaluated") {
+      setStatus("Live " + runId + ": policy evaluated (" + String(d.decision || "-") + ")");
+      scheduleStreamDetailRefresh(runId);
+    } else if (evName === "diagnostics_ready") {
+      setStatus("Live " + runId + ": diagnostics ready for " + String(d.step_id || ""));
+      scheduleStreamDetailRefresh(runId);
+    }
+    return false;
+  }
+
+  function scheduleStreamReconnect(runId) {
+    if (streamUserStopped || runId !== activeRunId) return;
+    if (streamAttempt >= SSE_RETRY_DELAYS_MS.length) {
+      stopStream();
+      setStatus("Live event stream ended after max retries. Click Refresh or Stream Events.");
+      return;
+    }
+    const delay = SSE_RETRY_DELAYS_MS[streamAttempt];
+    streamAttempt += 1;
+    setStatus(
+      "Event stream disconnected; reconnecting in " +
+        String(Math.round(delay / 1000)) +
+        "s (attempt " +
+        String(streamAttempt) +
+        "/" +
+        String(SSE_RETRY_DELAYS_MS.length) +
+        ")...",
+    );
+    streamTimer = window.setTimeout(() => {
+      streamTimer = null;
+      if (!streamUserStopped && runId === activeRunId) {
+        startEventStream(runId, true);
+      }
+    }, delay);
+  }
+
+  async function startEventStream(runId, isRetry) {
+    if (!isRetry) {
+      stopStream();
+      streamAttempt = 0;
+    } else {
+      clearStreamTimers();
+      if (streamAbort) {
+        streamAbort.abort();
+        streamAbort = null;
+      }
+    }
+    streamUserStopped = false;
+    streamRunId = runId;
     streamAbort = new AbortController();
+    const myAbort = streamAbort;
     streamToggleBtn.textContent = "Stop Stream";
     setStatus("Streaming live events for " + runId + "...");
     try {
@@ -194,8 +397,24 @@
         headers: authHeaders("text/event-stream"),
         cache: "no-store",
         credentials: "same-origin",
-        signal: streamAbort.signal,
+        signal: myAbort.signal,
       });
+      if (resp.status === 401) {
+        tokenInput.focus();
+        stopStream();
+        setError("Unauthorized (401) opening event stream. Enter a valid Bearer token and click Apply.");
+        return;
+      }
+      if (resp.status === 409) {
+        stopStream();
+        setStatus("No active live event stream for " + runId + " (409). Click Refresh to inspect stored state.");
+        return;
+      }
+      if (resp.status === 429) {
+        stopStream();
+        setError("Event stream rate limit or connection cap reached (429). Wait briefly before retrying.");
+        return;
+      }
       if (!resp.ok || !resp.body) {
         throw new Error("Event stream failed (" + resp.status + ")");
       }
@@ -206,31 +425,26 @@
         const chunk = await reader.read();
         if (chunk.done) break;
         buffer += decoder.decode(chunk.value, { stream: true });
-        let sepIdx = buffer.indexOf("\n\n");
-        while (sepIdx >= 0) {
-          const frame = buffer.slice(0, sepIdx);
-          buffer = buffer.slice(sepIdx + 2);
-          if (frame.includes("event: run_completed")) {
-            setStatus("Run completed: " + runId);
-            await loadRunDetail(runId, false);
-            stopStream();
-            return;
-          }
-          if (
-            frame.includes("event: step_") ||
-            frame.includes("event: policy_evaluated") ||
-            frame.includes("event: diagnostics_ready")
-          ) {
-            await loadRunDetail(runId, false);
-          }
-          sepIdx = buffer.indexOf("\n\n");
+        const parts = buffer.split(/\r?\n\r?\n/);
+        buffer = parts.pop() || "";
+        for (const frame of parts) {
+          if (await handleSseFrame(runId, frame)) return;
         }
       }
-      stopStream();
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        if (await handleSseFrame(runId, buffer)) return;
+      }
+      if (streamAbort === myAbort) {
+        streamAbort = null;
+        scheduleStreamReconnect(runId);
+      }
     } catch (err) {
       if (err && err.name === "AbortError") return;
-      setError(err instanceof Error ? err.message : String(err));
-      stopStream();
+      if (streamRunId === runId && !streamUserStopped) {
+        setError(err instanceof Error ? err.message : String(err));
+        stopStream();
+      }
     }
   }
 
@@ -305,9 +519,15 @@
         targetStep = rawStep;
       }
     }
+    const prefersReduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     for (const tr of stepsTbody.querySelectorAll("tr")) {
       const sid = tr.getAttribute("data-step-id") || "";
-      tr.classList.toggle("step-highlighted", Boolean(targetStep) && sid === targetStep);
+      const matched = Boolean(targetStep) && sid === targetStep;
+      tr.classList.toggle("step-highlighted", matched);
+      if (matched && typeof tr.scrollIntoView === "function") {
+        tr.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "center" });
+      }
     }
   }
 
@@ -364,25 +584,42 @@
   }
 
   async function loadStepLogs(runId, stepId) {
+    if (logAbort) logAbort.abort();
+    logAbort = new AbortController();
+    const seq = (logRequestSeq += 1);
     const url =
       "/runs/" +
       encodeURIComponent(runId) +
       "/logs?step=" +
       encodeURIComponent(stepId) +
       "&tail_bytes=65536";
-    const data = await apiGetJson(url);
-    logMeta.textContent =
-      "Step " +
-      String(data.step_id || stepId) +
-      " · exit=" +
-      String(data.exit_code) +
-      " · " +
-      String(data.returned_bytes || 0) +
-      "/" +
-      String(data.total_bytes || 0) +
-      " bytes" +
-      (data.truncated ? " (tail truncated)" : "");
-    logViewer.textContent = String(data.log || "");
+    logViewer.setAttribute("aria-busy", "true");
+    try {
+      const data = await apiGetJson(url, logAbort.signal);
+      if (seq !== logRequestSeq) return;
+      logMeta.textContent =
+        "Step " +
+        String(data.step_id || stepId) +
+        " · exit=" +
+        String(data.exit_code) +
+        " · " +
+        String(data.returned_bytes || 0) +
+        "/" +
+        String(data.total_bytes || 0) +
+        " bytes" +
+        (data.truncated ? " (tail truncated)" : "");
+      logViewer.textContent = String(data.log || "");
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (seq !== logRequestSeq) return;
+      logViewer.textContent = "";
+      logMeta.textContent = "Failed to load logs for step " + stepId + ".";
+      throw err;
+    } finally {
+      if (seq === logRequestSeq) {
+        logViewer.removeAttribute("aria-busy");
+      }
+    }
   }
 
   function renderRunDetail(run) {
@@ -516,6 +753,7 @@
       const logTd = el("td");
       const btn = el("button", "", "View Logs");
       btn.type = "button";
+      btn.setAttribute("aria-label", "View logs for step " + sid);
       btn.addEventListener("click", async () => {
         clearBanner(errorBanner);
         try {
@@ -596,6 +834,7 @@
     }
     const c = data.cluster || {};
     appendStat(clusterSummary, "Cluster Mode", "Enabled");
+    appendStat(clusterSummary, "Queued Steps", c.queued_steps ?? 0);
     appendStat(clusterSummary, "Workers", Array.isArray(c.workers) ? c.workers.length : 0);
     appendStat(clusterSummary, "Slots (used/eff/max)", (c.in_flight_slots ?? 0) + " / " + (c.effective_slots ?? 0) + " / " + (c.total_slots ?? 0));
     appendStat(clusterSummary, "vCPUs (used/total)", (c.used_vcpus ?? 0) + " / " + (c.total_vcpus ?? 0));
@@ -608,12 +847,15 @@
       th.setAttribute("scope", "row");
       tr.appendChild(th);
       const stTd = el("td");
-      const stateLabel = w.draining ? "DRAINING" : "READY";
+      const stateLabel = deriveWorkerState(w);
       stTd.appendChild(el("span", badgeClass(stateLabel), stateLabel));
       tr.appendChild(stTd);
+      tr.appendChild(el("td", "", w.pool || "-"));
+      tr.appendChild(el("td", "", w.backend || "-"));
       tr.appendChild(el("td", "", (w.in_flight ?? 0) + "/" + (w.effective_slots ?? 0) + "/" + (w.max_slots ?? 0)));
       tr.appendChild(el("td", "", (w.used_vcpus ?? 0) + "/" + (w.capacity_vcpus ?? 0)));
       tr.appendChild(el("td", "", (w.used_memory_mb ?? 0) + "/" + (w.capacity_memory_mb ?? 0)));
+      tr.appendChild(el("td", "", w.l1_cached_blobs ?? 0));
       rows.push(tr);
     }
     clusterTbody.replaceChildren(...rows);
@@ -637,7 +879,9 @@
       th.setAttribute("scope", "row");
       tr.appendChild(th);
       tr.appendChild(el("td", "", item.repo_id || "-"));
-      tr.appendChild(el("td", "", item.status || "-"));
+      const qStatusTd = el("td");
+      qStatusTd.appendChild(el("span", badgeClass(item.status), item.status || "-"));
+      tr.appendChild(qStatusTd);
       tr.appendChild(el("td", "", item.base_commit || "-"));
       const paths = Array.isArray(item.touched_paths) ? item.touched_paths.join(", ") : "-";
       tr.appendChild(el("td", "", paths || "-"));
@@ -649,21 +893,47 @@
 
   async function refreshAll() {
     clearBanner(errorBanner);
+    mainContent.setAttribute("aria-busy", "true");
     try {
-      await Promise.all([loadRuns(), loadFinOps(), loadCluster(), loadQueue()]);
+      const tasks = [loadRuns(), loadFinOps(), loadCluster(), loadQueue()];
       if (activeRunId) {
-        await loadRunDetail(activeRunId, false);
+        tasks.push(loadRunDetail(activeRunId, false));
       }
-      setStatus("Telemetry refreshed at " + new Date().toISOString().slice(11, 19) + "Z.");
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const results = await Promise.allSettled(tasks);
+      const failures = [];
+      let sawUnauthorized = false;
+      for (const r of results) {
+        if (r.status === "rejected") {
+          if (r.reason && r.reason.status === 401) {
+            sawUnauthorized = true;
+          }
+          failures.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+        }
+      }
+      if (failures.length > 0) {
+        setError(sawUnauthorized ? "Unauthorized (401). Enter a valid Bearer token above and click Apply." : failures[0]);
+      } else {
+        setStatus("Telemetry refreshed at " + new Date().toISOString().slice(11, 19) + "Z.");
+      }
+    } finally {
+      mainContent.removeAttribute("aria-busy");
     }
   }
 
   authForm.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    bearerToken = tokenInput.value.trim();
+    const candidate = tokenInput.value.trim();
+    if (!candidate) return;
+    bearerToken = candidate;
     tokenInput.value = "";
+    updateAuthStatus();
+    refreshAll();
+  });
+
+  clearTokenBtn.addEventListener("click", () => {
+    bearerToken = "";
+    tokenInput.value = "";
+    updateAuthStatus();
     refreshAll();
   });
 
@@ -681,7 +951,7 @@
 
   runLookupForm.addEventListener("submit", async (ev) => {
     ev.preventDefault();
-    const id = lookupRunInput.value.trim();
+    const id = lookupRunInput.value.trim().replace(/\/+$/, "");
     if (!id) return;
     clearBanner(errorBanner);
     try {
@@ -690,6 +960,22 @@
       setError(err instanceof Error ? err.message : String(err));
     }
   });
+
+  function resetRunDetailState() {
+    activeRunId = "";
+    document.title = "Sumex Run Inspector";
+    lookupRunInput.value = "";
+    streamToggleBtn.hidden = true;
+    runSummary.replaceChildren();
+    runPolicy.replaceChildren();
+    runProvenance.replaceChildren();
+    runEvals.replaceChildren();
+    stepsTbody.replaceChildren();
+    stepsEmpty.hidden = true;
+    diagnosticsList.replaceChildren();
+    logMeta.textContent = "Select a step log button above to view redacted output.";
+    logViewer.textContent = "";
+  }
 
   window.addEventListener("popstate", async () => {
     stopStream();
@@ -702,6 +988,7 @@
         setError(err instanceof Error ? err.message : String(err));
       }
     } else {
+      resetRunDetailState();
       selectTab(document.getElementById("tab-runs"), false);
     }
   });
@@ -711,7 +998,7 @@
       stopStream();
       setStatus("Live event stream stopped.");
     } else if (activeRunId) {
-      startEventStream(activeRunId);
+      startEventStream(activeRunId, false);
     }
   });
 
@@ -722,11 +1009,13 @@
     const path = window.location.pathname || "";
     const uiPrefix = "/ui/runs/";
     const runsPrefix = "/runs/";
-    const raw = path.startsWith(uiPrefix)
-      ? path.slice(uiPrefix.length)
-      : path.startsWith(runsPrefix)
-        ? path.slice(runsPrefix.length)
-        : "";
+    const raw = (
+      path.startsWith(uiPrefix)
+        ? path.slice(uiPrefix.length)
+        : path.startsWith(runsPrefix)
+          ? path.slice(runsPrefix.length)
+          : ""
+    ).replace(/\/+$/, "");
     if (!raw) return "";
     try {
       return decodeURIComponent(raw);
@@ -735,6 +1024,7 @@
     }
   }
 
+  updateAuthStatus();
   const initialRunId = detectInitialRunId();
   if (initialRunId) {
     activeRunId = initialRunId;
