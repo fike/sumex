@@ -32,6 +32,7 @@
 {{- if and $cpNeedsKernelIso (or (empty .Values.controlPlane.kernelIsolation) (eq .Values.controlPlane.kernelIsolation "off")) -}}
 {{- fail "controlPlane.kernelIsolation must be 'best-effort' or 'strict' when running local steps on the control plane" -}}
 {{- end -}}
+{{- include "sumex.validateConfig" (dict "name" "controlPlane.config" "cfg" .Values.controlPlane.config) -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -54,6 +55,10 @@ spec:
       app.kubernetes.io/component: control-plane
   template:
     metadata:
+      {{- if and .Values.controlPlane.config.enabled (empty .Values.controlPlane.config.existingConfigMap) (not (empty .Values.controlPlane.config.content)) }}
+      annotations:
+        checksum/config: {{ sha256sum .Values.controlPlane.config.content | quote }}
+      {{- end }}
       labels:
         {{- include "sumex.labels" . | nindent 8 }}
         app.kubernetes.io/name: {{ include "sumex.name" . }}
@@ -76,6 +81,9 @@ spec:
           image: {{ include "sumex.image" (dict "image" .Values.controlPlane.image "appVersion" .Chart.AppVersion) | quote }}
           imagePullPolicy: {{ .Values.controlPlane.image.pullPolicy }}
           args:
+            {{- if .Values.controlPlane.config.enabled }}
+            - "--config={{ .Values.controlPlane.config.mountPath | trimSuffix "/" }}/{{ .Values.controlPlane.config.key }}"
+            {{- end }}
             - "--grpc-addr=0.0.0.0:{{ .Values.controlPlane.service.grpcPort | int64 }}"
             - "--http-addr=0.0.0.0:{{ .Values.controlPlane.service.httpPort | int64 }}"
             {{- if .Values.controlPlane.auth.allowUnauthenticated }}
@@ -302,6 +310,11 @@ spec:
               mountPath: /var/lib/sumex
             - name: tmp
               mountPath: /tmp
+            {{- if .Values.controlPlane.config.enabled }}
+            - name: sumex-config
+              mountPath: {{ .Values.controlPlane.config.mountPath | quote }}
+              readOnly: true
+            {{- end }}
             {{- if and .Values.controlPlane.github.appId .Values.controlPlane.github.existingSecret }}
             - name: github-app-key
               mountPath: /etc/sumex/github-app
@@ -328,6 +341,15 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: {{ .Values.controlPlane.tmpSizeLimit | quote }}
+        {{- if .Values.controlPlane.config.enabled }}
+        - name: sumex-config
+          configMap:
+            name: {{ default (printf "%s-control-plane-config" (include "sumex.fullname" .)) .Values.controlPlane.config.existingConfigMap }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.controlPlane.config.key }}
+                path: {{ .Values.controlPlane.config.key }}
+        {{- end }}
         {{- if and .Values.controlPlane.github.appId .Values.controlPlane.github.existingSecret }}
         - name: github-app-key
           secret:

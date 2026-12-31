@@ -12,6 +12,16 @@
           "type": "string",
           "enum": ["local", "overlay", "cluster", "hybrid", "k8s-sandbox"]
         },
+        "config": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingConfigMap": { "type": "string" },
+            "key": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+            "mountPath": { "type": "string", "pattern": "^/.+" },
+            "content": { "type": "string" }
+          }
+        },
         "maxConcurrentRuns": { "type": "integer", "minimum": 1 },
         "kernelIsolation": {
           "type": "string",
@@ -256,6 +266,16 @@
           "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
         },
         "runner": { "type": "string", "enum": ["local", "overlay"] },
+        "config": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "existingConfigMap": { "type": "string" },
+            "key": { "type": "string", "pattern": "^[A-Za-z0-9._-]+$" },
+            "mountPath": { "type": "string", "pattern": "^/.+" },
+            "content": { "type": "string" }
+          }
+        },
         "kernelIsolation": { "type": "string", "enum": ["best-effort", "strict", "off"] },
         "sandboxIsolateNetwork": { "type": "boolean" },
         "maxSlots": { "type": "integer", "minimum": 1 },

@@ -142,3 +142,27 @@ Fails closed on empty, negative, or unsupported formats.
 {{- end -}}
 {{- printf "%.0f" (mulf (float64 $numStr) (float64 $mult)) -}}
 {{- end }}
+
+{{/*
+Validate optional declarative TOML ConfigMap settings fail-closed.
+*/}}
+{{- define "sumex.validateConfig" -}}
+{{- $name := .name -}}
+{{- $cfg := .cfg -}}
+{{- if $cfg.enabled -}}
+{{- $hasExisting := not (empty $cfg.existingConfigMap) -}}
+{{- $hasContent := not (empty $cfg.content) -}}
+{{- if and $hasExisting $hasContent -}}
+{{- fail (printf "%s.existingConfigMap and %s.content are mutually exclusive" $name $name) -}}
+{{- end -}}
+{{- if and (not $hasExisting) (not $hasContent) -}}
+{{- fail (printf "%s.enabled requires either %s.existingConfigMap or %s.content" $name $name $name) -}}
+{{- end -}}
+{{- if or (empty $cfg.key) (not (regexMatch "^[A-Za-z0-9._-]+$" $cfg.key)) (contains ".." $cfg.key) (eq $cfg.key ".") -}}
+{{- fail (printf "%s.key %q must match ^[A-Za-z0-9._-]+$ without '..' segments" $name $cfg.key) -}}
+{{- end -}}
+{{- if or (empty $cfg.mountPath) (not (hasPrefix "/" $cfg.mountPath)) (eq (trimSuffix "/" $cfg.mountPath) "") (contains ".." $cfg.mountPath) -}}
+{{- fail (printf "%s.mountPath %q must be a non-root absolute path without '..' segments" $name $cfg.mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}

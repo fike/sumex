@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: declarative TOML ConfigMap support & fail-closed guards
+release:
+  name: sumex
+  namespace: sumex-system
+templates:
+  - templates/configmap.yaml
+  - templates/control-plane-deployment.yaml
+  - templates/worker-deployment.yaml
+tests:
+  - it: renders no ConfigMap when config is disabled
+    templates:
+      - templates/configmap.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders inline ConfigMaps with checksum annotations, --config args, readOnly mount, and defaultMode 0440
+    set:
+      controlPlane.config.enabled: true
+      controlPlane.config.content: |
+        version = 1
+        max_concurrent_runs = 24
+      workerPool.config.enabled: true
+      workerPool.config.content: |
+        version = 1
+        max_slots = 6
+    asserts:
+      - template: templates/configmap.yaml
+        documentIndex: 0
+        isKind:
+          of: ConfigMap
+      - template: templates/configmap.yaml
+        documentIndex: 0
+        equal:
+          path: metadata.name
+          value: sumex-control-plane-config
+      - template: templates/configmap.yaml
+        documentIndex: 1
+        equal:
+          path: metadata.name
+          value: sumex-worker-config
+      - template: templates/control-plane-deployment.yaml
+        exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--config=/etc/sumex/config/server.toml"
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: sumex-config
+            mountPath: /etc/sumex/config
+            readOnly: true
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sumex-config
+            configMap:
+              name: sumex-control-plane-config
+              defaultMode: 288
+              items:
+                - key: server.toml
+                  path: server.toml
+      - template: templates/worker-deployment.yaml
+        exists:
+          path: spec.template.metadata.annotations["checksum/config"]
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.containers[0].args
+          content: "--config=/etc/sumex/config/worker.toml"
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sumex-config
+            configMap:
+              name: sumex-worker-config
+              defaultMode: 288
+              items:
+                - key: worker.toml
+                  path: worker.toml
+
+  - it: mounts existingConfigMap without generating a ConfigMap or checksum annotation
+    set:
+      controlPlane.config.enabled: true
+      controlPlane.config.existingConfigMap: external-cp-cfg
+      workerPool.config.enabled: true
+      workerPool.config.existingConfigMap: external-worker-cfg
+    asserts:
+      - template: templates/configmap.yaml
+        hasDocuments:
+          count: 0
+      - template: templates/control-plane-deployment.yaml
+        notExists:
+          path: spec.template.metadata.annotations
+      - template: templates/control-plane-deployment.yaml
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sumex-config
+            configMap:
+              name: external-cp-cfg
+              defaultMode: 288
+              items:
+                - key: server.toml
+                  path: server.toml
+      - template: templates/worker-deployment.yaml
+        notExists:
+          path: spec.template.metadata.annotations
+      - template: templates/worker-deployment.yaml
+        contains:
+          path: spec.template.spec.volumes
+          content:
+            name: sumex-config
+            configMap:
+              name: external-worker-cfg
+              defaultMode: 288
+              items:
+                - key: worker.toml
+                  path: worker.toml
+
+  - it: fails closed when config.enabled has neither existingConfigMap nor content
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.config.enabled: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.config.enabled requires either controlPlane.config.existingConfigMap or controlPlane.config.content"
+
+  - it: fails closed when both existingConfigMap and content are set
+    templates:
+      - templates/worker-deployment.yaml
+    set:
+      workerPool.config.enabled: true
+      workerPool.config.existingConfigMap: ext-cfg
+      workerPool.config.content: "version = 1\n"
+    asserts:
+      - failedTemplate:
+          errorMessage: "workerPool.config.existingConfigMap and workerPool.config.content are mutually exclusive"
+
+  - it: fails closed on traversal key or relative mountPath
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.config.enabled: true
+      controlPlane.config.existingConfigMap: ext-cfg
+      controlPlane.config.key: "..server.toml"
+    asserts:
+      - failedTemplate: {}

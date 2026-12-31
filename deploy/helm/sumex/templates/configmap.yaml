@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: Apache-2.0
+{{- include "sumex.validateConfig" (dict "name" "controlPlane.config" "cfg" .Values.controlPlane.config) -}}
+{{- if .Values.workerPool.enabled -}}
+{{- include "sumex.validateConfig" (dict "name" "workerPool.config" "cfg" .Values.workerPool.config) -}}
+{{- end -}}
+{{- if and .Values.controlPlane.config.enabled (empty .Values.controlPlane.config.existingConfigMap) (not (empty .Values.controlPlane.config.content)) }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sumex.fullname" . }}-control-plane-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: control-plane
+data:
+  {{ .Values.controlPlane.config.key }}: |
+    {{- .Values.controlPlane.config.content | nindent 4 }}
+{{- end }}
+{{- if and .Values.workerPool.enabled .Values.workerPool.config.enabled (empty .Values.workerPool.config.existingConfigMap) (not (empty .Values.workerPool.config.content)) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sumex.fullname" . }}-worker-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sumex.labels" . | nindent 4 }}
+    app.kubernetes.io/name: {{ include "sumex.name" . }}
+    app.kubernetes.io/component: worker-pool
+data:
+  {{ .Values.workerPool.config.key }}: |
+    {{- .Values.workerPool.config.content | nindent 4 }}
+{{- end }}

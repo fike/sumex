@@ -115,6 +115,23 @@ if run_helm template sumex "$CHART_REL" --set kataPool.enabled=true --set kataPo
   echo "error: Helm accepted both kataPool.compilerCache.existingClaim and imageVolume.image simultaneously" >&2
   exit 1
 fi
+CFG_YAML="$(run_helm template sumex "$CHART_REL" \
+  --set controlPlane.config.enabled=true \
+  --set-string 'controlPlane.config.content=version = 1' \
+  --set workerPool.config.enabled=true \
+  --set workerPool.config.existingConfigMap=ext-worker-cfg)"
+grep -q -- "--config=/etc/sumex/config/server.toml" <<< "$CFG_YAML"
+grep -q -- "--config=/etc/sumex/config/worker.toml" <<< "$CFG_YAML"
+grep -q "checksum/config:" <<< "$CFG_YAML"
+grep -qE "defaultMode: (0440|288)" <<< "$CFG_YAML"
+if run_helm template sumex "$CHART_REL" --set controlPlane.config.enabled=true >/dev/null 2>&1; then
+  echo "error: Helm accepted controlPlane.config.enabled=true without existingConfigMap or content" >&2
+  exit 1
+fi
+if run_helm template sumex "$CHART_REL" --set workerPool.config.enabled=true --set workerPool.config.existingConfigMap=c1 --set-string 'workerPool.config.content=version = 1' >/dev/null 2>&1; then
+  echo "error: Helm accepted both workerPool.config.existingConfigMap and content simultaneously" >&2
+  exit 1
+fi
 }
 
 suite_hydrate_and_audit_scripts() {

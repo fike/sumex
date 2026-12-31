@@ -19,6 +19,15 @@ controlPlane:
 
   # Execution mode: local | overlay | cluster | hybrid | k8s-sandbox
   runner: cluster
+  # Optional versioned TOML config file mounted read-only (defaultMode: 0440) and passed via --config.
+  # Helm-rendered CLI args override overlapping TOML keys (CLI > env > config > default).
+  # Inline content changes trigger rolling restarts via checksum/config (static-at-startup reload).
+  config:
+    enabled: false
+    existingConfigMap: ""
+    key: server.toml
+    mountPath: /etc/sumex/config
+    content: ""
   maxConcurrentRuns: 16
   kernelIsolation: best-effort
   sandboxIsolateNetwork: false
@@ -226,6 +235,14 @@ workerPool:
 
   pool: warm
   runner: local
+  # Optional versioned TOML config file mounted read-only (defaultMode: 0440) and passed via --config.
+  # Helm-rendered CLI args override overlapping TOML keys (CLI > env > config > default).
+  config:
+    enabled: false
+    existingConfigMap: ""
+    key: worker.toml
+    mountPath: /etc/sumex/config
+    content: ""
   # Linux kernel isolation mode for `--runner=local`: best-effort | strict | off
   kernelIsolation: best-effort
   sandboxIsolateNetwork: false

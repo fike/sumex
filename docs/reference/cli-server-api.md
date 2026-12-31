@@ -79,6 +79,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `--config` | `SUMEX_CONFIG` | `None` | Optional versioned TOML config file (`version = 1`, `1 MiB` cap, symlink-safe for Kubernetes ConfigMaps). Precedence is `CLI > env > config > default`. Rejects unknown keys, unsupported versions, and plaintext secret keys (`auth_token`, `worker_auth_token`, `kata_worker_auth_token`, `compiler_cache_{rw,ro}_token`, `eval_api_key`, `github_token`, `k8s_token`). Loaded once at startup; warns on group/world-readable modes (`0o077`). |
 | `--grpc-addr` | `SUMEX_GRPC_ADDR` | `127.0.0.1:50051` | gRPC control plane listen address (`ControlPlane`, plus `WorkerRegistryService` when `--runner` is `cluster`, `hybrid`, or `k8s-sandbox`); non-loopback binds fail closed without `--auth-token`, mTLS, or `--allow-unauthenticated` |
 | `--http-addr` | `SUMEX_HTTP_ADDR` | `127.0.0.1:8080` | HTTP / MCP / telemetry listen address; non-loopback binds fail closed without `--auth-token` or `--allow-unauthenticated` |
 | `--data-dir` | `SUMEX_DATA_DIR` | `.sumex-data` | Control Plane state directory holding CAS blobs, SQLite WAL, GitHub bare repository mirrors, and `audit.jsonl` |
@@ -209,6 +210,7 @@ Distributed worker binary run either as long-lived **Pool A** workers (`--contro
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
+| `--config` | `SUMEX_CONFIG` | `None` | Optional versioned TOML config file (`version = 1`, `1 MiB` cap, symlink-safe for Kubernetes ConfigMaps). Precedence is `CLI > env > config > default`. Rejects unknown keys, unsupported versions, and plaintext secret keys (`auth_token`, `worker_auth_token`, `sccache_remote_token`). Loaded once at startup; warns on group/world-readable modes (`0o077`). |
 | `--worker-id` | `SUMEX_WORKER_ID` | `$HOSTNAME` or `worker-<ulid>` | Unique worker identifier |
 | `--listen-addr` | `SUMEX_WORKER_LISTEN_ADDR` | `127.0.0.1:50052` | Address bound by `WorkerNodeService` gRPC server; non-loopback binds fail closed without auth (`--worker-auth-token` / `--auth-token` or mTLS) AND (`--allowed-control-plane-url` or `--control-plane-url`), unless `--allow-unauthenticated` is set |
 | `--advertise-endpoint` | `SUMEX_WORKER_ADVERTISE_ENDPOINT` | `http(s)://$POD_IP:<port>` or `http(s)://127.0.0.1:<port>` | gRPC URL reachable by `sumex-server` (`https://` when gRPC TLS is configured) |
