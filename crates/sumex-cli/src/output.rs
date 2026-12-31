@@ -49,6 +49,60 @@ pub(crate) struct JsonStepSummary {
     pub(crate) queue_wait_ms: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
+pub(crate) struct UntrackedTruncation {
+    pub(crate) skipped_file_limit: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skipped_oversized: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) skipped_total_budget: Vec<String>,
+}
+
+impl UntrackedTruncation {
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.skipped_file_limit > 0
+            || !self.skipped_oversized.is_empty()
+            || !self.skipped_total_budget.is_empty()
+    }
+
+    pub(crate) fn summary_message(&self) -> String {
+        let mut parts = Vec::new();
+        if self.skipped_file_limit > 0 {
+            parts.push(format!("{} over file-count cap", self.skipped_file_limit));
+        }
+        if !self.skipped_oversized.is_empty() {
+            let sample = self
+                .skipped_oversized
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} oversized ({sample})",
+                self.skipped_oversized.len()
+            ));
+        }
+        if !self.skipped_total_budget.is_empty() {
+            let sample = self
+                .skipped_total_budget
+                .iter()
+                .take(3)
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            parts.push(format!(
+                "{} over total-byte cap ({sample})",
+                self.skipped_total_budget.len()
+            ));
+        }
+        format!(
+            "untracked payload truncated ({}); pass --allow-truncated-untracked to submit a partial patch",
+            parts.join("; ")
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub(crate) struct JsonRunOutput {
     pub(crate) run_id: String,
@@ -64,6 +118,8 @@ pub(crate) struct JsonRunOutput {
     pub(crate) eval_verdicts: Vec<JsonEvalVerdict>,
     pub(crate) diagnostics_available: bool,
     pub(crate) inline_diagnostics: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) untracked_truncation: Option<UntrackedTruncation>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -166,7 +222,15 @@ pub(crate) fn parse_inline_diagnostics(raw: &[String]) -> Vec<Value> {
         .collect()
 }
 
+#[cfg(test)]
 pub(crate) fn format_run_json(resp: &pb::SubmitPatchResponse) -> Result<String> {
+    format_run_json_with_truncation(resp, None)
+}
+
+pub(crate) fn format_run_json_with_truncation(
+    resp: &pb::SubmitPatchResponse,
+    truncation: Option<&UntrackedTruncation>,
+) -> Result<String> {
     let inline_diagnostics = parse_inline_diagnostics(&resp.distilled_diagnostics_json);
     let out = JsonRunOutput {
         run_id: resp.run_id.clone(),
@@ -185,6 +249,7 @@ pub(crate) fn format_run_json(resp: &pb::SubmitPatchResponse) -> Result<String> 
             .collect(),
         diagnostics_available: !inline_diagnostics.is_empty(),
         inline_diagnostics,
+        untracked_truncation: truncation.filter(|t| t.is_truncated()).cloned(),
     };
     Ok(format!("{}\n", serde_json::to_string_pretty(&out)?))
 }
@@ -314,7 +379,15 @@ fn write_steps_summary(out: &mut String, steps: &[pb::StepSummary]) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
+    format_run_summary_with_truncation(resp, None)
+}
+
+pub(crate) fn format_run_summary_with_truncation(
+    resp: &pb::SubmitPatchResponse,
+    truncation: Option<&UntrackedTruncation>,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -324,6 +397,9 @@ pub(crate) fn format_run_summary(resp: &pb::SubmitPatchResponse) -> String {
         resp.patch_to_feedback_ms,
         resp.virtual_tree_hash
     );
+    if let Some(t) = truncation.filter(|t| t.is_truncated()) {
+        let _ = writeln!(out, "Warning: {}", t.summary_message());
+    }
     write_policy_summary(&mut out, resp.policy.as_ref());
     write_provenance_and_evals(
         &mut out,
@@ -355,8 +431,16 @@ pub(crate) fn format_status_summary(resp: &pb::GetRunStatusResponse) -> String {
     out
 }
 
+#[cfg(test)]
 pub(crate) fn print_run_summary(resp: &pb::SubmitPatchResponse) {
     print!("{}", format_run_summary(resp));
+}
+
+pub(crate) fn print_run_summary_with_truncation(
+    resp: &pb::SubmitPatchResponse,
+    truncation: Option<&UntrackedTruncation>,
+) {
+    print!("{}", format_run_summary_with_truncation(resp, truncation));
 }
 
 pub(crate) fn format_connect_error(
