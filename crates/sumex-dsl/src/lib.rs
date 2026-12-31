@@ -1548,6 +1548,15 @@ mod tests {
             "crates/sumex-dsl/src/**/*.rs",
             "crates/sumex-runner/src/sandbox/**/*.rs",
             "crates/sumex-server/src/engine/auth.rs",
+            "crates/sumex-server/src/config.rs",
+            "crates/sumex-server/src/mcp.rs",
+            "crates/sumex-server/src/mcp/compiler_cache.rs",
+            "crates/sumex-server/src/tls.rs",
+            "crates/sumex-server/src/provenance.rs",
+            "crates/sumex-server/src/github/auth.rs",
+            "crates/sumex-server/src/cluster/k8s_sandbox/token.rs",
+            "crates/sumex-runner/src/env.rs",
+            "crates/sumex-core/src/patch/**/*.rs",
         ];
         for (idx, diff_id) in [
             "test-mutation-diff",
