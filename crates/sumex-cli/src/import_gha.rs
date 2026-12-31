@@ -2,11 +2,12 @@
 
 use anyhow::{Context, Result};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_MATRIX_COMBINATIONS: usize = 32;
-const MAX_STEP_ID_LEN: usize = 48;
+const MAX_STEP_NAME_PREFIX_LEN: usize = 48;
 const MAX_TODO_COMMENT_BYTES: usize = 120;
 const DEFAULT_TIMEOUT_MS: u64 = 600_000;
 const MIN_TIMEOUT_MS: u64 = 1_000;
@@ -228,6 +229,26 @@ fn convert_github_actions_yaml_with_label(
             );
             warnings.push(note.clone());
             pipeline_note = Some(note);
+        }
+    } else if cron_schedule.is_none()
+        && let Some(on_map) = on_val.and_then(Value::as_object)
+        && let Some(push_val) = on_map.get("push")
+        && push_is_tags_only(push_val)
+    {
+        let other_triggers: Vec<&str> = on_map
+            .keys()
+            .map(String::as_str)
+            .filter(|k| *k != "push")
+            .collect();
+        let has_workflow_dispatch = other_triggers.contains(&"workflow_dispatch");
+        if other_triggers.iter().all(|k| *k == "workflow_dispatch") {
+            default_step_stage = Some("release");
+            if has_workflow_dispatch {
+                warnings.push(
+                    "workflow combines tag-only 'push.tags' with 'workflow_dispatch'; assigned stage: \"release\" to imported steps"
+                        .to_string(),
+                );
+            }
         }
     }
 
@@ -879,6 +900,22 @@ fn sanitize_single_line_comment(raw: &str) -> String {
     collapsed.get(..end).unwrap_or(&collapsed).to_string()
 }
 
+fn push_is_tags_only(push_val: &Value) -> bool {
+    let Some(map) = push_val.as_object() else {
+        return false;
+    };
+    if map.contains_key("branches") || map.contains_key("branches-ignore") {
+        return false;
+    }
+    match map.get("tags") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| !s.trim().is_empty())),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn is_runner_stripped_env_key(key: &str) -> bool {
     let upper = key.trim().to_ascii_uppercase();
     RUNNER_STRIPPED_ENV_VARS.contains(&upper.as_str())
@@ -1416,7 +1453,31 @@ fn collect_unsupported_gha_exprs(input: &str, out: &mut Vec<String>) {
     }
 }
 
-fn rewrite_inline_gha_exprs(script: &str, allowlist: &mut Vec<String>) -> String {
+fn push_allowlist_env_key(
+    step_id: &str,
+    ident: &str,
+    allowlist: &mut Vec<String>,
+    warned_stripped: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) {
+    if is_runner_stripped_env_key(ident) {
+        if warned_stripped.insert(ident.to_string()) {
+            warnings.push(format!(
+                "step '{step_id}' references env '{ident}' which Sumex runners strip or protect; omitted from env_allowlist — review before running"
+            ));
+        }
+        return;
+    }
+    push_unique(allowlist, ident.to_string());
+}
+
+fn rewrite_inline_gha_exprs(
+    step_id: &str,
+    script: &str,
+    allowlist: &mut Vec<String>,
+    warned_stripped: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
+) -> String {
     let mut out = String::with_capacity(script.len());
     let mut rest = script;
     let mut in_single = false;
@@ -1437,7 +1498,13 @@ fn rewrite_inline_gha_exprs(script: &str, allowlist: &mut Vec<String>) -> String
                 let expr = raw_expr.trim();
                 if let Some((kind, ident)) = parse_allowlisted_expr_inner(expr) {
                     if kind != "env" {
-                        push_unique(allowlist, ident.clone());
+                        push_allowlist_env_key(
+                            step_id,
+                            &ident,
+                            allowlist,
+                            warned_stripped,
+                            warnings,
+                        );
                     }
                     out.push_str(&format!("${{{ident}:-}}"));
                 } else {
@@ -1579,9 +1646,12 @@ fn push_unique(list: &mut Vec<String>, item: String) {
 }
 
 fn render_env_value_for_shell(
+    step_id: &str,
     key: &str,
     raw_val: &str,
     allowlist: &mut Vec<String>,
+    warned_stripped: &mut HashSet<String>,
+    warnings: &mut Vec<String>,
 ) -> Option<(String, Vec<String>)> {
     let chunks = parse_env_chunks(raw_val);
     let has_var_ref = chunks.iter().any(|c| matches!(c, EnvChunk::VarRef { .. }));
@@ -1604,7 +1674,7 @@ fn render_env_value_for_shell(
                 if kind == "env" {
                     push_unique(&mut env_deps, ident.clone());
                 } else {
-                    push_unique(allowlist, ident.clone());
+                    push_allowlist_env_key(step_id, &ident, allowlist, warned_stripped, warnings);
                 }
                 rhs.push_str(&format!("${{{ident}:-}}"));
             }
@@ -1837,6 +1907,7 @@ fn build_step_commands_and_env(
     warnings: &mut Vec<String>,
 ) -> (Vec<Vec<String>>, BTreeMap<String, String>, Vec<String>) {
     let mut allowlist = Vec::new();
+    let mut warned_stripped = HashSet::new();
     if is_rust {
         allowlist.push("CARGO_TARGET_DIR".to_string());
     }
@@ -1867,7 +1938,13 @@ fn build_step_commands_and_env(
             }
             return (direct_cmds, static_env, allowlist);
         }
-        let rewritten_script = rewrite_inline_gha_exprs(run_cmd, &mut allowlist);
+        let rewritten_script = rewrite_inline_gha_exprs(
+            step_id,
+            run_cmd,
+            &mut allowlist,
+            &mut warned_stripped,
+            warnings,
+        );
         let cmd = wrap_in_shell(step_id, shell, rewritten_script, warnings);
         return (vec![cmd], static_env, allowlist);
     }
@@ -1877,12 +1954,25 @@ fn build_step_commands_and_env(
         if !is_valid_env_ident(k) {
             continue;
         }
-        if let Some(rendered) = render_env_value_for_shell(k, v, &mut allowlist) {
+        if let Some(rendered) = render_env_value_for_shell(
+            step_id,
+            k,
+            v,
+            &mut allowlist,
+            &mut warned_stripped,
+            warnings,
+        ) {
             bindings.insert(k.clone(), rendered);
         }
     }
     let mut script_lines = order_env_exports_topologically(step_id, bindings, warnings);
-    script_lines.push(rewrite_inline_gha_exprs(run_cmd, &mut allowlist));
+    script_lines.push(rewrite_inline_gha_exprs(
+        step_id,
+        run_cmd,
+        &mut allowlist,
+        &mut warned_stripped,
+        warnings,
+    ));
     let cmd = wrap_in_shell(step_id, shell, script_lines.join("\n"), warnings);
     (vec![cmd], BTreeMap::new(), allowlist)
 }
@@ -1893,13 +1983,16 @@ fn wrap_in_shell(
     final_script: String,
     warnings: &mut Vec<String>,
 ) -> Vec<String> {
-    let mut use_bash = false;
+    let mut use_bash = true;
     if let Some(sh) = shell {
         let first = sh.split_whitespace().next().unwrap_or("");
         let base = command_basename_lower(first);
-        if base == "bash" {
+        if base.is_empty() || base == "bash" {
             use_bash = true;
-        } else if !matches!(base.as_str(), "sh" | "dash" | "ash") {
+        } else if matches!(base.as_str(), "sh" | "dash" | "ash") {
+            use_bash = false;
+        } else {
+            use_bash = false;
             warnings.push(format!(
                 "step '{step_id}' uses non-POSIX shell '{sh}' — wrapped in sh -ec; review and migrate manually"
             ));
@@ -1943,8 +2036,8 @@ fn make_step_id(job_id: &str, name: Option<&str>, idx: usize) -> String {
         (true, false) => name_slug,
         (true, true) => format!("step-{idx}"),
     };
-    if raw.len() > MAX_STEP_ID_LEN {
-        let cut = raw.floor_char_boundary(MAX_STEP_ID_LEN);
+    if raw.len() > MAX_STEP_NAME_PREFIX_LEN {
+        let cut = raw.floor_char_boundary(MAX_STEP_NAME_PREFIX_LEN);
         raw.get(..cut)
             .unwrap_or(&raw)
             .trim_end_matches('-')
@@ -1954,24 +2047,45 @@ fn make_step_id(job_id: &str, name: Option<&str>, idx: usize) -> String {
     }
 }
 
+fn clamp_step_id_with_hash(raw: &str, max_len: usize) -> String {
+    let trimmed = raw.trim_matches(['-', '.']);
+    if trimmed.is_empty() {
+        return "step".to_string();
+    }
+    if trimmed.len() <= max_len {
+        return trimmed.to_string();
+    }
+    let digest = Sha256::digest(trimmed.as_bytes());
+    let hex_digest = hex::encode(digest);
+    let hash8 = hex_digest.get(..8).unwrap_or(&hex_digest);
+    let suffix = format!("-{hash8}");
+    if max_len <= suffix.len() {
+        return hash8.get(..max_len).unwrap_or(hash8).to_string();
+    }
+    let prefix_cap = max_len.saturating_sub(suffix.len());
+    let cut = trimmed.floor_char_boundary(prefix_cap);
+    let prefix = trimmed
+        .get(..cut)
+        .unwrap_or(trimmed)
+        .trim_end_matches(['-', '.']);
+    if prefix.is_empty() {
+        format!("step{suffix}")
+    } else {
+        format!("{prefix}{suffix}")
+    }
+}
+
 fn allocate_unique_step_id(base: &str, used_ids: &mut HashSet<String>) -> String {
-    let base_trimmed = if base.is_empty() { "step" } else { base };
-    if used_ids.insert(base_trimmed.to_string()) {
-        return base_trimmed.to_string();
+    let max_len = sumex_core::dag::MAX_STEP_ID_LEN;
+    let clamped_base = clamp_step_id_with_hash(base, max_len);
+    if used_ids.insert(clamped_base.clone()) {
+        return clamped_base;
     }
     let mut n = 2usize;
     loop {
         let suffix = format!("-{n}");
-        let max_prefix = MAX_STEP_ID_LEN.saturating_sub(suffix.len());
-        let prefix = if base_trimmed.len() > max_prefix {
-            let cut = base_trimmed.floor_char_boundary(max_prefix);
-            base_trimmed
-                .get(..cut)
-                .unwrap_or(base_trimmed)
-                .trim_end_matches('-')
-        } else {
-            base_trimmed
-        };
+        let max_prefix = max_len.saturating_sub(suffix.len());
+        let prefix = clamp_step_id_with_hash(base, max_prefix);
         let candidate = if prefix.is_empty() {
             format!("step-{n}")
         } else {
@@ -2353,7 +2467,7 @@ env:
   API_URL: ${{ env.BASE_URL }}
   BASE_URL: https://example.com
   DERIVED_TOK: ${{ env.RAW_TOK }}
-  RAW_TOK: ${{ secrets.GH_TOK }}
+  RAW_TOK: ${{ secrets.APP_TOK }}
 jobs:
   inline_and_env:
     steps:
@@ -2398,7 +2512,7 @@ jobs:
         assert!(ts.contains("${{ github.sha }}"));
         assert!(ts.contains("\"API_KEY\""));
         assert!(ts.contains("\"DEPLOY_ENV\""));
-        assert!(ts.contains("\"GH_TOK\""));
+        assert!(ts.contains("\"APP_TOK\""));
 
         // 2. Literal and secret env bindings emitted BEFORE `${{ env.* }}`-derived bindings.
         let pos_base = ts.find("export BASE_URL='https://example.com'").unwrap();
@@ -2407,7 +2521,7 @@ jobs:
             pos_base < pos_api,
             "expected BASE_URL before API_URL in:\n{ts}"
         );
-        let pos_raw = ts.find("export RAW_TOK=\\\"${GH_TOK:-}\\\"").unwrap();
+        let pos_raw = ts.find("export RAW_TOK=\\\"${APP_TOK:-}\\\"").unwrap();
         let pos_derived = ts.find("export DERIVED_TOK=\\\"${RAW_TOK:-}\\\"").unwrap();
         assert!(
             pos_raw < pos_derived,
@@ -3161,7 +3275,7 @@ jobs:
     #[test]
     fn issue_422_unsupported_gha_exprs_todo_sanitization_and_shell_exit_zero() {
         let wf = format!(
-            "name: Unsupported Exprs\njobs:\n  exprs:\n    steps:\n      - name: Quoted variants\n        working-directory: \"sub/${{{{ github.event.pull_request.head.sha }}}}\"\n        env:\n          TITLE: \"${{{{ github.event.pull_request.title }}}}\"\n          DUP: \"${{{{ github.event.pull_request.title }}}}\"\n        run: |\n          echo ${{{{ github.sha }}}} \"${{{{ steps.foo.outputs.bar }}}}\" '${{{{ github.ref_name }}}}'\n      - name: Comment injection\n        run: \"echo \\\"${{{{ a\\r\\nb\\u2028c\\u2029d {} }}}}\\\"\"\n",
+            "name: Unsupported Exprs\njobs:\n  exprs:\n    steps:\n      - name: Quoted variants\n        working-directory: \"sub/${{{{ github.event.pull_request.head.sha }}}}\"\n        env:\n          TITLE: \"${{{{ github.event.pull_request.title }}}}\"\n          DUP: \"${{{{ github.event.pull_request.title }}}}\"\n        run: |\n          echo ${{{{ github.sha }}}} \"${{{{ steps.foo.outputs.bar }}}}\" '${{{{ github.ref_name }}}}'\n      - name: Explicit sh quoted variants\n        shell: sh\n        run: echo ${{{{ github.sha }}}} \"${{{{ steps.foo.outputs.bar }}}}\" '${{{{ github.ref_name }}}}'\n      - name: Comment injection\n        run: \"echo \\\"${{{{ a\\r\\nb\\u2028c\\u2029d {} }}}}\\\"\"\n",
             "x".repeat(140)
         );
         let (ts, rep) = convert_github_actions_yaml_report(&wf).unwrap();
@@ -3214,15 +3328,17 @@ jobs:
             after_prefix.len()
         );
 
-        // Live POSIX `sh -ec` execution exits 0 for unquoted/double-quoted/single-quoted exprs.
+        // Live `bash -eo pipefail -c` execution exits 0 when `shell:` is omitted.
         let quoted_step = dag
             .steps
             .iter()
-            .find(|s| s.id.ends_with("quoted-variants"))
+            .find(|s| s.id.ends_with("quoted-variants") && !s.id.contains("explicit-sh"))
             .unwrap();
         let argv = &quoted_step.effective_commands()[0];
-        assert_eq!(argv[0], "sh");
-        assert_eq!(argv[1], "-ec");
+        assert_eq!(argv.first().map(String::as_str), Some("bash"));
+        assert_eq!(argv.get(1).map(String::as_str), Some("-eo"));
+        assert_eq!(argv.get(2).map(String::as_str), Some("pipefail"));
+        assert_eq!(argv.get(3).map(String::as_str), Some("-c"));
         let out = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .output()
@@ -3238,43 +3354,75 @@ jobs:
         assert!(stdout.contains("${{ steps.foo.outputs.bar }}"), "{stdout}");
         assert!(stdout.contains("${{ github.ref_name }}"), "{stdout}");
 
+        // Live POSIX `sh -ec` execution remains tested when `shell: sh` is explicit.
+        let sh_step = dag
+            .steps
+            .iter()
+            .find(|s| s.id.contains("explicit-sh"))
+            .unwrap();
+        let sh_argv = &sh_step.effective_commands()[0];
+        assert_eq!(sh_argv.first().map(String::as_str), Some("sh"));
+        assert_eq!(sh_argv.get(1).map(String::as_str), Some("-ec"));
+        let sh_out = std::process::Command::new(&sh_argv[0])
+            .args(&sh_argv[1..])
+            .output()
+            .unwrap();
+        assert!(
+            sh_out.status.success(),
+            "status={:?} stderr={}",
+            sh_out.status,
+            String::from_utf8_lossy(&sh_out.stderr)
+        );
+
         // Direct test for unclosed `${{` across single-quoted, double-quoted, and unquoted contexts.
         let mut al = Vec::new();
+        let mut warned = HashSet::new();
+        let mut warns = Vec::new();
         assert_eq!(
             sanitize_single_line_comment("a\x07b\r\nc\u{2028}d\u{2029}e"),
             "a b c d e"
         );
         assert_eq!(
-            rewrite_inline_gha_exprs("'${{ open'", &mut al),
+            rewrite_inline_gha_exprs("s", "'${{ open'", &mut al, &mut warned, &mut warns),
             "'${{ open'"
         );
         assert_eq!(
-            rewrite_inline_gha_exprs("\"${{ open\"", &mut al),
+            rewrite_inline_gha_exprs("s", "\"${{ open\"", &mut al, &mut warned, &mut warns),
             "\"\\${{ open\""
         );
-        assert_eq!(rewrite_inline_gha_exprs("${{ open", &mut al), "'${{' open");
+        let open_rewritten =
+            rewrite_inline_gha_exprs("s", "${{ open", &mut al, &mut warned, &mut warns);
+        assert_eq!(open_rewritten, "'${{' open");
+        assert!(al.is_empty());
+        assert!(warns.is_empty());
         assert_eq!(
-            rewrite_inline_gha_exprs("echo ${{ it's }}", &mut al),
+            rewrite_inline_gha_exprs("s", "echo ${{ it's }}", &mut al, &mut warned, &mut warns),
             "echo '${{ it'\\''s }}'"
         );
         assert_eq!(
-            rewrite_inline_gha_exprs(r#"'a\'${{ x }}"#, &mut al),
+            rewrite_inline_gha_exprs("s", r#"'a\'${{ x }}"#, &mut al, &mut warned, &mut warns),
             r#"'a\''${{ x }}'"#
         );
         assert_eq!(
-            rewrite_inline_gha_exprs(r#""\"${{ x }}""#, &mut al),
+            rewrite_inline_gha_exprs("s", r#""\"${{ x }}""#, &mut al, &mut warned, &mut warns),
             r#""\"\${{ x }}""#
         );
         assert_eq!(
-            rewrite_inline_gha_exprs(r#""it's ${{ x }}""#, &mut al),
+            rewrite_inline_gha_exprs("s", r#""it's ${{ x }}""#, &mut al, &mut warned, &mut warns),
             r#""it's \${{ x }}""#
         );
         assert_eq!(
-            rewrite_inline_gha_exprs(r#"'say "hi" ${{ x }}'"#, &mut al),
+            rewrite_inline_gha_exprs(
+                "s",
+                r#"'say "hi" ${{ x }}'"#,
+                &mut al,
+                &mut warned,
+                &mut warns
+            ),
             r#"'say "hi" ${{ x }}'"#
         );
         assert_eq!(
-            rewrite_inline_gha_exprs(r#"'a"' ${{ x }}"#, &mut al),
+            rewrite_inline_gha_exprs("s", r#"'a"' ${{ x }}"#, &mut al, &mut warned, &mut warns),
             r#"'a"' '${{ x }}'"#
         );
     }
@@ -3544,5 +3692,240 @@ jobs:
             step("bun-test-untouched").effective_commands(),
             vec![vec!["bun", "test"]]
         );
+    }
+
+    #[test]
+    fn issue_457_clamps_long_step_ids_with_deterministic_hash_and_validates() {
+        let exact_128 = "a".repeat(sumex_core::dag::MAX_STEP_ID_LEN);
+        assert_eq!(clamp_step_id_with_hash(&exact_128, 128), exact_128);
+        assert_eq!(clamp_step_id_with_hash("--..--", 128), "step");
+        assert_eq!(clamp_step_id_with_hash("", 128), "step");
+        let over_128 = format!("--{}-{}--", "alpha".repeat(20), "beta".repeat(20));
+        let clamped_a = clamp_step_id_with_hash(&over_128, 128);
+        let clamped_b = clamp_step_id_with_hash(&over_128, 128);
+        assert_eq!(clamped_a, clamped_b);
+        assert_eq!(clamped_a.len(), 128);
+        assert!(sumex_core::dag::validate_identifier(&clamped_a).is_ok());
+
+        let mut used = HashSet::new();
+        let id1 = allocate_unique_step_id(&over_128, &mut used);
+        let id2 = allocate_unique_step_id(&over_128, &mut used);
+        let id3 = allocate_unique_step_id(&over_128, &mut used);
+        assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+        assert!(id2.ends_with("-2") && id2.len() <= 128);
+        assert!(id3.ends_with("-3") && id3.len() <= 128);
+        for id in [&id1, &id2, &id3] {
+            assert!(sumex_core::dag::validate_identifier(id).is_ok(), "{id}");
+        }
+
+        let wf = r#"
+name: Long Step IDs
+jobs:
+  build_and_publish_images:
+    strategy:
+      matrix:
+        include:
+          - artifact: sumex-worker-polyglot
+            dockerfile: deploy/docker/Dockerfile.worker
+            target: runtime-polyglot
+            image: sumex-worker
+            flavor: suffix=-polyglot
+            cache_from: |
+              type=gha,scope=sumex-worker-polyglot
+              type=gha,scope=sumex-worker-shared-base-cache-layer-prefix
+          - artifact: sumex-worker-rust
+            dockerfile: deploy/docker/Dockerfile.worker
+            target: runtime-rust
+            image: sumex-worker
+            flavor: suffix=-rust
+            cache_from: |
+              type=gha,scope=sumex-worker-rust
+              type=gha,scope=sumex-worker-shared-base-cache-layer-prefix
+    steps:
+      - name: Build multi-arch image with SBOM and SLSA provenance verification
+        run: echo build
+"#;
+
+        let (ts, rep) = convert_github_actions_yaml_report(wf).unwrap();
+        let dag = sumex_dsl::evaluate_pipeline_ts(&ts).unwrap();
+        assert_eq!(rep.step_count, dag.steps.len());
+        assert_eq!(dag.steps.len(), 2);
+
+        let mut seen = HashSet::new();
+        for st in &dag.steps {
+            assert!(
+                st.id.len() <= sumex_core::dag::MAX_STEP_ID_LEN,
+                "step ID exceeded 128 bytes ({}): {}",
+                st.id.len(),
+                st.id
+            );
+            assert!(
+                sumex_core::dag::validate_identifier(&st.id).is_ok(),
+                "invalid step ID: {}",
+                st.id
+            );
+            assert!(seen.insert(st.id.clone()), "duplicate step ID: {}", st.id);
+        }
+
+        let (ts_again, _) = convert_github_actions_yaml_report(wf).unwrap();
+        assert_eq!(ts, ts_again);
+    }
+
+    #[test]
+    fn issue_457_defaults_omitted_shell_to_bash_pipefail_and_preserves_explicit_sh() {
+        let wf = r#"
+name: Shell Defaults
+jobs:
+  shells:
+    steps:
+      - name: Omitted shell bashism
+        run: |
+          shopt -s nullglob
+          echo ok | cat
+      - name: Explicit sh
+        shell: sh
+        run: echo ok | cat
+"#;
+        let (ts, rep) = convert_github_actions_yaml_report(wf).unwrap();
+        let dag = sumex_dsl::evaluate_pipeline_ts(&ts).unwrap();
+        assert_eq!(rep.step_count, 2);
+
+        let omitted = dag
+            .steps
+            .iter()
+            .find(|s| s.id.ends_with("omitted-shell-bashism"))
+            .unwrap();
+        let omitted_cmd = &omitted.effective_commands()[0];
+        assert_eq!(
+            omitted_cmd.get(..4),
+            Some(
+                [
+                    "bash".to_string(),
+                    "-eo".to_string(),
+                    "pipefail".to_string(),
+                    "-c".to_string()
+                ]
+                .as_slice()
+            ),
+            "expected omitted shell to default to bash -eo pipefail -c, got {omitted_cmd:?}"
+        );
+
+        let explicit_sh = dag
+            .steps
+            .iter()
+            .find(|s| s.id.ends_with("explicit-sh"))
+            .unwrap();
+        let sh_cmd = &explicit_sh.effective_commands()[0];
+        assert_eq!(
+            sh_cmd.get(..2),
+            Some(["sh".to_string(), "-ec".to_string()].as_slice()),
+            "expected explicit shell: sh to use sh -ec, got {sh_cmd:?}"
+        );
+
+        let mut blank_warns = Vec::new();
+        let blank_cmd = wrap_in_shell("s", Some("   "), "echo ok".into(), &mut blank_warns);
+        assert_eq!(
+            blank_cmd.get(..4),
+            Some(
+                [
+                    "bash".to_string(),
+                    "-eo".to_string(),
+                    "pipefail".to_string(),
+                    "-c".to_string()
+                ]
+                .as_slice()
+            )
+        );
+        assert!(blank_warns.is_empty());
+    }
+
+    #[test]
+    fn issue_457_filters_stripped_secrets_from_allowlist_and_maps_tag_push_to_release() {
+        let wf = r#"
+name: Release Workflow
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+jobs:
+  release:
+    steps:
+      - name: Publish assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          CUSTOM_GH: ${{ secrets.GH_TOK }}
+          AWS_REF: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          ALLOWED_FLAG: ${{ secrets.APP_ALLOWED_KEY }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" "${{ secrets.NPM_TOKEN }}" "${{ secrets.GH_TOK }}" "${{ secrets.AWS_SECRET_ACCESS_KEY }}" "${{ secrets.APP_ALLOWED_KEY }}"
+"#;
+        let (ts, rep) = convert_github_actions_yaml_report(wf).unwrap();
+        let dag = sumex_dsl::evaluate_pipeline_ts(&ts).unwrap();
+        assert_eq!(dag.steps.len(), 1);
+        let st = &dag.steps[0];
+        assert_eq!(st.stage, sumex_core::Stage::Release);
+        assert_eq!(st.env_allowlist, vec!["APP_ALLOWED_KEY".to_string()]);
+        for forbidden in [
+            "GITHUB_TOKEN",
+            "NPM_TOKEN",
+            "GH_TOK",
+            "AWS_SECRET_ACCESS_KEY",
+        ] {
+            assert!(
+                !st.env_allowlist.iter().any(|k| k == forbidden),
+                "forbidden secret {forbidden} leaked into env_allowlist: {:?}",
+                st.env_allowlist
+            );
+            let warn_count = rep
+                .warnings
+                .iter()
+                .filter(|w| w.contains(forbidden) && w.contains("env_allowlist"))
+                .count();
+            assert_eq!(
+                warn_count, 1,
+                "expected 1 deduplicated warning for {forbidden}, got {:?}",
+                rep.warnings
+            );
+        }
+        assert!(
+            rep.warnings.iter().any(|w| w.contains("push.tags")
+                && w.contains("workflow_dispatch")
+                && w.contains("release")),
+            "expected push.tags + workflow_dispatch warning, got {:?}",
+            rep.warnings
+        );
+
+        let tag_only = r#"
+name: Tag Only
+on:
+  push:
+    tags: "v*"
+jobs:
+  pack:
+    steps:
+      - run: echo pack
+"#;
+        let (ts_tag, rep_tag) = convert_github_actions_yaml_report(tag_only).unwrap();
+        let dag_tag = sumex_dsl::evaluate_pipeline_ts(&ts_tag).unwrap();
+        assert_eq!(dag_tag.steps[0].stage, sumex_core::Stage::Release);
+        assert!(rep_tag.warnings.is_empty(), "{:?}", rep_tag.warnings);
+
+        let branches_and_tags = r#"
+name: Mixed Push
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+jobs:
+  ci:
+    steps:
+      - run: echo ci
+"#;
+        let (ts_bt, _) = convert_github_actions_yaml_report(branches_and_tags).unwrap();
+        let dag_bt = sumex_dsl::evaluate_pipeline_ts(&ts_bt).unwrap();
+        assert_eq!(dag_bt.steps[0].stage, sumex_core::Stage::PrePr);
     }
 }

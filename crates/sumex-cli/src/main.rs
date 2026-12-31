@@ -48,6 +48,10 @@ struct Cli {
     )]
     server: String,
 
+    /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080 only when --server uses port 50051)
+    #[arg(long, global = true, env = "SUMEX_HTTP_URL")]
+    http_url: Option<String>,
+
     /// Optional Bearer authentication token for protected `sumex-server` endpoints
     #[arg(long, global = true, env = "SUMEX_AUTH_TOKEN")]
     token: Option<String>,
@@ -193,9 +197,6 @@ enum Commands {
     },
     /// Verify local prerequisites, Git workspace, auth/TLS, runner backends, and server connectivity
     Doctor {
-        /// Control plane HTTP/MCP base URL for `/healthz` checks (defaults to gRPC host on port 8080)
-        #[arg(long, env = "SUMEX_HTTP_URL")]
-        http_url: Option<String>,
         /// Emit structured JSON diagnostics report
         #[arg(long)]
         json: bool,
@@ -210,9 +211,6 @@ enum Commands {
         /// Maximum trailing bytes returned from the redacted step log (default 65536, max 1048576)
         #[arg(long)]
         tail_bytes: Option<usize>,
-        /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
-        #[arg(long, env = "SUMEX_HTTP_URL")]
-        http_url: Option<String>,
         /// Emit structured JSON log payload
         #[arg(long)]
         json: bool,
@@ -231,9 +229,6 @@ enum Commands {
         /// Maximum number of runs to return (1..=200, default 25)
         #[arg(long, default_value_t = 25, value_parser = parse_runs_limit)]
         limit: usize,
-        /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
-        #[arg(long, env = "SUMEX_HTTP_URL")]
-        http_url: Option<String>,
         /// Emit structured JSON run list
         #[arg(long)]
         json: bool,
@@ -246,9 +241,6 @@ enum Commands {
         /// Include only runs created at or after this Unix timestamp in milliseconds
         #[arg(long)]
         since_ms: Option<i64>,
-        /// Control plane HTTP/MCP base URL (defaults to gRPC host on port 8080)
-        #[arg(long, env = "SUMEX_HTTP_URL")]
-        http_url: Option<String>,
         /// Emit structured JSON FinOps summary
         #[arg(long)]
         json: bool,
@@ -268,6 +260,7 @@ enum Commands {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let server_url = cli.server.clone();
+    let http_url = cli.http_url.clone();
     let tls_opts = cli.grpc_tls_options();
     let auth_token = cli.token.clone();
 
@@ -726,13 +719,15 @@ async fn main() -> Result<()> {
                                     Ok(resp) => {
                                         last_sig = sig;
                                         if json {
+                                            use std::io::Write as _;
                                             print!(
                                                 "{}",
-                                                output::format_run_json_with_truncation(
+                                                output::format_run_ndjson_with_truncation(
                                                     &resp,
                                                     untracked_truncation.as_ref()
                                                 )?
                                             );
+                                            let _ = std::io::stdout().flush();
                                         } else {
                                             output::print_run_summary_with_truncation(
                                                 &resp,
@@ -804,7 +799,7 @@ async fn main() -> Result<()> {
                 print!("{}", output::format_cancel_summary(&resp));
             }
         }
-        Commands::Doctor { http_url, json } => {
+        Commands::Doctor { json } => {
             let cwd = std::env::current_dir()?;
             let report = doctor::run_doctor(
                 &cwd,
@@ -827,11 +822,10 @@ async fn main() -> Result<()> {
             run_id,
             step,
             tail_bytes,
-            http_url,
             json,
             raw,
         } => {
-            let base = doctor::derive_http_url(&server_url, http_url.as_deref());
+            let base = doctor::require_http_url(&server_url, http_url.as_deref())?;
             let data = http_commands::fetch_step_logs(
                 &base,
                 auth_token.as_deref(),
@@ -856,10 +850,9 @@ async fn main() -> Result<()> {
             repo,
             state,
             limit,
-            http_url,
             json,
         } => {
-            let base = doctor::derive_http_url(&server_url, http_url.as_deref());
+            let base = doctor::require_http_url(&server_url, http_url.as_deref())?;
             let data = http_commands::fetch_runs(
                 &base,
                 auth_token.as_deref(),
@@ -877,10 +870,9 @@ async fn main() -> Result<()> {
         Commands::Finops {
             repo,
             since_ms,
-            http_url,
             json,
         } => {
-            let base = doctor::derive_http_url(&server_url, http_url.as_deref());
+            let base = doctor::require_http_url(&server_url, http_url.as_deref())?;
             let data = http_commands::fetch_finops(
                 &base,
                 auth_token.as_deref(),
@@ -2643,23 +2635,57 @@ mod tests {
             "--json",
         ])
         .unwrap();
+        assert_eq!(c_logs.http_url.as_deref(), Some("http://127.0.0.1:9090"));
         match c_logs.command {
             Commands::Logs {
                 run_id,
                 step,
                 tail_bytes,
-                http_url,
                 json,
                 raw,
             } => {
                 assert_eq!(run_id, "run_xyz");
                 assert_eq!(step.as_deref(), Some("test"));
                 assert_eq!(tail_bytes, Some(1024));
-                assert_eq!(http_url.as_deref(), Some("http://127.0.0.1:9090"));
                 assert!(json);
                 assert!(!raw);
             }
             other => panic!("unexpected command {other:?}"),
+        }
+
+        for argv in [
+            vec![
+                "sumex",
+                "--http-url",
+                "http://127.0.0.1:9191",
+                "doctor",
+                "--json",
+            ],
+            vec![
+                "sumex",
+                "--http-url",
+                "http://127.0.0.1:9191",
+                "logs",
+                "run_1",
+            ],
+            vec![
+                "sumex",
+                "--http-url",
+                "http://127.0.0.1:9191",
+                "runs",
+                "--limit",
+                "5",
+            ],
+            vec![
+                "sumex",
+                "--http-url",
+                "http://127.0.0.1:9191",
+                "finops",
+                "--json",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(parsed.http_url.as_deref(), Some("http://127.0.0.1:9191"));
         }
 
         let c_runs = Cli::try_parse_from([

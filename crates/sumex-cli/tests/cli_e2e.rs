@@ -544,4 +544,232 @@ fn sumex_cli_binary_e2e_init_import_help_and_connect_errors() {
         .output()
         .unwrap();
     assert!(!runs_bad.status.success());
+
+    // 15. Issue #457: global `--http-url` before subcommands and real release workflows import + validate cleanly.
+    let global_doc = Command::new(bin)
+        .args([
+            "--server",
+            &dead_url,
+            "--http-url",
+            &dead_url,
+            "doctor",
+            "--json",
+        ])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!global_doc.status.success());
+    let global_doc_err = String::from_utf8_lossy(&global_doc.stderr);
+    assert!(
+        !global_doc_err.contains("unexpected argument '--http-url'"),
+        "got: {global_doc_err}"
+    );
+    let global_doc_json: serde_json::Value = serde_json::from_slice(&global_doc.stdout).unwrap();
+    assert_eq!(global_doc_json["server_http_url"], dead_url);
+
+    let non_default_runs = Command::new(bin)
+        .args(["--server", &dead_url, "runs", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(!non_default_runs.status.success());
+    let nd_err = String::from_utf8_lossy(&non_default_runs.stderr);
+    assert!(nd_err.contains("--http-url"), "got: {nd_err}");
+    assert!(nd_err.contains("SUMEX_HTTP_URL"), "got: {nd_err}");
+
+    let non_default_doc = Command::new(bin)
+        .args(["--server", &dead_url, "doctor", "--json"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    let nd_doc_json: serde_json::Value = serde_json::from_slice(&non_default_doc.stdout).unwrap();
+    assert_eq!(nd_doc_json["server_http_url"], "");
+    let nd_checks = nd_doc_json["checks"].as_array().unwrap();
+    assert!(nd_checks.iter().any(|c| {
+        c["id"] == "server_http_healthz"
+            && c["status"] == "warn"
+            && c["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("not assuming :8080"))
+    }));
+
+    let wf_fixtures: &[(&str, &str)] = &[
+        (
+            "macos-smoke.yml",
+            r#"name: macOS CLI & installer smoke
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+jobs:
+  smoke:
+    runs-on: macos-15
+    steps:
+      - name: Check bashism and run cargo tests
+        run: |
+          set -euo pipefail
+          if [[ -x "/opt/homebrew/bin/brew" ]]; then
+            echo "brew ready"
+          fi
+          cargo test --locked -p sumex-cli --lib
+"#,
+        ),
+        (
+            "release-binaries.yml",
+            r#"name: Release Binaries & npm SDK
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  publish-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Merge and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          shopt -s nullglob
+          assets=(*.tar.gz)
+          echo "${#assets[@]}"
+"#,
+        ),
+        (
+            "release-containers.yml",
+            r#"name: Release Containers & OCI Helm Chart
+on:
+  push:
+    tags:
+      - 'v*'
+jobs:
+  build-and-publish-images:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - artifact: sumex-worker-polyglot-multi-arch-container-artifact
+            dockerfile: deploy/docker/Dockerfile.worker
+            target: runtime-polyglot
+            image: sumex-worker
+            flavor: suffix=-polyglot
+            cache_from: |
+              type=gha,scope=sumex-worker-polyglot-primary-buildx-cache-layer
+              type=gha,scope=sumex-worker-shared-base-buildx-cache-layer
+              type=gha,scope=sumex-worker-extra-layer-cache-prefix-for-length
+          - artifact: sumex-worker-rust-multi-arch-container-artifact
+            dockerfile: deploy/docker/Dockerfile.worker
+            target: runtime-rust
+            image: sumex-worker
+            flavor: suffix=-rust
+            cache_from: |
+              type=gha,scope=sumex-worker-rust-primary-buildx-cache-layer
+              type=gha,scope=sumex-worker-shared-base-buildx-cache-layer
+              type=gha,scope=sumex-worker-extra-layer-cache-prefix-for-length
+    steps:
+      - name: Build multi-arch image with SBOM and SLSA provenance verification
+        run: echo build
+"#,
+        ),
+    ];
+
+    let fixture_wf_dir = repo.path().join(".github/workflows");
+    std::fs::create_dir_all(&fixture_wf_dir).unwrap();
+    for (wf_name, wf_body) in wf_fixtures {
+        let wf_path = fixture_wf_dir.join(wf_name);
+        std::fs::write(&wf_path, wf_body).unwrap();
+        let out_rel = format!(".sumex/imported-{}.ts", wf_name.trim_end_matches(".yml"));
+        let imp_real = Command::new(bin)
+            .args([
+                "import-gha",
+                "--workflow",
+                wf_path.to_str().unwrap(),
+                "--out",
+                &out_rel,
+                "--force",
+            ])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        let imp_stderr = String::from_utf8_lossy(&imp_real.stderr);
+        assert!(
+            imp_real.status.success(),
+            "import-gha failed for {wf_name}: stderr={imp_stderr}"
+        );
+        let val_real = Command::new(bin)
+            .args(["validate", "--file", &out_rel, "--json"])
+            .current_dir(repo.path())
+            .output()
+            .unwrap();
+        assert!(
+            val_real.status.success(),
+            "validate failed for {wf_name}: stdout={} stderr={}",
+            String::from_utf8_lossy(&val_real.stdout),
+            String::from_utf8_lossy(&val_real.stderr)
+        );
+        let val_json: serde_json::Value = serde_json::from_slice(&val_real.stdout).unwrap();
+        assert_eq!(val_json["ok"], true, "for {wf_name}: {val_json}");
+
+        let generated = std::fs::read_to_string(repo.path().join(&out_rel)).unwrap();
+        assert!(
+            generated.contains("stage: \"release\""),
+            "for {wf_name}:\n{generated}"
+        );
+        if *wf_name == "macos-smoke.yml" {
+            assert!(
+                generated.contains("[\"bash\",\"-eo\",\"pipefail\",\"-c\""),
+                "expected bash -eo pipefail -c for {wf_name}:\n{generated}"
+            );
+            assert!(
+                generated.contains("\"CARGO_TARGET_DIR\""),
+                "expected CARGO_TARGET_DIR preserved for {wf_name}:\n{generated}"
+            );
+            assert!(
+                imp_stderr.contains("workflow_dispatch") && imp_stderr.contains("release"),
+                "expected workflow_dispatch release warning for {wf_name}: {imp_stderr}"
+            );
+        }
+        if *wf_name == "release-binaries.yml" {
+            assert!(
+                generated.contains("[\"bash\",\"-eo\",\"pipefail\",\"-c\""),
+                "expected bash -eo pipefail -c for {wf_name}:\n{generated}"
+            );
+            assert!(
+                imp_stderr.contains("GITHUB_TOKEN") && imp_stderr.contains("env_allowlist"),
+                "expected GITHUB_TOKEN warning for {wf_name}: {imp_stderr}"
+            );
+            assert!(
+                imp_stderr.contains("NPM_TOKEN") && imp_stderr.contains("env_allowlist"),
+                "expected NPM_TOKEN warning for {wf_name}: {imp_stderr}"
+            );
+        }
+        let mut step_count = 0usize;
+        for line in generated.lines() {
+            if let Some(rest) = line.trim().strip_prefix("step(\"")
+                && let Some((id, _)) = rest.split_once('"')
+            {
+                step_count += 1;
+                assert!(
+                    id.len() <= 128,
+                    "step ID > 128 bytes ({}) in {wf_name}: {id}",
+                    id.len()
+                );
+                if *wf_name == "release-containers.yml" {
+                    assert_eq!(
+                        id.len(),
+                        128,
+                        "expected clamped 128-byte hashed step ID in {wf_name}: {id}"
+                    );
+                }
+            }
+            if line.trim().starts_with("env_allowlist:") {
+                assert!(
+                    !line.contains("\"GITHUB_TOKEN\"") && !line.contains("\"NPM_TOKEN\""),
+                    "stripped secret in env_allowlist for {wf_name}: {line}"
+                );
+            }
+        }
+        assert!(step_count >= 1, "expected imported step in {wf_name}");
+    }
 }
