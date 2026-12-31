@@ -364,7 +364,18 @@ kataPool:
   l1CasMaxGb: 1
   maxCargoTargetGb: 5
   cacheSizeLimit: 8Gi
+  # Set to "Memory" to back ephemeral l1-cas/CARGO_TARGET_DIR with tmpfs (reduces NVMe writes;
+  # counts against pod cgroup memory.max under Kata sandbox_cgroup_only=true).
+  cacheMedium: ""
+  # Optional custom Kubernetes volume source for l1-cas (e.g., dedicated scratch hostPath or ephemeral PVC).
+  # Mutually exclusive with cacheMedium: "Memory".
+  cacheVolumeOverride: null
   tmpSizeLimit: 1Gi
+  # Set to "Memory" to back /tmp with tmpfs (counts against pod cgroup memory.max).
+  tmpMedium: ""
+  # Minimum memory headroom (MiB) reserved for guest/hypervisor/virtiofsd when any memory-backed
+  # emptyDir is enabled. Helm fails closed unless limits.memory > sum(memory-backed sizeLimits) + overhead.
+  memoryEmptyDirOverheadMi: 1024
   networkPolicyManagement: Managed
   networkPolicy:
     extraEgress: []

@@ -520,5 +520,33 @@ with open(os.path.join(sim_cargo_home, "config.toml"), "r", encoding="utf-8") as
     cfg_append = fh.read()
 assert '[source.crates-io]' in cfg_append and '[net]\noffline = true' in cfg_append, cfg_append
 PY
+
+KATA_MEM_YAML="$(run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set kataPool.cacheMedium=Memory \
+  --set kataPool.tmpMedium=Memory \
+  --set kataPool.cacheSizeLimit=8Gi \
+  --set kataPool.tmpSizeLimit=1Gi \
+  --set kataPool.memoryEmptyDirOverheadMi=1024 \
+  --set kataPool.resources.limits.memory=12Gi)"
+SUMEX_YAML_HELPER_DIR="$YAML_HELPER_DIR" "$PYTHON_YAML" - "$KATA_MEM_YAML" <<'PY'
+import os, sys
+sys.path.insert(0, os.environ["SUMEX_YAML_HELPER_DIR"])
+import sumex_yaml as yaml
+docs = [d for d in yaml.safe_load_all(sys.argv[1]) if d]
+kata = next(d for d in docs if d.get("kind") == "SandboxTemplate")
+vols = {v["name"]: v for v in kata["spec"]["podTemplate"]["spec"]["volumes"]}
+assert vols["l1-cas"]["emptyDir"].get("medium") == "Memory", vols["l1-cas"]
+assert vols["tmp"]["emptyDir"].get("medium") == "Memory", vols["tmp"]
+PY
+
+if run_helm template sumex "$CHART_REL" --namespace sumex-system \
+  --set kataPool.enabled=true \
+  --set kataPool.cacheMedium=Memory \
+  --set kataPool.cacheSizeLimit=8Gi \
+  --set kataPool.resources.limits.memory=8Gi >/dev/null 2>&1; then
+  echo "error: expected Helm render to fail closed when kataPool.resources.limits.memory <= cacheSizeLimit + overhead" >&2
+  exit 1
+fi
 }
 

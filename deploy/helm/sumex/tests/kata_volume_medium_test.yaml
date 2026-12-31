@@ -1,0 +1,140 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: Kata Pool B volume medium and fail-closed memory-budget guard (#421)
+templates:
+  - templates/kata-sandbox.yaml
+tests:
+  - it: keeps l1-cas and tmp disk-backed (omitting medium) by default
+    set:
+      kataPool.enabled: true
+    documentSelector:
+      path: kind
+      value: SandboxTemplate
+    asserts:
+      - notExists:
+          path: spec.podTemplate.spec.volumes[0].emptyDir.medium
+      - equal:
+          path: spec.podTemplate.spec.volumes[0].emptyDir.sizeLimit
+          value: 8Gi
+      - notExists:
+          path: spec.podTemplate.spec.volumes[1].emptyDir.medium
+      - equal:
+          path: spec.podTemplate.spec.volumes[1].emptyDir.sizeLimit
+          value: 1Gi
+
+  - it: renders medium Memory on both volumes when limits.memory strictly exceeds sizeLimits plus overhead
+    set:
+      kataPool.enabled: true
+      kataPool.cacheMedium: Memory
+      kataPool.tmpMedium: Memory
+      kataPool.cacheSizeLimit: 8Gi
+      kataPool.tmpSizeLimit: 1Gi
+      kataPool.memoryEmptyDirOverheadMi: 1024
+      kataPool.resources.limits.memory: 12Gi
+    documentSelector:
+      path: kind
+      value: SandboxTemplate
+    asserts:
+      - equal:
+          path: spec.podTemplate.spec.volumes[0].emptyDir.medium
+          value: Memory
+      - equal:
+          path: spec.podTemplate.spec.volumes[1].emptyDir.medium
+          value: Memory
+
+  - it: fails closed when cacheMedium is Memory with insufficient limits.memory
+    set:
+      kataPool.enabled: true
+      kataPool.cacheMedium: Memory
+      kataPool.cacheSizeLimit: 8Gi
+      kataPool.resources.limits.memory: 4Gi
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be strictly greater than memory-backed emptyDir sizeLimits"
+
+  - it: fails closed at exact equality boundary (tmp 1Gi + overhead 1024Mi == limits 2Gi)
+    set:
+      kataPool.enabled: true
+      kataPool.tmpMedium: Memory
+      kataPool.tmpSizeLimit: 1Gi
+      kataPool.memoryEmptyDirOverheadMi: 1024
+      kataPool.resources.limits.memory: 2Gi
+    asserts:
+      - failedTemplate:
+          errorPattern: "must be strictly greater than memory-backed emptyDir sizeLimits"
+
+  - it: succeeds when limits.memory exceeds tmp 1Gi + overhead 1024Mi
+    set:
+      kataPool.enabled: true
+      kataPool.tmpMedium: Memory
+      kataPool.tmpSizeLimit: 1Gi
+      kataPool.memoryEmptyDirOverheadMi: 1024
+      kataPool.resources.limits.memory: 3Gi
+    documentSelector:
+      path: kind
+      value: SandboxTemplate
+    asserts:
+      - notExists:
+          path: spec.podTemplate.spec.volumes[0].emptyDir.medium
+      - equal:
+          path: spec.podTemplate.spec.volumes[1].emptyDir.medium
+          value: Memory
+
+  - it: supports decimal and decimal-SI quantities when evaluating memory budget
+    set:
+      kataPool.enabled: true
+      kataPool.cacheMedium: Memory
+      kataPool.cacheSizeLimit: 1.5Gi
+      kataPool.tmpMedium: Memory
+      kataPool.tmpSizeLimit: 500M
+      kataPool.memoryEmptyDirOverheadMi: 1024
+      kataPool.resources.limits.memory: 4Gi
+    documentSelector:
+      path: kind
+      value: SandboxTemplate
+    asserts:
+      - equal:
+          path: spec.podTemplate.spec.volumes[0].emptyDir.medium
+          value: Memory
+      - equal:
+          path: spec.podTemplate.spec.volumes[1].emptyDir.medium
+          value: Memory
+
+  - it: rejects invalid memory quantity syntax in fail-closed guard
+    set:
+      kataPool.enabled: true
+      kataPool.tmpMedium: Memory
+      kataPool.tmpSizeLimit: bad-qty
+      kataPool.resources.limits.memory: 4Gi
+    asserts:
+      - failedTemplate:
+          errorPattern: "invalid Kubernetes memory quantity"
+
+  - it: renders custom cacheVolumeOverride and rejects combining it with cacheMedium Memory
+    set:
+      kataPool.enabled: true
+      kataPool.cacheVolumeOverride:
+        hostPath:
+          path: /mnt/scratch/sumex-kata
+          type: Directory
+    documentSelector:
+      path: kind
+      value: SandboxTemplate
+    asserts:
+      - equal:
+          path: spec.podTemplate.spec.volumes[0].hostPath.path
+          value: /mnt/scratch/sumex-kata
+      - equal:
+          path: spec.podTemplate.spec.volumes[0].hostPath.type
+          value: Directory
+
+  - it: fails closed when cacheVolumeOverride is combined with cacheMedium Memory
+    set:
+      kataPool.enabled: true
+      kataPool.cacheMedium: Memory
+      kataPool.cacheVolumeOverride:
+        hostPath:
+          path: /mnt/scratch/sumex-kata
+          type: Directory
+    asserts:
+      - failedTemplate:
+          errorMessage: 'kataPool.cacheVolumeOverride and kataPool.cacheMedium="Memory" are mutually exclusive'

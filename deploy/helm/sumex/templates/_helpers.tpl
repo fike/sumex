@@ -118,3 +118,27 @@ Effective Control Plane gRPC TLS SAN override when dialing worker/Kata pods by P
 {{- end -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+Parse a Kubernetes memory quantity (Ti, Gi, Mi, Ki, T, G, M, k, or plain bytes) into integer bytes.
+Fails closed on empty, negative, or unsupported formats.
+*/}}
+{{- define "sumex.quantityToBytes" -}}
+{{- $raw := trim (toString .) -}}
+{{- if not (regexMatch "^[0-9]+(\\.[0-9]+)?(Ti|Gi|Mi|Ki|T|G|M|k)?$" $raw) -}}
+{{- fail (printf "invalid Kubernetes memory quantity %q (expected non-negative number with optional Ti/Gi/Mi/Ki/T/G/M/k suffix)" $raw) -}}
+{{- end -}}
+{{- $numStr := regexFind "^[0-9]+(\\.[0-9]+)?" $raw -}}
+{{- $unit := trimPrefix $numStr $raw -}}
+{{- $mult := 1 -}}
+{{- if eq $unit "Ti" -}}{{- $mult = 1099511627776 -}}
+{{- else if eq $unit "Gi" -}}{{- $mult = 1073741824 -}}
+{{- else if eq $unit "Mi" -}}{{- $mult = 1048576 -}}
+{{- else if eq $unit "Ki" -}}{{- $mult = 1024 -}}
+{{- else if eq $unit "T" -}}{{- $mult = 1000000000000 -}}
+{{- else if eq $unit "G" -}}{{- $mult = 1000000000 -}}
+{{- else if eq $unit "M" -}}{{- $mult = 1000000 -}}
+{{- else if eq $unit "k" -}}{{- $mult = 1000 -}}
+{{- end -}}
+{{- printf "%.0f" (mulf (float64 $numStr) (float64 $mult)) -}}
+{{- end }}

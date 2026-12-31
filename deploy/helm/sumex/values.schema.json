@@ -448,7 +448,16 @@
         "l1CasMaxGb": { "type": "integer", "minimum": 0 },
         "maxCargoTargetGb": { "type": "integer", "minimum": 0 },
         "cacheSizeLimit": { "type": "string", "minLength": 1 },
+        "cacheMedium": { "type": "string", "enum": ["", "Memory"] },
+        "cacheVolumeOverride": {
+          "oneOf": [
+            { "type": "object", "minProperties": 1 },
+            { "type": "null" }
+          ]
+        },
         "tmpSizeLimit": { "type": "string", "minLength": 1 },
+        "tmpMedium": { "type": "string", "enum": ["", "Memory"] },
+        "memoryEmptyDirOverheadMi": { "type": "integer", "minimum": 128 },
         "networkPolicyManagement": { "type": "string", "enum": ["Managed", "Unmanaged"] },
         "networkPolicy": {
           "type": "object",
