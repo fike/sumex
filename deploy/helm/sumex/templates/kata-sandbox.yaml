@@ -351,6 +351,18 @@ spec:
             - name: worker-grpc
               containerPort: {{ .Values.kataPool.workerPort | int64 }}
               protocol: TCP
+          startupProbe:
+            tcpSocket:
+              port: worker-grpc
+            initialDelaySeconds: 1
+            periodSeconds: 2
+            failureThreshold: 15
+          livenessProbe:
+            tcpSocket:
+              port: worker-grpc
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            failureThreshold: 3
           readinessProbe:
             tcpSocket:
               port: worker-grpc

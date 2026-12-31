@@ -690,8 +690,12 @@ pub(super) fn fenced_code_block(lang: &str, content: &str) -> String {
 
 pub(super) use super::error_classify::{
     RunnerErrorCategory, classify_runner_anyhow_error, classify_runner_error, error_header_line,
-    extract_timed_out_step_id, is_non_retryable_step_timeout, runner_error_metric_pool,
+    extract_timed_out_step_id, is_non_retryable_runner_error, runner_error_metric_pool,
     runner_error_remediation_hint_for_error,
+};
+#[cfg(test)]
+pub(super) use super::error_classify::{
+    is_non_retryable_pool_b_oom, is_non_retryable_step_timeout,
 };
 
 pub(super) fn should_ignore_step_queued(

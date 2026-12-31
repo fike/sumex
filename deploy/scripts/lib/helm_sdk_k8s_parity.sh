@@ -65,9 +65,17 @@ mt_cp_env = {item["name"]: item for item in mt_cp["spec"]["template"]["spec"]["c
 assert mt_cp_env["SUMEX_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-auth"
 assert mt_cp_env["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-worker-auth"
 assert mt_cp_env["SUMEX_KATA_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-kata-auth"
-mt_kata_env = {item["name"]: item for item in mt_kata["spec"]["podTemplate"]["spec"]["containers"][0].get("env", [])}
+mt_kata_ctr = mt_kata["spec"]["podTemplate"]["spec"]["containers"][0]
+mt_kata_env = {item["name"]: item for item in mt_kata_ctr.get("env", [])}
 assert "SUMEX_AUTH_TOKEN" not in mt_kata_env
 assert mt_kata_env["SUMEX_WORKER_AUTH_TOKEN"]["valueFrom"]["secretKeyRef"]["name"] == "sumex-kata-auth"
+for probe in ("startupProbe", "livenessProbe", "readinessProbe"):
+    assert mt_kata_ctr.get(probe, {}).get("tcpSocket", {}).get("port") == 50052, (
+        f"multi-tier kata worker missing {probe} tcpSocket on port 50052"
+    )
+assert mt_kata_ctr.get("resources", {}).get("limits", {}).get("memory") == "8Gi", (
+    f"expected multi-tier kata worker limits.memory=8Gi, got: {mt_kata_ctr.get('resources')}"
+)
 PY
 }
 

@@ -1868,6 +1868,199 @@ export default definePipeline({
 }
 
 #[tokio::test]
+async fn issue_420_pool_b_underscore_classification_oom_hint_and_non_retryable_breaker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_eq!(
+        classify_runner_error(
+            "remote runner error: pool_b worker 'sumex-kata-pool-2z9fk': http2 error"
+        ),
+        RunnerErrorCategory::PoolBUnavailable
+    );
+    let oom_err = "remote runner error: pool_b worker 'sumex-kata-pool-2z9fk': Pool B Kata worker OOMKilled while running step 'build' (container 'sumex-worker', exit_code=137, limits.memory=8Gi)";
+    assert_eq!(
+        classify_runner_error(oom_err),
+        RunnerErrorCategory::PoolBUnavailable
+    );
+    assert!(checks::is_non_retryable_pool_b_oom(oom_err));
+    assert!(checks::is_non_retryable_runner_error(oom_err));
+    assert!(!checks::is_non_retryable_pool_b_oom(
+        "remote runner error: pool_b worker 'sb-1': http2 error"
+    ));
+    let hint = checks::runner_error_remediation_hint_for_error(
+        RunnerErrorCategory::PoolBUnavailable,
+        oom_err,
+    );
+    assert!(hint.contains("OOMKilled"), "{hint}");
+    assert!(
+        hint.contains("RuntimeClass.overhead.podFixed.memory"),
+        "{hint}"
+    );
+    assert!(hint.contains("sandbox_cgroup_only"), "{hint}");
+
+    struct PoolBOomRunner {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl sumex_runner::SandboxRunner for PoolBOomRunner {
+        fn backend_name(&self) -> &'static str {
+            "pool_b_oom_mock"
+        }
+        async fn execute_step(
+            &self,
+            _ws_root: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(sumex_runner::RunnerError::Remote(
+                "pool_b worker 'sumex-kata-pool-2z9fk': Pool B Kata worker OOMKilled while running step 'build' (container 'sumex-worker', exit_code=137, limits.memory=8Gi)".into(),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin_repo = dir.path().join("acme").join("oom.git");
+    let work_repo = dir.path().join("work");
+    std::fs::create_dir_all(&work_repo).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = hermetic_git().current_dir(cwd).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(
+        dir.path(),
+        &["init", "--bare", origin_repo.to_str().unwrap()],
+    );
+    run_git(&work_repo, &["init", "-b", "main"]);
+    run_git(&work_repo, &["config", "user.email", "t@example.com"]);
+    run_git(&work_repo, &["config", "user.name", "Test"]);
+    run_git(&work_repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+    std::fs::write(
+        work_repo.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci",
+  steps: [step("build", { cache_policy: "disabled", command: ["true"] })],
+});"#,
+    )
+    .unwrap();
+    run_git(&work_repo, &["add", "."]);
+    run_git(&work_repo, &["commit", "-m", "init"]);
+    run_git(
+        &work_repo,
+        &["remote", "add", "origin", origin_repo.to_str().unwrap()],
+    );
+    run_git(&work_repo, &["push", "-u", "origin", "main"]);
+    let base_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+    run_git(&work_repo, &["checkout", "-b", "pr-420"]);
+    std::fs::write(work_repo.join("x.txt"), "oom\n").unwrap();
+    run_git(&work_repo, &["add", "."]);
+    run_git(&work_repo, &["commit", "-m", "pr"]);
+    run_git(&work_repo, &["push", "origin", "pr-420"]);
+    let head_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+    let origin_url = origin_repo.to_string_lossy().to_string();
+    let head_srv = head_sha.clone();
+    let base_srv = base_sha.clone();
+    let app = axum::Router::new()
+        .route(
+            "/repos/acme/oom/pulls",
+            axum::routing::get(move || {
+                let (h, b, o) = (head_srv.clone(), base_srv.clone(), origin_url.clone());
+                async move {
+                    axum::Json(serde_json::json!([{
+                        "number": 420,
+                        "title": "oom test",
+                        "state": "open",
+                        "head": { "sha": h, "ref": "pr-420", "repo": { "full_name": "acme/oom", "clone_url": o } },
+                        "base": { "sha": b, "ref": "main", "repo": { "full_name": "acme/oom", "clone_url": o } }
+                    }]))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/oom/issues/420/comments",
+            axum::routing::get(|| async { axum::Json(serde_json::json!([])) })
+                .post(|| async { axum::Json(serde_json::json!({ "id": 1, "html_url": "https://example.invalid/c/1" })) }),
+        )
+        .route(
+            "/repos/acme/oom/check-runs",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({ "id": 88 })) }),
+        )
+        .route(
+            "/repos/acme/oom/check-runs/{id}",
+            axum::routing::patch(|| async { axum::Json(serde_json::json!({ "id": 88 })) }),
+        )
+        .route(
+            "/repos/acme/oom/statuses/{sha}",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+        .await
+        .unwrap();
+    let audit = sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+    let engine = Arc::new(crate::engine::SumexEngine::new(
+        cas,
+        Arc::new(PoolBOomRunner {
+            calls: calls.clone(),
+        }),
+        Some(dir.path().to_path_buf()),
+        None,
+        audit,
+        None,
+        sumex_policy::SecretVault::new(),
+    ));
+    let poller = GitHubPoller::new(
+        GitHubConfig {
+            repos: vec!["acme/oom".into()],
+            token: None,
+            app_auth: None,
+            poll_interval_secs: 60,
+            api_base_url: api_base,
+            git_clone_base_url: format!("file://{}", dir.path().display()),
+            mirrors_dir: dir.path().join("mirrors"),
+            state_path: None,
+            seed_initial_refs: false,
+            dry_run_status: false,
+        },
+        engine.clone(),
+    )
+    .with_max_pr_failure_attempts(3)
+    .with_pr_failure_initial_backoff(Duration::from_millis(0));
+
+    poller.poll_open_prs("acme/oom", None).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let prom = engine
+        .metrics
+        .render_prometheus(&sumex_core::FinOpsSummary::default());
+    assert!(
+        prom.contains(r#"sumex_runner_errors_total{pool="pool_b",reason="pool_b_unavailable"} 1"#),
+        "expected pool_b pool_b_unavailable metric in:\n{prom}"
+    );
+    poller.etags.write().await.clear();
+    poller.poll_open_prs("acme/oom", None).await.unwrap();
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "OOM must not blindly retry"
+    );
+
+    srv.abort();
+}
+
+#[tokio::test]
 async fn issue_70_git_mirror_semantic_diff_helpers_cover_bounds_fallbacks_and_edge_cases() {
     assert_eq!(git_mirror::MAX_SEMANTIC_DIFF_FILES, 64);
     assert_eq!(git_mirror::MAX_SEMANTIC_DIFF_BLOB_BYTES, 524_288);

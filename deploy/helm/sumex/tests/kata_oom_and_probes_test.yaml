@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+suite: Kata Pool B probes and memory defaults (#420)
+templates:
+  - templates/kata-sandbox.yaml
+tests:
+  - it: configures startupProbe, livenessProbe, readinessProbe, and 1Gi/8Gi memory defaults on Pool B worker
+    set:
+      kataPool.enabled: true
+    documentSelector:
+      path: kind
+      value: SandboxTemplate
+    asserts:
+      - equal:
+          path: spec.podTemplate.spec.containers[0].startupProbe.tcpSocket.port
+          value: worker-grpc
+      - equal:
+          path: spec.podTemplate.spec.containers[0].livenessProbe.tcpSocket.port
+          value: worker-grpc
+      - equal:
+          path: spec.podTemplate.spec.containers[0].readinessProbe.tcpSocket.port
+          value: worker-grpc
+      - equal:
+          path: spec.podTemplate.spec.containers[0].resources.requests.memory
+          value: 1Gi
+      - equal:
+          path: spec.podTemplate.spec.containers[0].resources.limits.memory
+          value: 8Gi
