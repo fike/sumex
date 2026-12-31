@@ -420,12 +420,12 @@ impl AuditLog {
             let (preserved_entries, valid_offset, head_hash) =
                 scan_chain_for_recovery(BufReader::new(&file))?;
             let truncated_bytes = file_len.saturating_sub(valid_offset);
-            if truncated_bytes > 0 {
+            let recovered = finalize_recovery_truncate(truncated_bytes, || {
                 file.set_len(valid_offset)?;
-                file.sync_data()?;
-            }
+                file.sync_data()
+            })?;
             Ok(AuditTailRecoveryReport {
-                recovered: truncated_bytes > 0,
+                recovered,
                 preserved_entries,
                 truncated_bytes,
                 head_hash,
@@ -438,12 +438,26 @@ impl AuditLog {
     }
 }
 
+fn finalize_recovery_truncate(
+    truncated_bytes: u64,
+    mut truncate_and_sync: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if truncated_bytes > 0 {
+        truncate_and_sync()?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn scan_chain_for_recovery(mut reader: impl BufRead) -> std::io::Result<(usize, u64, String)> {
     let mut expected_prev = GENESIS_HASH.to_string();
     let mut count = 0usize;
     let mut valid_offset = 0u64;
 
     while let Some(raw_buf) = read_bounded_raw_line(&mut reader, MAX_AUDIT_LINE_BYTES)? {
+        if raw_buf.is_empty() {
+            break;
+        }
         let has_newline = raw_buf.ends_with(b"\n");
         let line_end_offset = valid_offset.saturating_add(raw_buf.len() as u64);
         let raw = match std::str::from_utf8(&raw_buf) {
@@ -1162,6 +1176,25 @@ mod tests {
                 head_hash: GENESIS_HASH.to_string(),
             }
         );
+
+        // 2b. finalize_recovery_truncate only invokes set_len/sync_data when truncated_bytes > 0.
+        let mut trunc_calls = 0usize;
+        assert!(
+            !finalize_recovery_truncate(0, || {
+                trunc_calls += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(trunc_calls, 0);
+        assert!(
+            finalize_recovery_truncate(1, || {
+                trunc_calls += 1;
+                Ok(())
+            })
+            .unwrap()
+        );
+        assert_eq!(trunc_calls, 1);
 
         // 3. Direct read_bounded_raw_line preserves non-UTF-8 bytes and enforces max_bytes vs max_bytes + 1.
         let raw_bad_utf8 = b"\xff\xfe\n";
