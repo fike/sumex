@@ -1569,7 +1569,7 @@ impl CasStore {
             });
         }
 
-        let res = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO compiler_cache (cache_key, cas_hash, size_bytes, created_at, last_accessed_at)
             VALUES (?, ?, ?, ?, ?)
@@ -1583,25 +1583,20 @@ impl CasStore {
         .bind(now_ms)
         .execute(&self.pool)
         .await?;
-        if res.rows_affected() > 0 {
-            drop(active_guard);
-            return Ok(CompilerCacheMeta {
-                cache_key: cache_key.to_string(),
-                cas_hash,
-                size_bytes,
-                created_at: now_ms,
-                last_accessed_at: now_ms,
-            });
-        }
-
-        if let Some(existing) = self.head_compiler_cache_entry(cache_key).await? {
-            let existing_present = Sha256Digest::parse(&existing.cas_hash)
-                .is_ok_and(|d| self.objects_dir.join(d.relative_object_path()).is_file());
-            if existing_present {
-                drop(active_guard);
-                return Ok(existing);
-            }
-            let healed = sqlx::query(
+        let mut meta =
+            self.head_compiler_cache_entry(cache_key)
+                .await?
+                .unwrap_or(CompilerCacheMeta {
+                    cache_key: cache_key.to_string(),
+                    cas_hash: cas_hash.clone(),
+                    size_bytes,
+                    created_at: now_ms,
+                    last_accessed_at: now_ms,
+                });
+        let existing_present = Sha256Digest::parse(&meta.cas_hash)
+            .is_ok_and(|d| self.objects_dir.join(d.relative_object_path()).is_file());
+        if !existing_present {
+            sqlx::query(
                 r#"
                 UPDATE compiler_cache
                 SET cas_hash = ?, size_bytes = ?, last_accessed_at = ?
@@ -1612,32 +1607,15 @@ impl CasStore {
             .bind(size_bytes as i64)
             .bind(now_ms)
             .bind(cache_key)
-            .bind(&existing.cas_hash)
+            .bind(&meta.cas_hash)
             .execute(&self.pool)
             .await?;
-            if healed.rows_affected() > 0 {
-                drop(active_guard);
-                return Ok(CompilerCacheMeta {
-                    cache_key: cache_key.to_string(),
-                    cas_hash,
-                    size_bytes,
-                    created_at: existing.created_at,
-                    last_accessed_at: now_ms,
-                });
-            }
-            if let Some(winner) = self.head_compiler_cache_entry(cache_key).await? {
-                drop(active_guard);
-                return Ok(winner);
+            if let Some(updated) = self.head_compiler_cache_entry(cache_key).await? {
+                meta = updated;
             }
         }
         drop(active_guard);
-        Ok(CompilerCacheMeta {
-            cache_key: cache_key.to_string(),
-            cas_hash,
-            size_bytes,
-            created_at: now_ms,
-            last_accessed_at: now_ms,
-        })
+        Ok(meta)
     }
 
     /// Looks up metadata for a remote `sccache` entry without reading blob bytes.

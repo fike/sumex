@@ -3534,7 +3534,9 @@ mod tests {
         .unwrap();
         assert!(resolve_sccache_config_with(&bad_token_args, Some("tok\nnewline"), None).is_err());
 
-        let remote_ok = Args::try_parse_from([
+        let wk_tok = format!("wk_{}", "a".repeat(20));
+        let cc_tok = format!("cc_{}", "b".repeat(20));
+        let remote_missing_tok = Args::try_parse_from([
             "sumex-worker",
             "--sccache-remote-url",
             "http://127.0.0.1:8080/cache/sccache",
@@ -3546,7 +3548,22 @@ mod tests {
             "--sccache-read-only",
         ])
         .unwrap();
-        let wk_tok = format!("wk_{}", "a".repeat(20));
+        assert!(resolve_sccache_config_with(&remote_missing_tok, Some(&wk_tok), None).is_err());
+
+        let remote_ok = Args::try_parse_from([
+            "sumex-worker",
+            "--sccache-remote-url",
+            "http://127.0.0.1:8080/cache/sccache",
+            "--sccache-remote-key-prefix",
+            "pool-b/v1",
+            "--sccache-remote-token",
+            &cc_tok,
+            "--sccache-bin",
+            fake_bin.to_str().unwrap(),
+            "--sccache-persistent-daemon",
+            "--sccache-read-only",
+        ])
+        .unwrap();
         let remote_cfg = resolve_sccache_config_with(&remote_ok, Some(&wk_tok), None)
             .unwrap()
             .expect("remote sccache config expected");
@@ -3556,7 +3573,7 @@ mod tests {
         let remote = remote_cfg.remote.expect("remote config");
         assert_eq!(remote.endpoint, "http://127.0.0.1:8080/cache/sccache");
         assert_eq!(remote.key_prefix.as_deref(), Some("pool-b/v1"));
-        assert_eq!(remote.bearer_token.as_deref(), Some(wk_tok.as_str()));
+        assert_eq!(remote.bearer_token.as_deref(), Some(cc_tok.as_str()));
 
         let pub_no_share = Args::try_parse_from([
             "sumex-worker",
