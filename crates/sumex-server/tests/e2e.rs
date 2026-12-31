@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde_json::{Value, json};
-use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,13 +17,98 @@ impl Drop for ChildGuard {
     }
 }
 
-fn free_port() -> u16 {
-    let listener =
-        TcpListener::bind("127.0.0.1:0").unwrap_or_else(|e| panic!("bind ephemeral port: {e}"));
-    listener
-        .local_addr()
-        .unwrap_or_else(|e| panic!("local addr: {e}"))
-        .port()
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if next == 'm' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_log_field(path: &Path, key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let clean = strip_ansi_escapes(&raw);
+    let needle = format!("{key}=");
+    for line in clean.lines() {
+        if let Some((_before, rest)) = line.split_once(&needle) {
+            let val = rest
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .next()
+                .unwrap_or("");
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn wait_for_server_addrs(
+    child: &mut Child,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> (String, String) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!(
+                "sumex-server exited prematurely ({status}) before logging bound addresses;\nstdout:\n{}\nstderr:\n{}",
+                read_stderr_tail(stdout_path),
+                read_stderr_tail(stderr_path)
+            );
+        }
+        if let (Some(grpc_addr), Some(http_addr)) = (
+            extract_log_field(stdout_path, "grpc_addr"),
+            extract_log_field(stdout_path, "http_addr"),
+        ) {
+            return (grpc_addr, http_addr);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sumex-server did not log bound grpc_addr/http_addr within 30s;\nstdout:\n{}\nstderr:\n{}",
+            read_stderr_tail(stdout_path),
+            read_stderr_tail(stderr_path)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn wait_for_worker_advertise_endpoint(
+    child: &mut Child,
+    w_id: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!(
+                "worker {w_id} exited prematurely ({status}) before logging advertise_endpoint;\nstdout:\n{}\nstderr:\n{}",
+                read_stderr_tail(stdout_path),
+                read_stderr_tail(stderr_path)
+            );
+        }
+        if let Some(ep) = extract_log_field(stdout_path, "advertise_endpoint") {
+            return ep;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "worker {w_id} did not log advertise_endpoint within 30s;\nstdout:\n{}\nstderr:\n{}",
+            read_stderr_tail(stdout_path),
+            read_stderr_tail(stderr_path)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn run_git(repo: &Path, args: &[&str]) {
@@ -155,20 +239,19 @@ async fn server_mcp_and_control_plane_e2e() {
     let repo_dir = init_temp_repo();
     let data_dir = TempDir::new().expect("create temp data dir");
 
-    let grpc_port = free_port();
-    let http_port = free_port();
-    let grpc_addr = format!("127.0.0.1:{grpc_port}");
-    let http_addr = format!("127.0.0.1:{http_port}");
     let token = "e2e-test-token";
 
+    let srv_stdout_path = data_dir.path().join("sumex-server.stdout.log");
+    let srv_stdout = std::fs::File::create(&srv_stdout_path).expect("create server stdout log");
     let srv_stderr_path = data_dir.path().join("sumex-server.stderr.log");
     let srv_stderr = std::fs::File::create(&srv_stderr_path).expect("create server stderr log");
     let child = Command::new(env!("CARGO_BIN_EXE_sumex-server"))
+        .env("RUST_LOG", "info")
         .args([
             "--grpc-addr",
-            &grpc_addr,
+            "127.0.0.1:0",
             "--http-addr",
-            &http_addr,
+            "127.0.0.1:0",
             "--data-dir",
             data_dir.path().to_str().expect("utf-8 data dir"),
             "--repo-root",
@@ -176,11 +259,13 @@ async fn server_mcp_and_control_plane_e2e() {
             "--auth-token",
             token,
         ])
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(srv_stdout))
         .stderr(Stdio::from(srv_stderr))
         .spawn()
         .expect("spawn sumex-server binary");
     let mut _guard = ChildGuard { child };
+    let (grpc_addr, http_addr) =
+        wait_for_server_addrs(&mut _guard.child, &srv_stdout_path, &srv_stderr_path);
 
     let client = reqwest::Client::new();
     let base_url = format!("http://{http_addr}");
@@ -688,21 +773,19 @@ export default definePipeline({
     run_git(root, &["commit", "-m", "init cluster repo"]);
 
     let srv_data = TempDir::new().expect("srv data");
-    let grpc_port = free_port();
-    let http_port = free_port();
-    let grpc_addr = format!("127.0.0.1:{grpc_port}");
-    let http_addr = format!("127.0.0.1:{http_port}");
     let token = "cluster-e2e-token";
-    let cp_url = format!("http://{grpc_addr}");
 
+    let srv_stdout_path = srv_data.path().join("sumex-server.stdout.log");
+    let srv_stdout = std::fs::File::create(&srv_stdout_path).expect("create cluster stdout log");
     let srv_stderr_path = srv_data.path().join("sumex-server.stderr.log");
     let srv_stderr = std::fs::File::create(&srv_stderr_path).expect("create cluster stderr log");
     let srv_child = Command::new(env!("CARGO_BIN_EXE_sumex-server"))
+        .env("RUST_LOG", "info")
         .args([
             "--grpc-addr",
-            &grpc_addr,
+            "127.0.0.1:0",
             "--http-addr",
-            &http_addr,
+            "127.0.0.1:0",
             "--data-dir",
             srv_data.path().to_str().unwrap(),
             "--repo-root",
@@ -713,14 +796,15 @@ export default definePipeline({
             "cluster",
             "--cluster-pool",
             "warm",
-            "--control-plane-advertise-url",
-            &cp_url,
         ])
-        .stdout(Stdio::null())
+        .stdout(Stdio::from(srv_stdout))
         .stderr(Stdio::from(srv_stderr))
         .spawn()
         .expect("spawn sumex-server in cluster mode");
     let mut _srv_guard = ChildGuard { child: srv_child };
+    let (grpc_addr, http_addr) =
+        wait_for_server_addrs(&mut _srv_guard.child, &srv_stdout_path, &srv_stderr_path);
+    let cp_url = format!("http://{grpc_addr}");
 
     let client = reqwest::Client::new();
     let base_url = format!("http://{http_addr}");
@@ -734,20 +818,18 @@ export default definePipeline({
 
     for i in 1..=3 {
         let wdir = TempDir::new().expect("worker data dir");
-        let wport = free_port();
-        let w_listen = format!("127.0.0.1:{wport}");
-        let w_adv = format!("http://{w_listen}");
         let w_id = format!("pod-worker-{i}");
+        let w_stdout_path = wdir.path().join(format!("{w_id}.stdout.log"));
+        let w_stdout = std::fs::File::create(&w_stdout_path).expect("create worker stdout log");
         let w_stderr_path = wdir.path().join(format!("{w_id}.stderr.log"));
         let w_stderr = std::fs::File::create(&w_stderr_path).expect("create worker stderr log");
-        let child = Command::new(&worker_bin)
+        let mut child = Command::new(&worker_bin)
+            .env("RUST_LOG", "info")
             .args([
                 "--worker-id",
                 &w_id,
                 "--listen-addr",
-                &w_listen,
-                "--advertise-endpoint",
-                &w_adv,
+                "127.0.0.1:0",
                 "--control-plane-url",
                 &cp_url,
                 "--auth-token",
@@ -761,10 +843,12 @@ export default definePipeline({
                 "--runner",
                 "local",
             ])
-            .stdout(Stdio::null())
+            .stdout(Stdio::from(w_stdout))
             .stderr(Stdio::from(w_stderr))
             .spawn()
             .expect("spawn sumex-worker");
+        let w_adv =
+            wait_for_worker_advertise_endpoint(&mut child, &w_id, &w_stdout_path, &w_stderr_path);
         _worker_guards.push(ChildGuard { child });
         _worker_dirs.push(wdir);
         worker_stderr_paths.push((w_id, w_stderr_path));

@@ -800,13 +800,92 @@ cargo_target_seed_mode = "copy"
             .is_err()
         );
 
-        // Oversized file (> 1 MiB) fails closed.
+        // Exact boundary (1 MiB) is accepted.
+        assert_eq!(MAX_CONFIG_FILE_BYTES, 1_048_576);
+        let exact = dir.path().join("exact.toml");
+        let header = "version = 1\n";
+        let mut exact_content = String::from(header);
+        exact_content.push_str(&"#".repeat(MAX_CONFIG_FILE_BYTES as usize - header.len()));
+        assert_eq!(exact_content.len() as u64, MAX_CONFIG_FILE_BYTES);
+        std::fs::write(&exact, exact_content).unwrap();
+        let (exact_cfg, _): (ServerConfigFile, Option<String>) =
+            load_config_file(&exact, SERVER_FORBIDDEN_SECRET_KEYS).unwrap();
+        assert_eq!(exact_cfg.version, CONFIG_SCHEMA_VERSION);
+
+        // Oversized file (1 MiB + 1 byte) fails closed.
         let big = dir.path().join("big.toml");
-        let mut content = String::from("version = 1\n");
-        content.push_str(&"#".repeat(MAX_CONFIG_FILE_BYTES as usize));
+        let mut content = String::from(header);
+        content.push_str(&"#".repeat(MAX_CONFIG_FILE_BYTES as usize + 1 - header.len()));
+        assert_eq!(content.len() as u64, MAX_CONFIG_FILE_BYTES + 1);
         std::fs::write(&big, content).unwrap();
         let err =
             load_config_file::<ServerConfigFile>(&big, SERVER_FORBIDDEN_SECRET_KEYS).unwrap_err();
         assert!(err.to_string().contains("exceeds maximum size"));
+    }
+
+    #[test]
+    fn precedence_helpers_respect_default_none_cli_and_env_sources() {
+        let cmd = clap::Command::new("cfg-test")
+            .arg(clap::Arg::new("port").long("port").default_value("8080"))
+            .arg(clap::Arg::new("opt").long("opt"))
+            .arg(
+                clap::Arg::new("pkg")
+                    .long("pkg")
+                    .env("CARGO_PKG_NAME")
+                    .default_value("fallback"),
+            );
+
+        // DefaultValue / None / EnvVariable (read-only CARGO_PKG_NAME; zero unsafe set_var).
+        let m_defaults = cmd.clone().try_get_matches_from(["cfg-test"]).unwrap();
+        assert_eq!(
+            m_defaults.value_source("port"),
+            Some(ValueSource::DefaultValue)
+        );
+        assert_eq!(m_defaults.value_source("opt"), None);
+        assert_eq!(
+            m_defaults.value_source("pkg"),
+            Some(ValueSource::EnvVariable)
+        );
+
+        assert!(!is_explicit_arg(&m_defaults, "port"));
+        assert!(!is_explicit_arg(&m_defaults, "opt"));
+        assert!(is_explicit_arg(&m_defaults, "pkg"));
+
+        let mut port_val = String::from("initial");
+        apply_if_unset(&mut port_val, Some("from-cfg".into()), &m_defaults, "port");
+        assert_eq!(port_val, "from-cfg");
+        apply_if_unset(&mut port_val, None, &m_defaults, "port");
+        assert_eq!(port_val, "from-cfg");
+
+        let mut opt_val: Option<String> = None;
+        apply_opt_if_unset(&mut opt_val, Some("from-cfg".into()), &m_defaults, "opt");
+        assert_eq!(opt_val.as_deref(), Some("from-cfg"));
+        apply_opt_if_unset(&mut opt_val, None, &m_defaults, "opt");
+        assert_eq!(opt_val.as_deref(), Some("from-cfg"));
+
+        let mut pkg_val = String::from("env-winner");
+        apply_if_unset(&mut pkg_val, Some("from-cfg".into()), &m_defaults, "pkg");
+        assert_eq!(pkg_val, "env-winner");
+
+        let mut pkg_opt: Option<String> = Some("env-opt".into());
+        apply_opt_if_unset(&mut pkg_opt, Some("from-cfg".into()), &m_defaults, "pkg");
+        assert_eq!(pkg_opt.as_deref(), Some("env-opt"));
+
+        // CommandLine overrides config for both apply_if_unset and apply_opt_if_unset.
+        let m_cli = cmd
+            .try_get_matches_from(["cfg-test", "--port", "9090", "--opt", "cli"])
+            .unwrap();
+        assert_eq!(m_cli.value_source("port"), Some(ValueSource::CommandLine));
+        assert_eq!(m_cli.value_source("opt"), Some(ValueSource::CommandLine));
+        assert!(is_explicit_arg(&m_cli, "port"));
+        assert!(is_explicit_arg(&m_cli, "opt"));
+
+        let mut cli_port = String::from("9090");
+        apply_if_unset(&mut cli_port, Some("from-cfg".into()), &m_cli, "port");
+        assert_eq!(cli_port, "9090");
+
+        let mut cli_opt: Option<String> = None;
+        apply_opt_if_unset(&mut cli_opt, Some("from-cfg".into()), &m_cli, "opt");
+        assert!(cli_opt.is_none());
     }
 }

@@ -2328,23 +2328,8 @@ exit 0
         );
         let _kept_delayed = binder.await.unwrap();
 
-        // 4. Exhausted retries return false on unbound socket without sleeping after the final attempt.
+        // 4. Exhausted retries return false on unbound socket.
         let missing_sock = dir.path().join("missing.sock");
-        let start_one = Instant::now();
-        assert!(
-            !probe_sccache_socket_with_retries(
-                &missing_sock,
-                1,
-                Duration::from_millis(50),
-                Duration::from_millis(150),
-                || true,
-            )
-            .await
-        );
-        assert!(
-            start_one.elapsed() < Duration::from_millis(100),
-            "single-attempt probe must not sleep after the final failed attempt"
-        );
         assert!(
             !probe_sccache_socket_with_retries(
                 &missing_sock,
@@ -2387,6 +2372,29 @@ exit 0
         assert!(
             !live_daemon.is_healthy().await,
             "exited daemon must report unhealthy"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn single_attempt_sccache_probe_does_not_sleep_after_final_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_sock = dir.path().join("missing.sock");
+        let start_one = tokio::time::Instant::now();
+        assert!(
+            !probe_sccache_socket_with_retries(
+                &missing_sock,
+                1,
+                Duration::from_millis(50),
+                Duration::from_secs(10),
+                || true,
+            )
+            .await
+        );
+        assert!(
+            start_one.elapsed() < Duration::from_secs(1),
+            "single-attempt probe must not sleep after the final failed attempt (elapsed={:?})",
+            start_one.elapsed()
         );
     }
 

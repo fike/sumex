@@ -906,7 +906,16 @@ export default definePipeline({
             r#"import {{ definePipeline, step }} from "@sumex/sdk";
 export default definePipeline({{
   name: "grpc-async",
-  steps: [step("slow", {{ cache_policy: "disabled", command: ["sh", "-c", "sleep 0.8 && echo 'hello-raw {secret_val}'"] }})]
+  steps: [step("slow", {{ cache_policy: "disabled", command: ["sh", "-c", "sleep 0.4 && echo 'hello-raw {secret_val}'"] }})]
+}});"#
+        );
+        let barrier_path = dir.path().join("async-release");
+        let barrier_str = barrier_path.display().to_string();
+        let async_pipeline = format!(
+            r#"import {{ definePipeline, step }} from "@sumex/sdk";
+export default definePipeline({{
+  name: "grpc-async",
+  steps: [step("slow", {{ cache_policy: "disabled", command: ["sh", "-c", "while [ ! -f '{barrier_str}' ]; do sleep 0.05; done; echo 'hello-raw {secret_val}'"] }})]
 }});"#
         );
 
@@ -945,6 +954,7 @@ export default definePipeline({{
         );
 
         // 2. Async run (wait_for_completion = false) returns immediately with QUEUED state
+        // while the step is deterministically blocked on the barrier file.
         let mut async_req = Request::new(pb::SubmitPatchRequest {
             repo_id: "mem".into(),
             base_commit: "HEAD".into(),
@@ -952,7 +962,7 @@ export default definePipeline({{
             extra_files: vec![pb::FileDelta {
                 path: ".sumex/pipeline.ts".into(),
                 op: pb::file_delta::Op::Upsert as i32,
-                content: slow_pipeline.as_bytes().to_vec(),
+                content: async_pipeline.as_bytes().to_vec(),
                 mode: 0o100644,
             }],
             actor: Some(pb::Actor {
@@ -971,8 +981,12 @@ export default definePipeline({{
         let start = std::time::Instant::now();
         let async_resp = svc.submit_patch(async_req).await.unwrap().into_inner();
         assert!(
-            start.elapsed() < std::time::Duration::from_millis(500),
-            "wait_for_completion=false must return immediately, took {:?}",
+            !barrier_path.exists(),
+            "barrier file must not exist when wait_for_completion=false returns"
+        );
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "wait_for_completion=false must return promptly before barrier release, took {:?}",
             start.elapsed()
         );
         assert_eq!(async_resp.state, pb::RunState::Queued as i32);
@@ -991,6 +1005,9 @@ export default definePipeline({{
             "expected QUEUED or RUNNING while in-flight, got {}",
             st_early.state
         );
+
+        // Release the blocked step now that we have verified queued/in-flight behavior.
+        std::fs::write(&barrier_path, "go").unwrap();
 
         // Live StreamRunEvents with include_raw_logs = true delivers redacted LogChunk + RunCompleted
         let mut s_raw_req = Request::new(pb::StreamRunEventsRequest {

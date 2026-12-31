@@ -1030,9 +1030,6 @@ async fn wave_b3_pool_b_concurrent_lease_mixed_eviction_queue_timeout_reaper_and
     );
 
     // 5. Circuit breaker does NOT reset when pod gets IP but gRPC connect fails.
-    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let dead_port = dead_listener.local_addr().unwrap().port();
-    drop(dead_listener);
     let breaker_runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
             api_url: k8s_url,
@@ -1041,7 +1038,7 @@ async fn wave_b3_pool_b_concurrent_lease_mixed_eviction_queue_timeout_reaper_and
             bearer_token: "tok".into(),
             token_file: None,
             ca_cert_pem: None,
-            worker_port: dead_port,
+            worker_port: 1,
             control_plane_advertise_url: "http://127.0.0.1:1".into(),
             claim_timeout: Duration::from_millis(120),
             worker_auth_token: None,

@@ -1206,6 +1206,14 @@ async fn run_server_with_shutdown(
     args: Args,
     external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> Result<()> {
+    run_server_with_shutdown_and_addrs(args, external_shutdown, None).await
+}
+
+async fn run_server_with_shutdown_and_addrs(
+    args: Args,
+    external_shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    bound_addrs_tx: Option<tokio::sync::oneshot::Sender<(SocketAddr, SocketAddr)>>,
+) -> Result<()> {
     validate_auth_token_arg(args.auth_token.as_deref())?;
     validate_auth_token_arg(args.worker_auth_token.as_deref())?;
     validate_auth_token_arg(args.kata_worker_auth_token.as_deref())?;
@@ -1285,9 +1293,23 @@ async fn run_server_with_shutdown(
         );
     }
     let worker_registry = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
+    // Bind gRPC and HTTP listeners before resolving advertise URL and spawning background loops
+    // so `:0` ephemeral ports are never subject to bind-and-drop TOCTOU races.
+    let grpc_listener = tokio::net::TcpListener::bind(args.grpc_addr)
+        .await
+        .with_context(|| format!("failed to bind gRPC listener {}", args.grpc_addr))?;
+    let bound_grpc_addr = grpc_listener
+        .local_addr()
+        .context("resolve bound gRPC listener address")?;
+    let http_listener = tokio::net::TcpListener::bind(args.http_addr)
+        .await
+        .with_context(|| format!("failed to bind HTTP listener {}", args.http_addr))?;
+    let bound_http_addr = http_listener
+        .local_addr()
+        .context("resolve bound HTTP listener address")?;
     let advertise_url = default_advertise_url_with_tls(
         args.control_plane_advertise_url.clone(),
-        args.grpc_addr,
+        bound_grpc_addr,
         grpc_tls_enabled,
     );
     sumex_server::tls::enforce_tls_endpoint_scheme(
@@ -1580,14 +1602,6 @@ async fn run_server_with_shutdown(
         tracing::warn!(error = %err, "failed seeding Prometheus counters from persisted SQLite runs on startup");
     }
 
-    // Bind gRPC and HTTP listeners before spawning background GC, scheduler, or poller loops.
-    let grpc_listener = tokio::net::TcpListener::bind(args.grpc_addr)
-        .await
-        .with_context(|| format!("failed to bind gRPC listener {}", args.grpc_addr))?;
-    let http_listener = tokio::net::TcpListener::bind(args.http_addr)
-        .await
-        .with_context(|| format!("failed to bind HTTP listener {}", args.http_addr))?;
-
     let gc_handle = engine.spawn_periodic_gc_with_shutdown(
         args.gc_interval_secs,
         args.gc_max_age_secs,
@@ -1659,9 +1673,9 @@ async fn run_server_with_shutdown(
     let http_router = mcp::build_http_router(engine.clone(), github_poller, Some(scheduler));
 
     info!(
-        grpc_addr = %args.grpc_addr,
+        grpc_addr = %bound_grpc_addr,
         grpc_tls_enabled = grpc_tls_enabled,
-        http_addr = %args.http_addr,
+        http_addr = %bound_http_addr,
         runner = runner.backend_name(),
         eval_enabled = args.eval_endpoint.is_some(),
         otlp_enabled = args
@@ -1672,6 +1686,10 @@ async fn run_server_with_shutdown(
         data_dir = %args.data_dir.display(),
         "starting sumex-server (gRPC + MCP Streamable HTTP/SSE)"
     );
+
+    if let Some(tx) = bound_addrs_tx {
+        let _ = tx.send((bound_grpc_addr, bound_http_addr));
+    }
 
     let mut grpc_shutdown = shutdown_rx.clone();
     let mut http_shutdown = shutdown_rx.clone();
@@ -3298,10 +3316,6 @@ mod tests {
             );
         }
 
-        let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let http_addr = probe_listener.local_addr().unwrap();
-        drop(probe_listener);
-
         let admin_tok = format!("adm_{}", "a".repeat(20));
         let worker_tok = format!("wk_{}", "w".repeat(20));
         let cc_rw = format!("ccrw_{}", "r".repeat(20));
@@ -3311,7 +3325,7 @@ mod tests {
             "--grpc-addr",
             "127.0.0.1:0",
             "--http-addr",
-            &http_addr.to_string(),
+            "127.0.0.1:0",
             "--auth-token",
             &admin_tok,
             "--worker-auth-token",
@@ -3330,7 +3344,16 @@ mod tests {
         args.data_dir = dir.path().join("live-cc");
         args.repo_root = Some(dir.path().to_path_buf());
         let (tx, rx) = tokio::sync::watch::channel(false);
-        let handle = tokio::spawn(run_server_with_shutdown(args, Some(rx)));
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+        let handle = tokio::spawn(run_server_with_shutdown_and_addrs(
+            args,
+            Some(rx),
+            Some(bound_tx),
+        ));
+        let (_bound_grpc_addr, http_addr) = tokio::time::timeout(Duration::from_secs(5), bound_rx)
+            .await
+            .expect("server did not report bound addresses in time")
+            .expect("server exited before reporting bound addresses");
 
         let client = reqwest::Client::new();
         let url = format!("http://{http_addr}/cache/sccache/probe");

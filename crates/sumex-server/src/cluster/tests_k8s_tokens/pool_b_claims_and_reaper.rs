@@ -263,9 +263,9 @@ async fn issue_204_connect_ephemeral_worker_uses_exponential_backoff() {
     let dir = tempfile::tempdir().unwrap();
     let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
     let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
+    let sock = tokio::net::TcpSocket::new_v4().unwrap();
+    sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let addr = sock.local_addr().unwrap();
 
     let runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
@@ -286,7 +286,7 @@ async fn issue_204_connect_ephemeral_worker_uses_exponential_backoff() {
 
     let bind_task = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(320)).await;
-        let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let listener = sock.listen(16).unwrap();
         let _ = listener.accept().await;
     });
     let t0 = Instant::now();

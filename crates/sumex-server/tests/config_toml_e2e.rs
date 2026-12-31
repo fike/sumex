@@ -1,17 +1,94 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::net::TcpListener;
-use std::process::{Command, Stdio};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-fn free_loopback_port() -> u16 {
-    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
-        panic!("failed binding ephemeral loopback port");
+struct ChildGuard {
+    child: Child,
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if next == 'm' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn extract_log_field(path: &Path, key: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let clean = strip_ansi_escapes(&raw);
+    let needle = format!("{key}=");
+    for line in clean.lines() {
+        if let Some((_before, rest)) = line.split_once(&needle) {
+            let val = rest
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .next()
+                .unwrap_or("");
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_log_tail(path: &Path) -> String {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return "<unavailable>".into();
     };
-    let Ok(addr) = listener.local_addr() else {
-        panic!("failed reading ephemeral loopback port");
-    };
-    addr.port()
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(40);
+    lines.get(start..).unwrap_or_default().join("\n")
+}
+
+fn wait_for_logged_addr(
+    child: &mut Child,
+    label: &str,
+    field: &str,
+    stdout_path: &Path,
+    stderr_path: &Path,
+) -> std::net::SocketAddr {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            panic!(
+                "{label} exited early ({status});\nstdout:\n{}\nstderr:\n{}",
+                read_log_tail(stdout_path),
+                read_log_tail(stderr_path)
+            );
+        }
+        if let Some(addr_str) = extract_log_field(stdout_path, field) {
+            return addr_str
+                .parse()
+                .unwrap_or_else(|e| panic!("invalid {field}={addr_str:?} from {label}: {e}"));
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{label} failed to log {field} within 10s;\nstdout:\n{}\nstderr:\n{}",
+            read_log_tail(stdout_path),
+            read_log_tail(stderr_path)
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn server_bin() -> &'static str {
@@ -88,8 +165,6 @@ fn server_and_worker_fail_closed_on_invalid_or_secret_bearing_toml_configs() {
 #[test]
 fn env_variable_overrides_toml_config_and_sumex_config_env_works_for_both_binaries() {
     let dir = tempfile::tempdir().unwrap();
-    let grpc_port = free_loopback_port();
-    let http_port = free_loopback_port();
 
     // Non-loopback bind with allow_unauthenticated = true in TOML MUST still fail closed
     // when SUMEX_ALLOW_UNAUTHENTICATED=false overrides the TOML file via env.
@@ -99,8 +174,8 @@ fn env_variable_overrides_toml_config_and_sumex_config_env_works_for_both_binari
         format!(
             r#"
 version = 1
-grpc_addr = "0.0.0.0:{grpc_port}"
-http_addr = "0.0.0.0:{http_port}"
+grpc_addr = "0.0.0.0:0"
+http_addr = "0.0.0.0:0"
 data_dir = "{}"
 allow_unauthenticated = true
 "#,
@@ -121,14 +196,13 @@ allow_unauthenticated = true
     );
 
     // Worker: non-loopback bind with allow_unauthenticated = true in TOML overridden by env=false.
-    let w_port = free_loopback_port();
     let w_cfg = dir.path().join("worker.toml");
     std::fs::write(
         &w_cfg,
         format!(
             r#"
 version = 1
-listen_addr = "0.0.0.0:{w_port}"
+listen_addr = "0.0.0.0:0"
 data_dir = "{}"
 allow_unauthenticated = true
 "#,
@@ -152,16 +226,14 @@ allow_unauthenticated = true
 #[test]
 fn server_and_worker_start_cleanly_from_toml_config() {
     let dir = tempfile::tempdir().unwrap();
-    let grpc_port = free_loopback_port();
-    let http_port = free_loopback_port();
     let s_cfg = dir.path().join("server-ok.toml");
     std::fs::write(
         &s_cfg,
         format!(
             r#"
 version = 1
-grpc_addr = "127.0.0.1:{grpc_port}"
-http_addr = "127.0.0.1:{http_port}"
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
 data_dir = "{}"
 max_concurrent_runs = 4
 gc_interval_secs = 0
@@ -178,41 +250,46 @@ scheduler_tick_secs = 0
         std::fs::set_permissions(&s_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    let mut srv = Command::new(server_bin())
-        .args(["--config", s_cfg.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let s_stdout_path = dir.path().join("server.stdout.log");
+    let s_stderr_path = dir.path().join("server.stderr.log");
+    let s_stdout = std::fs::File::create(&s_stdout_path).unwrap();
+    let s_stderr = std::fs::File::create(&s_stderr_path).unwrap();
+    let mut srv = ChildGuard {
+        child: Command::new(server_bin())
+            .env("RUST_LOG", "info")
+            .args(["--config", s_cfg.to_str().unwrap()])
+            .stdout(Stdio::from(s_stdout))
+            .stderr(Stdio::from(s_stderr))
+            .spawn()
+            .unwrap(),
+    };
 
+    let bound_http = wait_for_logged_addr(
+        &mut srv.child,
+        "sumex-server",
+        "http_addr",
+        &s_stdout_path,
+        &s_stderr_path,
+    );
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut ready = false;
     while Instant::now() < deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", http_port)).is_ok() {
+        if std::net::TcpStream::connect(bound_http).is_ok() {
             ready = true;
             break;
         }
-        if let Some(status) = srv.try_wait().unwrap() {
-            let out = srv.wait_with_output().unwrap();
-            panic!(
-                "sumex-server exited early ({status}): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = srv.kill();
-    let _ = srv.wait();
-    assert!(ready, "sumex-server failed to listen on port {http_port}");
+    drop(srv);
+    assert!(ready, "sumex-server failed to listen on {bound_http}");
 
-    let w_port = free_loopback_port();
     let w_cfg = dir.path().join("worker-ok.toml");
     std::fs::write(
         &w_cfg,
         format!(
             r#"
 version = 1
-listen_addr = "127.0.0.1:{w_port}"
+listen_addr = "127.0.0.1:0"
 data_dir = "{}"
 pool = "toml-pool"
 max_slots = 2
@@ -227,30 +304,36 @@ max_slots = 2
         std::fs::set_permissions(&w_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
-    let mut wrk = Command::new(worker_bin())
-        .env("SUMEX_CONFIG", &w_cfg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let w_stdout_path = dir.path().join("worker.stdout.log");
+    let w_stderr_path = dir.path().join("worker.stderr.log");
+    let w_stdout = std::fs::File::create(&w_stdout_path).unwrap();
+    let w_stderr = std::fs::File::create(&w_stderr_path).unwrap();
+    let mut wrk = ChildGuard {
+        child: Command::new(worker_bin())
+            .env("RUST_LOG", "info")
+            .env("SUMEX_CONFIG", &w_cfg)
+            .stdout(Stdio::from(w_stdout))
+            .stderr(Stdio::from(w_stderr))
+            .spawn()
+            .unwrap(),
+    };
 
+    let bound_worker = wait_for_logged_addr(
+        &mut wrk.child,
+        "sumex-worker",
+        "listen_addr",
+        &w_stdout_path,
+        &w_stderr_path,
+    );
     let w_deadline = Instant::now() + Duration::from_secs(10);
     let mut w_ready = false;
     while Instant::now() < w_deadline {
-        if std::net::TcpStream::connect(("127.0.0.1", w_port)).is_ok() {
+        if std::net::TcpStream::connect(bound_worker).is_ok() {
             w_ready = true;
             break;
         }
-        if let Some(status) = wrk.try_wait().unwrap() {
-            let out = wrk.wait_with_output().unwrap();
-            panic!(
-                "sumex-worker exited early ({status}): {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(25));
     }
-    let _ = wrk.kill();
-    let _ = wrk.wait();
-    assert!(w_ready, "sumex-worker failed to listen on port {w_port}");
+    drop(wrk);
+    assert!(w_ready, "sumex-worker failed to listen on {bound_worker}");
 }
