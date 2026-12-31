@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::path::Path;
 
@@ -45,10 +45,6 @@ pub(super) fn parse_tsc_text(
         let file = normalize_workspace_rel_path(&cap[1], workspace_root);
         let line_no: Option<usize> = cap[2].parse().ok();
         let col: Option<usize> = cap[3].parse().ok();
-        let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
-        let symbol_signature = ast_context
-            .as_ref()
-            .and_then(|c| c.enclosing_symbol.clone());
         diags.push(DistilledDiagnostic {
             id: format!("diag_{}", diags.len() + 1),
             severity: "error".to_string(),
@@ -58,8 +54,8 @@ pub(super) fn parse_tsc_text(
             line: line_no,
             column: col,
             end_line: line_no,
-            symbol_signature,
-            ast_context,
+            symbol_signature: None,
+            ast_context: None,
             message: msg_parts.join(" | "),
             clean_stack_trace: vec![],
             hint: None,

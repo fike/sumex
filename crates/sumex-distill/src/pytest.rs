@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::path::Path;
 
@@ -121,7 +121,6 @@ pub(super) fn parse_pytest_text(
             };
 
             if seen.insert((seen_key, line_no, message.clone())) {
-                let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
                 diags.push(DistilledDiagnostic {
                     id: format!("diag_{}", diags.len() + 1),
                     severity: "error".to_string(),
@@ -131,10 +130,8 @@ pub(super) fn parse_pytest_text(
                     line: line_no,
                     column: None,
                     end_line: line_no,
-                    symbol_signature: ast_context
-                        .as_ref()
-                        .and_then(|c| c.enclosing_symbol.clone()),
-                    ast_context,
+                    symbol_signature: None,
+                    ast_context: None,
                     message,
                     clean_stack_trace: vec![],
                     hint: None,
@@ -152,7 +149,6 @@ pub(super) fn parse_pytest_text(
             let code = cap[4].to_string();
             let message = cap[5].trim().to_string();
             if seen.insert((seen_key, line_no, message.clone())) {
-                let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
                 diags.push(DistilledDiagnostic {
                     id: format!("diag_{}", diags.len() + 1),
                     severity: "error".to_string(),
@@ -162,10 +158,8 @@ pub(super) fn parse_pytest_text(
                     line: line_no,
                     column: col,
                     end_line: line_no,
-                    symbol_signature: ast_context
-                        .as_ref()
-                        .and_then(|c| c.enclosing_symbol.clone()),
-                    ast_context,
+                    symbol_signature: None,
+                    ast_context: None,
                     message,
                     clean_stack_trace: vec![],
                     hint: None,
@@ -188,12 +182,6 @@ pub(super) fn parse_pytest_text(
                 exc_line_re,
             );
             if seen.insert((seen_key, line_no, exc_line.clone())) {
-                let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
-                let sym = func_name.or_else(|| {
-                    ast_context
-                        .as_ref()
-                        .and_then(|c| c.enclosing_symbol.clone())
-                });
                 diags.push(DistilledDiagnostic {
                     id: format!("diag_{}", diags.len() + 1),
                     severity: "error".to_string(),
@@ -203,8 +191,8 @@ pub(super) fn parse_pytest_text(
                     line: line_no,
                     column: None,
                     end_line: line_no,
-                    symbol_signature: sym,
-                    ast_context,
+                    symbol_signature: func_name,
+                    ast_context: None,
                     message: exc_line,
                     clean_stack_trace: vec![],
                     hint: None,

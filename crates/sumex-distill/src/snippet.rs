@@ -219,6 +219,7 @@ impl SnippetCache {
     }
 }
 
+#[cfg(test)]
 pub(super) fn extract_snippet(
     workspace_root: Option<&Path>,
     file: Option<&str>,
@@ -226,4 +227,27 @@ pub(super) fn extract_snippet(
 ) -> Option<AstContext> {
     let mut cache = SnippetCache::new(workspace_root);
     cache.extract_snippet(file, line)
+}
+
+pub(super) fn enrich_diagnostics_with_snippets(
+    diags: &mut [DistilledDiagnostic],
+    workspace_root: Option<&Path>,
+    max_diagnostics: usize,
+) {
+    let Some(root) = workspace_root else {
+        return;
+    };
+    let mut cache: Option<SnippetCache> = None;
+    for diag in diags.iter_mut().take(max_diagnostics) {
+        if diag.ast_context.is_some() {
+            continue;
+        }
+        let cache_ref = cache.get_or_insert_with(|| SnippetCache::new(Some(root)));
+        if let Some(ctx) = cache_ref.extract_snippet(diag.file.as_deref(), diag.line) {
+            if diag.symbol_signature.is_none() {
+                diag.symbol_signature = ctx.enclosing_symbol.clone();
+            }
+            diag.ast_context = Some(ctx);
+        }
+    }
 }

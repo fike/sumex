@@ -3654,7 +3654,17 @@ runtime.gopanic(...)
 exit status 2
 \tpkg/a/shared_test.go:3 +0x2b
 ";
-        let diags = go::parse_go_text(log, Some(dir.path()));
+        let diags = registry::DiagnosticParserRegistry::builtin()
+            .parse_for_kind(
+                &DistillerKind::Go,
+                &registry::ParserInput {
+                    stdout: log,
+                    stderr: "",
+                    combined: log,
+                    workspace_root: Some(dir.path()),
+                },
+            )
+            .diagnostics;
         assert_eq!(diags.len(), 7, "{diags:?}");
 
         assert_eq!(diags[0].code.as_deref(), Some("panic"));
@@ -3884,5 +3894,195 @@ sum-boom
             auto_jest.diagnostics[0].symbol_signature.as_deref(),
             Some("renders")
         );
+    }
+
+    #[test]
+    fn issue_423_shared_snippet_cache_and_parse_with_limit_all_parsers() {
+        use crate::registry::{DiagnosticParserRegistry, ParserInput};
+        use crate::snippet::enrich_diagnostics_with_snippets;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn alpha() {\n    panic!(\"a\");\n}\npub fn beta() {\n    panic!(\"b\");\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/app.ts"),
+            "export function first(): number {\n  return 1;\n}\nexport function second(): string {\n  return 'x';\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/app.test.js"),
+            "function caseOne() {\n  expect(1).toBe(2);\n}\nfunction caseTwo() {\n  expect(3).toBe(4);\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/mod.py"),
+            "def py_one():\n    assert False\n\ndef py_two():\n    assert False\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/main.go"),
+            "package main\nfunc GoOne() {\n    println(1)\n}\nfunc GoTwo() {\n    println(2)\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/App.java"),
+            "class App {\n  void first() {}\n  void second() {}\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("src/err.txt"),
+            "def txt_one():\n    bad1\ndef txt_two():\n    bad2\n",
+        )
+        .unwrap();
+
+        // Direct edge-case tests for `enrich_diagnostics_with_snippets`.
+        let mk_diag = |id: &str, file: &str, line: usize, sig: Option<&str>| DistilledDiagnostic {
+            id: id.into(),
+            severity: "error".into(),
+            category: "compile_error".into(),
+            code: None,
+            file: Some(file.into()),
+            line: Some(line),
+            column: None,
+            end_line: Some(line),
+            symbol_signature: sig.map(String::from),
+            ast_context: None,
+            message: "msg".into(),
+            clean_stack_trace: vec![],
+            hint: None,
+        };
+        let mut empty: Vec<DistilledDiagnostic> = vec![];
+        enrich_diagnostics_with_snippets(&mut empty, Some(ws), 5);
+        assert!(empty.is_empty());
+
+        let mut no_ws = vec![mk_diag("diag_1", "src/lib.rs", 2, None)];
+        enrich_diagnostics_with_snippets(&mut no_ws, None, 5);
+        assert!(no_ws[0].ast_context.is_none());
+
+        let mut zero_lim = vec![mk_diag("diag_1", "src/lib.rs", 2, None)];
+        enrich_diagnostics_with_snippets(&mut zero_lim, Some(ws), 0);
+        assert!(zero_lim[0].ast_context.is_none());
+
+        let preset_ctx = AstContext {
+            enclosing_symbol: Some("keep_me".into()),
+            snippet: "custom".into(),
+        };
+        let mut diags = vec![
+            DistilledDiagnostic {
+                ast_context: Some(preset_ctx),
+                ..mk_diag("diag_1", "src/lib.rs", 2, None)
+            },
+            mk_diag("diag_2", "src/lib.rs", 2, Some("explicit_sig")),
+            mk_diag("diag_3", "src/lib.rs", 5, None),
+            mk_diag("diag_4", "src/lib.rs", 5, None),
+        ];
+        enrich_diagnostics_with_snippets(&mut diags, Some(ws), 3);
+        assert_eq!(
+            diags[0].ast_context.as_ref().map(|c| c.snippet.as_str()),
+            Some("custom")
+        );
+        assert!(diags[1].ast_context.is_some());
+        assert_eq!(diags[1].symbol_signature.as_deref(), Some("explicit_sig"));
+        assert!(diags[2].ast_context.is_some());
+        assert!(
+            diags[2]
+                .symbol_signature
+                .as_deref()
+                .is_some_and(|s| s.contains("beta")),
+            "{:?}",
+            diags[2]
+        );
+        assert!(diags[3].ast_context.is_none());
+
+        let reg = DiagnosticParserRegistry::builtin();
+        let cases: Vec<(DistillerKind, &str, &str)> = vec![
+            (
+                DistillerKind::Junit,
+                "[ERROR] src/App.java:[2,3] err one\n[ERROR] src/App.java:[3,3] err two\n",
+                "",
+            ),
+            (
+                DistillerKind::Cargo,
+                "error[E0001]: one\n --> src/lib.rs:2:5\nerror[E0002]: two\n --> src/lib.rs:5:5\n",
+                "",
+            ),
+            (
+                DistillerKind::Tsc,
+                "src/app.ts(2,3): error TS2322: first\nsrc/app.ts(5,3): error TS2322: second\n",
+                "",
+            ),
+            (
+                DistillerKind::Jest,
+                "FAIL src/app.test.js\n  ● case one\n    expect(1).toBe(2)\n    at caseOne (src/app.test.js:2:3)\n  ● case two\n    expect(3).toBe(4)\n    at caseTwo (src/app.test.js:5:3)\n",
+                "",
+            ),
+            (
+                DistillerKind::Pytest,
+                "src/mod.py:2:1: E501 first\nsrc/mod.py:5:1: E501 second\n",
+                "",
+            ),
+            (
+                DistillerKind::Go,
+                "src/main.go:3:5: first\nsrc/main.go:6:5: second\n",
+                "",
+            ),
+            (
+                DistillerKind::Generic,
+                "src/err.txt:2:1: error: first\nsrc/err.txt:4:1: error: second\n",
+                "",
+            ),
+        ];
+
+        for (kind, stdout, stderr) in cases {
+            let combined = format!("{stdout}{stderr}");
+            let input = ParserInput {
+                stdout,
+                stderr,
+                combined: &combined,
+                workspace_root: Some(ws),
+            };
+            let limited = reg.parse_for_kind_with_limit(&kind, &input, 1);
+            assert_eq!(limited.diagnostics.len(), 2, "kind={kind:?}");
+            assert!(
+                limited.diagnostics[0].ast_context.is_some(),
+                "kind={kind:?} diag0={:?}",
+                limited.diagnostics[0]
+            );
+            assert!(
+                limited.diagnostics[1].ast_context.is_none(),
+                "kind={kind:?} diag1={:?}",
+                limited.diagnostics[1]
+            );
+
+            let full = reg.parse_for_kind(&kind, &input);
+            assert_eq!(full.diagnostics.len(), 2, "kind={kind:?}");
+            assert!(full.diagnostics[0].ast_context.is_some(), "kind={kind:?}");
+            assert!(full.diagnostics[1].ast_context.is_some(), "kind={kind:?}");
+
+            let direct = reg.get(kind.as_str()).unwrap().parse(&input);
+            assert_eq!(direct.diagnostics.len(), 2, "kind={kind:?}");
+            assert!(direct.diagnostics[0].ast_context.is_some(), "kind={kind:?}");
+            assert!(direct.diagnostics[1].ast_context.is_some(), "kind={kind:?}");
+
+            let report = distill_output(&DistillRequest {
+                run_id: "r",
+                step_id: "s",
+                kind: &kind,
+                raw_stdout: stdout.as_bytes(),
+                raw_stderr: stderr.as_bytes(),
+                raw_log_cas_hash: "sha256:x",
+                workspace_root: Some(ws),
+                max_diagnostics: 1,
+                max_tokens: None,
+            });
+            assert_eq!(report.truncated_count, 1, "kind={kind:?}");
+            assert_eq!(report.diagnostics.len(), 1, "kind={kind:?}");
+            assert!(report.diagnostics[0].ast_context.is_some(), "kind={kind:?}");
+        }
     }
 }

@@ -8,6 +8,7 @@ use super::jest::parse_jest_vitest_text;
 use super::junit::{parse_junit_xml, parse_maven_gradle_javac_text};
 use super::pytest::parse_pytest_text;
 use super::sarif::{parse_sarif_json_in_workspace, parse_sarif_json_in_workspace_limited};
+use super::snippet::enrich_diagnostics_with_snippets;
 use super::tsc::parse_tsc_text;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -250,48 +251,65 @@ impl DiagnosticParser for JunitParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
-        if let Some(diagnostics) = parse_junit_xml(input.stdout, input.workspace_root) {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let mut outcome = if let Some(diagnostics) =
+            parse_junit_xml(input.stdout, input.workspace_root)
+        {
             if !diagnostics.is_empty() {
-                return ParseOutcome {
+                ParseOutcome {
                     diagnostics,
                     suppress_tail_fallback: true,
-                };
-            }
-            if !input.stderr.trim().is_empty() {
+                }
+            } else if !input.stderr.trim().is_empty() {
                 if let Some(stderr_xml) = parse_junit_xml(input.stderr, input.workspace_root)
                     && !stderr_xml.is_empty()
                 {
-                    return ParseOutcome {
+                    ParseOutcome {
                         diagnostics: stderr_xml,
                         suppress_tail_fallback: true,
-                    };
+                    }
+                } else {
+                    ParseOutcome {
+                        diagnostics: parse_maven_gradle_javac_text(
+                            input.stderr,
+                            input.workspace_root,
+                        ),
+                        suppress_tail_fallback: false,
+                    }
                 }
-                return ParseOutcome {
-                    diagnostics: parse_maven_gradle_javac_text(input.stderr, input.workspace_root),
-                    suppress_tail_fallback: false,
-                };
+            } else {
+                ParseOutcome {
+                    diagnostics: vec![],
+                    suppress_tail_fallback: true,
+                }
             }
-            return ParseOutcome {
-                diagnostics: vec![],
-                suppress_tail_fallback: true,
-            };
-        }
-        if let Some(diagnostics) = parse_junit_xml(input.stderr, input.workspace_root) {
+        } else if let Some(diagnostics) = parse_junit_xml(input.stderr, input.workspace_root) {
             if !diagnostics.is_empty() || input.stdout.trim().is_empty() {
-                return ParseOutcome {
+                ParseOutcome {
                     diagnostics,
                     suppress_tail_fallback: true,
-                };
+                }
+            } else {
+                ParseOutcome {
+                    diagnostics: parse_maven_gradle_javac_text(input.stdout, input.workspace_root),
+                    suppress_tail_fallback: false,
+                }
             }
-            return ParseOutcome {
-                diagnostics: parse_maven_gradle_javac_text(input.stdout, input.workspace_root),
+        } else {
+            ParseOutcome {
+                diagnostics: parse_maven_gradle_javac_text(input.combined, input.workspace_root),
                 suppress_tail_fallback: false,
-            };
-        }
-        ParseOutcome {
-            diagnostics: parse_maven_gradle_javac_text(input.combined, input.workspace_root),
-            suppress_tail_fallback: false,
-        }
+            }
+        };
+        enrich_diagnostics_with_snippets(
+            &mut outcome.diagnostics,
+            input.workspace_root,
+            max_diagnostics,
+        );
+        outcome
     }
 
     fn is_confident_auto_match(&self, outcome: &ParseOutcome) -> bool {
@@ -311,6 +329,10 @@ impl DiagnosticParser for CargoParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
         let mut diagnostics = parse_cargo_json(input.stdout, input.workspace_root);
         let test_diags = parse_cargo_test_text(input.combined, input.workspace_root);
         diagnostics.extend(test_diags);
@@ -320,6 +342,7 @@ impl DiagnosticParser for CargoParser {
         for (idx, d) in diagnostics.iter_mut().enumerate() {
             d.id = format!("diag_{}", idx + 1);
         }
+        enrich_diagnostics_with_snippets(&mut diagnostics, input.workspace_root, max_diagnostics);
         ParseOutcome {
             diagnostics,
             suppress_tail_fallback: false,
@@ -346,8 +369,14 @@ impl DiagnosticParser for TscParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let mut diagnostics = parse_tsc_text(input.combined, input.workspace_root);
+        enrich_diagnostics_with_snippets(&mut diagnostics, input.workspace_root, max_diagnostics);
         ParseOutcome {
-            diagnostics: parse_tsc_text(input.combined, input.workspace_root),
+            diagnostics,
             suppress_tail_fallback: false,
         }
     }
@@ -369,8 +398,14 @@ impl DiagnosticParser for JestParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let mut diagnostics = parse_jest_vitest_text(input.combined, input.workspace_root);
+        enrich_diagnostics_with_snippets(&mut diagnostics, input.workspace_root, max_diagnostics);
         ParseOutcome {
-            diagnostics: parse_jest_vitest_text(input.combined, input.workspace_root),
+            diagnostics,
             suppress_tail_fallback: false,
         }
     }
@@ -388,8 +423,14 @@ impl DiagnosticParser for PytestParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let mut diagnostics = parse_pytest_text(input.combined, input.workspace_root);
+        enrich_diagnostics_with_snippets(&mut diagnostics, input.workspace_root, max_diagnostics);
         ParseOutcome {
-            diagnostics: parse_pytest_text(input.combined, input.workspace_root),
+            diagnostics,
             suppress_tail_fallback: false,
         }
     }
@@ -407,8 +448,14 @@ impl DiagnosticParser for GoParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let mut diagnostics = parse_go_text(input.combined, input.workspace_root);
+        enrich_diagnostics_with_snippets(&mut diagnostics, input.workspace_root, max_diagnostics);
         ParseOutcome {
-            diagnostics: parse_go_text(input.combined, input.workspace_root),
+            diagnostics,
             suppress_tail_fallback: false,
         }
     }
@@ -426,8 +473,14 @@ impl DiagnosticParser for GenericParser {
     }
 
     fn parse(&self, input: &ParserInput<'_>) -> ParseOutcome {
+        self.parse_with_limit(input, usize::MAX)
+    }
+
+    fn parse_with_limit(&self, input: &ParserInput<'_>, max_diagnostics: usize) -> ParseOutcome {
+        let mut diagnostics = parse_generic(input.combined, input.workspace_root);
+        enrich_diagnostics_with_snippets(&mut diagnostics, input.workspace_root, max_diagnostics);
         ParseOutcome {
-            diagnostics: parse_generic(input.combined, input.workspace_root),
+            diagnostics,
             suppress_tail_fallback: false,
         }
     }

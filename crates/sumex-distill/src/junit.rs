@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -238,7 +238,7 @@ fn push_junit_failure(
         (true, false) => Some(test_name.to_string()),
         (true, true) => None,
     };
-    let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
+    let ast_context = None;
 
     diags.push(DistilledDiagnostic {
         id: format!("diag_{}", diags.len() + 1),
@@ -524,10 +524,6 @@ pub(super) fn parse_maven_gradle_javac_text(
             let file = normalize_workspace_rel_path(&cap[1], workspace_root);
             let line_no = cap[2].parse::<usize>().ok();
             let col_no = cap[3].parse::<usize>().ok();
-            let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
-            let sym = ast_context
-                .as_ref()
-                .and_then(|c| c.enclosing_symbol.clone());
             diags.push(DistilledDiagnostic {
                 id: format!("diag_{}", diags.len() + 1),
                 severity: "error".to_string(),
@@ -537,8 +533,8 @@ pub(super) fn parse_maven_gradle_javac_text(
                 line: line_no,
                 column: col_no,
                 end_line: line_no,
-                symbol_signature: sym,
-                ast_context,
+                symbol_signature: None,
+                ast_context: None,
                 message: cap[4].trim().to_string(),
                 clean_stack_trace: vec![],
                 hint: None,
@@ -550,10 +546,6 @@ pub(super) fn parse_maven_gradle_javac_text(
             let file = normalize_workspace_rel_path(&cap[1], workspace_root);
             let line_no = cap[2].parse::<usize>().ok();
             let col_no = cap.get(3).and_then(|m| m.as_str().parse::<usize>().ok());
-            let ast_context = extract_snippet(workspace_root, file.as_deref(), line_no);
-            let sym = ast_context
-                .as_ref()
-                .and_then(|c| c.enclosing_symbol.clone());
             diags.push(DistilledDiagnostic {
                 id: format!("diag_{}", diags.len() + 1),
                 severity: "error".to_string(),
@@ -563,8 +555,8 @@ pub(super) fn parse_maven_gradle_javac_text(
                 line: line_no,
                 column: col_no,
                 end_line: line_no,
-                symbol_signature: sym,
-                ast_context,
+                symbol_signature: None,
+                ast_context: None,
                 message: cap[4].trim().to_string(),
                 clean_stack_trace: vec![],
                 hint: None,
@@ -616,7 +608,6 @@ pub(super) fn parse_maven_gradle_javac_text(
                 .split_once(':')
                 .map(|(h, _)| short_java_type(h))
                 .filter(|s| s.ends_with("Error") || s.ends_with("Exception"));
-            let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
             diags.push(DistilledDiagnostic {
                 id: format!("diag_{}", diags.len() + 1),
                 severity: "error".to_string(),
@@ -627,7 +618,7 @@ pub(super) fn parse_maven_gradle_javac_text(
                 column: None,
                 end_line: line,
                 symbol_signature: Some(format!("{}#{method}", short_java_type(&cls))),
-                ast_context,
+                ast_context: None,
                 message: msg_line,
                 clean_stack_trace,
                 hint: None,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -493,14 +493,6 @@ pub(super) fn parse_go_text(text: &str, workspace_root: Option<&Path>) -> Vec<Di
 
     flush_go_panic(&mut active_panic, &mut diags);
     resolve_subpackage_go_files(&mut diags, workspace_root);
-    for d in &mut diags {
-        if let Some(ctx) = extract_snippet(workspace_root, d.file.as_deref(), d.line) {
-            if d.symbol_signature.is_none() {
-                d.symbol_signature = ctx.enclosing_symbol.clone();
-            }
-            d.ast_context = Some(ctx);
-        }
-    }
 
     diags
 }

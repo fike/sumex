@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::collections::HashSet;
 use std::path::Path;
@@ -35,15 +35,7 @@ fn push_panic_diagnostic(
     let line = line_str.parse::<usize>().ok();
     let col = col_str.parse::<usize>().ok();
     let clean_stack_trace = parse_rust_backtrace_frames(backtrace_lines, workspace_root);
-    let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
-    let symbol_signature = test_name
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .or_else(|| {
-            ast_context
-                .as_ref()
-                .and_then(|c| c.enclosing_symbol.clone())
-        });
+    let symbol_signature = test_name.filter(|s| !s.is_empty()).map(String::from);
     diags.push(DistilledDiagnostic {
         id: format!("diag_{}", diags.len() + 1),
         severity: "error".to_string(),
@@ -54,7 +46,7 @@ fn push_panic_diagnostic(
         column: col,
         end_line: line,
         symbol_signature,
-        ast_context,
+        ast_context: None,
         message,
         clean_stack_trace,
         hint: None,
@@ -450,10 +442,6 @@ pub(super) fn parse_cargo_json(
             })
             .map(String::from);
 
-        let ast_context = extract_snippet(workspace_root, file.as_deref(), line_num);
-        let symbol_signature = ast_context
-            .as_ref()
-            .and_then(|c| c.enclosing_symbol.clone());
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
             id,
@@ -464,8 +452,8 @@ pub(super) fn parse_cargo_json(
             line: line_num,
             column: col,
             end_line,
-            symbol_signature,
-            ast_context,
+            symbol_signature: None,
+            ast_context: None,
             message: text,
             clean_stack_trace: vec![],
             hint,
@@ -513,10 +501,6 @@ pub(super) fn parse_rustc_text(
             } else {
                 (None, None, None)
             };
-        let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
-        let symbol_signature = ast_context
-            .as_ref()
-            .and_then(|c| c.enclosing_symbol.clone());
         let id = format!("diag_{}", diags.len() + 1);
         diags.push(DistilledDiagnostic {
             id,
@@ -527,8 +511,8 @@ pub(super) fn parse_rustc_text(
             line,
             column: col,
             end_line: line,
-            symbol_signature,
-            ast_context,
+            symbol_signature: None,
+            ast_context: None,
             message,
             clean_stack_trace: vec![],
             hint: None,

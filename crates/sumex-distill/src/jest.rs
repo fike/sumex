@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::DistilledDiagnostic;
-use super::snippet::{extract_snippet, normalize_workspace_rel_path};
+use super::snippet::normalize_workspace_rel_path;
 use regex::Regex;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -95,14 +95,7 @@ fn finalize_jest_block(
         )
     };
     let clean_stack_trace = selected.into_iter().map(|f| f.formatted.clone()).collect();
-    let ast_context = extract_snippet(workspace_root, file.as_deref(), line);
-    let symbol_signature = if title.is_empty() {
-        ast_context
-            .as_ref()
-            .and_then(|c| c.enclosing_symbol.clone())
-    } else {
-        Some(title)
-    };
+    let symbol_signature = (!title.is_empty()).then_some(title);
     let category = if matches!(code.as_deref(), Some("SyntaxError" | "TypeError"))
         && symbol_signature
             .as_deref()
@@ -123,7 +116,7 @@ fn finalize_jest_block(
         column: col,
         end_line: line,
         symbol_signature,
-        ast_context,
+        ast_context: None,
         message,
         clean_stack_trace,
         hint: None,
