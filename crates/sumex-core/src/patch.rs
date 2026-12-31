@@ -14,8 +14,9 @@ pub use cache::{
 };
 pub use diff_parse::{contains_git_binary_patch, extract_touched_paths_from_diff};
 pub use git::{
-    SCRUBBED_GIT_ENV_VARS, is_safe_repo_slug, is_scrubbed_git_config_env, is_valid_git_oid,
-    safe_directory_for_path, scrub_git_env,
+    DEFAULT_GIT_LOCAL_TIMEOUT, DEFAULT_GIT_MAX_STDERR_BYTES, DEFAULT_GIT_MAX_STDOUT_BYTES,
+    DEFAULT_GIT_TAR_TIMEOUT, SCRUBBED_GIT_ENV_VARS, is_safe_repo_slug, is_scrubbed_git_config_env,
+    is_valid_git_oid, run_command_with_timeout, safe_directory_for_path, scrub_git_env,
 };
 pub use index::{
     ActionKeyInputs, WorkspaceFileIndex, default_action_platform, read_full_unix_mode,
@@ -2151,6 +2152,86 @@ mod tests {
                 msg.len()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_406_bounded_command_and_tar_pipeline_timeouts_kill_children() {
+        let ok_out = run_command_with_timeout(
+            std::process::Command::new("printf").arg("hi"),
+            std::time::Duration::from_secs(2),
+            2,
+            1024,
+        )
+        .unwrap();
+        assert!(ok_out.status.success());
+        assert_eq!(ok_out.stdout, b"hi");
+
+        let exact_cap_err = run_command_with_timeout(
+            std::process::Command::new("printf").arg("hi"),
+            std::time::Duration::from_secs(2),
+            1,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(exact_cap_err.kind(), std::io::ErrorKind::InvalidData);
+
+        let cap_err = run_command_with_timeout(
+            std::process::Command::new("printf").arg("abcdef"),
+            std::time::Duration::from_secs(2),
+            3,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(cap_err.kind(), std::io::ErrorKind::InvalidData);
+
+        let sleeper = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let sleeper_pid = sleeper.id();
+        drop(super::git::ChildKillGuard::new(sleeper));
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &sleeper_pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "ChildKillGuard must kill and reap child");
+
+        let mut done_child = std::process::Command::new("true").spawn().unwrap();
+        let _ = done_child.wait().unwrap();
+        let mut disarmed_guard = super::git::ChildKillGuard::new(done_child);
+        assert!(disarmed_guard.as_mut().is_some());
+        disarmed_guard.disarm();
+        assert!(disarmed_guard.as_mut().is_none());
+
+        let t0 = std::time::Instant::now();
+        let timeout_err = run_command_with_timeout(
+            std::process::Command::new("sleep").arg("5"),
+            std::time::Duration::from_millis(120),
+            1024,
+            1024,
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(3));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stalled_producer = std::process::Command::new("sleep")
+            .arg("5")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let t1 = std::time::Instant::now();
+        let pipe_err = super::git::run_streaming_tar_pipeline_with_timeout(
+            stalled_producer,
+            Path::new("cat"),
+            tmp.path(),
+            std::time::Duration::from_millis(120),
+        )
+        .unwrap_err();
+        assert!(pipe_err.to_string().contains("timed out"), "got {pipe_err}");
+        assert!(t1.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

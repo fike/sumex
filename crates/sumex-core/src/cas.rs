@@ -734,6 +734,90 @@ impl CasStore {
         execute_upsert_run(&self.pool, run, run.attempt_number, now).await
     }
 
+    /// Transitions a run from `QUEUED` to `RUNNING` without clobbering terminal states.
+    pub async fn mark_run_running_if_queued(&self, run_id: &str) -> Result<bool> {
+        let res =
+            sqlx::query("UPDATE runs SET state = 'RUNNING' WHERE run_id = ? AND state = 'QUEUED'")
+                .bind(run_id)
+                .execute(&self.pool)
+                .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// Inserts `run` if missing, or updates it only when the existing row is still active
+    /// (`QUEUED` or `RUNNING`), returning `true` when a row was inserted or updated.
+    pub async fn upsert_terminal_run_if_active(&self, run: &StoredRun) -> Result<bool> {
+        let now = unix_now_ms() as i64;
+        let eval_verdicts_json = if run.eval_verdicts_json.is_empty() {
+            "[]"
+        } else {
+            run.eval_verdicts_json.as_str()
+        };
+        let res = sqlx::query(
+            r#"
+            INSERT INTO runs
+                (run_id, repo_id, base_commit, virtual_tree_hash, state, patch_to_feedback_ms,
+                 policy_json, steps_json, diagnostics_json, provenance_cas_hash,
+                 provenance_bundle_cas_hash,
+                 actor_json, actor_id, actor_kind, model_name, session_id, attempt_number,
+                 tokens_saved, compute_vcpu_ms, cache_hits_exact, cache_hits_ast, cache_misses,
+                 eval_verdicts_json, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                repo_id = excluded.repo_id,
+                base_commit = excluded.base_commit,
+                virtual_tree_hash = excluded.virtual_tree_hash,
+                state = excluded.state,
+                patch_to_feedback_ms = excluded.patch_to_feedback_ms,
+                policy_json = excluded.policy_json,
+                steps_json = excluded.steps_json,
+                diagnostics_json = excluded.diagnostics_json,
+                provenance_cas_hash = excluded.provenance_cas_hash,
+                provenance_bundle_cas_hash = excluded.provenance_bundle_cas_hash,
+                actor_json = excluded.actor_json,
+                actor_id = excluded.actor_id,
+                actor_kind = excluded.actor_kind,
+                model_name = excluded.model_name,
+                session_id = excluded.session_id,
+                attempt_number = excluded.attempt_number,
+                tokens_saved = excluded.tokens_saved,
+                compute_vcpu_ms = excluded.compute_vcpu_ms,
+                cache_hits_exact = excluded.cache_hits_exact,
+                cache_hits_ast = excluded.cache_hits_ast,
+                cache_misses = excluded.cache_misses,
+                eval_verdicts_json = excluded.eval_verdicts_json
+            WHERE runs.state IN ('QUEUED', 'RUNNING')
+            "#,
+        )
+        .bind(&run.run_id)
+        .bind(&run.repo_id)
+        .bind(&run.base_commit)
+        .bind(&run.virtual_tree_hash)
+        .bind(&run.state)
+        .bind(run.patch_to_feedback_ms as i64)
+        .bind(&run.policy_json)
+        .bind(&run.steps_json)
+        .bind(&run.diagnostics_json)
+        .bind(&run.provenance_cas_hash)
+        .bind(&run.provenance_bundle_cas_hash)
+        .bind(&run.actor_json)
+        .bind(&run.actor_id)
+        .bind(&run.actor_kind)
+        .bind(&run.model_name)
+        .bind(&run.session_id)
+        .bind(run.attempt_number as i64)
+        .bind(run.tokens_saved as i64)
+        .bind(run.compute_vcpu_ms as i64)
+        .bind(run.cache_hits_exact as i64)
+        .bind(run.cache_hits_ast as i64)
+        .bind(run.cache_misses as i64)
+        .bind(eval_verdicts_json)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
     /// Atomically assigns the next per-session `attempt_number` inside `BEGIN IMMEDIATE`
     /// and upserts `run` while preserving `created_at` on updates.
     pub async fn upsert_run_with_attempt(&self, run: &StoredRun) -> Result<u64> {
@@ -5921,6 +6005,81 @@ mod tests {
         assert_ne!(overwritten.cas_hash, healed.cas_hash);
         let (_, data2) = cas.get_compiler_cache_entry(key).await.unwrap().unwrap();
         assert_eq!(data2, b"auth-overwrite");
+    }
+
+    #[tokio::test]
+    async fn issue_406_conditional_run_state_transitions_protect_terminal_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path()).await.unwrap();
+        let mk_run = |run_id: &str, state: &str, ms: u64| StoredRun {
+            run_id: run_id.into(),
+            repo_id: "org/repo".into(),
+            base_commit: "abc123".into(),
+            virtual_tree_hash: "tree".into(),
+            state: state.into(),
+            patch_to_feedback_ms: ms,
+            policy_json: "{}".into(),
+            steps_json: "[]".into(),
+            diagnostics_json: "[]".into(),
+            provenance_cas_hash: String::new(),
+            provenance_bundle_cas_hash: String::new(),
+            actor_json: "{}".into(),
+            actor_id: "u1".into(),
+            actor_kind: "human".into(),
+            model_name: None,
+            session_id: None,
+            attempt_number: 1,
+            tokens_saved: 0,
+            compute_vcpu_ms: 0,
+            cache_hits_exact: 0,
+            cache_hits_ast: 0,
+            cache_misses: 0,
+            eval_verdicts_json: String::new(),
+        };
+
+        // 1. Missing row inserts via upsert_terminal_run_if_active.
+        assert!(
+            cas.upsert_terminal_run_if_active(&mk_run("r-miss", "FAILED", 11))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            cas.get_run("r-miss").await.unwrap().unwrap().state,
+            "FAILED"
+        );
+        // Must NOT overwrite terminal rows.
+        for term in ["PASSED", "FAILED", "CANCELLED", "BLOCKED_BY_POLICY"] {
+            let id = format!("r-term-{term}");
+            cas.upsert_run(&mk_run(&id, term, 5)).await.unwrap();
+            assert!(!cas.mark_run_running_if_queued(&id).await.unwrap());
+            assert!(
+                !cas.upsert_terminal_run_if_active(&mk_run(&id, "FAILED", 99))
+                    .await
+                    .unwrap()
+            );
+            let stored = cas.get_run(&id).await.unwrap().unwrap();
+            assert_eq!(stored.state, term);
+            assert_eq!(stored.patch_to_feedback_ms, 5);
+        }
+
+        // 2. QUEUED transitions to RUNNING exactly once, and both active states accept terminal update.
+        cas.upsert_run(&mk_run("r-active", "QUEUED", 0))
+            .await
+            .unwrap();
+        assert!(cas.mark_run_running_if_queued("r-active").await.unwrap());
+        assert!(!cas.mark_run_running_if_queued("r-active").await.unwrap());
+        assert_eq!(
+            cas.get_run("r-active").await.unwrap().unwrap().state,
+            "RUNNING"
+        );
+        assert!(
+            cas.upsert_terminal_run_if_active(&mk_run("r-active", "CANCELLED", 42))
+                .await
+                .unwrap()
+        );
+        let fin = cas.get_run("r-active").await.unwrap().unwrap();
+        assert_eq!(fin.state, "CANCELLED");
+        assert_eq!(fin.patch_to_feedback_ms, 42);
     }
 
     #[tokio::test]

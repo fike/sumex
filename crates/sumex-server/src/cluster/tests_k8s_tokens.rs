@@ -6353,6 +6353,7 @@ async fn issue_274_pool_b_intra_run_parallelism_fairness_eviction_and_multi_slot
             dispatch_slots: Some(dispatch_slots_for_worker(max_slots)),
             in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
             draining_for_yield: AtomicBool::new(false),
+            evict_when_idle: AtomicBool::new(false),
             in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(counter))),
             guard: std::sync::Mutex::new(Some(guard)),
         })
@@ -7259,11 +7260,11 @@ async fn pr_r1_l1_pin_boot_nonce_heartbeat_fifo_drain_and_pool_b_guards() {
     assert_eq!(rep_unpinned.entries_removed, 1);
     assert_eq!(l1.blob_count(), 0);
 
-    // retry_jitter_ms progression and cap.
-    assert_eq!(remote_runner::retry_jitter_ms(0), 50);
-    assert_eq!(remote_runner::retry_jitter_ms(1), 75);
-    assert_eq!(remote_runner::retry_jitter_ms(2), 100);
-    assert_eq!(remote_runner::retry_jitter_ms(5), 150);
+    // retry_jitter_ms progression, bounded jitter, and cap.
+    assert!((50..=75).contains(&remote_runner::retry_jitter_ms(0)));
+    assert!((75..=100).contains(&remote_runner::retry_jitter_ms(1)));
+    assert!((100..=125).contains(&remote_runner::retry_jitter_ms(2)));
+    assert!((150..=175).contains(&remote_runner::retry_jitter_ms(5)));
 
     // register_worker boot_nonce rotation prunes ONLY (worker_id, prev_gen) leases.
     let reg_rot = Arc::new(WorkerRegistry::new(cas.clone(), 30_000));
@@ -7609,6 +7610,7 @@ async fn pr_r1_l1_pin_boot_nonce_heartbeat_fifo_drain_and_pool_b_guards() {
                 dispatch_slots: Some(dispatch_slots_for_worker(1)),
                 in_flight_steps: Arc::new(AtomicUsize::new(0)),
                 draining_for_yield: AtomicBool::new(false),
+                evict_when_idle: AtomicBool::new(false),
                 in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::new(
                     AtomicU64::new(0),
                 )))),
@@ -8073,6 +8075,7 @@ async fn issue_304_pool_b_fairness_drain_and_progress_epoch() {
             dispatch_slots: Some(dispatch_slots_for_worker(2)),
             in_flight_steps: Arc::new(AtomicUsize::new(0)),
             draining_for_yield: AtomicBool::new(draining),
+            evict_when_idle: AtomicBool::new(false),
             in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::new(
                 AtomicU64::new(0),
             )))),
@@ -8507,6 +8510,7 @@ async fn issue_304_unready_ping_trips_circuit_breaker_and_existing_ping_retries_
         dispatch_slots: Some(dispatch_slots_for_worker(2)),
         in_flight_steps: Arc::new(AtomicUsize::new(2)),
         draining_for_yield: AtomicBool::new(false),
+        evict_when_idle: AtomicBool::new(false),
         in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::new(
             AtomicU64::new(0),
         )))),
@@ -9022,6 +9026,7 @@ async fn issue_359_pool_b_deadlock_handoff_half_open_and_multislot_cleanup() {
             dispatch_slots: Some(dispatch_slots_for_worker(1)),
             in_flight_steps: Arc::new(AtomicUsize::new(in_flight)),
             draining_for_yield: AtomicBool::new(false),
+            evict_when_idle: AtomicBool::new(false),
             in_flight_guard: std::sync::Mutex::new(Some(ClaimsInFlightGuard::enter(Arc::clone(
                 &r_a.claims_in_flight,
             )))),
@@ -9316,19 +9321,408 @@ async fn issue_359_pool_b_deadlock_handoff_half_open_and_multislot_cleanup() {
     tokio::time::timeout(Duration::from_secs(2), m2_ent.notified())
         .await
         .unwrap();
+    // D2: aborting one step on a 2-slot active claim preserves the claim for live sibling
+    // `ms-d2` until `ms-d2` finishes, then evicts and deletes the tainted claim once idle (#406).
     let del_d_before = st_d.deletes.load(Ordering::SeqCst);
     h_d1.abort();
     let _ = h_d1.await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        st_d.deletes.load(Ordering::SeqCst),
+        del_d_before,
+        "aborting one sibling must preserve shared multi-slot claim while sibling runs"
+    );
+    assert_eq!(r_d.pool_b_snapshot().claims_in_flight, 1);
+    m2_gate.notify_one();
     assert!(
-        r_d.pending_cleanup_task_count().await >= 1,
-        "aborting RPC guard must synchronously register cleanup task"
+        h_d2.await.unwrap().is_ok(),
+        "surviving sibling ms-d2 must complete cleanly"
     );
     r_d.drain_claim_cleanups(Duration::from_secs(2)).await;
     assert_eq!(st_d.deletes.load(Ordering::SeqCst), del_d_before + 1);
     assert_eq!(r_d.pool_b_snapshot().claims_in_flight, 0);
-    m2_gate.notify_one();
-    let _ = h_d2.await;
-    assert_eq!(st_d.deletes.load(Ordering::SeqCst), del_d_before + 1);
     k8s_d.abort();
     w_d.abort();
+}
+
+#[tokio::test]
+async fn issue_406_pool_b_sibling_cancel_and_non_fatal_error_preserve_shared_claim_until_idle() {
+    use tokio::sync::Notify;
+
+    struct ConfigurableWorker {
+        step_entered: HashMap<String, Arc<Notify>>,
+        step_gate: HashMap<String, Arc<Notify>>,
+        step_error: HashMap<String, tonic::Status>,
+    }
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for ConfigurableWorker {
+        async fn ping(
+            &self,
+            _: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "sb-406".into(),
+                backend: "local".into(),
+                kernel_release: "6.1".into(),
+                ready: true,
+                max_slots: 2,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            let step: sumex_core::StepSpec =
+                serde_json::from_str(&req.into_inner().step_spec_json).unwrap();
+            if let Some(ent) = self.step_entered.get(&step.id) {
+                ent.notify_one();
+            }
+            if let Some(gate) = self.step_gate.get(&step.id) {
+                gate.notified().await;
+            }
+            if let Some(st) = self.step_error.get(&step.id) {
+                return Err(st.clone());
+            }
+            Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                exit_code: 0,
+                worker_id: "sb-406".into(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    assert!(is_fatal_pod_loss_status(&Status::unavailable("gone")));
+    assert!(is_fatal_pod_loss_status(&Status::internal(
+        "process OOMKilled by cgroup"
+    )));
+    assert!(is_fatal_pod_loss_status(&Status::unknown(
+        "transport error: connection reset"
+    )));
+    assert!(!is_fatal_pod_loss_status(&Status::deadline_exceeded(
+        "step timed out"
+    )));
+    assert!(!is_fatal_pod_loss_status(&Status::invalid_argument(
+        "bad spec"
+    )));
+
+    let ws = tempfile::tempdir().unwrap();
+    let mk_step = |id: &str| {
+        let mut s = crate::cluster::tests::mk_test_step(id, vec!["true"]);
+        s.cache_policy = sumex_core::CachePolicy::Disabled;
+        s.resources.timeout_ms = 5_000;
+        s
+    };
+
+    let spawn_case = |step_entered: HashMap<String, Arc<Notify>>,
+                      step_gate: HashMap<String, Arc<Notify>>,
+                      step_error: HashMap<String, tonic::Status>| async move {
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let dels = Arc::clone(&deletes);
+        let k8s_app = Router::new()
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+                axum::routing::post(|| async { Json(json!({ "metadata": { "name": "c-406" } })) }),
+            )
+            .route(
+                "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+                axum::routing::get(|| async {
+                    Json(json!({
+                        "status": {
+                            "conditions": [{ "type": "Ready", "status": "True" }],
+                            "sandbox": { "name": "sb-406", "podIPs": ["127.0.0.1"] }
+                        }
+                    }))
+                })
+                .delete(move || {
+                    let d = Arc::clone(&dels);
+                    async move {
+                        d.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "status": "Success" }))
+                    }
+                }),
+            );
+        let k8s_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k8s_url = format!("http://{}", k8s_l.local_addr().unwrap());
+        let k8s_srv = tokio::spawn(async move {
+            let _ = axum::serve(k8s_l, k8s_app).await;
+        });
+        let w_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let w_port = w_l.local_addr().unwrap().port();
+        let w_srv = tokio::spawn(async move {
+            let inc = tokio_stream::wrappers::TcpListenerStream::new(w_l);
+            let _ = Server::builder()
+                .add_service(
+                    pb::worker_node_service_server::WorkerNodeServiceServer::new(
+                        ConfigurableWorker {
+                            step_entered,
+                            step_gate,
+                            step_error,
+                        },
+                    ),
+                )
+                .serve_with_incoming(inc)
+                .await;
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(tmp.path()).await.unwrap();
+        let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let runner = Arc::new(
+            K8sSandboxPoolRunner::new(
+                K8sSandboxConfig {
+                    api_url: k8s_url,
+                    namespace: "ns".into(),
+                    warm_pool: "kata".into(),
+                    bearer_token: "tok".into(),
+                    token_file: None,
+                    ca_cert_pem: None,
+                    worker_port: w_port,
+                    control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+                    claim_timeout: Duration::from_secs(5),
+                    worker_auth_token: None,
+                },
+                reg,
+            )
+            .unwrap()
+            .with_run_scoped_leases(true)
+            .with_max_concurrent_claims(1),
+        );
+        (tmp, deletes, runner, k8s_srv, w_srv)
+    };
+
+    // (a) Non-fatal InvalidArgument preserves claim for live sibling until idle.
+    let a_ent = Arc::new(Notify::new());
+    let b_ent = Arc::new(Notify::new());
+    let a_gate = Arc::new(Notify::new());
+    let b_gate = Arc::new(Notify::new());
+    let (_t1, del1, r1, k1, w1) = spawn_case(
+        HashMap::from([("a".into(), a_ent.clone()), ("b".into(), b_ent.clone())]),
+        HashMap::from([("a".into(), a_gate.clone()), ("b".into(), b_gate.clone())]),
+        HashMap::from([("a".into(), Status::invalid_argument("bad step arg"))]),
+    )
+    .await;
+    let ctx1 = StepDispatchContext {
+        run_id: Some("run_406_nonfatal".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let ha = tokio::spawn({
+        let (r, p, c) = (Arc::clone(&r1), ws.path().to_path_buf(), ctx1.clone());
+        async move { r.execute_step_with_context(&p, &mk_step("a"), &c).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), a_ent.notified())
+        .await
+        .unwrap();
+    let hb = tokio::spawn({
+        let (r, p, c) = (Arc::clone(&r1), ws.path().to_path_buf(), ctx1.clone());
+        async move { r.execute_step_with_context(&p, &mk_step("b"), &c).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), b_ent.notified())
+        .await
+        .unwrap();
+    a_gate.notify_one();
+    assert!(ha.await.unwrap().is_err());
+    assert_eq!(
+        del1.load(Ordering::SeqCst),
+        0,
+        "non-fatal error must spare sibling"
+    );
+    b_gate.notify_one();
+    assert!(hb.await.unwrap().is_ok());
+    r1.drain_claim_cleanups(Duration::from_secs(2)).await;
+    assert_eq!(
+        del1.load(Ordering::SeqCst),
+        1,
+        "tainted claim must delete once idle"
+    );
+    k1.abort();
+    w1.abort();
+
+    // (b) Fatal OOMKilled error evicts shared claim immediately even while sibling is live.
+    let fa_ent = Arc::new(Notify::new());
+    let fb_ent = Arc::new(Notify::new());
+    let fa_gate = Arc::new(Notify::new());
+    let fb_gate = Arc::new(Notify::new());
+    let (_t2, del2, r2, k2, w2) = spawn_case(
+        HashMap::from([("a".into(), fa_ent.clone()), ("b".into(), fb_ent.clone())]),
+        HashMap::from([("a".into(), fa_gate.clone()), ("b".into(), fb_gate.clone())]),
+        HashMap::from([("a".into(), Status::internal("container OOMKilled"))]),
+    )
+    .await;
+    let ctx2 = StepDispatchContext {
+        run_id: Some("run_406_fatal".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let hfa = tokio::spawn({
+        let (r, p, c) = (Arc::clone(&r2), ws.path().to_path_buf(), ctx2.clone());
+        async move { r.execute_step_with_context(&p, &mk_step("a"), &c).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), fa_ent.notified())
+        .await
+        .unwrap();
+    let hfb = tokio::spawn({
+        let (r, p, c) = (Arc::clone(&r2), ws.path().to_path_buf(), ctx2.clone());
+        async move { r.execute_step_with_context(&p, &mk_step("b"), &c).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), fb_ent.notified())
+        .await
+        .unwrap();
+    fa_gate.notify_one();
+    assert!(hfa.await.unwrap().is_err());
+    r2.drain_claim_cleanups(Duration::from_secs(2)).await;
+    assert_eq!(
+        del2.load(Ordering::SeqCst),
+        1,
+        "fatal pod loss must evict immediately"
+    );
+    fb_gate.notify_one();
+    let _ = hfb.await;
+    k2.abort();
+    w2.abort();
+
+    // (c) Aborting both siblings deletes on the final abort synchronously.
+    let ca_ent = Arc::new(Notify::new());
+    let cb_ent = Arc::new(Notify::new());
+    let ca_gate = Arc::new(Notify::new());
+    let cb_gate = Arc::new(Notify::new());
+    let (_t3, del3, r3, k3, w3) = spawn_case(
+        HashMap::from([("a".into(), ca_ent.clone()), ("b".into(), cb_ent.clone())]),
+        HashMap::from([("a".into(), ca_gate.clone()), ("b".into(), cb_gate.clone())]),
+        HashMap::new(),
+    )
+    .await;
+    let ctx3 = StepDispatchContext {
+        run_id: Some("run_406_both_abort".into()),
+        repo_id: "fike/sumex".into(),
+        risk_level: "HIGH".into(),
+        ..Default::default()
+    };
+    let hca = tokio::spawn({
+        let (r, p, c) = (Arc::clone(&r3), ws.path().to_path_buf(), ctx3.clone());
+        async move { r.execute_step_with_context(&p, &mk_step("a"), &c).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), ca_ent.notified())
+        .await
+        .unwrap();
+    let hcb = tokio::spawn({
+        let (r, p, c) = (Arc::clone(&r3), ws.path().to_path_buf(), ctx3.clone());
+        async move { r.execute_step_with_context(&p, &mk_step("b"), &c).await }
+    });
+    tokio::time::timeout(Duration::from_secs(2), cb_ent.notified())
+        .await
+        .unwrap();
+    hca.abort();
+    let _ = hca.await;
+    assert_eq!(del3.load(Ordering::SeqCst), 0);
+    hcb.abort();
+    let _ = hcb.await;
+    assert!(r3.pending_cleanup_task_count().await >= 1);
+    r3.drain_claim_cleanups(Duration::from_secs(2)).await;
+    assert_eq!(del3.load(Ordering::SeqCst), 1);
+    assert_eq!(r3.pool_b_snapshot().claims_in_flight, 0);
+    k3.abort();
+    w3.abort();
+}
+
+#[tokio::test]
+async fn issue_406_pool_b_unschedulable_and_missing_runtime_class_fast_fail() {
+    let claim_doc = Arc::new(std::sync::Mutex::new(json!({
+        "status": {
+            "conditions": [{
+                "type": "Ready",
+                "status": "False",
+                "reason": "Unschedulable",
+                "message": "0/3 nodes are available: insufficient memory"
+            }]
+        }
+    })));
+    let pod_doc = Arc::new(std::sync::Mutex::new(json!({
+        "status": {
+            "conditions": [{
+                "type": "PodScheduled",
+                "status": "False",
+                "reason": "InvalidRuntimeClass",
+                "message": "RuntimeClass kata-missing not found"
+            }]
+        }
+    })));
+    let cd = Arc::clone(&claim_doc);
+    let pd = Arc::clone(&pod_doc);
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+            axum::routing::get(move || {
+                let d = cd.lock().unwrap().clone();
+                async move { Json(d) }
+            }),
+        )
+        .route(
+            "/api/v1/namespaces/ns/pods/{name}",
+            axum::routing::get(move || {
+                let d = pd.lock().unwrap().clone();
+                async move { Json(d) }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_url = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, k8s_app).await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(tmp.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let runner = K8sSandboxPoolRunner::new(
+        K8sSandboxConfig {
+            api_url,
+            namespace: "ns".into(),
+            warm_pool: "kata".into(),
+            bearer_token: "tok".into(),
+            token_file: None,
+            ca_cert_pem: None,
+            worker_port: 50052,
+            control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+            claim_timeout: Duration::from_secs(30),
+            worker_auth_token: None,
+        },
+        reg,
+    )
+    .unwrap();
+
+    // 1. Direct SandboxClaim Unschedulable fast-fails far below 30s claim_timeout.
+    let t0 = Instant::now();
+    let err1 = runner.wait_for_claim_pod_ip("c-unsched").await.unwrap_err();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        t0.elapsed()
+    );
+    assert!(err1.to_string().contains("failed scheduling"), "got {err1}");
+    assert!(err1.to_string().contains("Unschedulable"));
+
+    // 2. Claim with plain Ready: False pointing at Pod with InvalidRuntimeClass fast-fails.
+    *claim_doc.lock().unwrap() = json!({
+        "status": {
+            "conditions": [{ "type": "Ready", "status": "False" }],
+            "sandbox": { "name": "sb-bad-rc" }
+        }
+    });
+    let t1 = Instant::now();
+    let err2 = runner.wait_for_claim_pod_ip("c-bad-rc").await.unwrap_err();
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        t1.elapsed()
+    );
+    assert!(err2.to_string().contains("failed scheduling"), "got {err2}");
+    assert!(err2.to_string().contains("InvalidRuntimeClass"));
+
+    // 3. Generic Ready: False without terminal reason remains reconciled (not fast-failed).
+    let generic = json!({ "status": { "conditions": [{ "type": "Ready", "status": "False" }] } });
+    assert!(is_claim_status_reconciled(&generic));
+    assert!(detect_terminal_claim_failure(&generic).is_none());
+
+    srv.abort();
 }

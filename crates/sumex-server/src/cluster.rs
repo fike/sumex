@@ -16,10 +16,11 @@ pub use endpoint::{
     DEFAULT_CLUSTER_NO_WORKER_TIMEOUT_SECS, DEFAULT_CLUSTER_QUEUE_TIMEOUT_SECS,
     DEFAULT_K8S_CLAIM_TIMEOUT_SECS, DEFAULT_K8S_MAX_CLAIMS_PER_RUN,
     DEFAULT_K8S_MAX_CONCURRENT_CLAIMS, GRPC_SERVER_RPC_TIMEOUT, MAX_GRPC_MESSAGE_BYTES,
-    apply_grpc_endpoint_defaults, apply_grpc_server_defaults, configure_grpc_endpoint,
-    configure_grpc_endpoint_with_tls, format_grpc_endpoint, format_http_endpoint,
-    socket_addr_to_grpc_endpoint, socket_addr_to_http_endpoint, validate_grpc_endpoint_url,
-    validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip, with_bearer_auth,
+    MAX_REMOTE_STEP_TIMEOUT_MS, apply_grpc_endpoint_defaults, apply_grpc_server_defaults,
+    configure_grpc_endpoint, configure_grpc_endpoint_with_tls, format_grpc_endpoint,
+    format_http_endpoint, socket_addr_to_grpc_endpoint, socket_addr_to_http_endpoint,
+    validate_grpc_endpoint_url, validate_k8s_api_url, validate_k8s_dns_label, validate_pod_ip,
+    with_bearer_auth,
 };
 pub use hash_ring::ConsistentHashRing;
 pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};

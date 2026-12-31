@@ -2,7 +2,10 @@
 
 use super::cache::{WorkspaceProvider, global_workspace_provider};
 use super::diff_parse::{contains_git_binary_patch, extract_touched_paths_from_diff};
-use super::git::{git_command, validate_base_commit};
+use super::git::{
+    DEFAULT_GIT_LOCAL_TIMEOUT, DEFAULT_GIT_MAX_STDERR_BYTES, DEFAULT_GIT_MAX_STDOUT_BYTES,
+    git_command, run_command_with_timeout, validate_base_commit,
+};
 use super::index::{ActionKeyInputs, WorkspaceFileIndex};
 use super::outputs::{
     ensure_no_symlink_in_path, read_bounded_file_bytes, validate_rel_workspace_path,
@@ -176,11 +179,15 @@ impl VirtualWorkspace {
                     }
                     patch_tmp.write_all(&patch_bytes)?;
                     patch_tmp.flush()?;
-                    let out = git_command(&root)
-                        .arg("apply")
-                        .arg("--whitespace=nowarn")
-                        .arg(patch_tmp.path())
-                        .output()?;
+                    let out = run_command_with_timeout(
+                        git_command(&root)
+                            .arg("apply")
+                            .arg("--whitespace=nowarn")
+                            .arg(patch_tmp.path()),
+                        DEFAULT_GIT_LOCAL_TIMEOUT,
+                        DEFAULT_GIT_MAX_STDOUT_BYTES,
+                        DEFAULT_GIT_MAX_STDERR_BYTES,
+                    )?;
                     if !out.status.success() {
                         let stderr = String::from_utf8_lossy(&out.stderr).to_string();
                         if is_stack {

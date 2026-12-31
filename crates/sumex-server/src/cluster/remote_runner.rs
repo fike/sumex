@@ -54,7 +54,8 @@ pub(super) fn format_queue_timeout_error(
 
 /// Dispatches steps to Pool A long-lived remote `sumex-worker` instances with Consistent Hashing.
 pub(super) fn retry_jitter_ms(attempt: usize) -> u64 {
-    50 + ((attempt as u64) * 25).min(100)
+    let base = 50u64.saturating_add(((attempt as u64).saturating_mul(25)).min(100));
+    crate::http_util::add_bounded_jitter_ms(base, 25)
 }
 
 pub struct RemoteWorkerPoolRunner {
@@ -334,6 +335,11 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        super::endpoint::validate_remote_step_timeout(
+            &step.id,
+            step.resources.timeout_ms,
+            self.rpc_timeout_overhead,
+        )?;
         let (files, by_hash) = build_workspace_manifest(workspace_root, step, ctx)?;
         let ws_token = format!("ws_{}", Ulid::generate());
         let _ws_guard =

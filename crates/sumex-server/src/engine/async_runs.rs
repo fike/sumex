@@ -232,10 +232,61 @@ impl SumexEngine {
                 .map_err(|e| AsyncSubmitError::Execution(self.redact_str(&e.to_string())))?,
             &sub.actor,
         );
+        struct QueuedRowCleanupGuard {
+            cas: sumex_core::CasStore,
+            run_id: String,
+            repo_id: String,
+            base_commit: String,
+            actor: sumex_policy::AuditActor,
+            accepted_at_unix_ms: u64,
+            armed: bool,
+        }
+        impl Drop for QueuedRowCleanupGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    return;
+                };
+                let cas = self.cas.clone();
+                let run_id = self.run_id.clone();
+                let repo_id = self.repo_id.clone();
+                let base_commit = self.base_commit.clone();
+                let actor = self.actor.clone();
+                let elapsed_ms = unix_now_ms().saturating_sub(self.accepted_at_unix_ms);
+                handle.spawn(async move {
+                    let stored = build_async_stored_run(
+                        &run_id,
+                        &repo_id,
+                        &base_commit,
+                        "CANCELLED",
+                        elapsed_ms,
+                        serde_json::to_string(&default_queued_policy())
+                            .unwrap_or_else(|_| "{}".to_string()),
+                        &actor,
+                    );
+                    let _ = cas.upsert_terminal_run_if_active(&stored).await;
+                });
+            }
+        }
+
+        let mut queued_cleanup_guard = QueuedRowCleanupGuard {
+            cas: self.cas.clone(),
+            run_id: run_id.clone(),
+            repo_id: sub.repo_id.clone(),
+            base_commit: sub.base_commit.clone(),
+            actor: sub.actor.clone(),
+            accepted_at_unix_ms,
+            armed: true,
+        };
         self.cas
             .upsert_run(&queued_row)
             .await
             .map_err(|e| AsyncSubmitError::Execution(self.redact_str(&e.to_string())))?;
+        if self.is_shutting_down() {
+            return Err(AsyncSubmitError::ShuttingDown);
+        }
 
         let (tx, _) = broadcast::channel(128);
         let entry = Arc::new(Mutex::new(AsyncRunState {
@@ -274,32 +325,45 @@ impl SumexEngine {
 
         tokio::spawn(async move {
             let _async_guard = async_guard;
-            {
-                let mut guard = entry.lock().await;
-                guard.state = "RUNNING".to_string();
-            }
-            let mut running_row = queued_row;
-            running_row.state = "RUNNING".to_string();
-            if let Err(e) = engine.cas.upsert_run(&running_row).await {
-                let redacted = engine.redact_str(&e.to_string());
-                warn!(run_id = %run_id_bg, error = %redacted, "failed persisting RUNNING state for async submit_patch");
-            }
-
-            let (obs_tx, mut obs_rx) = mpsc::channel::<pb::RunEvent>(RUN_EVENT_CHANNEL_CAPACITY);
-            let exec_fut =
-                engine.execute_patch_with_events_and_id(sub, Some(obs_tx), Some(run_id_bg.clone()));
-            let forward_fut = async {
-                while let Some(ev) = obs_rx.recv().await {
-                    forward_async_obs_event(&entry, ev, &run_id_bg).await;
+            let engine_work = Arc::clone(&engine);
+            let entry_work = Arc::clone(&entry);
+            let run_id_work = run_id_bg.clone();
+            let worker = tokio::spawn(async move {
+                {
+                    let mut guard = entry_work.lock().await;
+                    guard.state = "RUNNING".to_string();
                 }
-            };
+                if let Err(e) = engine_work
+                    .cas
+                    .mark_run_running_if_queued(&run_id_work)
+                    .await
+                {
+                    let redacted = engine_work.redact_str(&e.to_string());
+                    warn!(run_id = %run_id_work, error = %redacted, "failed persisting RUNNING state for async submit_patch");
+                }
 
-            let (exec_res, ()) = tokio::join!(exec_fut, forward_fut);
-            match exec_res {
-                Ok(res) => {
+                let (obs_tx, mut obs_rx) =
+                    mpsc::channel::<pb::RunEvent>(RUN_EVENT_CHANNEL_CAPACITY);
+                let exec_fut = engine_work.execute_patch_with_events_and_id(
+                    sub,
+                    Some(obs_tx),
+                    Some(run_id_work.clone()),
+                );
+                let forward_fut = async {
+                    while let Some(ev) = obs_rx.recv().await {
+                        forward_async_obs_event(&entry_work, ev, &run_id_work).await;
+                    }
+                };
+
+                let (exec_res, ()) = tokio::join!(exec_fut, forward_fut);
+                exec_res
+            });
+
+            match worker.await {
+                Ok(Ok(res)) => {
                     record_async_completion(&entry, res).await;
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     let is_cancelled = super::queue::is_run_cancelled_error(&err);
                     let terminal_state = if is_cancelled { "CANCELLED" } else { "FAILED" };
                     let terminal_pb_state = if is_cancelled {
@@ -315,25 +379,21 @@ impl SumexEngine {
                     }
                     let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
                     let fail_policy = default_queued_policy();
-                    let needs_terminal_row = match engine.cas.get_run(&run_id_bg).await {
-                        Ok(None) => true,
-                        Ok(Some(StoredRun { state, .. })) => {
-                            matches!(state.as_str(), "QUEUED" | "RUNNING")
-                        }
-                        Err(_) => false,
-                    };
-                    if needs_terminal_row {
-                        let stored = build_async_stored_run(
-                            &run_id_bg,
-                            &repo_id_bg,
-                            &base_commit_bg,
-                            terminal_state,
-                            elapsed_ms,
-                            serde_json::to_string(&fail_policy)
-                                .unwrap_or_else(|_| "{}".to_string()),
-                            &actor_bg,
-                        );
-                        let _ = engine.cas.upsert_run(&stored).await;
+                    let stored = build_async_stored_run(
+                        &run_id_bg,
+                        &repo_id_bg,
+                        &base_commit_bg,
+                        terminal_state,
+                        elapsed_ms,
+                        serde_json::to_string(&fail_policy).unwrap_or_else(|_| "{}".to_string()),
+                        &actor_bg,
+                    );
+                    if engine
+                        .cas
+                        .upsert_terminal_run_if_active(&stored)
+                        .await
+                        .unwrap_or(false)
+                    {
                         engine.invalidate_metrics_finops_cache().await;
                     }
                     let ev = pb::RunEvent {
@@ -358,8 +418,53 @@ impl SumexEngine {
                     guard.push_history(ev.clone());
                     let _ = guard.tx.send(ev);
                 }
+                Err(join_err) => {
+                    let redacted_err = engine.redact_str(&join_err.to_string());
+                    warn!(run_id = %run_id_bg, error = %redacted_err, "async submit_patch worker task panicked or aborted");
+                    let elapsed_ms = unix_now_ms().saturating_sub(accepted_at_unix_ms);
+                    let fail_policy = default_queued_policy();
+                    let stored = build_async_stored_run(
+                        &run_id_bg,
+                        &repo_id_bg,
+                        &base_commit_bg,
+                        "FAILED",
+                        elapsed_ms,
+                        serde_json::to_string(&fail_policy).unwrap_or_else(|_| "{}".to_string()),
+                        &actor_bg,
+                    );
+                    if engine
+                        .cas
+                        .upsert_terminal_run_if_active(&stored)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        engine.invalidate_metrics_finops_cache().await;
+                    }
+                    let ev = pb::RunEvent {
+                        run_id: run_id_bg.clone(),
+                        timestamp_unix_ms: unix_now_ms(),
+                        payload: Some(pb::run_event::Payload::RunCompleted(
+                            pb::RunCompletedEvent {
+                                final_state: pb::RunState::Failed as i32,
+                                patch_to_feedback_ms: elapsed_ms,
+                                steps: vec![],
+                                policy: Some(policy_to_pb(&fail_policy)),
+                                provenance_cas_hash: String::new(),
+                                provenance_bundle_cas_hash: String::new(),
+                                eval_verdicts: vec![],
+                            },
+                        )),
+                    };
+                    let mut guard = entry.lock().await;
+                    guard.state = "FAILED".to_string();
+                    guard.policy = Some(fail_policy);
+                    guard.patch_to_feedback_ms = elapsed_ms;
+                    guard.push_history(ev.clone());
+                    let _ = guard.tx.send(ev);
+                }
             }
         });
+        queued_cleanup_guard.armed = false;
 
         Ok(AsyncRunAccepted {
             run_id,
@@ -828,5 +933,97 @@ export default definePipeline({
             super::super::queue::is_run_cancelled_error(&direct_err),
             "expected RunCancelledError after shutdown, got {direct_err:#}"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_406_async_run_supervision_persists_failed_on_worker_panic() {
+        struct PanicRunner;
+        #[async_trait::async_trait]
+        impl sumex_runner::SandboxRunner for PanicRunner {
+            fn backend_name(&self) -> &'static str {
+                "panic"
+            }
+
+            async fn execute_step(
+                &self,
+                _ws: &std::path::Path,
+                _step: &sumex_core::StepSpec,
+            ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+                panic!("simulated worker task panic");
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let audit = AuditLog::open(dir.path().join("audit.jsonl")).unwrap();
+        let engine = Arc::new(SumexEngine::new(
+            cas.clone(),
+            Arc::new(PanicRunner),
+            None,
+            None,
+            audit,
+            None,
+            SecretVault::new(),
+        ));
+        let pipeline = r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "panic-test",
+  steps: [step("boom", { command: ["true"] })]
+});"#;
+        let accepted = engine
+            .submit_patch_async(
+                PatchSubmission {
+                    repo_id: "mem".into(),
+                    base_commit: "HEAD".into(),
+                    unified_diff: String::new(),
+                    extra_files: vec![FileDelta {
+                        path: ".sumex/pipeline.ts".into(),
+                        op: FileDeltaOp::Upsert,
+                        content: pipeline.as_bytes().to_vec(),
+                        mode: None,
+                    }],
+                    actor: AuditActor {
+                        kind: "HUMAN".into(),
+                        identity: "u1".into(),
+                        model_name: None,
+                        model_version: None,
+                        session_id: None,
+                        origin_ref: None,
+                    },
+                    target_steps: vec![],
+                    stages: vec![Stage::PrePr],
+                    speculative_queue: false,
+                    preapplied_diff: false,
+                },
+                4,
+            )
+            .await
+            .unwrap();
+        let (history, mut rx) = engine.subscribe_async_run(&accepted.run_id).await.unwrap();
+        assert!(engine.drain_async_runs(Duration::from_secs(5)).await);
+        let stored = cas.get_run(&accepted.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.state, "FAILED");
+        assert!(!engine.is_run_active(&accepted.run_id).await);
+        let mut final_state = history.into_iter().find_map(|ev| match ev.payload {
+            Some(pb::run_event::Payload::RunCompleted(c)) => Some(c.final_state),
+            _ => None,
+        });
+        if final_state.is_none() {
+            final_state = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    match rx.recv().await {
+                        Ok(ev) => {
+                            if let Some(pb::run_event::Payload::RunCompleted(c)) = ev.payload {
+                                return c.final_state;
+                            }
+                        }
+                        Err(e) => panic!("expected RunCompleted(Failed), got {e:?}"),
+                    }
+                }
+            })
+            .await
+            .ok();
+        }
+        assert_eq!(final_state, Some(pb::RunState::Failed as i32));
     }
 }

@@ -7,11 +7,133 @@ use super::index::{
 use std::ffi::OsString;
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 
 /// Maximum stderr bytes retained from `git archive` / `tar` subprocesses (64 KiB).
 pub(super) const MAX_CAPTURED_STDERR_BYTES: u64 = 65_536;
+/// Default bounded timeout for local synchronous `git` commands (30s).
+pub const DEFAULT_GIT_LOCAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default bounded timeout for synchronous `git archive | tar` pipelines (120s).
+pub const DEFAULT_GIT_TAR_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default stdout capture cap for synchronous `git` helpers (16 MiB).
+pub const DEFAULT_GIT_MAX_STDOUT_BYTES: u64 = 16_777_216;
+/// Default stderr capture cap for synchronous `git` helpers (1 MiB).
+pub const DEFAULT_GIT_MAX_STDERR_BYTES: u64 = 1_048_576;
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+pub(super) struct ChildKillGuard {
+    child: Option<Child>,
+}
+
+impl ChildKillGuard {
+    pub(super) fn new(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    pub(super) fn as_mut(&mut self) -> Option<&mut Child> {
+        self.child.as_mut()
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.child = None;
+    }
+
+    fn kill_and_reap(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.kill_and_reap();
+    }
+}
+
+fn read_capped_head(reader: impl Read, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    reader.take(limit).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("subprocess output exceeded {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+/// Runs a synchronous subprocess with bounded timeout, kill-on-timeout/drop, and capped
+/// concurrent stdout/stderr reader threads so pipes cannot deadlock.
+pub fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+    max_stdout: u64,
+    max_stderr: u64,
+) -> std::io::Result<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let mut guard = ChildKillGuard::new(child);
+
+    let out_handle = stdout.map(|r| std::thread::spawn(move || read_capped_head(r, max_stdout)));
+    let err_handle = stderr.map(|r| std::thread::spawn(move || read_bounded_stream(r, max_stderr)));
+
+    let deadline = Instant::now() + timeout;
+    let status: ExitStatus = loop {
+        let Some(c) = guard.as_mut() else {
+            return Err(std::io::Error::other("child handle missing"));
+        };
+        match c.try_wait()? {
+            Some(st) => {
+                guard.disarm();
+                break st;
+            }
+            None if Instant::now() >= deadline => {
+                guard.kill_and_reap();
+                if let Some(h) = out_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_handle {
+                    let _ = h.join();
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("subprocess timed out after {timeout:?}"),
+                ));
+            }
+            None => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(CHILD_POLL_INTERVAL.min(remaining));
+            }
+        }
+    };
+
+    let stdout_bytes = match out_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| std::io::Error::other("stdout reader thread panicked"))??,
+        None => Vec::new(),
+    };
+    let stderr_bytes = match err_handle {
+        Some(h) => h
+            .join()
+            .map_err(|_| std::io::Error::other("stderr reader thread panicked"))??,
+        None => Vec::new(),
+    };
+    Ok(Output {
+        status,
+        stdout: stdout_bytes,
+        stderr: stderr_bytes,
+    })
+}
 pub(super) fn validate_base_commit(commit: &str) -> Result<(), PatchError> {
     crate::boundary::SafeGitRev::parse(commit)
         .map(|_| ())
@@ -146,18 +268,24 @@ pub(super) fn git_command(cwd: &Path) -> Command {
 pub(super) fn resolve_git_commit_oid(repo: &Path, commit: &str) -> Result<String, PatchError> {
     validate_base_commit(commit)?;
     let commit_spec = format!("{commit}^{{commit}}");
-    let rev_out = git_command(repo)
-        .args(["rev-parse", "--verify", "--end-of-options", &commit_spec])
-        .output()?;
+    let rev_out = run_command_with_timeout(
+        git_command(repo).args(["rev-parse", "--verify", "--end-of-options", &commit_spec]),
+        DEFAULT_GIT_LOCAL_TIMEOUT,
+        DEFAULT_GIT_MAX_STDOUT_BYTES,
+        DEFAULT_GIT_MAX_STDERR_BYTES,
+    )?;
     Ok(parse_verified_tree_oid(&rev_out)?.to_ascii_lowercase())
 }
 
 pub(super) fn extract_git_commit(repo: &Path, commit: &str, dst: &Path) -> Result<(), PatchError> {
     validate_base_commit(commit)?;
     let tree_spec = format!("{commit}^{{tree}}");
-    let rev_out = git_command(repo)
-        .args(["rev-parse", "--verify", "--end-of-options", &tree_spec])
-        .output()?;
+    let rev_out = run_command_with_timeout(
+        git_command(repo).args(["rev-parse", "--verify", "--end-of-options", &tree_spec]),
+        DEFAULT_GIT_LOCAL_TIMEOUT,
+        DEFAULT_GIT_MAX_STDOUT_BYTES,
+        DEFAULT_GIT_MAX_STDERR_BYTES,
+    )?;
     let tree_oid = parse_verified_tree_oid(&rev_out)?;
 
     let git_child = git_command(repo)
@@ -195,9 +323,18 @@ pub(super) fn read_bounded_stream(
 }
 
 pub(super) fn run_streaming_tar_pipeline(
+    producer: std::process::Child,
+    tar_program: &Path,
+    dst: &Path,
+) -> Result<(), PatchError> {
+    run_streaming_tar_pipeline_with_timeout(producer, tar_program, dst, DEFAULT_GIT_TAR_TIMEOUT)
+}
+
+pub(super) fn run_streaming_tar_pipeline_with_timeout(
     mut producer: std::process::Child,
     tar_program: &Path,
     dst: &Path,
+    timeout: Duration,
 ) -> Result<(), PatchError> {
     let stdout = producer
         .stdout
@@ -209,7 +346,7 @@ pub(super) fn run_streaming_tar_pipeline(
         .ok_or_else(|| std::io::Error::other("missing git archive stderr pipe"))?;
     let stderr_thread =
         std::thread::spawn(move || read_bounded_stream(stderr, MAX_CAPTURED_STDERR_BYTES));
-    let mut tar_child = match Command::new(tar_program)
+    let tar_child = match Command::new(tar_program)
         .args(tar_extract_args())
         .current_dir(dst)
         .stdin(stdout)
@@ -224,12 +361,57 @@ pub(super) fn run_streaming_tar_pipeline(
             return Err(e.into());
         }
     };
-    let tar_stderr_thread = tar_child
-        .stderr
-        .take()
+    let mut producer_guard = ChildKillGuard::new(producer);
+    let mut tar_guard = ChildKillGuard::new(tar_child);
+    let tar_stderr_thread = tar_guard
+        .as_mut()
+        .and_then(|c| c.stderr.take())
         .map(|err| std::thread::spawn(move || read_bounded_stream(err, MAX_CAPTURED_STDERR_BYTES)));
-    let tar_status = tar_child.wait()?;
-    let producer_status = producer.wait()?;
+
+    let deadline = Instant::now() + timeout;
+    let mut tar_status: Option<ExitStatus> = None;
+    let mut producer_status: Option<ExitStatus> = None;
+    while tar_status.is_none() || producer_status.is_none() {
+        if tar_status.is_none() {
+            let Some(c) = tar_guard.as_mut() else {
+                return Err(std::io::Error::other("tar child handle missing").into());
+            };
+            if let Some(st) = c.try_wait()? {
+                tar_guard.disarm();
+                tar_status = Some(st);
+            }
+        }
+        if producer_status.is_none() {
+            let Some(c) = producer_guard.as_mut() else {
+                return Err(std::io::Error::other("git archive child handle missing").into());
+            };
+            if let Some(st) = c.try_wait()? {
+                producer_guard.disarm();
+                producer_status = Some(st);
+            }
+        }
+        if tar_status.is_some() && producer_status.is_some() {
+            break;
+        }
+        if Instant::now() >= deadline {
+            tar_guard.kill_and_reap();
+            producer_guard.kill_and_reap();
+            let _ = stderr_thread.join();
+            if let Some(h) = tar_stderr_thread {
+                let _ = h.join();
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("git archive | tar pipeline timed out after {timeout:?}"),
+            )
+            .into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        std::thread::sleep(CHILD_POLL_INTERVAL.min(remaining));
+    }
+    let tar_status = tar_status.ok_or_else(|| std::io::Error::other("missing tar exit status"))?;
+    let producer_status =
+        producer_status.ok_or_else(|| std::io::Error::other("missing git archive exit status"))?;
     let stderr_bytes = stderr_thread
         .join()
         .map_err(|_| std::io::Error::other("stderr reader thread panicked"))??;
