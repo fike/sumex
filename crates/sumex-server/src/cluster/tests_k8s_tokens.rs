@@ -9726,3 +9726,228 @@ async fn issue_406_pool_b_unschedulable_and_missing_runtime_class_fast_fail() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn issue_420_pool_b_oom_killed_inspection_covers_state_last_state_init_and_degrades_gracefully()
+ {
+    // 1. Pure detection matrix across state, lastState, initContainerStatuses, Pod phase, and non-OOM.
+    let state_oom = json!({
+        "spec": { "containers": [{ "name": "sumex-worker", "resources": { "limits": { "memory": "8Gi" } } }] },
+        "status": {
+            "containerStatuses": [{
+                "name": "sumex-worker",
+                "state": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
+            }]
+        }
+    });
+    assert_eq!(
+        detect_pod_oom_killed(&state_oom),
+        Some(PodOomDiagnostic {
+            container: "sumex-worker".into(),
+            reason: "OOMKilled".into(),
+            exit_code: Some(137),
+            memory_limit: Some("8Gi".into()),
+            from_last_state: false,
+        })
+    );
+
+    let last_state_137 = json!({
+        "spec": { "containers": [{ "name": "sumex-worker", "resources": { "limits": { "memory": "12Gi" } } }] },
+        "status": {
+            "containerStatuses": [{
+                "name": "sumex-worker",
+                "lastState": { "terminated": { "exitCode": 137 } }
+            }]
+        }
+    });
+    assert_eq!(
+        detect_pod_oom_killed(&last_state_137),
+        Some(PodOomDiagnostic {
+            container: "sumex-worker".into(),
+            reason: "OOMKilled".into(),
+            exit_code: Some(137),
+            memory_limit: Some("12Gi".into()),
+            from_last_state: true,
+        })
+    );
+
+    let init_oom = json!({
+        "spec": { "initContainers": [{ "name": "seed-init", "resources": { "limits": { "memory": "256Mi" } } }] },
+        "status": {
+            "initContainerStatuses": [{
+                "name": "seed-init",
+                "state": { "terminated": { "reason": "OOMKilled", "exitCode": 137 } }
+            }]
+        }
+    });
+    assert_eq!(
+        detect_pod_oom_killed(&init_oom),
+        Some(PodOomDiagnostic {
+            container: "seed-init".into(),
+            reason: "OOMKilled".into(),
+            exit_code: Some(137),
+            memory_limit: Some("256Mi".into()),
+            from_last_state: false,
+        })
+    );
+
+    let pod_failed_oom = json!({
+        "spec": { "containers": [{ "name": "sumex-worker", "resources": { "limits": { "memory": "4Gi" } } }] },
+        "status": { "phase": "Failed", "reason": "OOMKilled", "message": "cgroup out of memory" }
+    });
+    assert_eq!(
+        detect_pod_oom_killed(&pod_failed_oom).map(|d| (d.container, d.memory_limit)),
+        Some(("pod".into(), Some("4Gi".into())))
+    );
+
+    let non_oom = json!({
+        "status": {
+            "containerStatuses": [{
+                "name": "sumex-worker",
+                "state": { "terminated": { "reason": "Error", "exitCode": 1 } }
+            }]
+        }
+    });
+    assert!(detect_pod_oom_killed(&non_oom).is_none());
+    assert!(is_fatal_pod_loss_status(&Status::unknown("http2 error")));
+    assert!(is_fatal_pod_loss_status(&Status::unknown(
+        "error reading a body from connection"
+    )));
+
+    // 2. End-to-end Pool B transport error probes Pod BEFORE deleting SandboxClaim.
+    struct Http2ErrWorker;
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for Http2ErrWorker {
+        async fn ping(
+            &self,
+            _: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "sumex-kata-pool-oom".into(),
+                backend: "local".into(),
+                kernel_release: "6.1".into(),
+                ready: true,
+                max_slots: 1,
+            }))
+        }
+        async fn execute_remote_step(
+            &self,
+            _: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, Status> {
+            Err(Status::unknown("http2 error"))
+        }
+    }
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let pod_resp = Arc::new(std::sync::Mutex::new((
+        axum::http::StatusCode::OK,
+        state_oom.clone(),
+    )));
+    let ev_pod = Arc::clone(&events);
+    let pr = Arc::clone(&pod_resp);
+    let ev_del = Arc::clone(&events);
+    let k8s_app = Router::new()
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims",
+            axum::routing::post(|| async { Json(json!({ "metadata": { "name": "c-oom" } })) }),
+        )
+        .route(
+            "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/ns/sandboxclaims/{name}",
+            axum::routing::get(|| async {
+                Json(json!({
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "sandbox": { "name": "sumex-kata-pool-oom", "podIPs": ["127.0.0.1"] }
+                    }
+                }))
+            })
+            .delete(move || {
+                let ev = Arc::clone(&ev_del);
+                async move {
+                    ev.lock().unwrap().push("delete_claim".into());
+                    Json(json!({ "status": "Success" }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/namespaces/ns/pods/{name}",
+            axum::routing::get(move || {
+                let ev = Arc::clone(&ev_pod);
+                let p = Arc::clone(&pr);
+                async move {
+                    ev.lock().unwrap().push("get_pod".into());
+                    let (code, body) = p.lock().unwrap().clone();
+                    (code, Json(body))
+                }
+            }),
+        );
+    let k8s_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let k8s_url = format!("http://{}", k8s_l.local_addr().unwrap());
+    let k8s_srv = tokio::spawn(async move {
+        let _ = axum::serve(k8s_l, k8s_app).await;
+    });
+
+    let w_l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let w_port = w_l.local_addr().unwrap().port();
+    let w_srv = tokio::spawn(async move {
+        let inc = tokio_stream::wrappers::TcpListenerStream::new(w_l);
+        let _ = Server::builder()
+            .add_service(
+                pb::worker_node_service_server::WorkerNodeServiceServer::new(Http2ErrWorker),
+            )
+            .serve_with_incoming(inc)
+            .await;
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(tmp.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    let runner = K8sSandboxPoolRunner::new(
+        K8sSandboxConfig {
+            api_url: k8s_url,
+            namespace: "ns".into(),
+            warm_pool: "kata".into(),
+            bearer_token: "tok".into(),
+            token_file: None,
+            ca_cert_pem: None,
+            worker_port: w_port,
+            control_plane_advertise_url: "http://127.0.0.1:50051".into(),
+            claim_timeout: Duration::from_secs(5),
+            worker_auth_token: None,
+        },
+        reg,
+    )
+    .unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let mut step = crate::cluster::tests::mk_test_step("build-oom", vec!["true"]);
+    step.cache_policy = sumex_core::CachePolicy::Disabled;
+    step.resources.timeout_ms = 5_000;
+
+    let err1 = runner.execute_step(ws.path(), &step).await.unwrap_err();
+    let msg1 = err1.to_string();
+    assert!(msg1.contains("Pool B Kata worker OOMKilled"), "got {msg1}");
+    assert!(msg1.contains("sumex-kata-pool-oom"), "got {msg1}");
+    assert!(msg1.contains("8Gi"), "got {msg1}");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["get_pod".to_string(), "delete_claim".to_string()]
+    );
+
+    // 3. Pod lookup error (500) degrades gracefully to original transport error and still cleans up.
+    events.lock().unwrap().clear();
+    *pod_resp.lock().unwrap() = (
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        json!({ "message": "apiserver hiccup" }),
+    );
+    let err2 = runner.execute_step(ws.path(), &step).await.unwrap_err();
+    let msg2 = err2.to_string();
+    assert!(msg2.contains("http2 error"), "got {msg2}");
+    assert!(!msg2.contains("OOMKilled"), "got {msg2}");
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["get_pod".to_string(), "delete_claim".to_string()]
+    );
+
+    k8s_srv.abort();
+    w_srv.abort();
+}

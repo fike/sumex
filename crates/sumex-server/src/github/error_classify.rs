@@ -86,6 +86,7 @@ pub(super) fn classify_runner_error(err_text: &str) -> RunnerErrorCategory {
         "warmpool",
         "podip",
         "pool b",
+        "pool_b",
         "kata",
     ]
     .iter()
@@ -140,10 +141,23 @@ pub(super) fn is_non_retryable_step_timeout(err_text: &str) -> bool {
         && !lower.contains("did not become ready")
 }
 
+pub(super) fn is_non_retryable_pool_b_oom(err_text: &str) -> bool {
+    let lower = error_header_line(err_text).to_ascii_lowercase();
+    lower.contains("oomkilled")
+        && (lower.contains("pool_b") || lower.contains("pool b") || lower.contains("kata"))
+}
+
+pub(super) fn is_non_retryable_runner_error(err_text: &str) -> bool {
+    is_non_retryable_step_timeout(err_text) || is_non_retryable_pool_b_oom(err_text)
+}
+
 pub(super) fn runner_error_remediation_hint_for_error(
     category: RunnerErrorCategory,
     err_text: &str,
 ) -> &'static str {
+    if is_non_retryable_pool_b_oom(err_text) {
+        return "> Pool B Kata microVM hit its host cgroup memory limit (`OOMKilled` / exit `137`). Automatic retries were suppressed to avoid repeating the same OOM crash. Raise `kataPool.resources.limits.memory`, ensure `RuntimeClass.overhead.podFixed.memory` is `>= 512Mi–1Gi` under `sandbox_cgroup_only = true`, and account for any memory-backed `emptyDir` (`medium: Memory`) volumes — this failure is **not** a `.sumex/pipeline.ts` syntax error.";
+    }
     if category == RunnerErrorCategory::WorkerTimeoutOrTransport
         && is_non_retryable_step_timeout(err_text)
     {

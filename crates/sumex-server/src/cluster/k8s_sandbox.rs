@@ -1980,6 +1980,36 @@ impl K8sSandboxPoolRunner {
         detect_terminal_claim_failure(&doc)
     }
 
+    pub(super) async fn inspect_pod_oom_killed(&self, pod_name: &str) -> Option<PodOomDiagnostic> {
+        validate_k8s_dns_label(pod_name, "sandbox.name").ok()?;
+        let url = self.pod_item_url(pod_name);
+        for attempt in 0..2 {
+            let resp = send_k8s_auth_request(&self.tokens, pod_name, |tok| {
+                self.client.get(&url).bearer_auth(tok)
+            })
+            .await
+            .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let doc: Value =
+                crate::http_util::read_capped_json(resp, crate::http_util::MAX_API_RESPONSE_BYTES)
+                    .await
+                    .ok()?;
+            if let Some(oom) = detect_pod_oom_killed(&doc) {
+                return Some(oom);
+            }
+            if attempt == 0
+                && doc.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Running")
+            {
+                tokio::time::sleep(POD_OOM_RECHECK_DELAY).await;
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
     #[cfg(test)]
     pub(super) async fn delete_claim_checked(&self, claim_name: &str) -> Result<(), RunnerError> {
         delete_claim_request(
@@ -2284,21 +2314,54 @@ impl K8sSandboxPoolRunner {
             fatal_pod_loss: false,
         })?;
         rpc_req.set_timeout(execute_timeout);
-        let resp = client
-            .execute_remote_step(rpc_req)
-            .await
-            .map_err(|e| ExecuteRpcError {
-                fatal_pod_loss: is_fatal_pod_loss_status(&e),
-                err: format_remote_step_rpc_error(
-                    "pool_b",
-                    sandbox_name,
-                    &step.id,
-                    step.resources.timeout_ms,
-                    execute_timeout,
-                    &e,
-                ),
-            })?
-            .into_inner();
+        let resp = match client.execute_remote_step(rpc_req).await {
+            Ok(r) => r.into_inner(),
+            Err(e) => {
+                let fatal = is_fatal_pod_loss_status(&e);
+                let should_probe_oom = fatal || e.code() == tonic::Code::Unknown;
+                if should_probe_oom
+                    && let Ok(Some(oom)) = tokio::time::timeout(
+                        POD_OOM_INSPECT_TIMEOUT,
+                        self.inspect_pod_oom_killed(sandbox_name),
+                    )
+                    .await
+                {
+                    let exit_part = oom
+                        .exit_code
+                        .map(|c| format!(", exit_code={c}"))
+                        .unwrap_or_default();
+                    let limit_part = oom
+                        .memory_limit
+                        .as_deref()
+                        .map(|m| format!(", limits.memory={m}"))
+                        .unwrap_or_default();
+                    let last_state_part = if oom.from_last_state {
+                        ", observed in lastState.terminated"
+                    } else {
+                        ""
+                    };
+                    let orig = e.message().trim();
+                    return Err(ExecuteRpcError {
+                        err: RunnerError::Remote(format!(
+                            "pool_b worker '{sandbox_name}': Pool B Kata worker OOMKilled while running step '{}' (container '{}'{}{}{}; raise kataPool.resources.limits.memory and ensure RuntimeClass.overhead.podFixed.memory >= 512Mi-1Gi under sandbox_cgroup_only=true; original transport error: {orig})",
+                            step.id, oom.container, exit_part, limit_part, last_state_part
+                        )),
+                        fatal_pod_loss: true,
+                    });
+                }
+                return Err(ExecuteRpcError {
+                    fatal_pod_loss: fatal,
+                    err: format_remote_step_rpc_error(
+                        "pool_b",
+                        sandbox_name,
+                        &step.id,
+                        step.resources.timeout_ms,
+                        execute_timeout,
+                        &e,
+                    ),
+                });
+            }
+        };
 
         write_back_outputs(
             workspace_root,
@@ -2993,9 +3056,104 @@ impl SandboxRunner for K8sSandboxPoolRunner {
     }
 }
 
+const POD_OOM_INSPECT_TIMEOUT: Duration = Duration::from_secs(2);
+const POD_OOM_RECHECK_DELAY: Duration = Duration::from_millis(150);
+
 pub(super) struct ExecuteRpcError {
     pub(super) err: RunnerError,
     pub(super) fatal_pod_loss: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PodOomDiagnostic {
+    pub(super) container: String,
+    pub(super) reason: String,
+    pub(super) exit_code: Option<i64>,
+    pub(super) memory_limit: Option<String>,
+    pub(super) from_last_state: bool,
+}
+
+fn pod_container_memory_limit(doc: &Value, container_name: &str) -> Option<String> {
+    let find_in = |ptr: &str| {
+        doc.pointer(ptr).and_then(|v| v.as_array()).and_then(|arr| {
+            arr.iter()
+                .find(|c| c.get("name").and_then(|n| n.as_str()) == Some(container_name))
+                .and_then(|c| c.pointer("/resources/limits/memory"))
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+    };
+    find_in("/spec/containers")
+        .or_else(|| find_in("/spec/initContainers"))
+        .or_else(|| {
+            doc.pointer("/spec/containers/0/resources/limits/memory")
+                .and_then(|m| m.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        })
+}
+
+pub(super) fn detect_pod_oom_killed(doc: &Value) -> Option<PodOomDiagnostic> {
+    for ptr in ["/status/containerStatuses", "/status/initContainerStatuses"] {
+        let Some(statuses) = doc.pointer(ptr).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for st in statuses {
+            let name = st
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            for (term_ptr, from_last_state) in [
+                ("/state/terminated", false),
+                ("/lastState/terminated", true),
+            ] {
+                let Some(term) = st.pointer(term_ptr) else {
+                    continue;
+                };
+                let reason = term.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+                let exit_code = term.get("exitCode").and_then(|v| v.as_i64());
+                if reason.eq_ignore_ascii_case("OOMKilled") || exit_code == Some(137) {
+                    return Some(PodOomDiagnostic {
+                        memory_limit: pod_container_memory_limit(doc, &name),
+                        container: name,
+                        reason: if reason.is_empty() {
+                            "OOMKilled".to_string()
+                        } else {
+                            reason.to_string()
+                        },
+                        exit_code,
+                        from_last_state,
+                    });
+                }
+            }
+        }
+    }
+    if doc.pointer("/status/phase").and_then(|v| v.as_str()) == Some("Failed") {
+        let reason = doc
+            .pointer("/status/reason")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let msg_lower = doc
+            .pointer("/status/message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if reason.eq_ignore_ascii_case("OOMKilled")
+            || msg_lower.contains("oom")
+            || msg_lower.contains("out of memory")
+        {
+            return Some(PodOomDiagnostic {
+                container: "pod".to_string(),
+                reason: "OOMKilled".to_string(),
+                exit_code: Some(137),
+                memory_limit: pod_container_memory_limit(doc, ""),
+                from_last_state: false,
+            });
+        }
+    }
+    None
 }
 
 pub(super) fn is_fatal_pod_loss_status(status: &tonic::Status) -> bool {
@@ -3005,6 +3163,8 @@ pub(super) fn is_fatal_pod_loss_status(status: &tonic::Status) -> bool {
     let lower = status.message().to_ascii_lowercase();
     [
         "oomkilled",
+        "http2 error",
+        "error reading a body",
         "connection closed",
         "broken pipe",
         "connection reset",

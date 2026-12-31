@@ -2611,7 +2611,7 @@ impl GitHubPoller {
                     return PrEvalOutcome::SkippedOrSucceeded;
                 }
                 let non_retryable_timeout =
-                    super::checks::is_non_retryable_step_timeout(&redacted_err);
+                    super::checks::is_non_retryable_runner_error(&redacted_err);
                 let attempts = {
                     let mut failures = self.pr_failures.write().await;
                     record_failure_backoff(
@@ -2711,7 +2711,7 @@ impl GitHubPoller {
     }
 
     async fn record_ref_failure(&self, fail_key: (String, String), redacted_err: &str) -> u32 {
-        let non_retryable_timeout = super::checks::is_non_retryable_step_timeout(redacted_err);
+        let non_retryable_timeout = super::checks::is_non_retryable_runner_error(redacted_err);
         let mut failures = self.ref_failures.write().await;
         record_failure_backoff(
             &mut failures,
@@ -3853,7 +3853,7 @@ impl GitHubPoller {
                         .await;
                 }
                 let effective_attempt =
-                    if super::checks::is_non_retryable_step_timeout(&format!("{e:#}")) {
+                    if super::checks::is_non_retryable_runner_error(&format!("{e:#}")) {
                         self.max_pr_failure_attempts
                     } else {
                         attempt
