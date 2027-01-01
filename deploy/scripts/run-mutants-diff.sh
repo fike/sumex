@@ -356,6 +356,175 @@ if [[ -n "$COVERAGE_FILE" ]]; then
 fi
 
 TMP_DIR="$(mktemp -d)"
+ACTIVE_RUNNER_PID=""
+SIGNAL_HANDLED=0
+
+# shellcheck disable=SC2329
+get_own_pgid() {
+  local line rest
+  if [[ -r /proc/self/stat ]]; then
+    IFS= read -r line < /proc/self/stat 2>/dev/null || true
+    rest="${line##*)}"
+    awk '{ print $3 }' <<< "$rest"
+    return 0
+  fi
+  ps -o pgid= -p "$$" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+# shellcheck disable=SC2329
+collect_descendant_tree_linux() {
+  local root_pid="$1"
+  local own_pgid
+  own_pgid="$(get_own_pgid)"
+  [[ -n "$own_pgid" ]] || own_pgid="0"
+  [[ -d /proc ]] || return 0
+  {
+    local stat_file line
+    for stat_file in /proc/[0-9]*/stat; do
+      [[ -r "$stat_file" && -O "$stat_file" ]] || continue
+      IFS= read -r line < "$stat_file" 2>/dev/null || continue
+      printf '%s\n' "$line"
+    done
+  } | awk -v root_pid="$root_pid" -v self_pid="$$" -v bash_pid="${BASHPID:-$$}" -v own_pgid="$own_pgid" '
+    {
+      lp = index($0, "(")
+      rp = 0
+      for (i = length($0); i >= 1; i--) {
+        if (substr($0, i, 1) == ")") { rp = i; break }
+      }
+      if (lp <= 1 || rp <= lp) next
+      pid = substr($0, 1, lp - 1)
+      gsub(/[[:space:]]+/, "", pid)
+      rest = substr($0, rp + 1)
+      n = split(rest, f, /[[:space:]]+/)
+      idx = (f[1] == "" ? 2 : 1)
+      if (n < idx + 2) next
+      state = f[idx]
+      ppid = f[idx + 1]
+      pgid = f[idx + 2]
+      if (pid !~ /^[0-9]+$/ || ppid !~ /^[0-9]+$/ || pgid !~ /^[0-9]+$/) next
+      if (pid + 0 <= 1) next
+      p_ppid[pid] = ppid
+      p_pgid[pid] = pgid
+      p_state[pid] = state
+      children[ppid] = children[ppid] " " pid
+      if (state != "Z") total_pg[pgid]++
+    }
+    END {
+      cur = self_pid
+      steps = 0
+      while (cur != "" && cur + 0 > 1 && !(cur in prot) && steps < 4096) {
+        prot[cur] = 1
+        cur = p_ppid[cur]
+        steps++
+      }
+      cur = bash_pid
+      steps = 0
+      while (cur != "" && cur + 0 > 1 && !(cur in prot) && steps < 4096) {
+        prot[cur] = 1
+        cur = p_ppid[cur]
+        steps++
+      }
+      if (root_pid + 0 <= 1 || (root_pid in prot)) exit 0
+      head = 1
+      tail = 0
+      queue[++tail] = root_pid
+      seen[root_pid] = 1
+      order[++ord_n] = root_pid
+      while (head <= tail) {
+        node = queue[head++]
+        nch = split(children[node], ch, /[[:space:]]+/)
+        for (i = 1; i <= nch; i++) {
+          c = ch[i]
+          if (c == "" || (c in seen) || (c in prot) || c + 0 <= 1) continue
+          seen[c] = 1
+          queue[++tail] = c
+          order[++ord_n] = c
+        }
+      }
+      for (i = 1; i <= ord_n; i++) {
+        p = order[i]
+        if (p_state[p] != "Z") {
+          desc_pg[p_pgid[p]]++
+        }
+      }
+      for (i = ord_n; i >= 1; i--) {
+        p = order[i]
+        pg = p_pgid[p]
+        if (pg + 0 > 1 && pg != own_pgid && !(pg in prot) && !(pg in emitted_pg)) {
+          if ((pg in seen) || desc_pg[pg] == total_pg[pg]) {
+            emitted_pg[pg] = 1
+            print "PGID " pg
+          }
+        }
+      }
+      for (i = ord_n; i >= 1; i--) {
+        p = order[i]
+        if (p + 0 > 1 && !(p in prot) && p_state[p] != "Z") {
+          print "PID " p
+        }
+      }
+    }
+  '
+}
+
+# shellcheck disable=SC2329
+kill_descendant_tree_from_snapshot() {
+  local snapshot="$1"
+  local sig="$2"
+  local own_pgid kind id
+  [[ -n "$snapshot" ]] || return 0
+  own_pgid="$(get_own_pgid)"
+  while read -r kind id; do
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    (( id > 1 )) || continue
+    if [[ "$kind" == "PGID" ]]; then
+      if [[ -n "$own_pgid" && "$id" == "$own_pgid" ]]; then
+        continue
+      fi
+      kill -s "$sig" -- "-${id}" 2>/dev/null || true
+    elif [[ "$kind" == "PID" ]]; then
+      if [[ "$id" == "$$" || "$id" == "${BASHPID:-$$}" ]]; then
+        continue
+      fi
+      kill -s "$sig" "$id" 2>/dev/null || true
+    fi
+  done <<< "$snapshot"
+}
+
+# shellcheck disable=SC2329
+terminate_active_runner() {
+  local pid="${ACTIVE_RUNNER_PID:-}"
+  local snap1="" snap2="" i
+  [[ -n "$pid" ]] || return 0
+  snap1="$(collect_descendant_tree_linux "$pid" || true)"
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((i = 0; i < 30; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  snap2="$(collect_descendant_tree_linux "$pid" || true)"
+  kill -KILL "$pid" 2>/dev/null || true
+  kill_descendant_tree_from_snapshot "$snap1" KILL
+  kill_descendant_tree_from_snapshot "$snap2" KILL
+  wait "$pid" 2>/dev/null || true
+  ACTIVE_RUNNER_PID=""
+}
+
+run_managed_runner() {
+  local rc=0
+  "$@" &
+  ACTIVE_RUNNER_PID=$!
+  if wait "$ACTIVE_RUNNER_PID"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  ACTIVE_RUNNER_PID=""
+  return "$rc"
+}
 # shellcheck disable=SC2329
 cleanup_sumex_stale_overlays() {
   local base_dir d marker owner_pid merged
@@ -407,7 +576,21 @@ cleanup() {
   fi
   cleanup_sumex_stale_overlays
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+# shellcheck disable=SC2329
+handle_signal() {
+  local exit_code="$1"
+  if [[ "$SIGNAL_HANDLED" -eq 1 ]]; then
+    return 0
+  fi
+  SIGNAL_HANDLED=1
+  trap - INT TERM EXIT
+  terminate_active_runner
+  cleanup
+  exit "$exit_code"
+}
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
 
 EFFECTIVE_COVERAGE=""
 if [[ -n "$COVERAGE_FILE" ]]; then
@@ -2137,12 +2320,12 @@ done
 
 echo "[mutants-diff] Running diff mutants (source=${DIFF_SOURCE})."
 if [[ -z "$BASELINE_FILE" || "$LIST_ONLY" -eq 1 ]]; then
-  "${CMD[@]}"
+  run_managed_runner "${CMD[@]}"
   exit 0
 fi
 
 RUN_RC=0
-"${CMD[@]}" || RUN_RC=$?
+run_managed_runner "${CMD[@]}" || RUN_RC=$?
 if (( RUN_RC != 0 && RUN_RC != 2 )); then
   exit "$RUN_RC"
 fi
