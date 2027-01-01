@@ -164,6 +164,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--k8s-api-url` | `SUMEX_K8S_API_URL` | `None` | Kubernetes API base URL for Pool B `agent-sandbox` ephemeral Kata pods (must be paired with `--k8s-warm-pool`) |
 | `--k8s-namespace` | `SUMEX_K8S_NAMESPACE` | `default` | Kubernetes namespace hosting `SandboxWarmPool` / `SandboxClaim` resources |
 | `--k8s-warm-pool` | `SUMEX_K8S_WARM_POOL` | `None` | `SandboxWarmPool` name for ephemeral Kata microVM execution (`Pool B` / `--runner k8s-sandbox`; must be paired with `--k8s-api-url`) |
+| `--k8s-release-warm-pool` | `SUMEX_K8S_RELEASE_WARM_POOL` | `None` | Dedicated `SandboxWarmPool` name for authoritative `stage: "release"` steps (`isolation != "warm"`, `!require_ephemeral_vm`) requiring HTTPS egress; must differ from `--k8s-warm-pool` and requires `--k8s-api-url` + `--k8s-warm-pool` (always runs 1 VM per step with `run_scoped_leases = false`) |
 | `--k8s-token` | `SUMEX_K8S_TOKEN` | `None` | Inline Bearer token for Kubernetes API authentication |
 | `--k8s-token-file` | `SUMEX_K8S_TOKEN_FILE` | `None` | Path to Kubernetes ServiceAccount token file (validated at startup and dynamically reloaded on TTL, file mtime / symlink rotation, and `401 Unauthorized`) |
 | `--k8s-ca-cert` | `SUMEX_K8S_CA_CERT` | `None` | Path to cluster CA certificate PEM for Kubernetes TLS verification |
@@ -185,6 +186,7 @@ Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-work
 | `--github-app-id` | `SUMEX_GITHUB_APP_ID` | `None` | GitHub App ID for RS256 JWT authentication and native Checks API annotations |
 | `--github-app-private-key` | `SUMEX_GITHUB_APP_PRIVATE_KEY` | `None` | Path to GitHub App RSA private key PEM |
 | `--github-app-installation-id` | `SUMEX_GITHUB_APP_INSTALLATION_ID` | `None` | Optional explicit GitHub App installation ID (auto-discovered per repo if omitted) |
+| `--github-release-token-injection` | `SUMEX_GITHUB_RELEASE_TOKEN_INJECTION` | `false` | Opt-in minting and immediate revocation of single-repo `contents: write` GitHub App installation tokens (`GH_TOKEN` + `GH_REPO`) exclusively for authoritative `stage: "release"` steps with `isolation: "ephemeral_vm"`, `cache_policy: "disabled"`, and `"GH_TOKEN"` in `env_allowlist` (requires `--github-app-id` + `--github-app-private-key`) |
 | `--github-poll-secs` | `SUMEX_GITHUB_POLL_SECS` | `15` | Outbound conditional `If-None-Match` ETag polling cadence in seconds |
 | `--github-api-url` | `SUMEX_GITHUB_API_URL` | `https://api.github.com` | GitHub REST API base URL override (GitHub Enterprise or local test mocks) |
 | `--github-clone-url` | `SUMEX_GITHUB_CLONE_URL` | `https://github.com` | Git clone base URL or local fixture path override |
