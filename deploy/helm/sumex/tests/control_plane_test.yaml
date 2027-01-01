@@ -537,3 +537,46 @@ tests:
                 name: cc-ro
                 key: compiler-cache-ro-token
                 optional: false
+
+  - it: wires releaseWarmPool and releaseTokenInjection flags when configured
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.auth.existingSecret: kata-auth
+      kataPool.releaseWarmPool: sumex-kata-release-pool
+      controlPlane.auth.existingSecret: sumex-auth
+      controlPlane.auth.workerExistingSecret: sumex-worker-auth
+      controlPlane.github.repos:
+        - fike/uirapia
+      controlPlane.github.appId: "6122464"
+      controlPlane.github.existingSecret: sumex-github-app
+      controlPlane.github.releaseTokenInjection: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--k8s-release-warm-pool=sumex-kata-release-pool"
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--github-release-token-injection"
+
+  - it: rejects releaseWarmPool when equal to default air-gapped kata pool
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      kataPool.enabled: true
+      kataPool.releaseWarmPool: sumex-kata-pool
+    asserts:
+      - failedTemplate:
+          errorMessage: "kataPool.releaseWarmPool must differ from the default air-gapped kata warm pool name"
+
+  - it: rejects releaseTokenInjection without github appId
+    templates:
+      - templates/control-plane-deployment.yaml
+    set:
+      controlPlane.github.repos:
+        - fike/uirapia
+      controlPlane.github.releaseTokenInjection: true
+    asserts:
+      - failedTemplate:
+          errorMessage: "controlPlane.github.appId is required when controlPlane.github.releaseTokenInjection is true"

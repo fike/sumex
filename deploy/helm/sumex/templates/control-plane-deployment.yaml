@@ -25,6 +25,15 @@
 {{- if lt (int64 .Values.kataPool.maxClaimsPerRun) 1 -}}
 {{- fail "kataPool.maxClaimsPerRun must be >= 1" -}}
 {{- end -}}
+{{- if and .Values.kataPool.releaseWarmPool (not .Values.kataPool.enabled) -}}
+{{- fail "kataPool.enabled must be true when kataPool.releaseWarmPool is set" -}}
+{{- end -}}
+{{- if and .Values.kataPool.releaseWarmPool (eq .Values.kataPool.releaseWarmPool (printf "%s-kata-pool" (include "sumex.fullname" .))) -}}
+{{- fail "kataPool.releaseWarmPool must differ from the default air-gapped kata warm pool name" -}}
+{{- end -}}
+{{- if and .Values.controlPlane.github.releaseTokenInjection (not .Values.controlPlane.github.appId) -}}
+{{- fail "controlPlane.github.appId is required when controlPlane.github.releaseTokenInjection is true" -}}
+{{- end -}}
 {{- if and (eq .Values.controlPlane.provenance.signing "cosign-key") (empty .Values.controlPlane.provenance.existingSecret) -}}
 {{- fail "controlPlane.provenance.existingSecret is required when controlPlane.provenance.signing is cosign-key" -}}
 {{- end -}}
@@ -188,6 +197,9 @@ spec:
             - "--k8s-max-concurrent-claims={{ $maxClaims }}"
             - "--k8s-max-claims-per-run={{ .Values.kataPool.maxClaimsPerRun | int64 }}"
             - "--k8s-run-scoped-leases={{ .Values.kataPool.runScopedLeases }}"
+            {{- if .Values.kataPool.releaseWarmPool }}
+            - "--k8s-release-warm-pool={{ .Values.kataPool.releaseWarmPool }}"
+            {{- end }}
             {{- end }}
             {{- if .Values.controlPlane.github.repos }}
             - "--github-repo={{ join "," .Values.controlPlane.github.repos }}"
@@ -205,6 +217,9 @@ spec:
             - "--github-app-private-key=/etc/sumex/github-app/{{ .Values.controlPlane.github.appPrivateKeyKey }}"
             {{- if .Values.controlPlane.github.appInstallationId }}
             - "--github-app-installation-id={{ .Values.controlPlane.github.appInstallationId | int64 }}"
+            {{- end }}
+            {{- if .Values.controlPlane.github.releaseTokenInjection }}
+            - "--github-release-token-injection"
             {{- end }}
             {{- end }}
             {{- end }}

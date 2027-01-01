@@ -89,6 +89,7 @@ controlPlane:
     appId: ""
     appInstallationId: ""
     appPrivateKeyKey: github-app.pem
+    releaseTokenInjection: false
 
   eval:
     endpoint: ""
@@ -363,6 +364,8 @@ kataPool:
   maxSlots: 1
   # Reuse one or more ephemeral Kata SandboxClaims per run_id across non-release steps (Stage::Release and IsolationTier::EphemeralVm always use 1 VM per step)
   runScopedLeases: true
+  # Optional dedicated SandboxWarmPool name for authoritative Stage::Release steps requiring HTTPS egress (must differ from <release>-kata-pool)
+  releaseWarmPool: ""
   # Share CARGO_TARGET_DIR inside the ephemeral per-run emptyDir so serialized steps in the same run avoid cold rebuilds
   shareCargoTarget: true
   runtimeClassName: kata-clh-runtime-rs
