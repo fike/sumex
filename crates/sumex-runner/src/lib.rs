@@ -1196,10 +1196,12 @@ mod tests {
         let stalled_task = tokio::spawn(async move {
             let _flag = AbortFlag(dropped_c);
             tokio::time::sleep(Duration::from_secs(60)).await;
-            Vec::new()
         });
-        let drained =
-            drain_output_task_with_timeout(Some(stalled_task), Duration::from_millis(30)).await;
+        let drained = drain_output_task_with_timeout(
+            Some(CapturedPipeReader::from_handle_for_test(stalled_task)),
+            Duration::from_millis(30),
+        )
+        .await;
         assert!(drained.is_empty());
         assert!(
             dropped.load(std::sync::atomic::Ordering::SeqCst),
@@ -1508,11 +1510,12 @@ mod tests {
 
         let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let dropped_c = dropped.clone();
-        let guard = AbortOnDropHandle(Some(tokio::spawn(async move {
-            let _tracker = DropTracker(dropped_c);
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            Vec::new()
-        })));
+        let guard = AbortOnDropHandle(Some(CapturedPipeReader::from_handle_for_test(
+            tokio::spawn(async move {
+                let _tracker = DropTracker(dropped_c);
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }),
+        )));
         tokio::task::yield_now().await;
         drop(guard);
         for _ in 0..50 {

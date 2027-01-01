@@ -173,11 +173,13 @@ async fn terminate_timed_out_child(
     pg_guard: &mut ProcessGroupGuard,
     sigchld: &mut tokio::signal::unix::Signal,
     grace: Duration,
-) {
+) -> Vec<String> {
     let Some(root_pid) = child.id() else {
         pg_guard.disarm();
-        return;
+        return Vec::new();
     };
+    let active_processes =
+        crate::fs_cleanup::snapshot_active_process_diagnostics(root_pid, root_pid, 8);
     let mut targets = crate::fs_cleanup::snapshot_descendant_targets(root_pid, root_pid);
     if !grace.is_zero() {
         send_sigterm_process_group(root_pid);
@@ -192,6 +194,7 @@ async fn terminate_timed_out_child(
     let _ = child.kill().await;
     let _ = child.wait().await;
     crate::fs_cleanup::signal_descendant_targets(&targets, libc::SIGKILL);
+    active_processes
 }
 
 #[cfg(unix)]
@@ -245,7 +248,47 @@ pub(super) fn truncate_buf_to_limit(buf: &mut Vec<u8>, max_bytes: usize) {
     }
 }
 
-pub(super) fn spawn_pipe_reader<R>(pipe: Option<R>) -> Option<tokio::task::JoinHandle<Vec<u8>>>
+struct PipeCaptureState {
+    bytes: Vec<u8>,
+    truncated: bool,
+    max_bytes: usize,
+}
+
+pub(super) struct CapturedPipeReader {
+    handle: tokio::task::JoinHandle<()>,
+    state: Arc<std::sync::Mutex<PipeCaptureState>>,
+}
+
+impl CapturedPipeReader {
+    fn take_bytes_from_state(state: &Arc<std::sync::Mutex<PipeCaptureState>>) -> Vec<u8> {
+        let (mut out, truncated, max_bytes) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut guard.bytes),
+                guard.truncated,
+                guard.max_bytes,
+            )
+        };
+        if truncated {
+            truncate_buf_to_limit(&mut out, max_bytes);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    pub(super) fn from_handle_for_test(handle: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            handle,
+            state: Arc::new(std::sync::Mutex::new(PipeCaptureState {
+                bytes: Vec::new(),
+                truncated: false,
+                max_bytes: MAX_STEP_OUTPUT_BYTES,
+            })),
+        }
+    }
+}
+
+pub(super) fn spawn_pipe_reader<R>(pipe: Option<R>) -> Option<CapturedPipeReader>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
@@ -255,54 +298,57 @@ where
 pub(super) fn spawn_pipe_reader_with_limit<R>(
     pipe: Option<R>,
     max_bytes: usize,
-) -> Option<tokio::task::JoinHandle<Vec<u8>>>
+) -> Option<CapturedPipeReader>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     pipe.map(|mut reader| {
-        tokio::spawn(async move {
-            let mut buf = Vec::new();
+        let state = Arc::new(std::sync::Mutex::new(PipeCaptureState {
+            bytes: Vec::new(),
+            truncated: false,
+            max_bytes,
+        }));
+        let state_for_task = Arc::clone(&state);
+        let handle = tokio::spawn(async move {
             let mut chunk = [0u8; 8192];
-            let mut truncated = false;
             loop {
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        let avail = max_bytes.saturating_sub(buf.len());
+                        let mut guard = state_for_task.lock().unwrap_or_else(|e| e.into_inner());
+                        let avail = guard.max_bytes.saturating_sub(guard.bytes.len());
                         let take = avail.min(n);
-                        buf.extend_from_slice(chunk.get(..take).unwrap_or_default());
+                        guard
+                            .bytes
+                            .extend_from_slice(chunk.get(..take).unwrap_or_default());
                         if take < n {
-                            truncated = true;
+                            guard.truncated = true;
                         }
                     }
                 }
             }
-            if truncated {
-                truncate_buf_to_limit(&mut buf, max_bytes);
-            }
-            buf
-        })
+        });
+        CapturedPipeReader { handle, state }
     })
 }
 
-pub(super) async fn drain_output_task(task: Option<tokio::task::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+pub(super) async fn drain_output_task(task: Option<CapturedPipeReader>) -> Vec<u8> {
     drain_output_task_with_timeout(task, Duration::from_secs(2)).await
 }
 
 pub(super) async fn drain_output_task_with_timeout(
-    task: Option<tokio::task::JoinHandle<Vec<u8>>>,
+    task: Option<CapturedPipeReader>,
     timeout: Duration,
 ) -> Vec<u8> {
-    let Some(mut handle) = task else {
+    let Some(CapturedPipeReader { mut handle, state }) = task else {
         return Vec::new();
     };
     match tokio::time::timeout(timeout, &mut handle).await {
-        Ok(Ok(bytes)) => bytes,
-        Ok(Err(_)) => Vec::new(),
+        Ok(Ok(())) | Ok(Err(_)) => CapturedPipeReader::take_bytes_from_state(&state),
         Err(_) => {
             handle.abort();
             let _ = handle.await;
-            Vec::new()
+            CapturedPipeReader::take_bytes_from_state(&state)
         }
     }
 }
@@ -472,18 +518,18 @@ pub(crate) async fn spawn_command_retrying_etxtbsy(
     retry_spawn_on_etxtbsy(|| cmd.spawn()).await
 }
 
-pub(super) struct AbortOnDropHandle(pub(super) Option<tokio::task::JoinHandle<Vec<u8>>>);
+pub(super) struct AbortOnDropHandle(pub(super) Option<CapturedPipeReader>);
 
 impl AbortOnDropHandle {
-    fn take(&mut self) -> Option<tokio::task::JoinHandle<Vec<u8>>> {
+    fn take(&mut self) -> Option<CapturedPipeReader> {
         self.0.take()
     }
 }
 
 impl Drop for AbortOnDropHandle {
     fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
+        if let Some(reader) = self.0.take() {
+            reader.handle.abort();
         }
     }
 }
@@ -506,6 +552,7 @@ pub(super) enum SingleCommandOutcome {
     TimedOut {
         partial_stdout: Vec<u8>,
         partial_stderr: Vec<u8>,
+        active_processes: Vec<String>,
     },
 }
 
@@ -575,8 +622,13 @@ pub(super) async fn run_single_command_with_timeout(
                 status
             }
             Err(_) => {
-                terminate_timed_out_child(&mut child, &mut pg_guard, sigchld, TIMEOUT_TERM_GRACE)
-                    .await;
+                let active_processes = terminate_timed_out_child(
+                    &mut child,
+                    &mut pg_guard,
+                    sigchld,
+                    TIMEOUT_TERM_GRACE,
+                )
+                .await;
                 if let Some(tc) = tracked_child.take() {
                     tc.clear();
                 }
@@ -589,6 +641,7 @@ pub(super) async fn run_single_command_with_timeout(
                 return Ok(SingleCommandOutcome::TimedOut {
                     partial_stdout,
                     partial_stderr,
+                    active_processes,
                 });
             }
         }
@@ -609,6 +662,7 @@ pub(super) async fn run_single_command_with_timeout(
             return Ok(SingleCommandOutcome::TimedOut {
                 partial_stdout,
                 partial_stderr,
+                active_processes: Vec::new(),
             });
         }
     };
@@ -933,6 +987,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
                 SingleCommandOutcome::TimedOut {
                     partial_stdout,
                     partial_stderr,
+                    active_processes,
                 } => {
                     append_capped_output(
                         &mut stdout_acc,
@@ -948,14 +1003,28 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
                     );
                     let s_out = scrub_sensitive_bytes(&stdout_acc, redactions);
                     let s_err = scrub_sensitive_bytes(&stderr_acc, redactions);
+                    let mut partial_output = format_partial_timeout_output(
+                        &s_out,
+                        &s_err,
+                        MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+                    );
+                    if !active_processes.is_empty() {
+                        let raw_note = format!(
+                            "[active processes at timeout]\n{}",
+                            active_processes.join("\n")
+                        );
+                        let scrubbed_note = scrub_sensitive_bytes(raw_note.as_bytes(), redactions);
+                        let note = String::from_utf8_lossy(&scrubbed_note);
+                        attach_cgroup_note_to_timeout_output(
+                            &mut partial_output,
+                            &note,
+                            MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
+                        );
+                    }
                     return Err(RunnerError::TimedOut {
                         step: step.id.clone(),
                         timeout_ms: clamped_timeout_ms,
-                        partial_output: format_partial_timeout_output(
-                            &s_out,
-                            &s_err,
-                            MAX_TIMEOUT_PARTIAL_OUTPUT_BYTES,
-                        ),
+                        partial_output,
                     });
                 }
             };
@@ -1327,37 +1396,37 @@ mod tests {
 
         // Exact fit across two chunks must NOT truncate.
         let (mut w_exact, r_exact) = tokio::io::duplex(256);
-        let t_exact = spawn_pipe_reader_with_limit(Some(r_exact), 8).unwrap();
+        let t_exact = spawn_pipe_reader_with_limit(Some(r_exact), 8);
         w_exact.write_all(b"aaaa").await.unwrap();
         w_exact.flush().await.unwrap();
         tokio::task::yield_now().await;
         w_exact.write_all(b"bbbb").await.unwrap();
         drop(w_exact);
-        assert_eq!(t_exact.await.unwrap(), b"aaaabbbb");
+        assert_eq!(drain_output_task(t_exact).await, b"aaaabbbb");
 
         // Overflow on second chunk truncates to <= max_bytes with marker.
         let max_bytes = 64usize;
         let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
         let (mut w_ov2, r_ov2) = tokio::io::duplex(256);
-        let t_ov2 = spawn_pipe_reader_with_limit(Some(r_ov2), max_bytes).unwrap();
+        let t_ov2 = spawn_pipe_reader_with_limit(Some(r_ov2), max_bytes);
         w_ov2.write_all(&[b'a'; 10]).await.unwrap();
         w_ov2.flush().await.unwrap();
         tokio::task::yield_now().await;
         w_ov2.write_all(&[b'b'; 60]).await.unwrap();
         drop(w_ov2);
-        let out_ov2 = t_ov2.await.unwrap();
+        let out_ov2 = drain_output_task(t_ov2).await;
         assert!(out_ov2.len() <= max_bytes);
         assert!(out_ov2.ends_with(marker.as_bytes()));
 
         // Overflow on first chunk followed by second chunk stays truncated at <= max_bytes.
         let (mut w_ov1, r_ov1) = tokio::io::duplex(256);
-        let t_ov1 = spawn_pipe_reader_with_limit(Some(r_ov1), max_bytes).unwrap();
+        let t_ov1 = spawn_pipe_reader_with_limit(Some(r_ov1), max_bytes);
         w_ov1.write_all(&[b'c'; 70]).await.unwrap();
         w_ov1.flush().await.unwrap();
         tokio::task::yield_now().await;
         w_ov1.write_all(&[b'd'; 16]).await.unwrap();
         drop(w_ov1);
-        let out_ov1 = t_ov1.await.unwrap();
+        let out_ov1 = drain_output_task(t_ov1).await;
         assert!(out_ov1.len() <= max_bytes);
         assert!(out_ov1.ends_with(marker.as_bytes()));
     }
@@ -1995,5 +2064,134 @@ time.sleep(60)
             wait_until_dead(gc_pid, Duration::from_millis(1500)).await,
             "SIGTERM-ignoring nested-PGID grandchild pid {gc_pid} must be SIGKILLed"
         );
+    }
+
+    #[tokio::test]
+    async fn issue_485_drain_output_task_with_timeout_preserves_partial_bytes_and_truncates() {
+        use tokio::io::AsyncWriteExt;
+
+        let (mut writer, reader) = tokio::io::duplex(256);
+        let task = spawn_pipe_reader_with_limit(Some(reader), 128);
+        writer
+            .write_all(b"partial stdout before hang\n")
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        // Keep `writer` open across drain timeout to simulate a leaked descendant pipe fd.
+        let drained = drain_output_task_with_timeout(task, Duration::from_millis(30)).await;
+        drop(writer);
+        assert_eq!(drained, b"partial stdout before hang\n");
+
+        let max_bytes = 64usize;
+        let marker = format!("\n... [sumex: output truncated at {max_bytes} bytes]\n");
+        let (mut writer2, reader2) = tokio::io::duplex(256);
+        let task2 = spawn_pipe_reader_with_limit(Some(reader2), max_bytes);
+        let mut payload = vec![b'x'; 20];
+        payload.extend_from_slice("🦀".as_bytes());
+        payload.extend(std::iter::repeat_n(b'y', 80));
+        writer2.write_all(&payload).await.unwrap();
+        writer2.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let drained2 = drain_output_task_with_timeout(task2, Duration::from_millis(30)).await;
+        drop(writer2);
+        assert!(drained2.len() <= max_bytes);
+        let text2 = String::from_utf8(drained2).expect("must remain valid UTF-8");
+        assert!(
+            text2.ends_with(&marker),
+            "missing truncation marker: {text2}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn issue_485_silent_timeout_captures_active_processes_and_redacts_secrets() {
+        use sumex_core::{
+            AstEarlyCutoffConfig, CachePolicy, DistillerKind, FlakinessConfig, IsolationTier,
+            ResourceLimits, Stage, StepPriority, StepSpec,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let dummy_secret = format!("tok_{}", "z".repeat(24));
+        let step = StepSpec {
+            id: "silent-hang".into(),
+            name: None,
+            stage: Stage::PrePr,
+            command: vec![],
+            commands: vec![vec![
+                "/usr/bin/python3".into(),
+                "-c".into(),
+                "import time; time.sleep(5)".into(),
+                dummy_secret.clone(),
+            ]],
+            depends_on: vec![],
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env: BTreeMap::new(),
+            env_allowlist: vec![],
+            workdir: ".".into(),
+            cache_policy: CachePolicy::Disabled,
+            ast_early_cutoff: AstEarlyCutoffConfig::default(),
+            flakiness: FlakinessConfig::default(),
+            resources: ResourceLimits {
+                timeout_ms: 100,
+                ..ResourceLimits::default()
+            },
+            distiller: DistillerKind::Auto,
+            isolation: IsolationTier::Auto,
+            concurrency_group: None,
+            concurrency: None,
+            priority: StepPriority::Normal,
+            cancel_on_wave_failure: false,
+            blocking: true,
+            on_demand: false,
+            services: vec![],
+            schedule: None,
+        };
+        let extra_redactions = [dummy_secret.clone()];
+        let err = execute_in_dir_with_env_and_sandbox(
+            "test_local",
+            dir.path(),
+            ws.path(),
+            &step,
+            &BTreeMap::new(),
+            StepExecRuntime {
+                sandbox_config: &KernelSandboxConfig::off(),
+                allowed_branch_hook_origins: &[],
+                sccache_session: None,
+                extra_redaction_secrets: &extra_redactions,
+            },
+        )
+        .await
+        .unwrap_err();
+        match err {
+            RunnerError::TimedOut {
+                step,
+                timeout_ms,
+                partial_output,
+            } => {
+                assert_eq!(step, "silent-hang");
+                assert_eq!(timeout_ms, 100);
+                assert!(
+                    partial_output.contains("[active processes at timeout]"),
+                    "missing active process header: {partial_output}"
+                );
+                assert!(
+                    partial_output.contains("python3"),
+                    "missing hung process name: {partial_output}"
+                );
+                assert!(
+                    !partial_output.contains(&dummy_secret),
+                    "secret leaked into process snapshot: {partial_output}"
+                );
+                assert!(
+                    partial_output.contains("[REDACTED_BY_SUMEX]"),
+                    "expected redaction placeholder: {partial_output}"
+                );
+            }
+            other => panic!("expected RunnerError::TimedOut, got {other:?}"),
+        }
     }
 }

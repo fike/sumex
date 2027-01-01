@@ -161,7 +161,10 @@ pub(super) fn runner_error_remediation_hint_for_error(
     if category == RunnerErrorCategory::WorkerTimeoutOrTransport
         && is_non_retryable_step_timeout(err_text)
     {
-        return "> Step execution exceeded its configured timeout (not a `SandboxClaim` provisioning failure). Inspect the partial stdout/stderr above for hangs (such as offline Pool B network fetches like `cargo deny` updating `advisory-db`), check worker CPU/I/O saturation, or adjust `resources.timeout_ms` — this failure is **not** a `.sumex/pipeline.ts` syntax error.";
+        if err_text.contains("--- partial output (tail) ---") {
+            return "> Step execution exceeded its configured timeout (not a `SandboxClaim` provisioning failure). Inspect the partial stdout/stderr above for hangs (such as offline Pool B network fetches like `cargo deny` updating `advisory-db`), check worker CPU/I/O saturation, or adjust `resources.timeout_ms` — this failure is **not** a `.sumex/pipeline.ts` syntax error.";
+        }
+        return "> Step execution exceeded its configured timeout with no stdout/stderr captured before termination (not a `SandboxClaim` provisioning failure). Non-TTY output may have been buffered or the command may have stalled silently on a network/TLS fetch (such as `cargo deny` updating `advisory-db`) or lock contention — check worker CPU/I/O saturation, Git/HTTP timeouts, or adjust `resources.timeout_ms` — this failure is **not** a `.sumex/pipeline.ts` syntax error.";
     }
     runner_error_remediation_hint(category)
 }
@@ -282,5 +285,49 @@ mod tests {
             RunnerErrorCategory::PoolBUnavailable
         );
         assert!(!is_non_retryable_step_timeout_error(&plain));
+    }
+
+    #[test]
+    fn issue_485_step_timeout_remediation_hint_reflects_partial_output_presence() {
+        let with_output = "pool_a worker 'w1': step 'deny' timed out after 120000ms\n--- partial output (tail) ---\nfetching";
+        let without_output = "pool_a worker 'w1': step 'deny' timed out after 120000ms";
+        let hint_with = runner_error_remediation_hint_for_error(
+            RunnerErrorCategory::WorkerTimeoutOrTransport,
+            with_output,
+        );
+        let hint_without = runner_error_remediation_hint_for_error(
+            RunnerErrorCategory::WorkerTimeoutOrTransport,
+            without_output,
+        );
+        assert!(
+            hint_with.contains("Inspect the partial stdout/stderr above"),
+            "{hint_with}"
+        );
+        assert!(
+            !hint_without.contains("Inspect the partial stdout/stderr above"),
+            "{hint_without}"
+        );
+        assert!(
+            hint_without.contains("no stdout/stderr captured"),
+            "{hint_without}"
+        );
+        assert!(hint_without.contains("Git/HTTP timeouts"), "{hint_without}");
+        // Must require BOTH WorkerTimeoutOrTransport AND is_non_retryable_step_timeout.
+        let wrong_cat = runner_error_remediation_hint_for_error(
+            RunnerErrorCategory::PipelineOrGit,
+            without_output,
+        );
+        assert!(
+            !wrong_cat.contains("no stdout/stderr captured"),
+            "{wrong_cat}"
+        );
+        let non_timeout = runner_error_remediation_hint_for_error(
+            RunnerErrorCategory::WorkerTimeoutOrTransport,
+            "connection refused",
+        );
+        assert!(
+            !non_timeout.contains("no stdout/stderr captured"),
+            "{non_timeout}"
+        );
     }
 }

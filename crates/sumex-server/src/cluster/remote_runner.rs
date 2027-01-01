@@ -71,15 +71,50 @@ pub struct RemoteWorkerPoolRunner {
     pub(super) channels: tokio::sync::Mutex<ChannelCache>,
 }
 
+pub(super) const POOL_A_TIMEOUT_PEER_RETRY_MAX_STEP_TIMEOUT_MS: u64 = 300_000;
+
 pub(super) fn step_allows_automatic_retry(step: &StepSpec) -> bool {
     step.stage == Stage::PrePr
+}
+
+pub(super) fn should_retry_pool_a_timeout_on_peer(
+    step: &StepSpec,
+    has_other_active_worker: bool,
+    timeout_retries_used: usize,
+) -> bool {
+    step_allows_automatic_retry(step)
+        && step.resources.timeout_ms <= POOL_A_TIMEOUT_PEER_RETRY_MAX_STEP_TIMEOUT_MS
+        && has_other_active_worker
+        && timeout_retries_used < 1
 }
 
 pub(super) enum DispatchFailure {
     DrainingPeer(RunnerError),
     RetryablePeer(RunnerError),
     UnretryablePeer(RunnerError),
+    StepTimedOut(RunnerError),
     Fatal(RunnerError),
+}
+
+fn classify_rpc_status_failure(
+    endpoint: &str,
+    step_meta: StepRpcMeta<'_>,
+    execute_timeout: Duration,
+    status: &tonic::Status,
+) -> DispatchFailure {
+    let err = format_remote_step_rpc_error(
+        "pool_a",
+        endpoint,
+        step_meta.step_id,
+        step_meta.step_timeout_ms,
+        execute_timeout,
+        status,
+    );
+    if status.code() == tonic::Code::DeadlineExceeded {
+        DispatchFailure::StepTimedOut(err)
+    } else {
+        DispatchFailure::Fatal(err)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -256,14 +291,12 @@ impl RemoteWorkerPoolRunner {
                         }
                         Err(s) => {
                             self.evict_channel(endpoint).await;
-                            return Err(DispatchFailure::Fatal(format_remote_step_rpc_error(
-                                "pool_a",
+                            return Err(classify_rpc_status_failure(
                                 endpoint,
-                                step_meta.step_id,
-                                step_meta.step_timeout_ms,
+                                step_meta,
                                 execute_timeout,
                                 &s,
-                            )));
+                            ));
                         }
                     }
                 }
@@ -280,14 +313,12 @@ impl RemoteWorkerPoolRunner {
             }
             Err(status) => {
                 self.evict_channel(endpoint).await;
-                Err(DispatchFailure::Fatal(format_remote_step_rpc_error(
-                    "pool_a",
+                Err(classify_rpc_status_failure(
                     endpoint,
-                    step_meta.step_id,
-                    step_meta.step_timeout_ms,
+                    step_meta,
                     execute_timeout,
                     &status,
-                )))
+                ))
             }
         }
     }
@@ -387,6 +418,7 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
         let mut queue_elapsed = Duration::ZERO;
         let mut excluded_workers: HashSet<String> = HashSet::new();
         let empty_excluded: HashSet<String> = HashSet::new();
+        let mut timeout_retries_used = 0usize;
         for attempt in 1..=max_attempts {
             let is_last = attempt >= max_attempts;
             let effective_excluded = if !excluded_workers.is_empty()
@@ -520,6 +552,36 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
                     drop(lease);
                     drop(held_concurrency_permit);
                     return Err(err);
+                }
+                Err(DispatchFailure::StepTimedOut(err)) => {
+                    let failed_wid = lease.worker_id.clone();
+                    let failed_ep = lease.endpoint.clone();
+                    self.evict_channel(&failed_ep).await;
+                    excluded_workers.insert(failed_wid.clone());
+                    drop(lease);
+                    drop(held_concurrency_permit);
+                    let has_peer = self
+                        .registry
+                        .has_other_active_worker(&self.pool, &excluded_workers);
+                    if is_last
+                        || !should_retry_pool_a_timeout_on_peer(
+                            step,
+                            has_peer,
+                            timeout_retries_used,
+                        )
+                    {
+                        return Err(err);
+                    }
+                    timeout_retries_used = timeout_retries_used.saturating_add(1);
+                    warn!(
+                        attempt,
+                        timeout_retries_used,
+                        worker_id = %failed_wid,
+                        step = %step.id,
+                        timeout_ms = step.resources.timeout_ms,
+                        pool = %self.pool,
+                        "step timed out on worker; retrying once on healthy peer worker"
+                    );
                 }
                 Err(DispatchFailure::RetryablePeer(err)) => {
                     let failed_wid = lease.worker_id.clone();

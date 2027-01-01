@@ -906,6 +906,155 @@ fn snapshot_owned_proc_tree() -> Vec<ProcTreeEntry> {
 }
 
 #[cfg(unix)]
+const MAX_DIAG_CMDLINE_CHARS: usize = 160;
+#[cfg(unix)]
+const MAX_PROC_CMDLINE_READ_BYTES: usize = 4096;
+
+/// Redacts `scheme://userinfo@host` credentials from URLs while leaving all other text intact.
+pub(crate) fn redact_url_userinfo(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while let Some(rest) = input.get(cursor..) {
+        let Some(rel_sep) = rest.find("://") else {
+            out.push_str(rest);
+            break;
+        };
+        let after_sep = cursor + rel_sep + 3;
+        let Some(prefix) = input.get(cursor..after_sep) else {
+            break;
+        };
+        out.push_str(prefix);
+        let Some(after) = input.get(after_sep..) else {
+            break;
+        };
+        let auth_len = after
+            .find(|c: char| matches!(c, '/' | '?' | '#') || c.is_ascii_whitespace())
+            .unwrap_or(after.len());
+        let authority = after.get(..auth_len).unwrap_or("");
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            out.push_str("[REDACTED]@");
+            out.push_str(host);
+        } else {
+            out.push_str(authority);
+        }
+        cursor = after_sep + auth_len;
+    }
+    out
+}
+
+#[cfg(unix)]
+fn sanitize_diag_field(input: &str) -> String {
+    input
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Formats a single active process diagnostic line with control chars stripped, URL userinfo
+/// redacted, and cmdline bounded to `MAX_DIAG_CMDLINE_CHARS` characters.
+#[cfg(unix)]
+pub(crate) fn format_active_process_line(
+    pid: u32,
+    comm: &str,
+    cmdline_bytes: &[u8],
+    wchan: Option<&str>,
+) -> String {
+    let comm_clean = sanitize_diag_field(comm);
+    let comm_label = if comm_clean.is_empty() {
+        "?"
+    } else {
+        comm_clean.as_str()
+    };
+    let bounded = cmdline_bytes
+        .get(..MAX_PROC_CMDLINE_READ_BYTES)
+        .unwrap_or(cmdline_bytes);
+    let args: Vec<String> = bounded
+        .split(|&b| b == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let raw = String::from_utf8_lossy(part);
+            redact_url_userinfo(&sanitize_diag_field(&raw))
+        })
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut cmdline = args.join(" ");
+    if cmdline.chars().count() > MAX_DIAG_CMDLINE_CHARS {
+        let keep = MAX_DIAG_CMDLINE_CHARS.saturating_sub(3);
+        let mut truncated: String = cmdline.chars().take(keep).collect();
+        truncated.push_str("...");
+        cmdline = truncated;
+    }
+    let wchan_clean = wchan
+        .map(sanitize_diag_field)
+        .filter(|w| !w.is_empty() && w != "0");
+    let mut line = format!("pid={pid} ({comm_label})");
+    if let Some(w) = wchan_clean {
+        line.push_str(&format!(" [wchan={w}]"));
+    }
+    if !cmdline.is_empty() {
+        line.push_str(&format!(": {cmdline}"));
+    }
+    line
+}
+
+/// Snapshots bounded diagnostic lines for `root_pid` and its same-UID descendants on Linux.
+/// Never reads `/proc/*/environ`.
+#[cfg(unix)]
+pub(crate) fn snapshot_active_process_diagnostics(
+    root_pid: u32,
+    root_pgid: u32,
+    max_entries: usize,
+) -> Vec<String> {
+    if max_entries == 0 {
+        return Vec::new();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let targets = snapshot_descendant_targets(root_pid, root_pgid);
+        let mut desc_pids: Vec<u32> = targets
+            .pids
+            .into_iter()
+            .map(|(pid, _)| pid)
+            .filter(|&pid| pid != root_pid)
+            .collect();
+        desc_pids.sort_unstable();
+        desc_pids.dedup();
+        let mut candidate_pids = Vec::with_capacity(1 + desc_pids.len());
+        candidate_pids.push(root_pid);
+        candidate_pids.extend(desc_pids);
+        candidate_pids.truncate(max_entries);
+
+        let mut out = Vec::new();
+        for pid in candidate_pids {
+            if !process_owned_by_current_euid(pid) {
+                continue;
+            }
+            let Some(comm) = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok() else {
+                continue;
+            };
+            let Some(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")).ok() else {
+                continue;
+            };
+            let wchan_opt = std::fs::read_to_string(format!("/proc/{pid}/wchan")).ok();
+            out.push(format_active_process_line(
+                pid,
+                &comm,
+                &cmdline,
+                wchan_opt.as_deref(),
+            ));
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root_pid, root_pgid);
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn snapshot_descendant_targets(root_pid: u32, root_pgid: u32) -> DescendantTargets {
     let entries = snapshot_owned_proc_tree();
     if entries.is_empty() {
@@ -2072,5 +2221,128 @@ time.sleep(60)
             !is_pid_alive_with_starttime(gc_pid, None),
             "nested-PGID grandchild pid {gc_pid} must be terminated by stale reap"
         );
+    }
+
+    #[test]
+    fn issue_485_redact_url_userinfo_handles_credentials_and_boundaries() {
+        assert_eq!(
+            redact_url_userinfo("https://github.com/RustSec/advisory-db"),
+            "https://github.com/RustSec/advisory-db"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://user:pass@github.com/org/repo.git"),
+            "https://[REDACTED]@github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://user:p@ss@github.com/org/repo.git"),
+            "https://[REDACTED]@github.com/org/repo.git"
+        );
+        assert_eq!(
+            redact_url_userinfo("a=https://u1:p1@h1/x b=http://u2:p2@h2?k=v"),
+            "a=https://[REDACTED]@h1/x b=http://[REDACTED]@h2?k=v"
+        );
+        assert_eq!(
+            redact_url_userinfo("https://tok@example.com"),
+            "https://[REDACTED]@example.com"
+        );
+        assert_eq!(
+            redact_url_userinfo("git@github.com:org/repo.git"),
+            "git@github.com:org/repo.git"
+        );
+        assert_eq!(
+            redact_url_userinfo("foo://a/b?next=https://tok@h.example/z"),
+            "foo://a/b?next=https://[REDACTED]@h.example/z"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn issue_485_format_active_process_line_sanitizes_redacts_and_bounds() {
+        assert_eq!(
+            format_active_process_line(42, "  ", b"", None),
+            "pid=42 (?)"
+        );
+        assert_eq!(
+            format_active_process_line(42, "git\n", b"", Some("0")),
+            "pid=42 (git)"
+        );
+        assert_eq!(
+            format_active_process_line(42, "git", b"", Some("do_epoll_wait\n")),
+            "pid=42 (git) [wchan=do_epoll_wait]"
+        );
+        assert_eq!(
+            format_active_process_line(
+                7,
+                "git-remote-http",
+                b"git\0fetch\0https://x:secret@github.com/a/b\0",
+                Some("pipe_read"),
+            ),
+            "pid=7 (git-remote-http) [wchan=pipe_read]: git fetch https://[REDACTED]@github.com/a/b"
+        );
+        let exact_arg = "b".repeat(MAX_DIAG_CMDLINE_CHARS);
+        let exact_line = format_active_process_line(9, "cmd", exact_arg.as_bytes(), None);
+        assert!(
+            !exact_line.ends_with("..."),
+            "exact MAX_DIAG_CMDLINE_CHARS must not truncate: {exact_line}"
+        );
+        assert_eq!(exact_line.split_once(": ").unwrap().1, exact_arg);
+        let long_arg = "a".repeat(220);
+        let line = format_active_process_line(9, "cmd", long_arg.as_bytes(), None);
+        assert!(line.ends_with("..."), "expected truncation: {line}");
+        let cmd_part = line.split_once(": ").unwrap().1;
+        assert_eq!(cmd_part.chars().count(), MAX_DIAG_CMDLINE_CHARS);
+        let control_arg = b"foo\nbar\0\t\r\0baz";
+        assert_eq!(
+            format_active_process_line(11, "c", control_arg, Some("  ")),
+            "pid=11 (c): foo bar baz"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue_485_snapshot_active_process_diagnostics_captures_child_and_respects_limit() {
+        use std::os::unix::process::CommandExt;
+
+        assert!(snapshot_active_process_diagnostics(1, 1, 0).is_empty());
+
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args([
+                "-c",
+                "import subprocess, time; p = subprocess.Popen(['sleep', '5']); time.sleep(5); p.kill()",
+            ])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut lines = Vec::new();
+        while std::time::Instant::now() < deadline {
+            lines = snapshot_active_process_diagnostics(pid, pid, 4);
+            if lines.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // SAFETY: `pid` is the positive process-group leader spawned directly by this test.
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+        let _ = child.wait();
+        assert!(
+            lines.len() >= 2,
+            "expected parent and child snapshot lines, got: {lines:?}"
+        );
+        assert!(
+            lines[0].contains(&format!("pid={pid}")) && lines[0].contains("python3"),
+            "unexpected root diagnostic line: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .skip(1)
+                .any(|l| l.contains("sleep") && !l.contains(&format!("pid={pid} "))),
+            "expected distinct child snapshot line: {lines:?}"
+        );
+        assert!(lines.len() <= 4);
     }
 }

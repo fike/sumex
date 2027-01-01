@@ -998,6 +998,263 @@ async fn issue_239_grpc_server_timeout_and_remote_step_timeout_diagnostics() {
 }
 
 #[tokio::test]
+async fn issue_485_pool_a_bounded_step_timeout_retries_once_on_healthy_peer() {
+    use crate::cluster::remote_runner::{
+        POOL_A_TIMEOUT_PEER_RETRY_MAX_STEP_TIMEOUT_MS, should_retry_pool_a_timeout_on_peer,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Pure boundary matrix for should_retry_pool_a_timeout_on_peer.
+    let mut pre = mk_step("deny", vec!["true"]);
+    pre.stage = Stage::PrePr;
+    pre.resources.timeout_ms = POOL_A_TIMEOUT_PEER_RETRY_MAX_STEP_TIMEOUT_MS;
+    assert!(should_retry_pool_a_timeout_on_peer(&pre, true, 0));
+    assert!(!should_retry_pool_a_timeout_on_peer(&pre, false, 0));
+    assert!(!should_retry_pool_a_timeout_on_peer(&pre, true, 1));
+    pre.resources.timeout_ms = POOL_A_TIMEOUT_PEER_RETRY_MAX_STEP_TIMEOUT_MS + 1;
+    assert!(!should_retry_pool_a_timeout_on_peer(&pre, true, 0));
+    pre.resources.timeout_ms = 120_000;
+    pre.stage = Stage::PostMerge;
+    assert!(!should_retry_pool_a_timeout_on_peer(&pre, true, 0));
+    pre.stage = Stage::Release;
+    assert!(!should_retry_pool_a_timeout_on_peer(&pre, true, 0));
+
+    #[derive(Clone)]
+    struct TimeoutOrOkWorker {
+        always_timeout: bool,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl pb::worker_node_service_server::WorkerNodeService for TimeoutOrOkWorker {
+        async fn ping(
+            &self,
+            _req: Request<pb::WorkerPingRequest>,
+        ) -> Result<Response<pb::WorkerPingResponse>, tonic::Status> {
+            Ok(Response::new(pb::WorkerPingResponse {
+                worker_id: "mock".into(),
+                backend: "mock".into(),
+                kernel_release: "test".into(),
+                ready: true,
+                max_slots: 2,
+            }))
+        }
+
+        async fn execute_remote_step(
+            &self,
+            _req: Request<pb::ExecuteRemoteStepRequest>,
+        ) -> Result<Response<pb::ExecuteRemoteStepResponse>, tonic::Status> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.always_timeout {
+                Err(tonic::Status::deadline_exceeded(
+                    "step 'deny' timed out after 120000ms",
+                ))
+            } else {
+                Ok(Response::new(pb::ExecuteRemoteStepResponse {
+                    exit_code: 0,
+                    stdout: b"ok from peer".to_vec(),
+                    stderr: Vec::new(),
+                    duration_ms: 10,
+                    vm_boot_ms: 0,
+                    runner_backend: "mock_peer".into(),
+                    worker_id: "w-peer".into(),
+                    ..Default::default()
+                }))
+            }
+        }
+    }
+
+    let spawn_mock_worker = |always_timeout: bool| async move {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let svc = TimeoutOrOkWorker {
+            always_timeout,
+            calls: Arc::clone(&calls),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ep = format!("http://{}", listener.local_addr().unwrap());
+        let handle = tokio::spawn(async move {
+            let _ = apply_grpc_server_defaults(tonic::transport::Server::builder())
+                .add_service(pb::worker_node_service_server::WorkerNodeServiceServer::new(svc))
+                .serve_with_incoming(tokio_stream::wrappers::TcpListenerStream::new(listener))
+                .await;
+        });
+        (ep, calls, handle)
+    };
+
+    // 2. Worker 1 times out, healthy Worker 2 succeeds on retry; Worker 1 transport failures stay 0.
+    let (ep1, calls1, srv1) = spawn_mock_worker(true).await;
+    let (ep2, calls2, srv2) = spawn_mock_worker(false).await;
+    let srv_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let cas = CasStore::open(srv_dir.path()).await.unwrap();
+    let reg = Arc::new(WorkerRegistry::new(cas, 30_000));
+    for (id, ep) in [("w-1", &ep1), ("w-2", &ep2)] {
+        reg.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: id.into(),
+            endpoint: ep.clone(),
+            pool: "warm".into(),
+            backend: "mock".into(),
+            max_slots: 2,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: id.into(),
+        });
+    }
+    let mut step = mk_step("deny", vec!["true"]);
+    step.stage = Stage::PrePr;
+    step.resources.timeout_ms = 120_000;
+    let runner = RemoteWorkerPoolRunner::new(reg.clone(), "warm", "http://127.0.0.1:1")
+        .with_no_worker_timeout(Duration::from_secs(2))
+        .with_queue_timeout(Duration::from_secs(5));
+    let out = runner
+        .execute_step_with_context(
+            ws_dir.path(),
+            &step,
+            &StepDispatchContext {
+                repo_id: "org/repo-retry-ok".into(),
+                ..Default::default()
+            },
+        )
+        .await;
+    // Wait: consistent hashing may pick either w-1 or w-2 first; find a repo_id that hits w-1 first.
+    drop(out);
+    let mut repo_hitting_w1 = None;
+    for i in 0..64 {
+        let candidate = format!("org/hit-w1-{i}");
+        if let Some(lease) =
+            reg.try_reserve_resources("warm", &candidate, StepResourceDemand::from_step(&step))
+        {
+            let wid = lease.worker_id.clone();
+            drop(lease);
+            if wid == "w-1" {
+                repo_hitting_w1 = Some(candidate);
+                break;
+            }
+        }
+    }
+    let repo_hitting_w1 = repo_hitting_w1.expect("expected repo hashing to w-1");
+    calls1.store(0, Ordering::SeqCst);
+    calls2.store(0, Ordering::SeqCst);
+    let ok_out = runner
+        .execute_step_with_context(
+            ws_dir.path(),
+            &step,
+            &StepDispatchContext {
+                repo_id: repo_hitting_w1.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_out.exit_code, 0);
+    assert_eq!(ok_out.stdout, b"ok from peer");
+    assert_eq!(calls1.load(Ordering::SeqCst), 1);
+    assert_eq!(calls2.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        reg.state
+            .lock()
+            .unwrap()
+            .worker_generations
+            .get("w-1")
+            .unwrap()
+            .consecutive_transport_failures,
+        0
+    );
+
+    // 3. Three timeout workers with max_dispatch_attempts=3 stop at 2 total attempts (1 retry max).
+    let (ep_a, calls_a, srv_a) = spawn_mock_worker(true).await;
+    let (ep_b, calls_b, srv_b) = spawn_mock_worker(true).await;
+    let (ep_c, calls_c, srv_c) = spawn_mock_worker(true).await;
+    let srv_dir2 = tempfile::tempdir().unwrap();
+    let cas2 = CasStore::open(srv_dir2.path()).await.unwrap();
+    let reg2 = Arc::new(WorkerRegistry::new(cas2, 30_000));
+    for (id, ep) in [("w-a", &ep_a), ("w-b", &ep_b), ("w-c", &ep_c)] {
+        reg2.register_worker(&pb::RegisterWorkerRequest {
+            worker_id: id.into(),
+            endpoint: ep.clone(),
+            pool: "warm".into(),
+            backend: "mock".into(),
+            max_slots: 2,
+            capacity_vcpus: 2,
+            capacity_memory_mb: 1024,
+            boot_nonce: id.into(),
+        });
+    }
+    let runner2 = RemoteWorkerPoolRunner::new(reg2.clone(), "warm", "http://127.0.0.1:1")
+        .with_no_worker_timeout(Duration::from_secs(2))
+        .with_queue_timeout(Duration::from_secs(5));
+    let err2 = runner2
+        .execute_step_with_context(
+            ws_dir.path(),
+            &step,
+            &StepDispatchContext {
+                repo_id: "org/all-timeout".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(err2.to_string().contains("timed out after"));
+    assert_eq!(
+        calls_a.load(Ordering::SeqCst)
+            + calls_b.load(Ordering::SeqCst)
+            + calls_c.load(Ordering::SeqCst),
+        2
+    );
+
+    // 4. Non-PrePr or >300s timeout never retries on peer.
+    let mut big_step = step.clone();
+    big_step.resources.timeout_ms = POOL_A_TIMEOUT_PEER_RETRY_MAX_STEP_TIMEOUT_MS + 1;
+    calls_a.store(0, Ordering::SeqCst);
+    calls_b.store(0, Ordering::SeqCst);
+    calls_c.store(0, Ordering::SeqCst);
+    let _ = runner2
+        .execute_step_with_context(
+            ws_dir.path(),
+            &big_step,
+            &StepDispatchContext {
+                repo_id: "org/big-timeout".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        calls_a.load(Ordering::SeqCst)
+            + calls_b.load(Ordering::SeqCst)
+            + calls_c.load(Ordering::SeqCst),
+        1
+    );
+
+    let mut post_step = step.clone();
+    post_step.stage = Stage::PostMerge;
+    calls_a.store(0, Ordering::SeqCst);
+    calls_b.store(0, Ordering::SeqCst);
+    calls_c.store(0, Ordering::SeqCst);
+    let _ = runner2
+        .execute_step_with_context(
+            ws_dir.path(),
+            &post_step,
+            &StepDispatchContext {
+                repo_id: "org/post-merge-timeout".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        calls_a.load(Ordering::SeqCst)
+            + calls_b.load(Ordering::SeqCst)
+            + calls_c.load(Ordering::SeqCst),
+        1
+    );
+
+    for h in [srv1, srv2, srv_a, srv_b, srv_c] {
+        h.abort();
+    }
+}
+
+#[tokio::test]
 async fn issue_245_propagates_run_id_and_repo_id_through_worker_service() {
     use std::sync::Mutex as StdMutex;
     type CapturedCtx = Option<(Option<String>, String)>;
