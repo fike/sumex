@@ -5345,7 +5345,8 @@ async fn issue_360_labels_empty_log_cancelled_and_on_demand_marker_helpers() {
         "{od_md}"
     );
 
-    let err_od = build_runner_error_markdown_for_context(5, "abcdef012345", "boom", 3, 3, true);
+    let err_od =
+        build_runner_error_markdown_for_context(5, "abcdef012345", "boom", 3, 3, true, false);
     assert!(err_od.starts_with(STICKY_ON_DEMAND_MARKER));
     assert!(err_od.contains("Sumex CI (On-Demand) — PR #5 (`RUNNER_ERROR`)"));
     assert!(!err_od.contains("Circuit Breaker Open"));

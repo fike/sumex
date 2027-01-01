@@ -759,6 +759,20 @@ pub(super) use super::error_classify::{
     is_non_retryable_pool_b_oom, is_non_retryable_step_timeout,
 };
 
+pub(super) fn format_timed_out_step_check_text(full_err: &str) -> String {
+    if full_err.contains("--- partial output (tail) ---") {
+        fenced_code_block("text", &truncate(full_err, 48_000))
+    } else {
+        fenced_code_block(
+            "text",
+            &format!(
+                "{}\n\n(no stdout/stderr output was captured before timeout)",
+                truncate(full_err, 47_900)
+            ),
+        )
+    }
+}
+
 pub(super) fn should_ignore_step_queued(
     started_steps: &HashSet<String>,
     completed_steps: &HashSet<String>,
@@ -775,7 +789,15 @@ pub(super) fn build_runner_error_markdown_with_attempts(
     attempt: u32,
     max_attempts: u32,
 ) -> String {
-    build_runner_error_markdown_for_context(pr_number, sha, full_err, attempt, max_attempts, false)
+    build_runner_error_markdown_for_context(
+        pr_number,
+        sha,
+        full_err,
+        attempt,
+        max_attempts,
+        false,
+        false,
+    )
 }
 
 pub(super) fn build_runner_error_markdown_for_context(
@@ -785,6 +807,7 @@ pub(super) fn build_runner_error_markdown_for_context(
     attempt: u32,
     max_attempts: u32,
     is_on_demand: bool,
+    retries_suppressed: bool,
 ) -> String {
     let short_sha = utf8_prefix(sha, 12);
     let summary_line = full_err
@@ -816,7 +839,14 @@ pub(super) fn build_runner_error_markdown_for_context(
     } else {
         "Sumex CI"
     };
-    let circuit_note = if !is_on_demand && max_attempts > 0 && attempt >= max_attempts {
+    let suppressed_early =
+        !is_on_demand && retries_suppressed && max_attempts > 0 && attempt < max_attempts;
+    let exhausted = !is_on_demand && max_attempts > 0 && attempt >= max_attempts;
+    let circuit_note = if suppressed_early {
+        format!(
+            "\n\n> **Circuit Breaker Open:** Automatic retries were suppressed after attempt {attempt}/{max_attempts} for commit `{short_sha}`. Click **Re-run** in GitHub Checks, comment `/recheck` (trusted maintainer), call `POST /admin/github/rerun`, or push a new commit to re-run CI after resolving the underlying issue."
+        )
+    } else if exhausted {
         format!(
             "\n\n> **Circuit Breaker Open:** Automatic retries are exhausted ({attempt}/{max_attempts}) for commit `{short_sha}`. Click **Re-run** in GitHub Checks, comment `/recheck` (trusted maintainer), call `POST /admin/github/rerun`, or push a new commit to re-run CI after resolving the underlying issue."
         )
@@ -1218,6 +1248,7 @@ pub(super) struct RunnerErrorReport<'a> {
     pub(super) active_token: Option<&'a str>,
     pub(super) attempt: u32,
     pub(super) max_attempts: u32,
+    pub(super) retries_suppressed: bool,
 }
 
 impl GitHubPoller {
@@ -1241,6 +1272,7 @@ impl GitHubPoller {
             report.attempt,
             report.max_attempts,
             report.is_on_demand,
+            report.retries_suppressed,
         );
         let marker = if report.is_on_demand {
             STICKY_ON_DEMAND_MARKER
@@ -1253,6 +1285,10 @@ impl GitHubPoller {
             .ok()
             .flatten();
 
+        let suppressed_early = !report.is_on_demand
+            && report.retries_suppressed
+            && report.max_attempts > 0
+            && report.attempt < report.max_attempts;
         let exhausted = !report.is_on_demand
             && report.max_attempts > 0
             && report.attempt >= report.max_attempts;
@@ -1261,7 +1297,12 @@ impl GitHubPoller {
         } else {
             "Sumex CI"
         };
-        let title = if exhausted {
+        let title = if suppressed_early {
+            format!(
+                "{heading} — Runner Error (PR #{}, retries suppressed after attempt {}/{})",
+                report.pr_number, report.attempt, report.max_attempts
+            )
+        } else if exhausted {
             format!(
                 "{heading} — Runner Error (PR #{}, retries exhausted {}/{})",
                 report.pr_number, report.attempt, report.max_attempts
@@ -1269,7 +1310,12 @@ impl GitHubPoller {
         } else {
             format!("{heading} — Runner Error (PR #{})", report.pr_number)
         };
-        let summary = if exhausted {
+        let summary = if suppressed_early {
+            format!(
+                "Circuit breaker open (automatic retries suppressed after attempt {}/{}). {full_err}",
+                report.attempt, report.max_attempts
+            )
+        } else if exhausted {
             format!(
                 "Circuit breaker open after {}/{} failed attempts. {full_err}",
                 report.attempt, report.max_attempts
@@ -1293,7 +1339,9 @@ impl GitHubPoller {
             )
             .await;
 
-        let status_prefix = if exhausted {
+        let status_prefix = if suppressed_early {
+            "Sumex runner error (retries suppressed)"
+        } else if exhausted {
             "Sumex runner error (retries exhausted)"
         } else {
             "Sumex runner error"
@@ -2522,116 +2570,119 @@ impl GitHubPoller {
                          cached_log_opt,
                          started_at_iso,
                      }| {
-                    let check_name = format!("{check_prefix} / {sid}");
-                    let durl = self.details_url_for(run_id_ref, Some(&sid));
-                    let finished_step = finished_steps_by_id.get(sid.as_str()).copied();
-                    let diag_opt = diags_by_step
-                        .get(sid.as_str())
-                        .copied()
-                        .or_else(|| step_diags.get(&sid));
-                    let spec_opt = spec_by_id.get(&sid);
-                    let redacted_runner_err_ref = redacted_runner_err.as_deref();
-                    async move {
-                        let mut fetched_cache = None;
-                        let (conclusion, output) = if let Some(step) = finished_step {
-                            let summary = crate::engine::step_to_pb(step);
-                            let clean_log = match cached_log_opt {
-                                Some(log) => log,
-                                None => {
-                                    let loaded =
-                                        self.read_clean_cas_log(&step.raw_log_cas_hash).await;
-                                    fetched_cache =
-                                        cache_entry_for_cas_log(&step.raw_log_cas_hash, &loaded);
-                                    loaded
-                                }
-                            };
-                            build_completed_step_payload(
-                                &summary,
-                                spec_opt,
-                                diag_opt,
-                                &clean_log,
-                                &|s| self.engine.redact_str(s),
-                            )
-                        } else {
-                            let out = if timed_out_step == Some(sid.as_str())
-                                && let Some(full_err) = redacted_runner_err_ref
-                            {
-                                let header = error_header_line(full_err);
-                                serde_json::json!({
-                                    "title": truncate(&format!("Timed Out — {sid}"), 255),
-                                    "summary": truncate(header, 500),
-                                    "text": fenced_code_block("text", &truncate(full_err, 48_000)),
-                                })
+                        let check_name = format!("{check_prefix} / {sid}");
+                        let durl = self.details_url_for(run_id_ref, Some(&sid));
+                        let finished_step = finished_steps_by_id.get(sid.as_str()).copied();
+                        let diag_opt = diags_by_step
+                            .get(sid.as_str())
+                            .copied()
+                            .or_else(|| step_diags.get(&sid));
+                        let spec_opt = spec_by_id.get(&sid);
+                        let redacted_runner_err_ref = redacted_runner_err.as_deref();
+                        async move {
+                            let mut fetched_cache = None;
+                            let (conclusion, output) = if let Some(step) = finished_step {
+                                let summary = crate::engine::step_to_pb(step);
+                                let clean_log = match cached_log_opt {
+                                    Some(log) => log,
+                                    None => {
+                                        let loaded =
+                                            self.read_clean_cas_log(&step.raw_log_cas_hash).await;
+                                        fetched_cache = cache_entry_for_cas_log(
+                                            &step.raw_log_cas_hash,
+                                            &loaded,
+                                        );
+                                        loaded
+                                    }
+                                };
+                                build_completed_step_payload(
+                                    &summary,
+                                    spec_opt,
+                                    diag_opt,
+                                    &clean_log,
+                                    &|s| self.engine.redact_str(s),
+                                )
                             } else {
-                                serde_json::json!({
-                                    "title": truncate(unreached_title, 255),
-                                    "summary": unreached_summary,
-                                })
+                                let out = if timed_out_step == Some(sid.as_str())
+                                    && let Some(full_err) = redacted_runner_err_ref
+                                {
+                                    let header = error_header_line(full_err);
+                                    serde_json::json!({
+                                        "title": truncate(&format!("Timed Out — {sid}"), 255),
+                                        "summary": truncate(header, 500),
+                                        "text": format_timed_out_step_check_text(full_err),
+                                    })
+                                } else {
+                                    serde_json::json!({
+                                        "title": truncate(unreached_title, 255),
+                                        "summary": unreached_summary,
+                                    })
+                                };
+                                let conc = if timed_out_step == Some(sid.as_str()) {
+                                    "timed_out"
+                                } else {
+                                    unreached_conc
+                                };
+                                (conc, out)
                             };
-                            let conc = if timed_out_step == Some(sid.as_str()) {
-                                "timed_out"
-                            } else {
-                                unreached_conc
-                            };
-                            (conc, out)
-                        };
-                        match self
-                            .patch_check_run_ext(
-                                repo,
-                                CheckRunPatch {
-                                    check_id,
-                                    check_name: &check_name,
-                                    status: "completed",
-                                    conclusion: Some(conclusion),
-                                    details_url: durl.as_deref(),
-                                    started_at: started_at_iso.as_deref(),
-                                    output: output.clone(),
-                                },
-                            )
-                            .await
-                        {
-                            Ok(maybe_url) => ReconcileResult {
-                                sid,
-                                maybe_url: Some(maybe_url.or(prev_url).unwrap_or_default()),
-                                resolved: true,
-                                fetched_cache,
-                            },
-                            Err(CheckRunWriteError::NotFound) => {
-                                match self
-                                    .create_check_run_ext(CreateCheckRunParams {
-                                        repo,
+                            match self
+                                .patch_check_run_ext(
+                                    repo,
+                                    CheckRunPatch {
+                                        check_id,
                                         check_name: &check_name,
-                                        sha,
                                         status: "completed",
                                         conclusion: Some(conclusion),
                                         details_url: durl.as_deref(),
-                                        output,
-                                    })
-                                    .await
-                                {
-                                    Ok((_, maybe_url)) => ReconcileResult {
-                                        sid,
-                                        maybe_url: Some(maybe_url.unwrap_or_default()),
-                                        resolved: true,
-                                        fetched_cache,
+                                        started_at: started_at_iso.as_deref(),
+                                        output: output.clone(),
                                     },
-                                    Err(_) => ReconcileResult {
-                                        sid,
-                                        maybe_url: None,
-                                        resolved: false,
-                                        fetched_cache,
-                                    },
+                                )
+                                .await
+                            {
+                                Ok(maybe_url) => ReconcileResult {
+                                    sid,
+                                    maybe_url: Some(maybe_url.or(prev_url).unwrap_or_default()),
+                                    resolved: true,
+                                    fetched_cache,
+                                },
+                                Err(CheckRunWriteError::NotFound) => {
+                                    match self
+                                        .create_check_run_ext(CreateCheckRunParams {
+                                            repo,
+                                            check_name: &check_name,
+                                            sha,
+                                            status: "completed",
+                                            conclusion: Some(conclusion),
+                                            details_url: durl.as_deref(),
+                                            output,
+                                        })
+                                        .await
+                                    {
+                                        Ok((_, maybe_url)) => ReconcileResult {
+                                            sid,
+                                            maybe_url: Some(maybe_url.unwrap_or_default()),
+                                            resolved: true,
+                                            fetched_cache,
+                                        },
+                                        Err(_) => ReconcileResult {
+                                            sid,
+                                            maybe_url: None,
+                                            resolved: false,
+                                            fetched_cache,
+                                        },
+                                    }
                                 }
+                                Err(_) => ReconcileResult {
+                                    sid,
+                                    maybe_url: None,
+                                    resolved: false,
+                                    fetched_cache,
+                                },
                             }
-                            Err(_) => ReconcileResult {
-                                sid,
-                                maybe_url: None,
-                                resolved: false,
-                                fetched_cache,
-                            },
                         }
-                    }
-                })
+                    },
+                )
                 .buffer_unordered(MAX_CONCURRENT_CHECK_RUN_UPDATES)
                 .collect()
                 .await;

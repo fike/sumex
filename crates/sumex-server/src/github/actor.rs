@@ -234,10 +234,25 @@ pub(super) struct FetchedOpenPrs {
     from_pulls_cache: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PrFailureBackoff {
     pub(super) attempts: u32,
     pub(super) next_retry_ms: u64,
+    #[serde(default)]
+    pub(super) retries_suppressed: bool,
+}
+
+impl PrFailureBackoff {
+    pub(super) fn is_exhausted(&self, max_attempts: u32) -> bool {
+        self.retries_suppressed || self.attempts >= max_attempts
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FailureBackoffOutcome {
+    pub(super) attempts: u32,
+    pub(super) retries_suppressed: bool,
+    pub(super) exhausted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +283,7 @@ pub(super) fn record_failure_backoff<K: Eq + std::hash::Hash + Clone>(
     policy: FailureBackoffPolicy,
     non_retryable_timeout: bool,
     now_ms: u64,
-) -> u32 {
+) -> FailureBackoffOutcome {
     if failures.len() >= policy.max_entries
         && !failures.contains_key(&fail_key)
         && let Some(oldest) = failures
@@ -278,22 +293,20 @@ pub(super) fn record_failure_backoff<K: Eq + std::hash::Hash + Clone>(
     {
         failures.remove(&oldest);
     }
-    let entry = failures.entry(fail_key).or_insert(PrFailureBackoff {
-        attempts: 0,
-        next_retry_ms: 0,
-    });
-    entry.attempts = if non_retryable_timeout {
-        policy.max_attempts
-    } else {
-        entry.attempts.saturating_add(1)
-    };
+    let entry = failures.entry(fail_key).or_default();
+    entry.attempts = entry.attempts.saturating_add(1);
+    entry.retries_suppressed |= non_retryable_timeout;
     let exp_shift = entry.attempts.saturating_sub(1).min(6);
     let delay_ms = policy
         .initial_backoff_ms
         .saturating_mul(1u64 << exp_shift)
         .min(MAX_RATE_LIMIT_BACKOFF_MS);
     entry.next_retry_ms = now_ms.saturating_add(delay_ms);
-    entry.attempts
+    FailureBackoffOutcome {
+        attempts: entry.attempts,
+        retries_suppressed: entry.retries_suppressed,
+        exhausted: entry.is_exhausted(policy.max_attempts),
+    }
 }
 
 pub(super) fn push_capped<T>(buf: &mut Vec<T>, item: T, max_len: usize) {
@@ -842,7 +855,7 @@ where
     let mut any_exhausted = false;
     failures.retain(|k, v| {
         let drop_it = should_drop(k);
-        if drop_it && v.attempts >= max_attempts {
+        if drop_it && v.is_exhausted(max_attempts) {
             any_exhausted = true;
         }
         !drop_it
@@ -939,7 +952,7 @@ impl GitHubPoller {
             .read()
             .await
             .iter()
-            .filter(|(_, v)| v.attempts >= self.max_pr_failure_attempts)
+            .filter(|(_, v)| v.is_exhausted(self.max_pr_failure_attempts))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         snapshot.exhausted_ref_failures = self
@@ -947,7 +960,7 @@ impl GitHubPoller {
             .read()
             .await
             .iter()
-            .filter(|(_, v)| v.attempts >= self.max_pr_failure_attempts)
+            .filter(|(_, v)| v.is_exhausted(self.max_pr_failure_attempts))
             .map(|(k, v)| (k.clone(), *v))
             .collect();
         let json = match serde_json::to_vec_pretty(&snapshot) {
@@ -2439,7 +2452,7 @@ impl GitHubPoller {
             .read()
             .await
             .get(&fail_key)
-            .is_some_and(|backoff| backoff.attempts >= self.max_pr_failure_attempts);
+            .is_some_and(|backoff| backoff.is_exhausted(self.max_pr_failure_attempts));
         if manual_rerun_reason.is_none() && (already_seen || circuit_breaker_open) {
             if has_pending_merge {
                 manual_rerun_reason = Some("comment_merge_recovery");
@@ -2535,7 +2548,7 @@ impl GitHubPoller {
         let prior_attempts = if is_on_demand {
             0
         } else if let Some(backoff) = self.pr_failures.read().await.get(&fail_key).copied() {
-            if backoff.attempts >= self.max_pr_failure_attempts {
+            if backoff.is_exhausted(self.max_pr_failure_attempts) {
                 return PrEvalOutcome::SkippedOrSucceeded;
             }
             let now_ms = unix_now_ms();
@@ -2612,7 +2625,7 @@ impl GitHubPoller {
                 }
                 let non_retryable_timeout =
                     super::checks::is_non_retryable_runner_error(&redacted_err);
-                let attempts = {
+                let outcome = {
                     let mut failures = self.pr_failures.write().await;
                     record_failure_backoff(
                         &mut failures,
@@ -2630,12 +2643,13 @@ impl GitHubPoller {
                     repo = %repo,
                     pr = pr.number,
                     sha = %pr.head.sha,
-                    attempts,
+                    attempts = outcome.attempts,
+                    retries_suppressed = outcome.retries_suppressed,
                     max_attempts = self.max_pr_failure_attempts,
                     error = %redacted_err,
                     "failed processing PR"
                 );
-                if attempts >= self.max_pr_failure_attempts {
+                if outcome.exhausted {
                     self.cursors
                         .write()
                         .await
@@ -2701,7 +2715,7 @@ impl GitHubPoller {
         let Some(backoff) = self.ref_failures.read().await.get(fail_key).copied() else {
             return RefBackoffDecision::Proceed;
         };
-        if backoff.attempts >= self.max_pr_failure_attempts {
+        if backoff.is_exhausted(self.max_pr_failure_attempts) {
             return RefBackoffDecision::Exhausted;
         }
         if is_pr_backoff_active(unix_now_ms(), backoff.next_retry_ms) {
@@ -2710,7 +2724,11 @@ impl GitHubPoller {
         RefBackoffDecision::Proceed
     }
 
-    async fn record_ref_failure(&self, fail_key: (String, String), redacted_err: &str) -> u32 {
+    async fn record_ref_failure(
+        &self,
+        fail_key: (String, String),
+        redacted_err: &str,
+    ) -> FailureBackoffOutcome {
         let non_retryable_timeout = super::checks::is_non_retryable_runner_error(redacted_err);
         let mut failures = self.ref_failures.write().await;
         record_failure_backoff(
@@ -2900,8 +2918,8 @@ impl GitHubPoller {
             }
             Err(e) => {
                 let redacted_err = self.sanitize_error(&format!("{e:#}"), active_token.as_deref());
-                let attempts = self.record_ref_failure(fail_key, &redacted_err).await;
-                if attempts >= self.max_pr_failure_attempts {
+                let outcome = self.record_ref_failure(fail_key, &redacted_err).await;
+                if outcome.exhausted {
                     insert_cursor_branch_head(
                         &mut self.cursors.write().await.branch_heads,
                         repo.to_string(),
@@ -2918,7 +2936,8 @@ impl GitHubPoller {
                     repo = %repo,
                     branch = %branch,
                     sha = %sha,
-                    attempts,
+                    attempts = outcome.attempts,
+                    retries_suppressed = outcome.retries_suppressed,
                     max_attempts = self.max_pr_failure_attempts,
                     error = %redacted_err,
                     "failed processing branch push"
@@ -3058,8 +3077,8 @@ impl GitHubPoller {
                 }
                 Err(e) => {
                     let redacted = self.sanitize_error(&format!("{e:#}"), token);
-                    let attempts = self.record_ref_failure(fail_key, &redacted).await;
-                    if attempts >= self.max_pr_failure_attempts {
+                    let outcome = self.record_ref_failure(fail_key, &redacted).await;
+                    if outcome.exhausted {
                         self.persist_cursors().await;
                     } else {
                         all_succeeded = false;
@@ -3068,7 +3087,8 @@ impl GitHubPoller {
                         repo = %repo,
                         tag = %tag.name,
                         sha = %tag.commit.sha,
-                        attempts,
+                        attempts = outcome.attempts,
+                        retries_suppressed = outcome.retries_suppressed,
                         max_attempts = self.max_pr_failure_attempts,
                         error = %redacted,
                         "failed processing release tag"
@@ -3336,6 +3356,7 @@ impl GitHubPoller {
                     active_token: None,
                     attempt,
                     max_attempts: self.max_pr_failure_attempts,
+                    retries_suppressed: false,
                 })
                 .await;
                 return Err(e);
@@ -3414,6 +3435,7 @@ impl GitHubPoller {
                     active_token: token.as_deref(),
                     attempt,
                     max_attempts: self.max_pr_failure_attempts,
+                    retries_suppressed: false,
                 })
                 .await;
                 return Err(e);
@@ -3853,12 +3875,8 @@ impl GitHubPoller {
                         .remove_pr_label(repo, pr.number, "sumex:queue", token.as_deref())
                         .await;
                 }
-                let effective_attempt =
-                    if super::checks::is_non_retryable_runner_error(&format!("{e:#}")) {
-                        self.max_pr_failure_attempts
-                    } else {
-                        attempt
-                    };
+                let retries_suppressed =
+                    super::checks::is_non_retryable_runner_error(&format!("{e:#}"));
                 self.report_runner_error(super::checks::RunnerErrorReport {
                     repo,
                     pr_number: pr.number,
@@ -3869,8 +3887,9 @@ impl GitHubPoller {
                     is_on_demand,
                     err: &e,
                     active_token: token.as_deref(),
-                    attempt: effective_attempt,
+                    attempt,
                     max_attempts: self.max_pr_failure_attempts,
+                    retries_suppressed,
                 })
                 .await;
                 return Err(e);

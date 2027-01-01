@@ -1845,9 +1845,9 @@ export default definePipeline({
     assert!(poller.etags.read().await.contains_key("pulls:acme/app"));
     let recorded = patches.lock().await;
     assert!(recorded.iter().any(|b| {
-        b["output"]["title"]
-            .as_str()
-            .is_some_and(|t| t.contains("retries exhausted 3/3"))
+        b["output"]["title"].as_str().is_some_and(|t| {
+            t.contains("retries suppressed after attempt 1/3") && !t.contains("3/3")
+        })
     }));
     let prom = engine
         .metrics
@@ -3172,10 +3172,12 @@ export default definePipeline({
     let exhausted = actor::PrFailureBackoff {
         attempts: 2,
         next_retry_ms: unix_now_ms().saturating_add(60_000),
+        ..Default::default()
     };
     let non_exhausted = actor::PrFailureBackoff {
         attempts: 1,
         next_retry_ms: unix_now_ms().saturating_add(60_000),
+        ..Default::default()
     };
     poller
         .pr_failures
@@ -4080,6 +4082,7 @@ export default definePipeline({
         PrFailureBackoff {
             attempts: poller.max_pr_failure_attempts,
             next_retry_ms: u64::MAX,
+            ..Default::default()
         },
     );
     st.pr1_labeled.store(true, Ordering::SeqCst);
@@ -4418,6 +4421,7 @@ async fn issue_352_pending_merge_comment_recovers_after_restart_and_prunes_on_ne
         PrFailureBackoff {
             attempts: poller2.max_pr_failure_attempts.saturating_sub(1),
             next_retry_ms: 0,
+            ..Default::default()
         },
     );
     let ex_out = poller2
@@ -4486,6 +4490,371 @@ async fn issue_352_pending_merge_comment_recovers_after_restart_and_prunes_on_ne
     crate::github::actor::record_pending_merge_pr(&mut capped, "k2".into(), 2);
     crate::github::actor::record_pending_merge_pr(&mut capped, "k3".into(), 2);
     assert_eq!(capped, vec!["k2", "k3"]);
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn issue_485_step_timeout_reports_honest_attempt_1_of_3_and_persists_suppressed_breaker() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // 1. Backward-compatible serde for PrFailureBackoff.
+    let legacy: actor::PrFailureBackoff =
+        serde_json::from_str(r#"{"attempts":3,"next_retry_ms":100}"#).unwrap();
+    assert!(!legacy.retries_suppressed);
+    assert!(legacy.is_exhausted(3));
+    let suppressed_json: actor::PrFailureBackoff =
+        serde_json::from_str(r#"{"attempts":1,"next_retry_ms":100,"retries_suppressed":true}"#)
+            .unwrap();
+    assert!(suppressed_json.retries_suppressed);
+    assert!(suppressed_json.is_exhausted(3));
+    assert_eq!(suppressed_json.attempts, 1);
+
+    // 2. format_timed_out_step_check_text distinguishes captured vs silent timeouts.
+    let with_tail = checks::format_timed_out_step_check_text(
+        "pool_a worker 'w1': step 'deny' timed out after 120000ms\n--- partial output (tail) ---\n[active processes at timeout]\npid=99 (git)",
+    );
+    assert!(with_tail.contains("[active processes at timeout]"));
+    assert!(!with_tail.contains("no stdout/stderr output was captured"));
+    let without_tail = checks::format_timed_out_step_check_text(
+        "pool_a worker 'w1': step 'deny' timed out after 120000ms",
+    );
+    assert!(without_tail.contains("no stdout/stderr output was captured before timeout"));
+
+    // 2b. Breaker truth table for build_runner_error_markdown_for_context.
+    let md_sup = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "pool_a worker 'w1': step 'deny' timed out after 120000ms",
+        1,
+        3,
+        false,
+        true,
+    );
+    assert!(md_sup.contains("retries were suppressed after attempt 1/3"));
+    assert!(!md_sup.contains("are exhausted"));
+
+    let md_sup_on_demand = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "err",
+        1,
+        3,
+        true,
+        true,
+    );
+    assert!(!md_sup_on_demand.contains("Circuit Breaker Open"));
+    assert!(!md_sup_on_demand.contains("Attempt:"));
+
+    let md_sup_zero_max = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "err",
+        0,
+        0,
+        false,
+        true,
+    );
+    assert!(!md_sup_zero_max.contains("Circuit Breaker Open"));
+
+    let md_sup_at_max = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "err",
+        3,
+        3,
+        false,
+        true,
+    );
+    assert!(md_sup_at_max.contains("are exhausted (3/3)"));
+    assert!(!md_sup_at_max.contains("were suppressed"));
+
+    let md_ex = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "err",
+        3,
+        3,
+        false,
+        false,
+    );
+    assert!(md_ex.contains("are exhausted (3/3)"));
+
+    let md_attempt = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "err",
+        1,
+        3,
+        false,
+        false,
+    );
+    assert!(md_attempt.contains("- **Attempt:** `1/3`"));
+    assert!(!md_attempt.contains("Circuit Breaker Open"));
+
+    for (att, max_att) in [(0u32, 3u32), (1, 0), (0, 0)] {
+        let md_none = checks::build_runner_error_markdown_for_context(
+            485,
+            "deadbeef1234",
+            "err",
+            att,
+            max_att,
+            false,
+            false,
+        );
+        assert!(
+            !md_none.contains("Circuit Breaker Open") && !md_none.contains("Attempt:"),
+            "unexpected banner for ({att}, {max_att}): {md_none}"
+        );
+    }
+
+    // Also test non-trivial summary_line with leading blank line so empty-line filtering stays covered.
+    let md_blank = checks::build_runner_error_markdown_for_context(
+        485,
+        "deadbeef1234",
+        "\n  actual root cause  \nmore",
+        0,
+        0,
+        false,
+        false,
+    );
+    assert!(md_blank.contains("actual root cause"));
+
+    // 3. End-to-end PR timeout on attempt 1 reports retries suppressed after attempt 1/3 (never 3/3),
+    //    opens the circuit breaker (calls == 1 on repoll), and persists across restart.
+    struct PoolATimeoutRunner {
+        calls: Arc<AtomicUsize>,
+    }
+    #[async_trait::async_trait]
+    impl sumex_runner::SandboxRunner for PoolATimeoutRunner {
+        fn backend_name(&self) -> &'static str {
+            "pool_a_timeout_mock"
+        }
+        async fn execute_step(
+            &self,
+            _ws_root: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(sumex_runner::RunnerError::Remote(
+                "pool_a worker 'http://10.0.0.1:50052': step 'deny' timed out after 120000ms"
+                    .into(),
+            ))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let origin_repo = dir.path().join("acme").join("to.git");
+    let work_repo = dir.path().join("work");
+    std::fs::create_dir_all(&work_repo).unwrap();
+    let run_git = |cwd: &Path, args: &[&str]| {
+        let out = hermetic_git().current_dir(cwd).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run_git(
+        dir.path(),
+        &["init", "--bare", origin_repo.to_str().unwrap()],
+    );
+    run_git(&work_repo, &["init", "-b", "main"]);
+    run_git(&work_repo, &["config", "user.email", "t@example.com"]);
+    run_git(&work_repo, &["config", "user.name", "Test"]);
+    run_git(&work_repo, &["config", "commit.gpgsign", "false"]);
+    std::fs::create_dir_all(work_repo.join(".sumex")).unwrap();
+    std::fs::write(
+        work_repo.join(".sumex/pipeline.ts"),
+        r#"import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "ci",
+  steps: [step("deny", { cache_policy: "disabled", command: ["true"] })],
+});"#,
+    )
+    .unwrap();
+    run_git(&work_repo, &["add", "."]);
+    run_git(&work_repo, &["commit", "-m", "init"]);
+    run_git(
+        &work_repo,
+        &["remote", "add", "origin", origin_repo.to_str().unwrap()],
+    );
+    run_git(&work_repo, &["push", "-u", "origin", "main"]);
+    let base_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+    run_git(&work_repo, &["checkout", "-b", "pr-485"]);
+    std::fs::write(work_repo.join("x.txt"), "timeout\n").unwrap();
+    run_git(&work_repo, &["add", "."]);
+    run_git(&work_repo, &["commit", "-m", "pr"]);
+    run_git(&work_repo, &["push", "origin", "pr-485"]);
+    let head_sha = run_git(&work_repo, &["rev-parse", "HEAD"]);
+
+    let patches = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let comments = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+    let statuses = Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let patches_srv = patches.clone();
+    let comments_srv = comments.clone();
+    let statuses_srv = statuses.clone();
+    let origin_url = origin_repo.to_string_lossy().to_string();
+    let head_srv = head_sha.clone();
+    let base_srv = base_sha.clone();
+    let app = axum::Router::new()
+        .route(
+            "/repos/acme/to/pulls",
+            axum::routing::get(move || {
+                let (h, b, o) = (head_srv.clone(), base_srv.clone(), origin_url.clone());
+                async move {
+                    axum::Json(serde_json::json!([{
+                        "number": 485,
+                        "title": "timeout test",
+                        "state": "open",
+                        "head": { "sha": h, "ref": "pr-485", "repo": { "full_name": "acme/to", "clone_url": o } },
+                        "base": { "sha": b, "ref": "main", "repo": { "full_name": "acme/to", "clone_url": o } }
+                    }]))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/to/issues/485/comments",
+            axum::routing::get(|| async { axum::Json(serde_json::json!([])) }).post(
+                move |axum::Json(body): axum::Json<serde_json::Value>| {
+                    let c = comments_srv.clone();
+                    async move {
+                        if let Some(s) = body["body"].as_str() {
+                            c.lock().await.push(s.to_string());
+                        }
+                        axum::Json(serde_json::json!({ "id": 1, "html_url": "https://example.invalid/c/1" }))
+                    }
+                },
+            ),
+        )
+        .route(
+            "/repos/acme/to/check-runs",
+            axum::routing::post(|| async { axum::Json(serde_json::json!({ "id": 99 })) }),
+        )
+        .route(
+            "/repos/acme/to/check-runs/{id}",
+            axum::routing::patch(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let p = patches_srv.clone();
+                async move {
+                    p.lock().await.push(body);
+                    axum::Json(serde_json::json!({ "id": 99 }))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/to/statuses/{sha}",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let s = statuses_srv.clone();
+                async move {
+                    s.lock().await.push(body);
+                    axum::Json(serde_json::json!({}))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let state_path = dir.path().join("state.json");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let make_poller = |calls: Arc<AtomicUsize>| {
+        let dir_path = dir.path().to_path_buf();
+        let api_base = api_base.clone();
+        let state_path = state_path.clone();
+        async move {
+            let cas = sumex_core::CasStore::open(dir_path.join("cas"))
+                .await
+                .unwrap();
+            let audit = sumex_policy::AuditLog::open(dir_path.join("audit.jsonl")).unwrap();
+            let engine = Arc::new(crate::engine::SumexEngine::new(
+                cas,
+                Arc::new(PoolATimeoutRunner { calls }),
+                Some(dir_path.clone()),
+                None,
+                audit,
+                None,
+                sumex_policy::SecretVault::new(),
+            ));
+            GitHubPoller::new(
+                GitHubConfig {
+                    repos: vec!["acme/to".into()],
+                    token: None,
+                    app_auth: None,
+                    poll_interval_secs: 60,
+                    api_base_url: api_base,
+                    git_clone_base_url: format!("file://{}", dir_path.display()),
+                    mirrors_dir: dir_path.join("mirrors"),
+                    state_path: Some(state_path),
+                    seed_initial_refs: false,
+                    dry_run_status: false,
+                },
+                engine,
+            )
+            .with_max_pr_failure_attempts(3)
+            .with_pr_failure_initial_backoff(Duration::from_millis(0))
+        }
+    };
+
+    let poller = make_poller(calls.clone()).await;
+    poller.poll_open_prs("acme/to", None).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Check Run title/summary must show honest 1/3 retries suppressed (never 3/3 / exhausted).
+    let rec_patches = patches.lock().await;
+    assert!(
+        rec_patches.iter().any(|b| {
+            let title = b["output"]["title"].as_str().unwrap_or("");
+            let summary = b["output"]["summary"].as_str().unwrap_or("");
+            title.contains("retries suppressed after attempt 1/3")
+                && !title.contains("3/3")
+                && !title.contains("retries exhausted")
+                && summary.contains(
+                    "Circuit breaker open (automatic retries suppressed after attempt 1/3)",
+                )
+                && !summary.contains("3/3")
+        }),
+        "expected honest 1/3 suppressed check run output, got: {rec_patches:?}"
+    );
+    drop(rec_patches);
+
+    // PR comment must say retries were suppressed after attempt 1/3 and omit stale partial output advice.
+    let rec_comments = comments.lock().await;
+    assert!(
+        rec_comments.iter().any(|c| {
+            c.contains("Automatic retries were suppressed after attempt 1/3")
+                && !c.contains("3/3")
+                && !c.contains("Inspect the partial stdout/stderr above")
+                && c.contains("no stdout/stderr captured")
+        }),
+        "expected honest 1/3 suppressed comment, got: {rec_comments:?}"
+    );
+    drop(rec_comments);
+
+    // Commit status prefix must reflect suppressed retries.
+    let rec_statuses = statuses.lock().await;
+    assert!(
+        rec_statuses.iter().any(|s| {
+            s["description"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("Sumex runner error (retries suppressed):"))
+        }),
+        "expected retries suppressed commit status, got: {rec_statuses:?}"
+    );
+    drop(rec_statuses);
+
+    // Restart from persisted state: suppressed entry with attempts=1 must remain open and skip re-run.
+    let persisted = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        persisted.contains("\"retries_suppressed\": true"),
+        "{persisted}"
+    );
+    assert!(persisted.contains("\"attempts\": 1"), "{persisted}");
+    let poller2 = make_poller(calls.clone()).await;
+    poller2.poll_open_prs("acme/to", None).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     srv.abort();
 }

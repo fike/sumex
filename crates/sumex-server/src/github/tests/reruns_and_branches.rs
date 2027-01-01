@@ -2429,6 +2429,7 @@ export default definePipeline({
                 active_token: None,
                 attempt: att,
                 max_attempts: max_att,
+                retries_suppressed: false,
             })
             .await;
         let recorded = patches.lock().await;
@@ -2594,6 +2595,7 @@ export default definePipeline({
         PrFailureBackoff {
             attempts: 3,
             next_retry_ms: u64::MAX,
+            ..Default::default()
         },
     );
     poller.poll_open_prs("acme/app", None).await.unwrap();
@@ -3284,6 +3286,7 @@ export default definePipeline({
         PrFailureBackoff {
             attempts: restarted.max_pr_failure_attempts,
             next_retry_ms: u64::MAX,
+            ..Default::default()
         },
     );
     *st.pulls_etag.lock().await = "\"p-e2\"".into();
@@ -3894,6 +3897,7 @@ export default definePipeline({
         PrFailureBackoff {
             attempts: 1,
             next_retry_ms: unix_now_ms().saturating_add(40),
+            ..Default::default()
         },
     );
     fresh_poller
@@ -4071,6 +4075,7 @@ async fn wave_b4_poller_cursor_matching_failure_cap_and_exp_backoff() {
                 PrFailureBackoff {
                     attempts: 1,
                     next_retry_ms: (i as u64).saturating_add(1),
+                    ..Default::default()
                 },
             );
         }
@@ -4121,17 +4126,17 @@ async fn poller_branch_and_tag_failure_backoff_circuit_breaker_and_reset() {
         initial_backoff_ms: 1_000,
     };
     assert_eq!(
-        record_failure_backoff(&mut map, "k1".into(), policy, false, 100),
+        record_failure_backoff(&mut map, "k1".into(), policy, false, 100).attempts,
         1
     );
     assert_eq!(map.get("k1").unwrap().next_retry_ms, 1_100);
     assert_eq!(
-        record_failure_backoff(&mut map, "k2".into(), policy, false, 150),
+        record_failure_backoff(&mut map, "k2".into(), policy, false, 150).attempts,
         1
     );
     // k2 has earlier next_retry_ms (1_150 > 1_100 -> lower first); update k2 at capacity without evicting k1.
     assert_eq!(
-        record_failure_backoff(&mut map, "k2".into(), policy, false, 150),
+        record_failure_backoff(&mut map, "k2".into(), policy, false, 150).attempts,
         2
     );
     assert_eq!(map.len(), 2);
@@ -4139,7 +4144,7 @@ async fn poller_branch_and_tag_failure_backoff_circuit_breaker_and_reset() {
     assert_eq!(map.get("k2").unwrap().next_retry_ms, 2_150);
     // Insert k3 at capacity -> evicts oldest next_retry_ms (k1: 1_100).
     assert_eq!(
-        record_failure_backoff(&mut map, "k3".into(), policy, false, 50),
+        record_failure_backoff(&mut map, "k3".into(), policy, false, 50).attempts,
         1
     );
     assert_eq!(map.len(), 2);
@@ -4152,22 +4157,23 @@ async fn poller_branch_and_tag_failure_backoff_circuit_breaker_and_reset() {
         PrFailureBackoff {
             attempts: 1,
             next_retry_ms: 5_000,
+            ..Default::default()
         },
     );
     assert_eq!(
-        record_failure_backoff(&mut map, "k4".into(), policy, false, 500),
+        record_failure_backoff(&mut map, "k4".into(), policy, false, 500).attempts,
         1
     );
     assert!(!map.contains_key("k3"));
     // Exponential shift progression: attempt 3 -> 4x, attempt 8 -> clamped to 64x.
     assert_eq!(
-        record_failure_backoff(&mut map, "k2".into(), policy, false, 1_000),
+        record_failure_backoff(&mut map, "k2".into(), policy, false, 1_000).attempts,
         3
     );
     assert_eq!(map.get("k2").unwrap().next_retry_ms, 5_000);
     map.get_mut("k2").unwrap().attempts = 7;
     assert_eq!(
-        record_failure_backoff(&mut map, "k2".into(), policy, false, 1_000),
+        record_failure_backoff(&mut map, "k2".into(), policy, false, 1_000).attempts,
         8
     );
     assert_eq!(map.get("k2").unwrap().next_retry_ms, 65_000);
@@ -4178,22 +4184,28 @@ async fn poller_branch_and_tag_failure_backoff_circuit_breaker_and_reset() {
         initial_backoff_ms: MAX_RATE_LIMIT_BACKOFF_MS,
     };
     assert_eq!(
-        record_failure_backoff(&mut map, "kcap".into(), high_policy, false, 10),
+        record_failure_backoff(&mut map, "kcap".into(), high_policy, false, 10).attempts,
         1
     );
     assert_eq!(
-        record_failure_backoff(&mut map, "kcap".into(), high_policy, false, 10),
+        record_failure_backoff(&mut map, "kcap".into(), high_policy, false, 10).attempts,
         2
     );
     assert_eq!(
         map.get("kcap").unwrap().next_retry_ms,
         10 + MAX_RATE_LIMIT_BACKOFF_MS
     );
-    // Non-retryable timeout jumps immediately to max_attempts.
-    assert_eq!(
-        record_failure_backoff(&mut map, "kto".into(), policy, true, 10),
-        3
-    );
+    // Non-retryable timeout keeps true attempt count (1) while suppressing retries / opening breaker.
+    let suppressed = record_failure_backoff(&mut map, "kto".into(), policy, true, 10);
+    assert_eq!(suppressed.attempts, 1);
+    assert!(suppressed.retries_suppressed);
+    assert!(suppressed.exhausted);
+    assert!(map.get("kto").unwrap().is_exhausted(policy.max_attempts));
+    // A subsequent non-timeout record preserves retries_suppressed = true (bitwise OR).
+    let suppressed_again = record_failure_backoff(&mut map, "kto".into(), policy, false, 20);
+    assert_eq!(suppressed_again.attempts, 2);
+    assert!(suppressed_again.retries_suppressed);
+    assert!(suppressed_again.exhausted);
 
     // 2. Local bare repo with pre_pr, post_merge, and release stages for poll_default_branch & poll_release_tags.
     struct ToggleRunner {
@@ -4417,6 +4429,7 @@ export default definePipeline({
             PrFailureBackoff {
                 attempts: 1,
                 next_retry_ms: 0,
+                ..Default::default()
             },
         );
         rf.insert(
@@ -4424,6 +4437,7 @@ export default definePipeline({
             PrFailureBackoff {
                 attempts: 1,
                 next_retry_ms: 0,
+                ..Default::default()
             },
         );
         rf.insert(
@@ -4431,6 +4445,7 @@ export default definePipeline({
             PrFailureBackoff {
                 attempts: 1,
                 next_retry_ms: 0,
+                ..Default::default()
             },
         );
     }
@@ -4524,15 +4539,10 @@ export default definePipeline({
         Err("pool_b worker 'kata-1': step 'publish-gh-pages' timed out after 120000ms".into());
     let b_key_2 = ("acme/demo".to_string(), format!("branch:{sha2}"));
     poller.poll_default_branch("acme/demo", None).await.unwrap();
-    assert_eq!(
-        poller
-            .ref_failures
-            .read()
-            .await
-            .get(&b_key_2)
-            .map(|b| b.attempts),
-        Some(3)
-    );
+    let b_entry_2 = *poller.ref_failures.read().await.get(&b_key_2).unwrap();
+    assert_eq!(b_entry_2.attempts, 1);
+    assert!(b_entry_2.retries_suppressed);
+    assert!(b_entry_2.is_exhausted(3));
     assert!(!poller.ref_failures.read().await.contains_key(&b_key_1));
     assert!(
         poller
@@ -4706,15 +4716,10 @@ export default definePipeline({
         Err("pool_b worker 'kata-1': step 'rel' timed out after 120000ms".into());
     let t_key_3 = ("acme/demo".to_string(), format!("tag:v1.0.2:{sha3}"));
     poller.poll_release_tags("acme/demo", None).await.unwrap();
-    assert_eq!(
-        poller
-            .ref_failures
-            .read()
-            .await
-            .get(&t_key_3)
-            .map(|b| b.attempts),
-        Some(3)
-    );
+    let t_entry_3 = *poller.ref_failures.read().await.get(&t_key_3).unwrap();
+    assert_eq!(t_entry_3.attempts, 1);
+    assert!(t_entry_3.retries_suppressed);
+    assert!(t_entry_3.is_exhausted(3));
     assert_eq!(
         poller
             .etags
@@ -6087,6 +6092,7 @@ async fn issue_304_actor_helpers_guards_ref_rerun_isolation_and_rate_limit_gates
         actor::PrFailureBackoff {
             attempts: 2,
             next_retry_ms: 0,
+            ..Default::default()
         },
     );
     f_map.insert(
@@ -6094,6 +6100,7 @@ async fn issue_304_actor_helpers_guards_ref_rerun_isolation_and_rate_limit_gates
         actor::PrFailureBackoff {
             attempts: 3,
             next_retry_ms: 0,
+            ..Default::default()
         },
     );
     assert!(!actor::prune_stale_failure_entries(&mut f_map, 3, |k| {
@@ -6189,6 +6196,7 @@ async fn issue_304_actor_helpers_guards_ref_rerun_isolation_and_rate_limit_gates
     let dummy_bo = actor::PrFailureBackoff {
         attempts: 3,
         next_retry_ms: 0,
+        ..Default::default()
     };
     {
         let mut rf = poller.ref_failures.write().await;

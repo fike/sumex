@@ -3097,6 +3097,7 @@ async fn issue_261_mutant_killers_401_rate_limit_etag_truncation_and_request_pr_
         let b = PrFailureBackoff {
             attempts: 3,
             next_retry_ms: u64::MAX,
+            ..Default::default()
         };
         f.insert(("acme/mk".into(), 42, s1.clone()), b);
         f.insert(("acme/mk".into(), 42, s2.clone()), b);
@@ -6078,6 +6079,7 @@ async fn issue_360_on_demand_lifecycle_isolation_fifo_feedback_and_labels() {
         PrFailureBackoff {
             attempts: poller.max_pr_failure_attempts,
             next_retry_ms: u64::MAX / 2,
+            ..Default::default()
         },
     );
 
