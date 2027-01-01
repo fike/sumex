@@ -1488,4 +1488,168 @@ if ! grep -q "non-empty glob" <<< "$ff_empty_err"; then
   echo "error: expected non-empty glob message for empty --file=, got: ${ff_empty_err}" >&2
   exit 1
 fi
+
+echo "[14/14] Verifying SIGTERM tears down nested-PGID grandchildren in run-mutants.sh and run-mutants-diff.sh..."
+NESTED_TEST_DIR="${TMP_DIR}/nested-pgid"
+NESTED_BIN="${NESTED_TEST_DIR}/bin"
+NESTED_TMP="${NESTED_TEST_DIR}/tmp"
+NESTED_REPO="${NESTED_TEST_DIR}/repo"
+mkdir -p "$NESTED_BIN" "$NESTED_TMP" "${NESTED_REPO}/src"
+cat > "${NESTED_REPO}/Cargo.toml" <<'EOF'
+[package]
+name = "nested-pgid-fixture"
+version = "0.1.0"
+edition = "2021"
+EOF
+cat > "${NESTED_REPO}/src/lib.rs" <<'EOF'
+pub fn add(a: i32, b: i32) -> i32 {
+    a + b
+}
+EOF
+cat > "${NESTED_REPO}/changes.diff" <<'EOF'
+diff --git a/src/lib.rs b/src/lib.rs
+index 0000001..0000002 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,3 +1,3 @@
+ pub fn add(a: i32, b: i32) -> i32 {
+-    a + b
++    a + b + 0
+ }
+EOF
+cat > "${NESTED_BIN}/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ "${1:-}" != "mutants" ]]; then
+  exec /usr/bin/env cargo "$@"
+fi
+shift
+for arg in "$@"; do
+  if [[ "$arg" == "--version" ]]; then
+    echo "cargo-mutants 27.1.0"
+    exit 0
+  fi
+done
+for arg in "$@"; do
+  if [[ "$arg" == "--list" ]]; then
+    if printf '%s\n' "$@" | grep -q -- "--json"; then
+      printf '[{"file":"src/lib.rs","function":{"function_name":"add","return_type":"-> i32"},"span":{"start":{"line":2,"column":5},"end":{"line":2,"column":14}},"genre":"BinaryOperator","replacement":"-"}]\n'
+    else
+      printf 'src/lib.rs: replace + with - in add\n'
+    fi
+    exit 0
+  fi
+done
+# Simulate cargo-mutants spawning a nested-PGID test binary ignoring SIGTERM.
+trap '' TERM
+echo "$$" > "$NESTED_STUB_PID_FILE"
+python3 -c '
+import os, signal, time
+p = os.fork()
+if p == 0:
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(os.environ["NESTED_GC_PID_FILE"], "w").write(str(os.getpid()))
+    open(os.environ["NESTED_GC_PGID_FILE"], "w").write(str(os.getpgrp()))
+    time.sleep(60)
+time.sleep(60)
+'
+EOF
+chmod +x "${NESTED_BIN}/cargo"
+
+wait_pid_file() {
+  local f="$1"
+  local i
+  for ((i = 0; i < 60; i++)); do
+    if [[ -s "$f" ]]; then
+      cat "$f"
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_pid_dead() {
+  local pid="$1"
+  local i
+  for ((i = 0; i < 40; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+run_nested_sigterm_case() {
+  local label="$1"
+  shift
+  local case_tmp="${NESTED_TMP}/${label}"
+  local stub_pid_file="${NESTED_TEST_DIR}/${label}.stub.pid"
+  local gc_pid_file="${NESTED_TEST_DIR}/${label}.gc.pid"
+  local gc_pgid_file="${NESTED_TEST_DIR}/${label}.gc.pgid"
+  mkdir -p "$case_tmp"
+  rm -f "$stub_pid_file" "$gc_pid_file" "$gc_pgid_file"
+
+  (
+    cd "$NESTED_REPO"
+    exec env PATH="${NESTED_BIN}:${PATH}" TMPDIR="$case_tmp" \
+      SUMEX_MUTANTS_SYSTEMD_SCOPE=off \
+      NESTED_STUB_PID_FILE="$stub_pid_file" \
+      NESTED_GC_PID_FILE="$gc_pid_file" \
+      NESTED_GC_PGID_FILE="$gc_pgid_file" \
+      "$@"
+  ) &
+  local wrapper_pid=$!
+
+  local stub_pid="" gc_pid="" gc_pgid=""
+  stub_pid="$(wait_pid_file "$stub_pid_file")" || {
+    kill -KILL "$wrapper_pid" 2>/dev/null || true
+    wait "$wrapper_pid" 2>/dev/null || true
+    echo "error: [${label}] timed out waiting for stub cargo pid" >&2
+    exit 1
+  }
+  gc_pid="$(wait_pid_file "$gc_pid_file")" || {
+    kill -KILL "$stub_pid" "$wrapper_pid" 2>/dev/null || true
+    wait "$wrapper_pid" 2>/dev/null || true
+    echo "error: [${label}] timed out waiting for nested-PGID grandchild pid" >&2
+    exit 1
+  }
+  gc_pgid="$(wait_pid_file "$gc_pgid_file")" || {
+    kill -KILL "$gc_pid" "$stub_pid" "$wrapper_pid" 2>/dev/null || true
+    wait "$wrapper_pid" 2>/dev/null || true
+    echo "error: [${label}] timed out waiting for nested-PGID grandchild pgid" >&2
+    exit 1
+  }
+  if [[ "$gc_pgid" == "$stub_pid" ]]; then
+    kill -KILL "$gc_pid" "$stub_pid" "$wrapper_pid" 2>/dev/null || true
+    wait "$wrapper_pid" 2>/dev/null || true
+    echo "error: [${label}] expected grandchild in distinct PGID (got ${gc_pgid})" >&2
+    exit 1
+  fi
+
+  kill -TERM "$wrapper_pid"
+  wait "$wrapper_pid" 2>/dev/null || true
+
+  if ! wait_pid_dead "$stub_pid"; then
+    kill -KILL "$stub_pid" 2>/dev/null || true
+    kill -KILL -- "-${gc_pgid}" 2>/dev/null || true
+    echo "error: [${label}] stub cargo pid ${stub_pid} survived SIGTERM" >&2
+    exit 1
+  fi
+  if ! wait_pid_dead "$gc_pid"; then
+    kill -KILL -- "-${gc_pgid}" 2>/dev/null || true
+    echo "error: [${label}] nested-PGID grandchild pid ${gc_pid} (pgid ${gc_pgid}) survived SIGTERM" >&2
+    exit 1
+  fi
+  if [[ -n "$(ls -A "$case_tmp" 2>/dev/null || true)" ]]; then
+    echo "error: [${label}] leaked temp entries in ${case_tmp}: $(ls -A "$case_tmp")" >&2
+    exit 1
+  fi
+}
+
+run_nested_sigterm_case "wrapper-fastpath" "$WRAPPER" --test-tool cargo -p nested-pgid-fixture
+run_nested_sigterm_case "diff-runner" "$RUNNER" --diff-file changes.diff --allow-no-git --test-tool cargo --manifest-path Cargo.toml -p nested-pgid-fixture
+
 echo "All run-mutants-diff.sh checks passed."

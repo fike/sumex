@@ -2,7 +2,7 @@
 
 //! Read-only-safe directory removal and PID-reuse-safe orphan process/mount reaping.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -705,6 +705,247 @@ fn process_owned_by_current_euid(pid: u32) -> bool {
     }
 }
 
+/// Parsed subset of a Linux `/proc/<pid>/stat` line used for descendant process-tree teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcTreeEntry {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgid: u32,
+    pub starttime: u64,
+    pub state: char,
+}
+
+/// Descendant process groups and individual `(pid, starttime)` pairs collected from a snapshot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DescendantTargets {
+    pub pgids: Vec<u32>,
+    pub pids: Vec<(u32, u64)>,
+}
+
+/// Parses `(pid, ppid, pgid, starttime, state)` from a Linux `/proc/<pid>/stat` line,
+/// safely handling `comm` names that contain spaces or nested parentheses.
+pub fn parse_proc_stat_entry(stat: &str) -> Option<ProcTreeEntry> {
+    let (pid_raw, _) = stat.split_once('(')?;
+    let pid = pid_raw.trim().parse::<u32>().ok().filter(|&p| p > 0)?;
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    let ppid = fields.next()?.parse::<u32>().ok()?;
+    let pgid = fields.next()?.parse::<u32>().ok()?;
+    let starttime = fields.nth(16)?.parse::<u64>().ok()?;
+    Some(ProcTreeEntry {
+        pid,
+        ppid,
+        pgid,
+        starttime,
+        state,
+    })
+}
+
+/// Collects all descendant process groups and individual `(pid, starttime)` targets under
+/// `(root_pid, root_pgid)` while strictly protecting `self_pid`, its ancestors, `self_pgid`,
+/// PID `<= 1`, zombies, and any PGID shared with an unrelated living process.
+pub fn collect_descendant_targets(
+    entries: &[ProcTreeEntry],
+    root_pid: u32,
+    root_pgid: u32,
+    self_pid: u32,
+    self_pgid: u32,
+) -> DescendantTargets {
+    let mut by_pid: HashMap<u32, ProcTreeEntry> = HashMap::with_capacity(entries.len());
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut total_pgid_counts: HashMap<u32, usize> = HashMap::new();
+
+    for &entry in entries {
+        by_pid.insert(entry.pid, entry);
+        children_by_ppid
+            .entry(entry.ppid)
+            .or_default()
+            .push(entry.pid);
+        if entry.state != 'Z' {
+            *total_pgid_counts.entry(entry.pgid).or_insert(0) += 1;
+        }
+    }
+
+    let mut protected_pids: HashSet<u32> = HashSet::new();
+    let mut cur = self_pid;
+    let max_steps = entries.len().saturating_add(1);
+    for _ in 0..max_steps {
+        if cur == 0 || !protected_pids.insert(cur) {
+            break;
+        }
+        let Some(entry) = by_pid.get(&cur) else {
+            break;
+        };
+        cur = entry.ppid;
+    }
+
+    let mut visited: HashSet<u32> = HashSet::new();
+    let mut order: Vec<ProcTreeEntry> = Vec::new();
+    let mut queue: VecDeque<u32> = VecDeque::new();
+
+    if root_pid > 1
+        && !protected_pids.contains(&root_pid)
+        && by_pid.contains_key(&root_pid)
+        && visited.insert(root_pid)
+    {
+        queue.push_back(root_pid);
+    }
+    if root_pgid > 1 && root_pgid != self_pgid && !protected_pids.contains(&root_pgid) {
+        for &entry in entries {
+            if entry.pgid == root_pgid
+                && entry.pid > 1
+                && !protected_pids.contains(&entry.pid)
+                && visited.insert(entry.pid)
+            {
+                queue.push_back(entry.pid);
+            }
+        }
+    }
+
+    while let Some(pid) = queue.pop_front() {
+        if let Some(&entry) = by_pid.get(&pid) {
+            order.push(entry);
+        }
+        if let Some(children) = children_by_ppid.get(&pid) {
+            for &child_pid in children {
+                if child_pid > 1
+                    && !protected_pids.contains(&child_pid)
+                    && visited.insert(child_pid)
+                {
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+
+    let mut desc_pgid_counts: HashMap<u32, usize> = HashMap::new();
+    for entry in &order {
+        if entry.state != 'Z' {
+            *desc_pgid_counts.entry(entry.pgid).or_insert(0) += 1;
+        }
+    }
+
+    let mut pgids: Vec<u32> = Vec::new();
+    let mut seen_pgids: HashSet<u32> = HashSet::new();
+    let mut pids: Vec<(u32, u64)> = Vec::new();
+
+    for entry in order.iter().rev() {
+        let pg = entry.pgid;
+        if pg > 1
+            && pg != self_pgid
+            && !protected_pids.contains(&pg)
+            && (pg == root_pgid
+                || visited.contains(&pg)
+                || desc_pgid_counts.get(&pg) == total_pgid_counts.get(&pg))
+            && seen_pgids.insert(pg)
+        {
+            pgids.push(pg);
+        }
+        if entry.pid > 1 && entry.state != 'Z' && !protected_pids.contains(&entry.pid) {
+            pids.push((entry.pid, entry.starttime));
+        }
+    }
+
+    DescendantTargets { pgids, pids }
+}
+
+/// Appends unique PGIDs and `(pid, starttime)` targets from `extra` into `base`, preserving order.
+pub fn merge_descendant_targets(base: &mut DescendantTargets, extra: DescendantTargets) {
+    for pg in extra.pgids {
+        if !base.pgids.contains(&pg) {
+            base.pgids.push(pg);
+        }
+    }
+    for pair in extra.pids {
+        if !base.pids.contains(&pair) {
+            base.pids.push(pair);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn snapshot_owned_proc_tree() -> Vec<ProcTreeEntry> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let euid = current_euid();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let proc_dir = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&proc_dir) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() || meta.uid() != euid {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(proc_dir.join("stat")) else {
+                continue;
+            };
+            if let Some(parsed) = parse_proc_stat_entry(&stat) {
+                out.push(parsed);
+            }
+        }
+        out
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn snapshot_descendant_targets(root_pid: u32, root_pgid: u32) -> DescendantTargets {
+    let entries = snapshot_owned_proc_tree();
+    if entries.is_empty() {
+        return DescendantTargets::default();
+    }
+    // SAFETY: `getpgrp` takes no arguments and cannot fail.
+    let self_pgid = u32::try_from(unsafe { libc::getpgrp() }).unwrap_or(0);
+    collect_descendant_targets(&entries, root_pid, root_pgid, std::process::id(), self_pgid)
+}
+
+#[cfg(unix)]
+pub(crate) fn signal_descendant_targets(targets: &DescendantTargets, sig: libc::c_int) {
+    for &pg in &targets.pgids {
+        let Ok(raw_pg) = libc::pid_t::try_from(pg) else {
+            continue;
+        };
+        if raw_pg <= 1 {
+            continue;
+        }
+        // SAFETY: `raw_pg` is verified > 1 and excludes `self_pgid`, init, and unrelated groups.
+        unsafe {
+            let _ = libc::kill(-raw_pg, sig);
+        }
+    }
+    for &(pid, starttime) in &targets.pids {
+        let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+            continue;
+        };
+        if raw_pid <= 1 {
+            continue;
+        }
+        if is_pid_alive_with_starttime(pid, Some(starttime)) && process_owned_by_current_euid(pid) {
+            // SAFETY: `raw_pid` is verified > 1 and matched current effective UID and starttime.
+            unsafe {
+                let _ = libc::kill(raw_pid, sig);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn send_signal_to_tracked_child(rec: &TrackedChildRecord, sig: libc::c_int) {
     let Ok(raw_pid) = libc::pid_t::try_from(rec.child_pid) else {
@@ -766,7 +1007,9 @@ pub fn sweep_stale_tracked_children_in(pid_dir: &Path) -> usize {
             let child_matches = is_pid_alive_with_starttime(rec.child_pid, rec.child_starttime)
                 && process_owned_by_current_euid(rec.child_pid);
             if child_matches {
+                let mut descendants = snapshot_descendant_targets(rec.child_pid, rec.child_pid);
                 send_signal_to_tracked_child(&rec, libc::SIGTERM);
+                signal_descendant_targets(&descendants, libc::SIGTERM);
                 let deadline = std::time::Instant::now() + Duration::from_millis(150);
                 while std::time::Instant::now() < deadline {
                     if !is_pid_alive_with_starttime(rec.child_pid, rec.child_starttime) {
@@ -774,11 +1017,14 @@ pub fn sweep_stale_tracked_children_in(pid_dir: &Path) -> usize {
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                let extra = snapshot_descendant_targets(rec.child_pid, rec.child_pid);
+                merge_descendant_targets(&mut descendants, extra);
                 if is_pid_alive_with_starttime(rec.child_pid, rec.child_starttime)
                     && process_owned_by_current_euid(rec.child_pid)
                 {
                     send_signal_to_tracked_child(&rec, libc::SIGKILL);
                 }
+                signal_descendant_targets(&descendants, libc::SIGKILL);
                 reaped = reaped.saturating_add(1);
             }
             let _ = std::fs::remove_file(&path);
@@ -1618,6 +1864,213 @@ mod tests {
                 .filter(|e| e.file_name().to_string_lossy().ends_with(".dir"))
                 .count(),
             3 // reused, mounted, tmpdir
+        );
+    }
+
+    #[test]
+    fn issue_481_parse_proc_stat_entry_handles_nested_parens_and_invalid_lines() {
+        let standard = "1234 (cargo) S 100 200 200 0 -1 4194304 1 2 3 4 5 6 7 8 20 0 1 0 99999 0";
+        let entry = parse_proc_stat_entry(standard).unwrap();
+        assert_eq!(
+            entry,
+            ProcTreeEntry {
+                pid: 1234,
+                ppid: 100,
+                pgid: 200,
+                starttime: 99999,
+                state: 'S',
+            }
+        );
+
+        let nested = "4321 (foo (bar) baz) R 10 20 20 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 77777 0";
+        let entry_nested = parse_proc_stat_entry(nested).unwrap();
+        assert_eq!(
+            entry_nested,
+            ProcTreeEntry {
+                pid: 4321,
+                ppid: 10,
+                pgid: 20,
+                starttime: 77777,
+                state: 'R',
+            }
+        );
+
+        assert!(parse_proc_stat_entry("not-a-stat-line").is_none());
+        assert!(
+            parse_proc_stat_entry("0 (zero) S 1 1 1 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 1").is_none()
+        );
+        assert!(parse_proc_stat_entry("12 (short) S 1 2").is_none());
+
+        #[cfg(target_os = "linux")]
+        {
+            let self_stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+            let parsed = parse_proc_stat_entry(&self_stat).unwrap();
+            assert_eq!(parsed.pid, std::process::id());
+            assert_eq!(Some(parsed.state), parse_proc_stat_state(&self_stat));
+            assert_eq!(
+                Some(parsed.starttime),
+                parse_proc_stat_starttime(&self_stat)
+            );
+        }
+    }
+
+    #[test]
+    fn issue_481_collect_descendant_targets_handles_nested_pgids_and_protects_self_and_shared_pgids()
+     {
+        let mk = |pid, ppid, pgid, state| ProcTreeEntry {
+            pid,
+            ppid,
+            pgid,
+            starttime: u64::from(pid) * 10,
+            state,
+        };
+        let entries = vec![
+            mk(1, 0, 1, 'S'),       // init
+            mk(50, 1, 50, 'S'),     // ancestor of self
+            mk(60, 50, 60, 'S'),    // self
+            mk(90, 50, 90, 'S'),    // unrelated process sharing pgid 90 with descendant 105
+            mk(100, 60, 100, 'S'),  // step root
+            mk(101, 100, 100, 'S'), // child in root_pgid
+            mk(102, 101, 102, 'S'), // grandchild in its own nested PGID (setsid/setpgid)
+            mk(103, 102, 102, 'R'), // great-grandchild inside nested PGID 102
+            mk(104, 102, 104, 'Z'), // zombie descendant -> excluded from pids
+            mk(105, 100, 90, 'S'),  // descendant sharing pgid 90 with non-descendant 90
+            mk(106, 999, 100, 'S'), // reparented survivor still in root_pgid
+            mk(107, 106, 107, 'S'), // nested PGID spawned by reparented root_pgid member
+            mk(108, 100, 60, 'S'),  // descendant somehow in self_pgid -> pgid protected
+        ];
+
+        let targets = collect_descendant_targets(&entries, 100, 100, 60, 60);
+        // Nested PGIDs 102 and 107 are safe to signal as groups; root_pgid 100 too.
+        assert!(targets.pgids.contains(&100));
+        assert!(targets.pgids.contains(&102));
+        assert!(targets.pgids.contains(&107));
+        // Must NEVER signal init, self, ancestor, or shared non-descendant PGID 90.
+        for forbidden in [0, 1, 50, 60, 90] {
+            assert!(
+                !targets.pgids.contains(&forbidden),
+                "forbidden pgid {forbidden} in {:?}",
+                targets.pgids
+            );
+        }
+        // Individual alive descendants (including 105 whose pgid 90 was excluded and 108 whose pgid
+        // was self_pgid) are captured with their starttime.
+        for expected_pid in [100, 101, 102, 103, 105, 106, 107, 108] {
+            assert!(
+                targets
+                    .pids
+                    .contains(&(expected_pid, u64::from(expected_pid) * 10)),
+                "missing pid {expected_pid} in {:?}",
+                targets.pids
+            );
+        }
+        // Zombies and protected/unrelated processes are excluded.
+        for excluded_pid in [1, 50, 60, 90, 104] {
+            assert!(
+                !targets.pids.iter().any(|&(p, _)| p == excluded_pid),
+                "unexpected pid {excluded_pid} in {:?}",
+                targets.pids
+            );
+        }
+
+        // Deeper descendants appear before root in reverse BFS order.
+        let pos_103 = targets.pids.iter().position(|&(p, _)| p == 103).unwrap();
+        let pos_100 = targets.pids.iter().position(|&(p, _)| p == 100).unwrap();
+        assert!(pos_103 < pos_100);
+
+        // merge_descendant_targets deduplicates preserving order.
+        let mut base = DescendantTargets {
+            pgids: vec![102, 100],
+            pids: vec![(102, 1020), (100, 1000)],
+        };
+        merge_descendant_targets(
+            &mut base,
+            DescendantTargets {
+                pgids: vec![102, 107],
+                pids: vec![(102, 1020), (107, 1070)],
+            },
+        );
+        assert_eq!(base.pgids, vec![102, 100, 107]);
+        assert_eq!(base.pids, vec![(102, 1020), (100, 1000), (107, 1070)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn issue_481_sweep_stale_tracked_children_kills_nested_pgid_grandchild() {
+        use std::os::unix::process::CommandExt;
+
+        let tracking = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let gc_pid_file = work.path().join("gc.pid");
+        let gc_pgid_file = work.path().join("gc.pgid");
+
+        let mut exited = std::process::Command::new("true").spawn().unwrap();
+        let dead_owner_pid = exited.id();
+        let _ = exited.wait().unwrap();
+
+        let py = r#"import os, time
+p = os.fork()
+if p == 0:
+    os.setsid()
+    with open("__GC_PID__", "w") as f:
+        f.write(str(os.getpid()))
+    with open("__GC_PGID__", "w") as f:
+        f.write(str(os.getpgrp()))
+    time.sleep(60)
+time.sleep(60)
+"#
+        .replace("__GC_PID__", &gc_pid_file.to_string_lossy())
+        .replace("__GC_PGID__", &gc_pgid_file.to_string_lossy());
+        let mut child = std::process::Command::new("/usr/bin/python3")
+            .args(["-c", &py])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while (!gc_pid_file.exists() || !gc_pgid_file.exists())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let gc_pid: u32 = std::fs::read_to_string(&gc_pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let gc_pgid: u32 = std::fs::read_to_string(&gc_pgid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_ne!(gc_pgid, child_pid, "grandchild must be in its own PGID");
+
+        let rec = TrackedChildRecord {
+            owner_pid: dead_owner_pid,
+            owner_starttime: Some(1),
+            child_pid,
+            child_starttime: proc_starttime_for_pid(child_pid),
+            is_pgid: true,
+        };
+        std::fs::write(
+            tracking.path().join("orphan.pid"),
+            format_tracked_child_record(&rec),
+        )
+        .unwrap();
+
+        let reaped = sweep_stale_tracked_children_in(tracking.path());
+        assert_eq!(reaped, 1);
+        let _ = child.wait();
+
+        let dead_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while is_pid_alive_with_starttime(gc_pid, None) && std::time::Instant::now() < dead_deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !is_pid_alive_with_starttime(gc_pid, None),
+            "nested-PGID grandchild pid {gc_pid} must be terminated by stale reap"
         );
     }
 }

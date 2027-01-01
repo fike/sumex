@@ -19,6 +19,7 @@ MUTANT_CACHE_OUT="${SUMEX_MUTANT_CACHE_OUT:-}"
 SKIP_MUTANTS_FILE=""
 REPORT_OUTCOMES_DIR=""
 ALLOW_SHARED_TARGET_JOBS="${SUMEX_MUTANTS_ALLOW_SHARED_TARGET_JOBS:-0}"
+SYSTEMD_SCOPE_MODE="${SUMEX_MUTANTS_SYSTEMD_SCOPE:-auto}"
 export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 export CARGO_PROFILE_TEST_DEBUG="${CARGO_PROFILE_TEST_DEBUG:-0}"
 
@@ -393,6 +394,15 @@ case "$TWO_PHASE" in
     ;;
 esac
 
+case "$SYSTEMD_SCOPE_MODE" in
+  auto|on|off)
+    ;;
+  *)
+    echo "error: invalid SUMEX_MUTANTS_SYSTEMD_SCOPE value '${SYSTEMD_SCOPE_MODE}' (expected auto, on, or off)" >&2
+    exit 1
+    ;;
+esac
+
 for _tp_var in \
   "SUMEX_MUTANTS_TWO_PHASE_MIN_FILE_MUTANTS=${TWO_PHASE_MIN_FILE_MUTANTS}" \
   "SUMEX_MUTANTS_TWO_PHASE_MAX_TEST_RATIO=${TWO_PHASE_MAX_TEST_RATIO}" \
@@ -515,17 +525,310 @@ if [[ "$TWO_PHASE" != "off" && "$EFFECTIVE_TOOL" == "nextest" && "${#EXTRA_TEST_
   TWO_PHASE_ACTIVE=1
 fi
 
+WORK_DIR=""
+ACTIVE_MUTANTS_PID=""
+ACTIVE_MUTANTS_SCOPE=""
+SIGNAL_HANDLED=0
+USE_SYSTEMD_SCOPE=0
+
+# shellcheck disable=SC2329
+get_own_pgid() {
+  local line rest
+  if [[ -r /proc/self/stat ]]; then
+    IFS= read -r line < /proc/self/stat 2>/dev/null || true
+    rest="${line##*)}"
+    awk '{ print $3 }' <<< "$rest"
+    return 0
+  fi
+  ps -o pgid= -p "$$" 2>/dev/null | tr -d '[:space:]' || true
+}
+
+# shellcheck disable=SC2329
+collect_descendant_tree_linux() {
+  local root_pid="$1"
+  local own_pgid
+  own_pgid="$(get_own_pgid)"
+  [[ -n "$own_pgid" ]] || own_pgid="0"
+  [[ -d /proc ]] || return 0
+  {
+    local stat_file line
+    for stat_file in /proc/[0-9]*/stat; do
+      [[ -r "$stat_file" && -O "$stat_file" ]] || continue
+      IFS= read -r line < "$stat_file" 2>/dev/null || continue
+      printf '%s\n' "$line"
+    done
+  } | awk -v root_pid="$root_pid" -v self_pid="$$" -v bash_pid="${BASHPID:-$$}" -v own_pgid="$own_pgid" '
+    {
+      lp = index($0, "(")
+      rp = 0
+      for (i = length($0); i >= 1; i--) {
+        if (substr($0, i, 1) == ")") { rp = i; break }
+      }
+      if (lp <= 1 || rp <= lp) next
+      pid = substr($0, 1, lp - 1)
+      gsub(/[[:space:]]+/, "", pid)
+      rest = substr($0, rp + 1)
+      n = split(rest, f, /[[:space:]]+/)
+      idx = (f[1] == "" ? 2 : 1)
+      if (n < idx + 2) next
+      state = f[idx]
+      ppid = f[idx + 1]
+      pgid = f[idx + 2]
+      if (pid !~ /^[0-9]+$/ || ppid !~ /^[0-9]+$/ || pgid !~ /^[0-9]+$/) next
+      if (pid + 0 <= 1) next
+      p_ppid[pid] = ppid
+      p_pgid[pid] = pgid
+      p_state[pid] = state
+      children[ppid] = children[ppid] " " pid
+      if (state != "Z") total_pg[pgid]++
+    }
+    END {
+      cur = self_pid
+      steps = 0
+      while (cur != "" && cur + 0 > 1 && !(cur in prot) && steps < 4096) {
+        prot[cur] = 1
+        cur = p_ppid[cur]
+        steps++
+      }
+      cur = bash_pid
+      steps = 0
+      while (cur != "" && cur + 0 > 1 && !(cur in prot) && steps < 4096) {
+        prot[cur] = 1
+        cur = p_ppid[cur]
+        steps++
+      }
+      if (root_pid + 0 <= 1 || (root_pid in prot)) exit 0
+      head = 1
+      tail = 0
+      queue[++tail] = root_pid
+      seen[root_pid] = 1
+      order[++ord_n] = root_pid
+      while (head <= tail) {
+        node = queue[head++]
+        nch = split(children[node], ch, /[[:space:]]+/)
+        for (i = 1; i <= nch; i++) {
+          c = ch[i]
+          if (c == "" || (c in seen) || (c in prot) || c + 0 <= 1) continue
+          seen[c] = 1
+          queue[++tail] = c
+          order[++ord_n] = c
+        }
+      }
+      for (i = 1; i <= ord_n; i++) {
+        p = order[i]
+        if (p_state[p] != "Z") {
+          desc_pg[p_pgid[p]]++
+        }
+      }
+      for (i = ord_n; i >= 1; i--) {
+        p = order[i]
+        pg = p_pgid[p]
+        if (pg + 0 > 1 && pg != own_pgid && !(pg in prot) && !(pg in emitted_pg)) {
+          if ((pg in seen) || desc_pg[pg] == total_pg[pg]) {
+            emitted_pg[pg] = 1
+            print "PGID " pg
+          }
+        }
+      }
+      for (i = ord_n; i >= 1; i--) {
+        p = order[i]
+        if (p + 0 > 1 && !(p in prot) && p_state[p] != "Z") {
+          print "PID " p
+        }
+      }
+    }
+  '
+}
+
+# shellcheck disable=SC2329
+kill_descendant_tree_from_snapshot() {
+  local snapshot="$1"
+  local sig="$2"
+  local own_pgid kind id
+  [[ -n "$snapshot" ]] || return 0
+  own_pgid="$(get_own_pgid)"
+  while read -r kind id; do
+    [[ "$id" =~ ^[0-9]+$ ]] || continue
+    (( id > 1 )) || continue
+    if [[ "$kind" == "PGID" ]]; then
+      if [[ -n "$own_pgid" && "$id" == "$own_pgid" ]]; then
+        continue
+      fi
+      kill -s "$sig" -- "-${id}" 2>/dev/null || true
+    elif [[ "$kind" == "PID" ]]; then
+      if [[ "$id" == "$$" || "$id" == "${BASHPID:-$$}" ]]; then
+        continue
+      fi
+      kill -s "$sig" "$id" 2>/dev/null || true
+    fi
+  done <<< "$snapshot"
+}
+
+probe_systemd_user_scope() {
+  if [[ "$SYSTEMD_SCOPE_MODE" == "off" ]]; then
+    USE_SYSTEMD_SCOPE=0
+    return 0
+  fi
+  if command -v systemd-run >/dev/null 2>&1 \
+    && systemd-run --quiet --user --scope -- true >/dev/null 2>&1; then
+    USE_SYSTEMD_SCOPE=1
+    return 0
+  fi
+  if [[ "$SYSTEMD_SCOPE_MODE" == "on" ]]; then
+    echo "error: SUMEX_MUTANTS_SYSTEMD_SCOPE=on requested, but systemd-run --user --scope is unavailable" >&2
+    exit 1
+  fi
+  USE_SYSTEMD_SCOPE=0
+}
+
+# shellcheck disable=SC2329
+terminate_active_mutants_child() {
+  local pid="${ACTIVE_MUTANTS_PID:-}"
+  local scope="${ACTIVE_MUTANTS_SCOPE:-}"
+  local snap1="" snap2="" i
+  if [[ -z "$pid" ]]; then
+    if [[ -n "$scope" ]] && command -v systemctl >/dev/null 2>&1; then
+      systemctl --user kill -s SIGKILL "$scope" >/dev/null 2>&1 || true
+      systemctl --user stop "$scope" >/dev/null 2>&1 || true
+      ACTIVE_MUTANTS_SCOPE=""
+    fi
+    return 0
+  fi
+
+  snap1="$(collect_descendant_tree_linux "$pid" || true)"
+  kill -TERM "$pid" 2>/dev/null || true
+  for ((i = 0; i < 20; i++)); do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  snap2="$(collect_descendant_tree_linux "$pid" || true)"
+  kill -KILL "$pid" 2>/dev/null || true
+  kill_descendant_tree_from_snapshot "$snap1" KILL
+  kill_descendant_tree_from_snapshot "$snap2" KILL
+  if [[ -n "$scope" ]] && command -v systemctl >/dev/null 2>&1; then
+    systemctl --user kill -s SIGKILL "$scope" >/dev/null 2>&1 || true
+    systemctl --user stop "$scope" >/dev/null 2>&1 || true
+  fi
+  wait "$pid" 2>/dev/null || true
+  ACTIVE_MUTANTS_PID=""
+  ACTIVE_MUTANTS_SCOPE=""
+}
+
+run_cargo_mutants_managed() {
+  local rc=0
+  if [[ "$USE_SYSTEMD_SCOPE" -eq 1 ]]; then
+    ACTIVE_MUTANTS_SCOPE="sumex-mutants-$$-${RANDOM}.scope"
+    systemd-run --quiet --user --scope --unit="$ACTIVE_MUTANTS_SCOPE" -- "$@" &
+  else
+    ACTIVE_MUTANTS_SCOPE=""
+    "$@" &
+  fi
+  ACTIVE_MUTANTS_PID=$!
+  if wait "$ACTIVE_MUTANTS_PID"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  ACTIVE_MUTANTS_PID=""
+  ACTIVE_MUTANTS_SCOPE=""
+  return "$rc"
+}
+
+# shellcheck disable=SC2329
+cleanup_sumex_stale_overlays() {
+  local base_dir d marker owner_pid merged
+  for base_dir in /tmp "${TMPDIR:-}"; do
+    [[ -n "$base_dir" && -d "$base_dir" ]] || continue
+    for d in "$base_dir"/sumex-ovl-*; do
+      [[ -d "$d" && ! -L "$d" && -O "$d" ]] || continue
+      marker="${d}/.sumex-owner-pid"
+      [[ -f "$marker" && ! -L "$marker" ]] || continue
+      owner_pid="$(awk -F= '$1 == "owner_pid" { gsub(/[^0-9]/, "", $2); print $2; exit }' "$marker" 2>/dev/null || true)"
+      [[ -n "$owner_pid" ]] || continue
+      if kill -0 "$owner_pid" 2>/dev/null; then
+        continue
+      fi
+      merged="${d}/merged"
+      if [[ -d "$merged" ]]; then
+        if command -v mountpoint >/dev/null 2>&1; then
+          if mountpoint -q "$merged" 2>/dev/null; then
+            fusermount3 -u "$merged" 2>/dev/null \
+              || fusermount -u "$merged" 2>/dev/null \
+              || umount "$merged" 2>/dev/null \
+              || fusermount3 -u -z "$merged" 2>/dev/null \
+              || fusermount -u -z "$merged" 2>/dev/null \
+              || umount -l "$merged" 2>/dev/null \
+              || continue
+          fi
+        elif [[ -r /proc/self/mountinfo ]] && grep -qF " ${merged} " /proc/self/mountinfo 2>/dev/null; then
+          fusermount3 -u "$merged" 2>/dev/null \
+            || fusermount -u "$merged" 2>/dev/null \
+            || umount "$merged" 2>/dev/null \
+            || fusermount3 -u -z "$merged" 2>/dev/null \
+            || fusermount -u -z "$merged" 2>/dev/null \
+            || umount -l "$merged" 2>/dev/null \
+            || continue
+        elif [[ ! -r /proc/self/mountinfo ]]; then
+          continue
+        fi
+      fi
+      chmod -R u+w "$d" 2>/dev/null || true
+      rm -rf "$d" 2>/dev/null || true
+    done
+  done
+}
+
+# shellcheck disable=SC2329
+cleanup() {
+  if [[ -n "${WORK_DIR:-}" && -d "${WORK_DIR:-}" ]]; then
+    chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
+    rm -rf "${WORK_DIR}" 2>/dev/null || true
+  fi
+  cleanup_sumex_stale_overlays
+}
+
+# shellcheck disable=SC2329
+handle_signal() {
+  local exit_code="$1"
+  if [[ "$SIGNAL_HANDLED" -eq 1 ]]; then
+    return 0
+  fi
+  SIGNAL_HANDLED=1
+  trap - INT TERM EXIT
+  terminate_active_mutants_child
+  cleanup
+  exit "$exit_code"
+}
+
+trap cleanup EXIT
+trap 'handle_signal 130' INT
+trap 'handle_signal 143' TERM
+
 # Preserve exact fast-path behavior when caller requests explicit --list/--iterate/-o,
 # or when neither per-mutant caching nor two-phase nextest pre-filtering is active.
 if [[ "$LIST_UNCACHED" -eq 0 ]]; then
-  if [[ "$HAS_EXPLICIT_LIST" -eq 1 || "$HAS_EXPLICIT_ITERATE" -eq 1 || "$HAS_EXPLICIT_OUTPUT" -eq 1 ]]; then
+  if [[ "$HAS_EXPLICIT_LIST" -eq 1 ]]; then
     echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
     exec cargo mutants "${CMD_ARGS[@]}"
+  fi
+  if [[ "$HAS_EXPLICIT_ITERATE" -eq 1 || "$HAS_EXPLICIT_OUTPUT" -eq 1 ]]; then
+    probe_systemd_user_scope
+    echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
+    run_cargo_mutants_managed cargo mutants "${CMD_ARGS[@]}"
+    exit $?
   fi
   if [[ "$HAS_CACHE" -eq 0 && "$TWO_PHASE_ACTIVE" -eq 0 && -z "$SKIP_MUTANTS_FILE" && -z "$REPORT_OUTCOMES_DIR" ]]; then
+    probe_systemd_user_scope
     echo "[mutants] test_tool=${EFFECTIVE_TOOL} lld=${LLD_STATUS} debug=${CARGO_PROFILE_TEST_DEBUG} build_jobs=${CARGO_BUILD_JOBS:-auto}${SHARDING_LOG}"
-    exec cargo mutants "${CMD_ARGS[@]}"
+    run_cargo_mutants_managed cargo mutants "${CMD_ARGS[@]}"
+    exit $?
   fi
+fi
+
+if [[ "$LIST_UNCACHED" -eq 0 ]]; then
+  probe_systemd_user_scope
 fi
 
 # --- Pure POSIX/bash + awk + sha256sum/shasum helpers (zero python3 / jq) ---
@@ -664,58 +967,6 @@ collect_local_dep_roots() {
 }
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/sumex-mutants-XXXXXX")"
-# shellcheck disable=SC2329
-cleanup_sumex_stale_overlays() {
-  local base_dir d marker owner_pid merged
-  for base_dir in /tmp "${TMPDIR:-}"; do
-    [[ -n "$base_dir" && -d "$base_dir" ]] || continue
-    for d in "$base_dir"/sumex-ovl-*; do
-      [[ -d "$d" && ! -L "$d" && -O "$d" ]] || continue
-      marker="${d}/.sumex-owner-pid"
-      [[ -f "$marker" && ! -L "$marker" ]] || continue
-      owner_pid="$(awk -F= '$1 == "owner_pid" { gsub(/[^0-9]/, "", $2); print $2; exit }' "$marker" 2>/dev/null || true)"
-      [[ -n "$owner_pid" ]] || continue
-      if kill -0 "$owner_pid" 2>/dev/null; then
-        continue
-      fi
-      merged="${d}/merged"
-      if [[ -d "$merged" ]]; then
-        if command -v mountpoint >/dev/null 2>&1; then
-          if mountpoint -q "$merged" 2>/dev/null; then
-            fusermount3 -u "$merged" 2>/dev/null \
-              || fusermount -u "$merged" 2>/dev/null \
-              || umount "$merged" 2>/dev/null \
-              || fusermount3 -u -z "$merged" 2>/dev/null \
-              || fusermount -u -z "$merged" 2>/dev/null \
-              || umount -l "$merged" 2>/dev/null \
-              || continue
-          fi
-        elif [[ -r /proc/self/mountinfo ]] && grep -qF " ${merged} " /proc/self/mountinfo 2>/dev/null; then
-          fusermount3 -u "$merged" 2>/dev/null \
-            || fusermount -u "$merged" 2>/dev/null \
-            || umount "$merged" 2>/dev/null \
-            || fusermount3 -u -z "$merged" 2>/dev/null \
-            || fusermount -u -z "$merged" 2>/dev/null \
-            || umount -l "$merged" 2>/dev/null \
-            || continue
-        elif [[ ! -r /proc/self/mountinfo ]]; then
-          continue
-        fi
-      fi
-      chmod -R u+w "$d" 2>/dev/null || true
-      rm -rf "$d" 2>/dev/null || true
-    done
-  done
-}
-# shellcheck disable=SC2329
-cleanup() {
-  if [[ -n "${WORK_DIR:-}" && -d "${WORK_DIR:-}" ]]; then
-    chmod -R u+w "${WORK_DIR}" 2>/dev/null || true
-    rm -rf "${WORK_DIR}" 2>/dev/null || true
-  fi
-  cleanup_sumex_stale_overlays
-}
-trap cleanup EXIT INT TERM
 
 append_unique_lines() {
   local dst="$1"
@@ -1259,7 +1510,7 @@ if [[ "$TWO_PHASE_ACTIVE" -eq 1 ]]; then
     fi
     echo "[mutants] two-phase P1: pkg=${pkg_name} file=${mut_file} filter='${expr}' (${matched_tests}/${total_tests} tests)${scope_note}"
     p1_rc=0
-    cargo mutants --test-tool nextest --iterate -o "$p1_dir" \
+    run_cargo_mutants_managed cargo mutants --test-tool nextest --iterate -o "$p1_dir" \
       -p "$pkg_name" -f "$mut_file" \
       "${IN_DIFF_ARGS[@]+"${IN_DIFF_ARGS[@]}"}" \
       "${COMMON_TARGET_ARGS[@]+"${COMMON_TARGET_ARGS[@]}"}" \
@@ -1312,7 +1563,7 @@ if (( REM_COUNT > 0 )); then
   if [[ "${#EXTRA_TEST_ARGS[@]}" -gt 0 ]]; then
     PHASE2_CMD+=(-- "${EXTRA_TEST_ARGS[@]+"${EXTRA_TEST_ARGS[@]}"}")
   fi
-  "${PHASE2_CMD[@]}" || FINAL_RC=$?
+  run_cargo_mutants_managed "${PHASE2_CMD[@]}" || FINAL_RC=$?
 
   if [[ -s "${WORK_DIR}/exec_out/mutants.out/caught.txt" ]]; then
     awk 'FILENAME == ARGV[1] { target[$0]=1; next } NF && ($0 in target)' \
