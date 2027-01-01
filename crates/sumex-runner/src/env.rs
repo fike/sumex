@@ -133,6 +133,38 @@ pub(super) const DENIED_ALLOWLIST_ENV_PREFIXES: &[&str] = &[
     "KUBERNETES_",
 ];
 
+/// Environment variable names permitted in `StepDispatchContext::ephemeral_release_env`.
+/// Host values remain strictly blocked by `DENIED_ALLOWLIST_ENV_VARS` / `DENIED_ALLOWLIST_ENV_PREFIXES`.
+pub const ALLOWED_EPHEMERAL_RELEASE_ENV_VARS: &[&str] = &["GH_TOKEN", "GH_REPO"];
+
+/// Maximum UTF-8 byte length permitted for an ephemeral release environment variable value.
+pub const MAX_EPHEMERAL_RELEASE_ENV_VALUE_BYTES: usize = 4096;
+
+/// Returns `true` when `key` is explicitly allowlisted for authoritative ephemeral release injection.
+pub fn is_allowed_ephemeral_release_env_var(key: &str) -> bool {
+    ALLOWED_EPHEMERAL_RELEASE_ENV_VARS.contains(&key)
+}
+
+/// Validates a `(key, value)` pair before forwarding or injecting it via `ephemeral_release_env`.
+pub fn validate_ephemeral_release_env_entry(key: &str, val: &str) -> bool {
+    is_allowed_ephemeral_release_env_var(key)
+        && !val.trim().is_empty()
+        && !val.contains('\0')
+        && !val.contains('\n')
+        && !val.contains('\r')
+        && val.len() <= MAX_EPHEMERAL_RELEASE_ENV_VALUE_BYTES
+}
+
+/// Returns `true` only when a step satisfies every isolation and policy precondition for receiving
+/// short-lived ephemeral release credentials (`GH_TOKEN`, `GH_REPO`).
+pub fn step_allows_ephemeral_release_env(step: &StepSpec, require_ephemeral_vm: bool) -> bool {
+    !require_ephemeral_vm
+        && step.stage == sumex_core::Stage::Release
+        && step.isolation == sumex_core::IsolationTier::EphemeralVm
+        && step.cache_policy == sumex_core::CachePolicy::Disabled
+        && step.env_allowlist.iter().any(|k| k == "GH_TOKEN")
+}
+
 pub(super) const PROTECTED_RUNNER_ENV_VARS: &[&str] = &[
     "PATH",
     "HOME",

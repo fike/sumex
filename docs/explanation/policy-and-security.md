@@ -84,6 +84,9 @@ Once DAG execution completes, `sumex-server` enforces three supply-chain hygiene
        command: ["./deploy/scripts/publish-gh-pages.sh"],
      });
      ```
+   - **Scoped Ephemeral Release Tokens (`--github-release-token-injection` + `--k8s-release-warm-pool`):** `SecretVault` remains redaction-only and ambient host `GH_TOKEN` / `GH_*` variables remain denied in `env_allowlist` / `step.env`.
+     - When enabled (with GitHub App auth), `sumex-server` mints a single-repo `contents: write` token (`GH_TOKEN`) plus `GH_REPO` only for authoritative release-tag steps with `stage: "release"`, `isolation: "ephemeral_vm"`, `cache_policy: "disabled"`, and `"GH_TOKEN"` in `env_allowlist`.
+     - Steps run on `--k8s-release-warm-pool` (keeping `--k8s-warm-pool` air-gapped); minted tokens enter `runtime_secrets` for dual worker + Control Plane scrubbing and are revoked via `DELETE /installation/token` on exit.
 
 2. **Content-Addressed in-toto / SLSA v1.0 Provenance, DSSE & Optional Cosign/TSA Signing:**
    - **in-toto / SLSA v1.0 & DSSE:** Emits an **in-toto Statement v1** carrying a **SLSA Provenance v1.0** predicate into L2 CAS (`provenance_cas_hash`), binding `repo_id@virtual_tree`, sorted step outputs (`step/<id>/<path>`), `.sumex/pipeline.ts` SHA-256, policy summary, `stages`, `gitCommit`, `actor`, `runner_backend`, `invocationId`, and log hashes. `sumex-policy` also provides DSSE v1 / PAE helpers (`dsse_pae`, `wrap_statement_in_dsse`, `decode_dsse_statement`).

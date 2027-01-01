@@ -13,6 +13,13 @@ pub(super) fn step_requires_ephemeral_vm(step: &StepSpec, require_ephemeral_vm: 
     require_ephemeral_vm || step.isolation == IsolationTier::EphemeralVm
 }
 
+pub(super) fn step_uses_release_ephemeral_pool(step: &StepSpec, ctx: &StepDispatchContext) -> bool {
+    ctx.authoritative_release
+        && !ctx.require_ephemeral_vm
+        && step.stage == Stage::Release
+        && step.isolation != IsolationTier::Warm
+}
+
 pub(super) fn step_prefers_ephemeral_vm(
     step: &StepSpec,
     risk_level: &str,
@@ -56,10 +63,12 @@ async fn delegate_with_gate_fallback(
         .await
 }
 
-/// Multi-tier router combining Pool A (warm workers) and Pool B (ephemeral Kata/gVisor pods).
+/// Multi-tier router combining Pool A (warm workers), air-gapped Pool B (ephemeral Kata/gVisor pods),
+/// and an optional dedicated release Pool B for authoritative `Stage::Release` steps.
 pub struct TieredClusterRunner {
     pub warm_pool: Arc<dyn SandboxRunner>,
     pub ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+    pub release_ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
 }
 
 impl TieredClusterRunner {
@@ -70,7 +79,16 @@ impl TieredClusterRunner {
         Self {
             warm_pool,
             ephemeral_pool,
+            release_ephemeral_pool: None,
         }
+    }
+
+    pub fn with_release_ephemeral_pool(
+        mut self,
+        release_ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+    ) -> Self {
+        self.release_ephemeral_pool = release_ephemeral_pool;
+        self
     }
 
     pub fn select_tier(&self, step: &StepSpec, risk_level: &str) -> &Arc<dyn SandboxRunner> {
@@ -135,6 +153,10 @@ impl SandboxRunner for TieredClusterRunner {
                 .ephemeral_pool
                 .as_ref()
                 .is_none_or(|p| p.isolates_workspace())
+            && self
+                .release_ephemeral_pool
+                .as_ref()
+                .is_none_or(|p| p.isolates_workspace())
     }
 
     async fn execute_step(
@@ -152,12 +174,71 @@ impl SandboxRunner for TieredClusterRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        if step_uses_release_ephemeral_pool(step, ctx)
+            && let Some(ref rel) = self.release_ephemeral_pool
+        {
+            return delegate_with_gate_fallback(rel, workspace_root, step, ctx).await;
+        }
         let target = self.select_tier_checked_with_trunk(
             step,
             &ctx.risk_level,
             ctx.require_ephemeral_vm,
             ctx.allow_warm_trunk_routing,
         )?;
+        delegate_with_gate_fallback(target, workspace_root, step, ctx).await
+    }
+}
+
+/// Dual Pool B router used by `--runner k8s-sandbox` when a dedicated release `SandboxWarmPool`
+/// is configured alongside the default air-gapped untrusted pool.
+pub struct K8sDualSandboxPoolRunner {
+    pub default_pool: Arc<dyn SandboxRunner>,
+    pub release_pool: Arc<dyn SandboxRunner>,
+}
+
+impl K8sDualSandboxPoolRunner {
+    pub fn new(default_pool: Arc<dyn SandboxRunner>, release_pool: Arc<dyn SandboxRunner>) -> Self {
+        Self {
+            default_pool,
+            release_pool,
+        }
+    }
+}
+
+#[async_trait]
+impl SandboxRunner for K8sDualSandboxPoolRunner {
+    fn backend_name(&self) -> &'static str {
+        self.default_pool.backend_name()
+    }
+
+    fn supports_deferred_concurrency_gate(&self) -> bool {
+        true
+    }
+
+    fn isolates_workspace(&self) -> bool {
+        self.default_pool.isolates_workspace() && self.release_pool.isolates_workspace()
+    }
+
+    async fn execute_step(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        self.execute_step_with_context(workspace_root, step, &StepDispatchContext::default())
+            .await
+    }
+
+    async fn execute_step_with_context(
+        &self,
+        workspace_root: &Path,
+        step: &StepSpec,
+        ctx: &StepDispatchContext,
+    ) -> Result<StepExecutionOutput, RunnerError> {
+        let target = if step_uses_release_ephemeral_pool(step, ctx) {
+            &self.release_pool
+        } else {
+            &self.default_pool
+        };
         delegate_with_gate_fallback(target, workspace_root, step, ctx).await
     }
 }
@@ -343,6 +424,7 @@ pub struct HybridSpilloverRunner {
     pub local_runner: Arc<dyn SandboxRunner>,
     pub remote_pool_a: Arc<dyn SandboxRunner>,
     pub ephemeral_pool_b: Option<Arc<dyn SandboxRunner>>,
+    pub release_ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
     pub registry: Arc<WorkerRegistry>,
     pub pool: String,
     pub(super) local_scheduler: Arc<LocalScheduler>,
@@ -364,12 +446,21 @@ impl HybridSpilloverRunner {
             local_runner,
             remote_pool_a,
             ephemeral_pool_b,
+            release_ephemeral_pool: None,
             registry,
             pool: cfg.pool,
             local_scheduler: Arc::new(LocalScheduler::new(slots, vcpus)),
             local_vcpu_capacity: vcpus,
             queue_for_autoscaler: cfg.queue_for_autoscaler,
         }
+    }
+
+    pub fn with_release_ephemeral_pool(
+        mut self,
+        release_ephemeral_pool: Option<Arc<dyn SandboxRunner>>,
+    ) -> Self {
+        self.release_ephemeral_pool = release_ephemeral_pool;
+        self
     }
 
     pub(super) fn has_remote_capacity_path(&self) -> bool {
@@ -506,6 +597,10 @@ impl SandboxRunner for HybridSpilloverRunner {
                 .ephemeral_pool_b
                 .as_ref()
                 .is_none_or(|p| p.isolates_workspace())
+            && self
+                .release_ephemeral_pool
+                .as_ref()
+                .is_none_or(|p| p.isolates_workspace())
     }
 
     async fn execute_step(
@@ -523,6 +618,11 @@ impl SandboxRunner for HybridSpilloverRunner {
         step: &StepSpec,
         ctx: &StepDispatchContext,
     ) -> Result<StepExecutionOutput, RunnerError> {
+        if step_uses_release_ephemeral_pool(step, ctx)
+            && let Some(ref rel) = self.release_ephemeral_pool
+        {
+            return delegate_with_gate_fallback(rel, workspace_root, step, ctx).await;
+        }
         if step_requires_ephemeral_vm(step, ctx.require_ephemeral_vm) {
             let eph = self.ephemeral_pool_b.as_ref().ok_or_else(|| {
                 RunnerError::Remote(format!(
@@ -811,6 +911,218 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(ws_ok.path().join("out.txt")).unwrap(),
             "produced"
+        );
+    }
+
+    struct TagStubRunner {
+        tag: &'static str,
+    }
+
+    #[async_trait]
+    impl SandboxRunner for TagStubRunner {
+        fn backend_name(&self) -> &'static str {
+            self.tag
+        }
+        fn isolates_workspace(&self) -> bool {
+            true
+        }
+        async fn execute_step(
+            &self,
+            _workspace_root: &Path,
+            _step: &StepSpec,
+        ) -> Result<StepExecutionOutput, RunnerError> {
+            Ok(StepExecutionOutput {
+                exit_code: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                duration_ms: 0,
+                vm_boot_ms: 0,
+                runner_backend: self.tag.into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn issue_482_release_pool_routing_across_tiered_hybrid_and_dual_k8s_runners() {
+        let ws = tempfile::tempdir().unwrap();
+        let warm: Arc<dyn SandboxRunner> = Arc::new(TagStubRunner { tag: "warm" });
+        let airgap: Arc<dyn SandboxRunner> = Arc::new(TagStubRunner { tag: "airgap" });
+        let release: Arc<dyn SandboxRunner> = Arc::new(TagStubRunner { tag: "release" });
+
+        let tiered = TieredClusterRunner::new(Arc::clone(&warm), Some(Arc::clone(&airgap)))
+            .with_release_ephemeral_pool(Some(Arc::clone(&release)));
+        let dual_k8s = K8sDualSandboxPoolRunner::new(Arc::clone(&airgap), Arc::clone(&release));
+        let cas_dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(cas_dir.path()).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+        let hybrid = HybridSpilloverRunner::new(
+            Arc::clone(&warm),
+            Arc::clone(&warm),
+            Some(Arc::clone(&airgap)),
+            registry,
+            HybridSpilloverConfig {
+                pool: "warm".into(),
+                local_slots: 1,
+                local_vcpus: 1,
+                queue_for_autoscaler: false,
+            },
+        )
+        .with_release_ephemeral_pool(Some(Arc::clone(&release)));
+
+        let mk_step = |stage: Stage, iso: IsolationTier| StepSpec {
+            id: "s".into(),
+            name: None,
+            depends_on: vec![],
+            stage,
+            command: vec![],
+            commands: vec![],
+            workdir: String::new(),
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env: BTreeMap::new(),
+            env_allowlist: vec![],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            isolation: iso,
+            flakiness: sumex_core::FlakinessConfig::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            concurrency_group: None,
+            concurrency: None,
+            priority: sumex_core::StepPriority::Normal,
+            services: vec![],
+            cancel_on_wave_failure: false,
+            blocking: true,
+            on_demand: false,
+            schedule: None,
+        };
+
+        let auth_rel = StepDispatchContext {
+            authoritative_release: true,
+            ..Default::default()
+        };
+        let non_auth = StepDispatchContext::default();
+        let untrusted_rel = StepDispatchContext {
+            authoritative_release: true,
+            require_ephemeral_vm: true,
+            ..Default::default()
+        };
+
+        for iso in [IsolationTier::Auto, IsolationTier::EphemeralVm] {
+            let s = mk_step(Stage::Release, iso);
+            assert_eq!(
+                tiered
+                    .execute_step_with_context(ws.path(), &s, &auth_rel)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "release"
+            );
+            assert_eq!(
+                dual_k8s
+                    .execute_step_with_context(ws.path(), &s, &auth_rel)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "release"
+            );
+            assert_eq!(
+                hybrid
+                    .execute_step_with_context(ws.path(), &s, &auth_rel)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "release"
+            );
+            // Non-authoritative Release stays air-gapped.
+            assert_eq!(
+                tiered
+                    .execute_step_with_context(ws.path(), &s, &non_auth)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "airgap"
+            );
+            assert_eq!(
+                dual_k8s
+                    .execute_step_with_context(ws.path(), &s, &non_auth)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "airgap"
+            );
+            // Untrusted Release stays air-gapped.
+            assert_eq!(
+                tiered
+                    .execute_step_with_context(ws.path(), &s, &untrusted_rel)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "airgap"
+            );
+            assert_eq!(
+                hybrid
+                    .execute_step_with_context(ws.path(), &s, &untrusted_rel)
+                    .await
+                    .unwrap()
+                    .runner_backend,
+                "airgap"
+            );
+        }
+
+        // Warm Release / PrePr / PostMerge never route to release pool.
+        let warm_rel = mk_step(Stage::Release, IsolationTier::Warm);
+        assert_eq!(
+            tiered
+                .execute_step_with_context(ws.path(), &warm_rel, &auth_rel)
+                .await
+                .unwrap()
+                .runner_backend,
+            "warm"
+        );
+        let pre_pr = mk_step(Stage::PrePr, IsolationTier::Auto);
+        assert_eq!(
+            dual_k8s
+                .execute_step_with_context(ws.path(), &pre_pr, &auth_rel)
+                .await
+                .unwrap()
+                .runner_backend,
+            "airgap"
+        );
+        let post_merge = mk_step(Stage::PostMerge, IsolationTier::EphemeralVm);
+        assert_eq!(
+            hybrid
+                .execute_step_with_context(ws.path(), &post_merge, &auth_rel)
+                .await
+                .unwrap()
+                .runner_backend,
+            "airgap"
+        );
+
+        assert_eq!(dual_k8s.backend_name(), "airgap");
+        assert!(dual_k8s.supports_deferred_concurrency_gate());
+        assert!(dual_k8s.isolates_workspace());
+
+        // isolates_workspace respects release pool too.
+        let local_non_iso: Arc<dyn SandboxRunner> = Arc::new(sumex_runner::LocalIsolatedRunner);
+        assert!(
+            !TieredClusterRunner::new(Arc::clone(&warm), Some(Arc::clone(&airgap)))
+                .with_release_ephemeral_pool(Some(Arc::clone(&local_non_iso)))
+                .isolates_workspace()
+        );
+        assert!(
+            !K8sDualSandboxPoolRunner::new(Arc::clone(&airgap), local_non_iso).isolates_workspace()
         );
     }
 }

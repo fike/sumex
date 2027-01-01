@@ -3148,3 +3148,306 @@ async fn issue_451_release_resources_before_queue_wait_drops_workspace_and_permi
     release_resources_before_queue_wait(&mut run_permit, &mut initial_ws_opt);
     assert_eq!(sem.available_permits(), 1);
 }
+
+#[tokio::test]
+async fn issue_482_engine_mints_injects_redacts_and_revokes_ephemeral_release_token() {
+    use std::sync::Mutex;
+
+    struct StubReleaseTokenProvider {
+        minted_token: String,
+        mint_calls: Mutex<Vec<String>>,
+        revoke_calls: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::engine::ReleaseTokenProvider for StubReleaseTokenProvider {
+        async fn mint_release_token(&self, repo: &str) -> anyhow::Result<String> {
+            self.mint_calls.lock().unwrap().push(repo.to_string());
+            Ok(self.minted_token.clone())
+        }
+        async fn revoke_release_token(&self, token: &str) {
+            self.revoke_calls.lock().unwrap().push(token.to_string());
+        }
+    }
+
+    struct CaptureRunner {
+        exit_code: i32,
+        seen_envs: Mutex<Vec<(String, std::collections::BTreeMap<String, String>)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SandboxRunner for CaptureRunner {
+        fn backend_name(&self) -> &'static str {
+            "capture_stub"
+        }
+        async fn execute_step(
+            &self,
+            _ws: &Path,
+            _step: &sumex_core::StepSpec,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            unreachable!()
+        }
+        async fn execute_step_with_context(
+            &self,
+            _ws: &Path,
+            step: &sumex_core::StepSpec,
+            ctx: &StepDispatchContext,
+        ) -> Result<sumex_runner::StepExecutionOutput, sumex_runner::RunnerError> {
+            self.seen_envs
+                .lock()
+                .unwrap()
+                .push((step.id.clone(), ctx.ephemeral_release_env.clone()));
+            let echoed = ctx
+                .ephemeral_release_env
+                .get("GH_TOKEN")
+                .cloned()
+                .unwrap_or_default();
+            Ok(sumex_runner::StepExecutionOutput {
+                exit_code: self.exit_code,
+                stdout: format!("out={echoed}").into_bytes(),
+                stderr: format!("err={echoed}").into_bytes(),
+                duration_ms: 1,
+                vm_boot_ms: 0,
+                runner_backend: "capture_stub".into(),
+                worker_id: None,
+                l1_cache_hits: 0,
+                blobs_fetched: 0,
+                compile_cache_seed_outcome: None,
+                compile_cache_seed_ms: 0,
+                compiler_cache_hits: 0,
+                compiler_cache_misses: 0,
+                seed_hydration_outcome: None,
+                seed_hydration_ms: 0,
+                mutant_cache_updates: Vec::new(),
+            })
+        }
+    }
+
+    let synth_tok = format!("ghs_{}", "m".repeat(36));
+    let pipeline = r#"
+import { definePipeline, step } from "@sumex/sdk";
+export default definePipeline({
+  name: "rel-test",
+  steps: [
+    step("build", { stage: "release", isolation: "auto", cache_policy: "disabled", command: ["true"] }),
+    step("cacheable", { stage: "release", isolation: "ephemeral_vm", cache_policy: "read_write", env_allowlist: ["GH_TOKEN"], command: ["true"] }),
+    step("publish", { stage: "release", isolation: "ephemeral_vm", cache_policy: "disabled", env_allowlist: ["GH_TOKEN"], command: ["true"] }),
+  ],
+});
+"#;
+
+    for exit_code in [0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = sumex_core::CasStore::open(dir.path().join("cas"))
+            .await
+            .unwrap();
+        let provider = Arc::new(StubReleaseTokenProvider {
+            minted_token: synth_tok.clone(),
+            mint_calls: Mutex::new(Vec::new()),
+            revoke_calls: Mutex::new(Vec::new()),
+        });
+        let runner = Arc::new(CaptureRunner {
+            exit_code,
+            seen_envs: Mutex::new(Vec::new()),
+        });
+        let engine = SumexEngine::new(
+            cas.clone(),
+            runner.clone(),
+            None,
+            None,
+            sumex_policy::AuditLog::open(dir.path().join("audit.jsonl")).unwrap(),
+            None,
+            sumex_policy::SecretVault::new(),
+        )
+        .with_release_token_provider(provider.clone());
+
+        let extra_files = vec![sumex_core::FileDelta {
+            path: ".sumex/pipeline.ts".into(),
+            op: sumex_core::FileDeltaOp::Upsert,
+            content: pipeline.as_bytes().to_vec(),
+            mode: None,
+        }];
+        let sub = PatchSubmission {
+            repo_id: "fike/uirapia".into(),
+            base_commit: "HEAD".into(),
+            unified_diff: String::new(),
+            extra_files: vec![],
+            actor: sumex_policy::AuditActor {
+                kind: "HUMAN".into(),
+                identity: "github-tag".into(),
+                model_name: None,
+                model_version: None,
+                session_id: None,
+                origin_ref: None,
+            },
+            target_steps: vec![],
+            stages: vec![sumex_core::Stage::Release],
+            speculative_queue: false,
+            preapplied_diff: true,
+        };
+
+        // 1. Authoritative release run mints, injects GH_TOKEN + GH_REPO ONLY into `publish`,
+        //    redacts echoed token from raw CAS log, and revokes token on both pass and fail.
+        let repo_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo_dir.path().join(".sumex")).unwrap();
+        std::fs::write(repo_dir.path().join(".sumex/pipeline.ts"), pipeline).unwrap();
+        let res = engine
+            .execute_patch_with_options(
+                sub.clone(),
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    authoritative_release_tag: Some("v0.5.0".into()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*provider.mint_calls.lock().unwrap(), vec!["fike/uirapia"]);
+        assert_eq!(
+            *provider.revoke_calls.lock().unwrap(),
+            vec![synth_tok.clone()]
+        );
+        let seen = runner.seen_envs.lock().unwrap().clone();
+        assert_eq!(seen.len(), 3);
+        for (sid, env) in &seen {
+            if sid == "publish" {
+                assert_eq!(env.get("GH_TOKEN"), Some(&synth_tok));
+                assert_eq!(env.get("GH_REPO").map(String::as_str), Some("fike/uirapia"));
+            } else {
+                assert!(env.is_empty(), "step {sid} must not receive release env");
+            }
+        }
+        let pub_step = res.steps.iter().find(|s| s.step_id == "publish").unwrap();
+        let raw_log = cas.get_blob(&pub_step.raw_log_cas_hash).await.unwrap();
+        let raw_text = String::from_utf8_lossy(&raw_log);
+        assert!(
+            !raw_text.contains(&synth_tok),
+            "raw CAS log leaked minted GH_TOKEN: {raw_text}"
+        );
+        assert!(
+            raw_text.contains("[REDACTED"),
+            "expected redaction marker in CAS log: {raw_text}"
+        );
+
+        // 2. Non-authoritative run (missing authoritative_release_tag) never mints.
+        provider.mint_calls.lock().unwrap().clear();
+        provider.revoke_calls.lock().unwrap().clear();
+        runner.seen_envs.lock().unwrap().clear();
+        let mut non_auth_sub = sub;
+        non_auth_sub.extra_files = extra_files;
+        let _ = engine
+            .execute_patch_with_options(
+                non_auth_sub,
+                TrustedExecutionOptions {
+                    trusted_base_repo: Some(repo_dir.path().to_path_buf()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(provider.mint_calls.lock().unwrap().is_empty());
+        assert!(provider.revoke_calls.lock().unwrap().is_empty());
+        assert!(
+            runner
+                .seen_envs
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(_, e)| e.is_empty())
+        );
+
+        // 3. Exhaustively verify every compute_authoritative_release precondition & blocklist prefix.
+        let clean_eval = sumex_policy::PolicyEvaluation {
+            risk_level: sumex_policy::RiskLevel::Low,
+            decision: sumex_policy::PolicyDecision::AutoMerge,
+            violations: vec![],
+            blast_radius_score: 0.0,
+            blast_radius_contributors: vec![],
+        };
+        let rel_stages = [sumex_core::Stage::Release];
+        assert!(
+            crate::engine::runner::helpers::compute_authoritative_release(
+                Some("v1.0.0"),
+                &clean_eval,
+                true,
+                true,
+                false,
+                &rel_stages,
+            )
+        );
+        assert!(
+            !crate::engine::runner::helpers::compute_authoritative_release(
+                Some("v1.0.0"),
+                &clean_eval,
+                false,
+                true,
+                false,
+                &rel_stages,
+            )
+        );
+        assert!(
+            !crate::engine::runner::helpers::compute_authoritative_release(
+                Some("v1.0.0"),
+                &clean_eval,
+                true,
+                false,
+                false,
+                &rel_stages,
+            )
+        );
+        assert!(
+            !crate::engine::runner::helpers::compute_authoritative_release(
+                Some("v1.0.0"),
+                &clean_eval,
+                true,
+                true,
+                true,
+                &rel_stages,
+            )
+        );
+        assert!(
+            !crate::engine::runner::helpers::compute_authoritative_release(
+                Some("v1.0.0"),
+                &clean_eval,
+                true,
+                true,
+                false,
+                &[sumex_core::Stage::PrePr],
+            )
+        );
+        let mut blocked_eval = clean_eval.clone();
+        blocked_eval.decision = sumex_policy::PolicyDecision::Block;
+        assert!(
+            !crate::engine::runner::helpers::compute_authoritative_release(
+                Some("v1.0.0"),
+                &blocked_eval,
+                true,
+                true,
+                false,
+                &rel_stages,
+            )
+        );
+        for prefix in [
+            "PIPELINE_MODIFIED: .sumex/pipeline.ts",
+            "TEST_ASSERTIONS_REMOVED: delta -1",
+            "BRANCH_DIFF_TRUNCATED: cap",
+            "BRANCH_DIFF_UNAVAILABLE: missing",
+        ] {
+            let mut v_eval = clean_eval.clone();
+            v_eval.violations = vec![prefix.into()];
+            assert!(
+                !crate::engine::runner::helpers::compute_authoritative_release(
+                    Some("v1.0.0"),
+                    &v_eval,
+                    true,
+                    true,
+                    false,
+                    &rel_stages,
+                ),
+                "expected violation prefix '{prefix}' to deny authoritative release"
+            );
+        }
+    }
+}

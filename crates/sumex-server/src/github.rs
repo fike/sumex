@@ -13,9 +13,10 @@ mod review_synthesis;
 mod sticky_comment;
 
 pub use actor::{AdminRefRerunResult, AdminRefTarget, AdminRerunError, AdminRerunResult};
-pub use auth::{GitHubAppAuth, build_app_jwt};
+pub use auth::{GitHubAppAuth, GitHubAppReleaseTokenProvider, build_app_jwt};
 pub use checks::{build_check_run_annotations, strip_ansi_codes};
 pub use forge::ForgeProvider;
+pub(crate) use git_mirror::validate_repo_slug;
 
 use crate::engine::SumexEngine;
 use actor::{BoundedCursorMap, BoundedCursorSet, PrFailureBackoff, insert_cursor_sha};

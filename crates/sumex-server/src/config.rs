@@ -317,6 +317,7 @@ define_config_struct! {
         github_app_id: String => opt,
         github_app_private_key: PathBuf => opt,
         github_app_installation_id: u64 => opt,
+        github_release_token_injection: bool => val,
         github_poll_secs: u64 => val,
         github_api_url: String => val,
         github_clone_url: String => val,
@@ -346,6 +347,7 @@ define_config_struct! {
         k8s_api_url: String => opt,
         k8s_namespace: String => val,
         k8s_warm_pool: String => opt,
+        k8s_release_warm_pool: String => opt,
         k8s_token_file: PathBuf => opt,
         k8s_ca_cert: PathBuf => opt,
         k8s_worker_port: u16 => val,
@@ -491,6 +493,7 @@ macro_rules! apply_server_config {
         set_opt!(github_app_id);
         set_opt!(github_app_private_key);
         set_opt!(github_app_installation_id);
+        set_val!(github_release_token_injection);
         set_val!(github_poll_secs);
         set_val!(github_api_url);
         set_val!(github_clone_url);
@@ -520,6 +523,7 @@ macro_rules! apply_server_config {
         set_opt!(k8s_api_url);
         set_val!(k8s_namespace);
         set_opt!(k8s_warm_pool);
+        set_opt!(k8s_release_warm_pool);
         set_opt!(k8s_token_file);
         set_opt!(k8s_ca_cert);
         set_val!(k8s_worker_port);

@@ -129,7 +129,7 @@ Pool B provides **per-step hardware-virtualized Kubernetes Pods** without changi
 | `isolation: "ephemeral_vm"` | **Pool B** (single-use Kata VM) | Explicit per-step zero-trust microVM isolation (**fails closed** if Pool B is unconfigured) |
 | Untrusted PR (`require_ephemeral_vm`) | **Pool B** (single-use Kata VM) | Cross-repo/fork PR or `author_association` not in `OWNER\|MEMBER\|COLLABORATOR` (**fails closed** if Pool B is unconfigured) |
 | `isolation: "auto"` + `RiskLevel::High` | **Pool B** | Untrusted / high-risk diff (e.g., deleted tests, `.sumex/` edits, trunk pushes without warm-routing eligibility) |
-| `isolation: "auto"` + `stage: "release"` | **Pool B** | Hermetic release packaging & provenance generation |
+| `isolation: "auto"` + `stage: "release"` | **Pool B** *(or dedicated `--k8s-release-warm-pool` when authoritative)* | Hermetic release packaging & provenance generation (authoritative tag releases with `isolation != "warm"` route to `--k8s-release-warm-pool` when configured, keeping untrusted `--k8s-warm-pool` air-gapped) |
 | `isolation: "auto"` + `Low`/`Medium` non-release | **Pool A** (or Tier 0 in `hybrid`) | Sub-10 ms feedback for routine pre-PR iteration |
 
 > [!NOTE]

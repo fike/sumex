@@ -3631,6 +3631,7 @@ impl GitHubPoller {
                     pr_number: Some(pr.number),
                     head_sha: Some(pr.head.sha.clone()),
                     authoritative_trunk_push: false,
+                    authoritative_release_tag: None,
                     allow_provenance_signing: false,
                     extra_policy_violations: vec![],
                     materialize_lock: None,
@@ -4300,6 +4301,7 @@ impl GitHubPoller {
                 TrustedExecutionOptions {
                     trusted_base_repo: Some(mirror_path.clone()),
                     head_sha: Some(sha.to_string()),
+                    authoritative_release_tag: Some(tag.to_string()),
                     allow_provenance_signing: true,
                     cancel_rx,
                     ..Default::default()

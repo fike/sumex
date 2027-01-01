@@ -77,9 +77,20 @@ pub(crate) struct TrustedExecutionOptions {
     pub pr_number: Option<u64>,
     pub head_sha: Option<String>,
     pub authoritative_trunk_push: bool,
+    pub authoritative_release_tag: Option<String>,
     pub allow_provenance_signing: bool,
     pub extra_policy_violations: Vec<String>,
     pub materialize_lock: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+}
+
+/// Mints and revokes short-lived, repository-scoped credentials exclusively for authoritative
+/// `Stage::Release` steps executing inside isolated `ephemeral_vm` sandboxes.
+#[async_trait::async_trait]
+pub trait ReleaseTokenProvider: Send + Sync {
+    /// Mints a short-lived `contents: write` token scoped strictly to `repo` (`owner/name`).
+    async fn mint_release_token(&self, repo: &str) -> anyhow::Result<String>;
+    /// Best-effort immediate revocation once step execution ends.
+    async fn revoke_release_token(&self, token: &str);
 }
 
 /// Parses a stage filter string (`""` -> `[PrePr]`, `"all"`/`"*"` -> `[]`, or comma-separated stages).

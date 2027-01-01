@@ -78,7 +78,8 @@
                 { "type": "integer", "minimum": 1 }
               ]
             },
-            "appPrivateKeyKey": { "type": "string", "minLength": 1 }
+            "appPrivateKeyKey": { "type": "string", "minLength": 1 },
+            "releaseTokenInjection": { "type": "boolean" }
           }
         },
         "persistence": {
@@ -449,6 +450,7 @@
         "maxClaimsPerRun": { "type": "integer", "minimum": 1 },
         "maxSlots": { "type": "integer", "minimum": 1 },
         "runScopedLeases": { "type": "boolean" },
+        "releaseWarmPool": { "type": "string" },
         "shareCargoTarget": { "type": "boolean" },
         "runtimeClassName": { "type": "string", "minLength": 1 },
         "kernelIsolation": { "type": "string", "enum": ["best-effort", "strict", "off"] },

@@ -1690,6 +1690,7 @@ async fn issue_299_encode_mutant_cache_seed_and_worker_service_guards() {
         hydrate_cargo_target_seed: false,
         mutant_cache_seed: vec![b'z'; sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES + 1],
         has_mutant_cache: true,
+        ephemeral_release_env: Default::default(),
     };
     let status = worker_svc
         .execute_remote_step(Request::new(bad_req))
@@ -1714,6 +1715,7 @@ async fn issue_299_encode_mutant_cache_seed_and_worker_service_guards() {
             hydrate_cargo_target_seed: false,
             mutant_cache_seed: vec![b'z'; sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES],
             has_mutant_cache: true,
+            ephemeral_release_env: Default::default(),
         }))
         .await
         .unwrap()
@@ -1752,6 +1754,7 @@ async fn issue_299_encode_mutant_cache_seed_and_worker_service_guards() {
             hydrate_cargo_target_seed: false,
             mutant_cache_seed: seed_bytes.clone(),
             has_mutant_cache: true,
+            ephemeral_release_env: Default::default(),
         }))
         .await
         .unwrap()
@@ -1774,6 +1777,7 @@ async fn issue_299_encode_mutant_cache_seed_and_worker_service_guards() {
             hydrate_cargo_target_seed: false,
             mutant_cache_seed: seed_bytes,
             has_mutant_cache: true,
+            ephemeral_release_env: Default::default(),
         }))
         .await
         .unwrap()

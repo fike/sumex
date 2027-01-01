@@ -23,7 +23,9 @@ pub use endpoint::{
     with_bearer_auth,
 };
 pub use hash_ring::ConsistentHashRing;
-pub use hybrid::{HybridSpilloverConfig, HybridSpilloverRunner, TieredClusterRunner};
+pub use hybrid::{
+    HybridSpilloverConfig, HybridSpilloverRunner, K8sDualSandboxPoolRunner, TieredClusterRunner,
+};
 pub use k8s_sandbox::{
     DEFAULT_K8S_CIRCUIT_BREAKER_BACKOFF_SECS, DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS,
     DEFAULT_K8S_CIRCUIT_BREAKER_THRESHOLD, DEFAULT_K8S_CLAIM_QUEUE_TIMEOUT_SECS,
