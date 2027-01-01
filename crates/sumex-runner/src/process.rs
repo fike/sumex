@@ -18,12 +18,26 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 #[cfg(unix)]
+pub(super) const TIMEOUT_TERM_GRACE: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
 pub(super) fn signal_process_group_with(pgid: u32, mut send_sigkill: impl FnMut(i32)) {
     if let Ok(pid) = i32::try_from(pgid)
         && pid > 1
     {
         send_sigkill(-pid);
     }
+}
+
+#[cfg(unix)]
+pub(super) fn send_sigterm_process_group(pgid: u32) {
+    signal_process_group_with(pgid, |target| {
+        // SAFETY: `signal_process_group_with` guarantees `target <= -2`, so `libc::kill`
+        // never targets PID 0 (own process group) or -1 (all user processes).
+        unsafe {
+            let _ = libc::kill(target as libc::pid_t, libc::SIGTERM);
+        }
+    });
 }
 
 #[cfg(unix)]
@@ -35,6 +49,19 @@ pub(super) fn kill_process_group(pgid: u32) {
             let _ = libc::kill(target as libc::pid_t, libc::SIGKILL);
         }
     });
+}
+
+/// Force-kills a step process group along with any nested-PGID descendants discovered via `/proc`.
+#[cfg(unix)]
+pub(super) fn kill_process_tree(root_pgid: u32) {
+    let initial = crate::fs_cleanup::snapshot_descendant_targets(root_pgid, root_pgid);
+    kill_process_group(root_pgid);
+    crate::fs_cleanup::signal_descendant_targets(&initial, libc::SIGKILL);
+    let follow_up = crate::fs_cleanup::snapshot_descendant_targets(root_pgid, root_pgid);
+    if !follow_up.pgids.is_empty() || !follow_up.pids.is_empty() {
+        kill_process_group(root_pgid);
+        crate::fs_cleanup::signal_descendant_targets(&follow_up, libc::SIGKILL);
+    }
 }
 
 #[cfg(unix)]
@@ -50,7 +77,7 @@ impl ProcessGroupGuard {
 
     pub(super) fn kill_now(&mut self) {
         if let Some(pgid) = self.pgid.take() {
-            kill_process_group(pgid);
+            kill_process_tree(pgid);
         }
     }
 
@@ -138,6 +165,33 @@ pub(super) async fn wait_child_unreaped(
         let _ = (pid, sigchld);
         Ok(false)
     }
+}
+
+#[cfg(unix)]
+async fn terminate_timed_out_child(
+    child: &mut tokio::process::Child,
+    pg_guard: &mut ProcessGroupGuard,
+    sigchld: &mut tokio::signal::unix::Signal,
+    grace: Duration,
+) {
+    let Some(root_pid) = child.id() else {
+        pg_guard.disarm();
+        return;
+    };
+    let mut targets = crate::fs_cleanup::snapshot_descendant_targets(root_pid, root_pid);
+    if !grace.is_zero() {
+        send_sigterm_process_group(root_pid);
+        // Keep `root_pid` unreaped (`wait_child_unreaped` uses `WNOWAIT`) so PGID recycling
+        // cannot happen before `pg_guard.kill_now()` finishes signalling the tree.
+        let _ = tokio::time::timeout(grace, wait_child_unreaped(root_pid, sigchld)).await;
+    }
+    let extra = crate::fs_cleanup::snapshot_descendant_targets(root_pid, root_pid);
+    crate::fs_cleanup::merge_descendant_targets(&mut targets, extra);
+    pg_guard.kill_now();
+    crate::fs_cleanup::signal_descendant_targets(&targets, libc::SIGKILL);
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+    crate::fs_cleanup::signal_descendant_targets(&targets, libc::SIGKILL);
 }
 
 #[cfg(unix)]
@@ -521,13 +575,8 @@ pub(super) async fn run_single_command_with_timeout(
                 status
             }
             Err(_) => {
-                if child.id().is_some() {
-                    pg_guard.kill_now();
-                } else {
-                    pg_guard.disarm();
-                }
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                terminate_timed_out_child(&mut child, &mut pg_guard, sigchld, TIMEOUT_TERM_GRACE)
+                    .await;
                 if let Some(tc) = tracked_child.take() {
                     tc.clear();
                 }
@@ -1664,5 +1713,283 @@ mod tests {
                 "step TrackedChildGuard marker must be cleared after timeout"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_process_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        crate::fs_cleanup::parse_proc_stat_state(&stat) != Some('Z')
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(raw) = std::fs::read_to_string(path)
+                && let Ok(pid) = raw.trim().parse::<u32>()
+                && pid > 1
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for pid file {}", path.display());
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_until_dead(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !is_process_alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        !is_process_alive(pid)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn issue_481_timeout_kills_nested_pgid_grandchild_without_cgroups() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_pid_file = dir.path().join("leader.pid");
+        let gc_pid_file = dir.path().join("gc.pid");
+        let gc_pgid_file = dir.path().join("gc.pgid");
+
+        let sandbox = Arc::new(
+            PreparedStepSandbox::prepare(
+                &KernelSandboxConfig::off(),
+                dir.path(),
+                None,
+                &BTreeMap::new(),
+                &sumex_core::ResourceLimits::default(),
+                "nested-pgid-timeout",
+            )
+            .unwrap(),
+        );
+        let mut sigchld =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+
+        let py = r#"import os, time
+with open("__LEADER__", "w") as f:
+    f.write(str(os.getpid()))
+p = os.fork()
+if p == 0:
+    os.setsid()
+    with open("__GC_PID__", "w") as f:
+        f.write(str(os.getpid()))
+    with open("__GC_PGID__", "w") as f:
+        f.write(str(os.getpgrp()))
+    time.sleep(60)
+time.sleep(60)
+"#
+        .replace("__LEADER__", &leader_pid_file.to_string_lossy())
+        .replace("__GC_PID__", &gc_pid_file.to_string_lossy())
+        .replace("__GC_PGID__", &gc_pgid_file.to_string_lossy());
+        let argv = vec!["/usr/bin/python3".to_string(), "-c".to_string(), py];
+        let env = BTreeMap::new();
+        let out = run_single_command_with_timeout(
+            SingleCommandRequest {
+                workdir: dir.path(),
+                step_id: "nested-pgid-timeout",
+                argv: &argv,
+                step_env: &env,
+                sandbox: &sandbox,
+                timeout: Duration::from_millis(300),
+            },
+            &mut sigchld,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out, SingleCommandOutcome::TimedOut { .. }));
+
+        let leader_pid = wait_for_pid_file(&leader_pid_file, Duration::from_secs(1)).await;
+        let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(1)).await;
+        let gc_pgid = wait_for_pid_file(&gc_pgid_file, Duration::from_secs(1)).await;
+        assert_ne!(
+            gc_pgid, leader_pid,
+            "grandchild must occupy a separate PGID"
+        );
+        assert!(
+            wait_until_dead(leader_pid, Duration::from_millis(1500)).await,
+            "leader pid {leader_pid} must be terminated on timeout"
+        );
+        assert!(
+            wait_until_dead(gc_pid, Duration::from_millis(1500)).await,
+            "nested-PGID grandchild pid {gc_pid} must be terminated on timeout"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn issue_481_cancel_drop_kills_nested_pgid_grandchild_without_cgroups() {
+        let dir = tempfile::tempdir().unwrap();
+        let leader_pid_file = dir.path().join("leader.pid");
+        let gc_pid_file = dir.path().join("gc.pid");
+        let gc_pgid_file = dir.path().join("gc.pgid");
+
+        let sandbox = Arc::new(
+            PreparedStepSandbox::prepare(
+                &KernelSandboxConfig::off(),
+                dir.path(),
+                None,
+                &BTreeMap::new(),
+                &sumex_core::ResourceLimits::default(),
+                "nested-pgid-cancel",
+            )
+            .unwrap(),
+        );
+        let py = r#"import os, time
+with open("__LEADER__", "w") as f:
+    f.write(str(os.getpid()))
+p = os.fork()
+if p == 0:
+    os.setsid()
+    with open("__GC_PID__", "w") as f:
+        f.write(str(os.getpid()))
+    with open("__GC_PGID__", "w") as f:
+        f.write(str(os.getpgrp()))
+    time.sleep(60)
+time.sleep(60)
+"#
+        .replace("__LEADER__", &leader_pid_file.to_string_lossy())
+        .replace("__GC_PID__", &gc_pid_file.to_string_lossy())
+        .replace("__GC_PGID__", &gc_pgid_file.to_string_lossy());
+        let argv = vec!["/usr/bin/python3".to_string(), "-c".to_string(), py];
+        let workdir = dir.path().to_path_buf();
+        let handle = tokio::spawn(async move {
+            let mut sigchld =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+            let _ = run_single_command_with_timeout(
+                SingleCommandRequest {
+                    workdir: &workdir,
+                    step_id: "nested-pgid-cancel",
+                    argv: &argv,
+                    step_env: &BTreeMap::new(),
+                    sandbox: &sandbox,
+                    timeout: Duration::from_secs(30),
+                },
+                &mut sigchld,
+            )
+            .await;
+        });
+
+        let leader_pid = wait_for_pid_file(&leader_pid_file, Duration::from_secs(3)).await;
+        let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(3)).await;
+        let gc_pgid = wait_for_pid_file(&gc_pgid_file, Duration::from_secs(3)).await;
+        assert_ne!(
+            gc_pgid, leader_pid,
+            "grandchild must occupy a separate PGID"
+        );
+
+        handle.abort();
+        let _ = handle.await;
+
+        assert!(
+            wait_until_dead(leader_pid, Duration::from_millis(1500)).await,
+            "leader pid {leader_pid} must be terminated on cancel/drop"
+        );
+        assert!(
+            wait_until_dead(gc_pid, Duration::from_millis(1500)).await,
+            "nested-PGID grandchild pid {gc_pid} must be terminated on cancel/drop"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn issue_481_timeout_graceful_sigterm_allows_cleanup_and_escalates_to_sigkill() {
+        let dir = tempfile::tempdir().unwrap();
+        let sandbox = Arc::new(
+            PreparedStepSandbox::prepare(
+                &KernelSandboxConfig::off(),
+                dir.path(),
+                None,
+                &BTreeMap::new(),
+                &sumex_core::ResourceLimits::default(),
+                "term-grace",
+            )
+            .unwrap(),
+        );
+
+        // Subcase A: Cooperative leader removes its temp dir upon SIGTERM within grace window.
+        let cleanup_dir = dir.path().join("coop-tmp");
+        std::fs::create_dir_all(&cleanup_dir).unwrap();
+        let argv_coop = vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            format!(
+                "trap 'rm -rf \"{}\"; exit 0' TERM; while true; do sleep 0.05; done",
+                cleanup_dir.display()
+            ),
+        ];
+        let mut sigchld_a =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let out_a = run_single_command_with_timeout(
+            SingleCommandRequest {
+                workdir: dir.path(),
+                step_id: "term-grace-coop",
+                argv: &argv_coop,
+                step_env: &BTreeMap::new(),
+                sandbox: &sandbox,
+                timeout: Duration::from_millis(200),
+            },
+            &mut sigchld_a,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_a, SingleCommandOutcome::TimedOut { .. }));
+        assert!(
+            !cleanup_dir.exists(),
+            "cooperative leader must get SIGTERM grace window to remove tempdir"
+        );
+
+        // Subcase B: Stubborn leader + nested-PGID grandchild ignoring SIGTERM escalate to SIGKILL.
+        let leader_pid_file = dir.path().join("stubborn_leader.pid");
+        let gc_pid_file = dir.path().join("stubborn_gc.pid");
+        let py = r#"import os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+with open("__LEADER__", "w") as f:
+    f.write(str(os.getpid()))
+p = os.fork()
+if p == 0:
+    os.setsid()
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    with open("__GC_PID__", "w") as f:
+        f.write(str(os.getpid()))
+    time.sleep(60)
+time.sleep(60)
+"#
+        .replace("__LEADER__", &leader_pid_file.to_string_lossy())
+        .replace("__GC_PID__", &gc_pid_file.to_string_lossy());
+        let argv_stubborn = vec!["/usr/bin/python3".to_string(), "-c".to_string(), py];
+        let mut sigchld_b =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()).unwrap();
+        let out_b = run_single_command_with_timeout(
+            SingleCommandRequest {
+                workdir: dir.path(),
+                step_id: "term-grace-escalate",
+                argv: &argv_stubborn,
+                step_env: &BTreeMap::new(),
+                sandbox: &sandbox,
+                timeout: Duration::from_millis(250),
+            },
+            &mut sigchld_b,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out_b, SingleCommandOutcome::TimedOut { .. }));
+
+        let leader_pid = wait_for_pid_file(&leader_pid_file, Duration::from_secs(1)).await;
+        let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(1)).await;
+        assert!(
+            wait_until_dead(leader_pid, Duration::from_millis(1500)).await,
+            "SIGTERM-ignoring leader pid {leader_pid} must be SIGKILLed"
+        );
+        assert!(
+            wait_until_dead(gc_pid, Duration::from_millis(1500)).await,
+            "SIGTERM-ignoring nested-PGID grandchild pid {gc_pid} must be SIGKILLed"
+        );
     }
 }
