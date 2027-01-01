@@ -128,6 +128,14 @@ impl SumexEngine {
             sub.extra_files.is_empty(),
             force_high_risk_isolation,
         );
+        let authoritative_release = compute_authoritative_release(
+            options.authoritative_release_tag.as_deref(),
+            policy_eval,
+            sub.preapplied_diff,
+            sub.extra_files.is_empty(),
+            force_high_risk_isolation,
+            &sub.stages,
+        );
         let action_platform = resolve_action_platform();
         let step_pr_key = options
             .pr_key
@@ -499,6 +507,7 @@ impl SumexEngine {
                         let cas = self.cas.clone();
                         let secrets = self.secrets.clone();
                         let runtime_secrets = self.runtime_secrets.clone();
+                        let release_token_provider = self.release_token_provider.clone();
                         let step_queue = self.step_queue.clone();
                         let metrics_step = self.metrics.clone();
                         let cancel_rx_step = options.clone();
@@ -547,6 +556,8 @@ impl SumexEngine {
                             allow_compiler_cache_write,
                             hydrate_cargo_target_seed,
                             allow_warm_trunk_routing,
+                            authoritative_release,
+                            ephemeral_release_env: std::collections::BTreeMap::new(),
                             on_claimed: None,
                             concurrency_gate: None,
                         };
@@ -616,7 +627,7 @@ impl SumexEngine {
                         let acquire_fut = step_queue.acquire(
                             StepQueueRequest {
                                 run_id: run_id_c.clone(),
-                                repo_id: repo_id_step,
+                                repo_id: repo_id_step.clone(),
                                 pr_key: pr_key_step,
                                 step_id: step.id.clone(),
                                 group: group.clone(),
@@ -668,7 +679,81 @@ impl SumexEngine {
                         }).await);
                     }
 
+                    struct ReleaseTokenRevokeGuard {
+                        provider: Arc<dyn crate::engine::ReleaseTokenProvider>,
+                        token: Option<String>,
+                    }
+
+                    impl ReleaseTokenRevokeGuard {
+                        async fn revoke(mut self) {
+                            if let Some(tok) = self.token.take() {
+                                self.provider.revoke_release_token(&tok).await;
+                            }
+                        }
+                    }
+
+                    impl Drop for ReleaseTokenRevokeGuard {
+                        fn drop(&mut self) {
+                            if let Some(tok) = self.token.take()
+                                && let Ok(handle) = tokio::runtime::Handle::try_current()
+                            {
+                                let provider = Arc::clone(&self.provider);
+                                handle.spawn(async move {
+                                    provider.revoke_release_token(&tok).await;
+                                });
+                            }
+                        }
+                    }
+
                     let mut dispatch_ctx = dispatch_ctx;
+                    let mut release_token_guard: Option<ReleaseTokenRevokeGuard> = None;
+                    if step_needs_release_github_token(authoritative_release, &step)
+                        && let Some(ref provider) = release_token_provider
+                    {
+                        crate::github::validate_repo_slug(&repo_id_step).map_err(|e| {
+                            anyhow::anyhow!(
+                                "cannot mint ephemeral release token for invalid repo_id: {e}"
+                            )
+                        })?;
+                        let minted = provider
+                            .mint_release_token(&repo_id_step)
+                            .await
+                            .map_err(|e| {
+                                anyhow::anyhow!(
+                                    "{}",
+                                    redact_str_dual(&secrets, &runtime_secrets, &e.to_string())
+                                )
+                            })?;
+                        if !sumex_runner::validate_ephemeral_release_env_entry("GH_TOKEN", &minted)
+                        {
+                            provider.revoke_release_token(&minted).await;
+                            anyhow::bail!(
+                                "minted ephemeral GitHub release token failed validation"
+                            );
+                        }
+                        if let Ok(mut vault) = runtime_secrets.write() {
+                            vault.insert(
+                                format!("EPHEMERAL_RELEASE_GH_TOKEN:{run_id_c}:{}", step.id),
+                                minted.clone(),
+                            );
+                        }
+                        dispatch_ctx
+                            .ephemeral_release_env
+                            .insert("GH_TOKEN".to_string(), minted.clone());
+                        dispatch_ctx
+                            .ephemeral_release_env
+                            .insert("GH_REPO".to_string(), repo_id_step.clone());
+                        info!(
+                            run_id = %run_id_c,
+                            repo_id = %repo_id_step,
+                            step_id = %step.id,
+                            "minted scoped ephemeral GitHub release token for step"
+                        );
+                        release_token_guard = Some(ReleaseTokenRevokeGuard {
+                            provider: Arc::clone(provider),
+                            token: Some(minted),
+                        });
+                    }
                     if let Some(ref gate) = deferred_gate {
                         dispatch_ctx.concurrency_gate = Some(
                             sumex_runner::StepConcurrencyGateHandle::new(gate.clone()),
@@ -1089,6 +1174,10 @@ impl SumexEngine {
                             redact_bytes_dual(&secrets, &runtime_secrets, &first_exec.stderr);
                         (first_exec, clean_stdout, clean_stderr)
                     };
+
+                    if let Some(guard) = release_token_guard.take() {
+                        guard.revoke().await;
+                    }
 
                     let raw_combined = if reexecutions == 0 {
                         let mut buf =

@@ -241,6 +241,14 @@ struct Args {
     #[arg(long, env = "SUMEX_GITHUB_APP_INSTALLATION_ID")]
     github_app_installation_id: Option<u64>,
 
+    /// Mint short-lived single-repo `contents: write` GitHub App tokens exclusively for authoritative `stage: "release"` `ephemeral_vm` steps
+    #[arg(
+        long,
+        env = "SUMEX_GITHUB_RELEASE_TOKEN_INJECTION",
+        default_value_t = false
+    )]
+    github_release_token_injection: bool,
+
     /// Outbound polling interval in seconds (uses If-None-Match ETag; 304s don't burn rate limit)
     #[arg(long, env = "SUMEX_GITHUB_POLL_SECS", default_value_t = 15)]
     github_poll_secs: u64,
@@ -418,6 +426,10 @@ struct Args {
     /// `SandboxWarmPool` name in Kubernetes for ephemeral Kata steps
     #[arg(long, env = "SUMEX_K8S_WARM_POOL")]
     k8s_warm_pool: Option<String>,
+
+    /// Dedicated `SandboxWarmPool` name for authoritative `Stage::Release` steps requiring HTTPS egress (must differ from `--k8s-warm-pool`)
+    #[arg(long, env = "SUMEX_K8S_RELEASE_WARM_POOL")]
+    k8s_release_warm_pool: Option<String>,
 
     #[arg(long, env = "SUMEX_K8S_TOKEN")]
     k8s_token: Option<String>,
@@ -778,38 +790,28 @@ fn should_expose_worker_registry(runner: &RunnerBackend) -> bool {
     )
 }
 
-fn build_optional_k8s_runner_with_tls(
-    args: &Args,
-    advertise_url: &str,
-    registry: &Arc<WorkerRegistry>,
+struct K8sPoolBuildCtx<'a> {
+    advertise_url: &'a str,
+    registry: &'a Arc<WorkerRegistry>,
     grpc_client_tls: Option<ClientTlsConfig>,
     redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
     shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
-) -> Result<Option<Arc<K8sSandboxPoolRunner>>> {
-    let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
-        (Some(api_url), Some(warm_pool)) => {
-            let api = api_url.trim();
-            let pool = warm_pool.trim();
-            if api.is_empty() || pool.is_empty() {
-                anyhow::bail!("--k8s-api-url and --k8s-warm-pool must be non-empty");
-            }
-            (api.to_string(), pool.to_string())
-        }
-        (Some(_), None) | (None, Some(_)) => {
-            anyhow::bail!("--k8s-api-url and --k8s-warm-pool must be provided together");
-        }
-        (None, None) => {
-            if args.k8s_token.is_some()
-                || args.k8s_token_file.is_some()
-                || args.k8s_ca_cert.is_some()
-            {
-                anyhow::bail!(
-                    "--k8s-token, --k8s-token-file, and --k8s-ca-cert require --k8s-api-url and --k8s-warm-pool"
-                );
-            }
-            return Ok(None);
-        }
-    };
+}
+
+fn build_k8s_pool_runner_for_name(
+    args: &Args,
+    api_url: &str,
+    warm_pool: &str,
+    run_scoped_leases: bool,
+    ctx: K8sPoolBuildCtx<'_>,
+) -> Result<Arc<K8sSandboxPoolRunner>> {
+    let K8sPoolBuildCtx {
+        advertise_url,
+        registry,
+        grpc_client_tls,
+        redaction_vault,
+        shutdown_rx,
+    } = ctx;
     if args.k8s_namespace.trim().is_empty() {
         anyhow::bail!("--k8s-namespace must not be empty");
     }
@@ -847,9 +849,9 @@ fn build_optional_k8s_runner_with_tls(
     };
     let mut k8s_runner = K8sSandboxPoolRunner::new(
         K8sSandboxConfig {
-            api_url,
+            api_url: api_url.to_string(),
             namespace: args.k8s_namespace.trim().to_string(),
-            warm_pool,
+            warm_pool: warm_pool.to_string(),
             bearer_token,
             token_file,
             ca_cert_pem,
@@ -873,14 +875,105 @@ fn build_optional_k8s_runner_with_tls(
         Duration::from_secs(args.k8s_circuit_breaker_backoff_secs),
         Duration::from_secs(sumex_server::cluster::DEFAULT_K8S_CIRCUIT_BREAKER_MAX_BACKOFF_SECS),
     )
-    .with_run_scoped_leases(args.k8s_run_scoped_leases);
+    .with_run_scoped_leases(run_scoped_leases);
     if let Some(rx) = shutdown_rx {
         k8s_runner = k8s_runner.with_shutdown(rx);
     }
     if let Some(vault) = redaction_vault {
         k8s_runner.attach_redaction_vault(vault);
     }
-    Ok(Some(Arc::new(k8s_runner)))
+    Ok(Arc::new(k8s_runner))
+}
+
+fn build_optional_k8s_runner_with_tls(
+    args: &Args,
+    advertise_url: &str,
+    registry: &Arc<WorkerRegistry>,
+    grpc_client_tls: Option<ClientTlsConfig>,
+    redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<Arc<K8sSandboxPoolRunner>>> {
+    let (api_url, warm_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
+        (Some(api_url), Some(warm_pool)) => {
+            let api = api_url.trim();
+            let pool = warm_pool.trim();
+            if api.is_empty() || pool.is_empty() {
+                anyhow::bail!("--k8s-api-url and --k8s-warm-pool must be non-empty");
+            }
+            (api.to_string(), pool.to_string())
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            anyhow::bail!("--k8s-api-url and --k8s-warm-pool must be provided together");
+        }
+        (None, None) => {
+            if args.k8s_release_warm_pool.is_some()
+                || args.k8s_token.is_some()
+                || args.k8s_token_file.is_some()
+                || args.k8s_ca_cert.is_some()
+            {
+                anyhow::bail!(
+                    "--k8s-release-warm-pool, --k8s-token, --k8s-token-file, and --k8s-ca-cert require --k8s-api-url and --k8s-warm-pool"
+                );
+            }
+            return Ok(None);
+        }
+    };
+    build_k8s_pool_runner_for_name(
+        args,
+        &api_url,
+        &warm_pool,
+        args.k8s_run_scoped_leases,
+        K8sPoolBuildCtx {
+            advertise_url,
+            registry,
+            grpc_client_tls,
+            redaction_vault,
+            shutdown_rx,
+        },
+    )
+    .map(Some)
+}
+
+fn build_optional_k8s_release_runner_with_tls(
+    args: &Args,
+    advertise_url: &str,
+    registry: &Arc<WorkerRegistry>,
+    grpc_client_tls: Option<ClientTlsConfig>,
+    redaction_vault: Option<Arc<std::sync::RwLock<SecretVault>>>,
+    shutdown_rx: Option<tokio::sync::watch::Receiver<bool>>,
+) -> Result<Option<Arc<K8sSandboxPoolRunner>>> {
+    let Some(raw_rel_pool) = args.k8s_release_warm_pool.as_deref() else {
+        return Ok(None);
+    };
+    let rel_pool = raw_rel_pool.trim();
+    if rel_pool.is_empty() {
+        anyhow::bail!("--k8s-release-warm-pool must not be empty");
+    }
+    let (api_url, default_pool) = match (&args.k8s_api_url, &args.k8s_warm_pool) {
+        (Some(api), Some(pool)) => (api.trim(), pool.trim()),
+        _ => {
+            anyhow::bail!("--k8s-release-warm-pool requires --k8s-api-url and --k8s-warm-pool");
+        }
+    };
+    if rel_pool == default_pool {
+        anyhow::bail!(
+            "--k8s-release-warm-pool ('{rel_pool}') must differ from --k8s-warm-pool so untrusted PRs never share the release egress pool"
+        );
+    }
+    build_k8s_pool_runner_for_name(
+        args,
+        api_url,
+        rel_pool,
+        false,
+        K8sPoolBuildCtx {
+            advertise_url,
+            registry,
+            grpc_client_tls,
+            redaction_vault,
+            shutdown_rx,
+        },
+    )
+    .map(Some)
 }
 
 #[cfg(test)]
@@ -1129,6 +1222,13 @@ fn validate_github_app_args(args: &Args) -> Result<()> {
             }
         }
     }
+    if args.github_release_token_injection
+        && (args.github_app_id.is_none() || args.github_app_private_key.is_none())
+    {
+        anyhow::bail!(
+            "--github-release-token-injection requires --github-app-id and --github-app-private-key"
+        );
+    }
     Ok(())
 }
 
@@ -1319,6 +1419,7 @@ async fn run_server_with_shutdown_and_addrs(
 
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut k8s_runner_handle: Option<Arc<K8sSandboxPoolRunner>> = None;
+    let mut k8s_release_runner_handle: Option<Arc<K8sSandboxPoolRunner>> = None;
     let runner: Arc<dyn SandboxRunner> = match args.runner {
         RunnerBackend::Local => {
             let sandbox_cfg = resolve_kernel_sandbox_config(
@@ -1409,11 +1510,23 @@ async fn run_server_with_shutdown_and_addrs(
                 Some(runtime_secrets.clone()),
                 Some(shutdown_rx.clone()),
             )?;
+            let release_pool = build_optional_k8s_release_runner_with_tls(
+                &args,
+                &advertise_url,
+                &worker_registry,
+                grpc_client_tls.clone(),
+                Some(runtime_secrets.clone()),
+                Some(shutdown_rx.clone()),
+            )?;
             k8s_runner_handle = ephemeral_pool.clone();
-            Arc::new(TieredClusterRunner::new(
-                warm_pool,
-                ephemeral_pool.map(|r| r as Arc<dyn SandboxRunner>),
-            ))
+            k8s_release_runner_handle = release_pool.clone();
+            Arc::new(
+                TieredClusterRunner::new(
+                    warm_pool,
+                    ephemeral_pool.map(|r| r as Arc<dyn SandboxRunner>),
+                )
+                .with_release_ephemeral_pool(release_pool.map(|r| r as Arc<dyn SandboxRunner>)),
+            )
         }
         RunnerBackend::Hybrid => {
             let extra_env = initialize_local_toolchain_env(&args.data_dir)?;
@@ -1492,32 +1605,59 @@ async fn run_server_with_shutdown_and_addrs(
                 Some(runtime_secrets.clone()),
                 Some(shutdown_rx.clone()),
             )?;
+            let release_pool_b = build_optional_k8s_release_runner_with_tls(
+                &args,
+                &advertise_url,
+                &worker_registry,
+                grpc_client_tls.clone(),
+                Some(runtime_secrets.clone()),
+                Some(shutdown_rx.clone()),
+            )?;
             k8s_runner_handle = ephemeral_pool_b.clone();
-            Arc::new(HybridSpilloverRunner::new(
-                local_runner,
-                remote_pool_a,
-                ephemeral_pool_b.map(|r| r as Arc<dyn SandboxRunner>),
-                worker_registry.clone(),
-                HybridSpilloverConfig {
-                    local_slots: args.local_slots,
-                    local_vcpus,
-                    pool: args.cluster_pool.clone(),
-                    queue_for_autoscaler: args.hybrid_queue_for_autoscaler,
-                },
-            ))
+            k8s_release_runner_handle = release_pool_b.clone();
+            Arc::new(
+                HybridSpilloverRunner::new(
+                    local_runner,
+                    remote_pool_a,
+                    ephemeral_pool_b.map(|r| r as Arc<dyn SandboxRunner>),
+                    worker_registry.clone(),
+                    HybridSpilloverConfig {
+                        local_slots: args.local_slots,
+                        local_vcpus,
+                        pool: args.cluster_pool.clone(),
+                        queue_for_autoscaler: args.hybrid_queue_for_autoscaler,
+                    },
+                )
+                .with_release_ephemeral_pool(release_pool_b.map(|r| r as Arc<dyn SandboxRunner>)),
+            )
         }
         RunnerBackend::K8sSandbox => {
             let k8s = build_optional_k8s_runner_with_tls(
                 &args,
                 &advertise_url,
                 &worker_registry,
-                grpc_client_tls,
+                grpc_client_tls.clone(),
                 Some(runtime_secrets.clone()),
                 Some(shutdown_rx.clone()),
             )?
             .context("--k8s-api-url and --k8s-warm-pool are required for --runner k8s-sandbox")?;
+            let release_k8s = build_optional_k8s_release_runner_with_tls(
+                &args,
+                &advertise_url,
+                &worker_registry,
+                grpc_client_tls,
+                Some(runtime_secrets.clone()),
+                Some(shutdown_rx.clone()),
+            )?;
             k8s_runner_handle = Some(k8s.clone());
-            k8s
+            k8s_release_runner_handle = release_k8s.clone();
+            if let Some(rel) = release_k8s {
+                Arc::new(sumex_server::cluster::K8sDualSandboxPoolRunner::new(
+                    k8s, rel,
+                ))
+            } else {
+                k8s
+            }
         }
     };
 
@@ -1544,6 +1684,26 @@ async fn run_server_with_shutdown_and_addrs(
             }
         }
         k8s_reaper_handle = k8s.spawn_periodic_reaper(
+            Duration::from_secs(sumex_server::cluster::DEFAULT_K8S_REAPER_INTERVAL_SECS),
+            Some(shutdown_rx.clone()),
+        );
+    }
+    let mut k8s_release_reaper_handle = None;
+    if let Some(ref k8s_rel) = k8s_release_runner_handle {
+        let now_secs = sumex_core::cas::unix_now_secs();
+        match k8s_rel.reap_orphaned_claims_on_startup(now_secs).await {
+            Ok(0) => {}
+            Ok(reaped) => {
+                tracing::info!(
+                    reaped,
+                    "reaped expired orphaned Kubernetes release SandboxClaims on startup"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "failed reaping orphaned Kubernetes release SandboxClaims on startup");
+            }
+        }
+        k8s_release_reaper_handle = k8s_rel.spawn_periodic_reaper(
             Duration::from_secs(sumex_server::cluster::DEFAULT_K8S_REAPER_INTERVAL_SECS),
             Some(shutdown_rx.clone()),
         );
@@ -1596,6 +1756,22 @@ async fn run_server_with_shutdown_and_addrs(
     }
     if let Some(ref k8s) = k8s_runner_handle {
         engine_builder = engine_builder.with_k8s_pool_b(k8s.clone());
+    }
+    if let Some(ref k8s_rel) = k8s_release_runner_handle {
+        k8s_rel.attach_metrics(Arc::clone(&engine_builder.metrics));
+    }
+    if args.github_release_token_injection {
+        let app = app_auth.clone().context(
+            "--github-release-token-injection requires --github-app-id and --github-app-private-key",
+        )?;
+        let provider = sumex_server::github::GitHubAppReleaseTokenProvider::try_new(
+            args.github_api_url.clone(),
+            app,
+        )?;
+        engine_builder = engine_builder.with_release_token_provider(Arc::new(provider));
+        info!(
+            "enabled opt-in ephemeral GitHub release token injection for authoritative Stage::Release ephemeral_vm steps"
+        );
     }
     let engine = Arc::new(engine_builder);
     if let Err(err) = engine.seed_metrics_from_cas().await {
@@ -1732,11 +1908,15 @@ async fn run_server_with_shutdown_and_addrs(
 
     drain_server_shutdown(
         &engine,
-        k8s_runner_handle.as_deref(),
-        gc_handle,
-        scheduler_handle,
-        poller_handle,
-        k8s_reaper_handle,
+        ServerShutdownHandles {
+            k8s_runner: k8s_runner_handle.as_deref(),
+            k8s_release_runner: k8s_release_runner_handle.as_deref(),
+            gc_handle,
+            scheduler_handle,
+            poller_handle,
+            k8s_reaper_handle,
+            k8s_release_reaper_handle,
+        },
         &telemetry_guard,
     )
     .await;
@@ -1763,15 +1943,30 @@ async fn drain_server_shutdown_phases(
     shutdown_telemetry();
 }
 
-async fn drain_server_shutdown(
-    engine: &SumexEngine,
-    k8s_runner: Option<&K8sSandboxPoolRunner>,
+struct ServerShutdownHandles<'a> {
+    k8s_runner: Option<&'a K8sSandboxPoolRunner>,
+    k8s_release_runner: Option<&'a K8sSandboxPoolRunner>,
     gc_handle: Option<tokio::task::JoinHandle<()>>,
     scheduler_handle: Option<tokio::task::JoinHandle<()>>,
     poller_handle: Option<tokio::task::JoinHandle<()>>,
     k8s_reaper_handle: Option<tokio::task::JoinHandle<()>>,
+    k8s_release_reaper_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+async fn drain_server_shutdown(
+    engine: &SumexEngine,
+    handles: ServerShutdownHandles<'_>,
     telemetry_guard: &sumex_server::metrics::TelemetryGuard,
 ) {
+    let ServerShutdownHandles {
+        k8s_runner,
+        k8s_release_runner,
+        gc_handle,
+        scheduler_handle,
+        poller_handle,
+        k8s_reaper_handle,
+        k8s_release_reaper_handle,
+    } = handles;
     let stop_producers = async {
         let _ = tokio::time::timeout(SHUTDOWN_PRODUCERS_TIMEOUT, async {
             let drain_gc = async {
@@ -1794,7 +1989,18 @@ async fn drain_server_shutdown(
                     let _ = h.await;
                 }
             };
-            tokio::join!(drain_gc, drain_sched, drain_poller, drain_reaper);
+            let drain_release_reaper = async {
+                if let Some(h) = k8s_release_reaper_handle {
+                    let _ = h.await;
+                }
+            };
+            tokio::join!(
+                drain_gc,
+                drain_sched,
+                drain_poller,
+                drain_reaper,
+                drain_release_reaper
+            );
         })
         .await;
     };
@@ -1809,6 +2015,11 @@ async fn drain_server_shutdown(
     let drain_k8s = async {
         if let Some(k8s) = k8s_runner {
             let _ = k8s.drain_claim_cleanups(SHUTDOWN_K8S_CLEANUP_TIMEOUT).await;
+        }
+        if let Some(k8s_rel) = k8s_release_runner {
+            let _ = k8s_rel
+                .drain_claim_cleanups(SHUTDOWN_K8S_CLEANUP_TIMEOUT)
+                .await;
         }
     };
     let checkpoint_wal = async {
@@ -3729,7 +3940,20 @@ secrets_file = "{}"
         let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let finished_bg = Arc::clone(&finished);
         let task = tokio::spawn(async move {
-            drain_server_shutdown(&eng_drain, None, None, None, None, None, &telemetry).await;
+            drain_server_shutdown(
+                &eng_drain,
+                ServerShutdownHandles {
+                    k8s_runner: None,
+                    k8s_release_runner: None,
+                    gc_handle: None,
+                    scheduler_handle: None,
+                    poller_handle: None,
+                    k8s_reaper_handle: None,
+                    k8s_release_reaper_handle: None,
+                },
+                &telemetry,
+            )
+            .await;
             finished_bg.store(true, std::sync::atomic::Ordering::Release);
         });
         tokio::time::sleep(Duration::from_millis(40)).await;
@@ -3817,5 +4041,104 @@ secrets_file = "{}"
             .unwrap()
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn issue_482_validates_k8s_release_warm_pool_and_release_token_injection_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(dir.path().join("cas")).await.unwrap();
+        let registry = Arc::new(WorkerRegistry::new(cas, 30_000));
+
+        // 1. --k8s-release-warm-pool without --k8s-api-url/--k8s-warm-pool fails closed.
+        let orphan_rel = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-release-warm-pool",
+            "sumex-kata-release-pool",
+        ])
+        .unwrap();
+        assert!(
+            build_optional_k8s_runner_with_tls(
+                &orphan_rel,
+                "http://127.0.0.1:50051",
+                &registry,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            build_optional_k8s_release_runner_with_tls(
+                &orphan_rel,
+                "http://127.0.0.1:50051",
+                &registry,
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        // 2. --k8s-release-warm-pool equal to --k8s-warm-pool fails closed.
+        let same_pool = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "sumex-kata-pool",
+            "--k8s-release-warm-pool",
+            "sumex-kata-pool",
+        ])
+        .unwrap();
+        let same_err = match build_optional_k8s_release_runner_with_tls(
+            &same_pool,
+            "http://127.0.0.1:50051",
+            &registry,
+            None,
+            None,
+            None,
+        ) {
+            Ok(_) => panic!("expected duplicate warm pool name to fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            same_err.contains("must differ"),
+            "unexpected err: {same_err}"
+        );
+
+        // 3. Distinct --k8s-release-warm-pool constructs runner with run-scoped leases disabled.
+        let valid_rel = Args::try_parse_from([
+            "sumex-server",
+            "--k8s-api-url",
+            "https://k8s.local",
+            "--k8s-warm-pool",
+            "sumex-kata-pool",
+            "--k8s-release-warm-pool",
+            "sumex-kata-release-pool",
+        ])
+        .unwrap();
+        assert!(
+            build_optional_k8s_release_runner_with_tls(
+                &valid_rel,
+                "http://127.0.0.1:50051",
+                &registry,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+            .is_some()
+        );
+
+        // 4. --github-release-token-injection requires GitHub App credentials.
+        let inj_no_app =
+            Args::try_parse_from(["sumex-server", "--github-release-token-injection"]).unwrap();
+        let inj_err = validate_github_app_args(&inj_no_app)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            inj_err.contains("--github-release-token-injection"),
+            "unexpected err: {inj_err}"
+        );
     }
 }

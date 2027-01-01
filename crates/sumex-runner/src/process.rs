@@ -663,6 +663,7 @@ pub(super) struct StepExecRuntime<'a> {
     pub(super) sandbox_config: &'a KernelSandboxConfig,
     pub(super) allowed_branch_hook_origins: &'a [String],
     pub(super) sccache_session: Option<super::sccache::PreparedSccacheSession>,
+    pub(super) extra_redaction_secrets: &'a [String],
 }
 
 pub(super) async fn execute_in_dir_with_env_and_sandbox(
@@ -677,6 +678,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         sandbox_config,
         allowed_branch_hook_origins,
         sccache_session,
+        extra_redaction_secrets,
     } = runtime;
     let commands = step.effective_commands();
     if commands.is_empty()
@@ -742,6 +744,7 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
         std::env::var(k).ok()
     });
     let mut redaction_secrets = services_guard.redaction_values().to_vec();
+    redaction_secrets.extend(extra_redaction_secrets.iter().cloned());
     let (sccache_guard, sccache_persistent) = match sccache_session {
         Some(session) => {
             redaction_secrets.extend(session.redaction_secrets);
@@ -1068,6 +1071,7 @@ mod tests {
                 sandbox_config: &KernelSandboxConfig::off(),
                 allowed_branch_hook_origins: &[],
                 sccache_session: None,
+                extra_redaction_secrets: &[],
             },
         )
         .await

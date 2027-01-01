@@ -117,6 +117,7 @@ message ExecuteRemoteStepRequest {
   bool hydrate_cargo_target_seed = 11;
   bytes mutant_cache_seed = 12;
   bool has_mutant_cache = 13;
+  map<string, string> ephemeral_release_env = 14;
 }
 
 message ExecuteRemoteStepResponse {

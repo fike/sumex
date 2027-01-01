@@ -297,6 +297,28 @@ pub(crate) fn read_mutant_cache_updates(guard: &Option<MutantCacheGuard>) -> Vec
     buf
 }
 
+pub(crate) fn materialize_ephemeral_release_env(
+    step: &StepSpec,
+    ctx: &StepDispatchContext,
+    extra_env: &mut BTreeMap<String, String>,
+) -> Vec<String> {
+    if !ctx.authoritative_release
+        || !super::step_allows_ephemeral_release_env(step, ctx.require_ephemeral_vm)
+    {
+        return Vec::new();
+    }
+    let mut redactions = Vec::new();
+    for (key, val) in &ctx.ephemeral_release_env {
+        if super::validate_ephemeral_release_env_entry(key, val) {
+            extra_env.insert(key.clone(), val.clone());
+            if key == "GH_TOKEN" {
+                redactions.push(val.clone());
+            }
+        }
+    }
+    redactions
+}
+
 #[async_trait]
 impl SandboxRunner for LocalIsolatedRunner {
     fn backend_name(&self) -> &'static str {
@@ -326,6 +348,7 @@ impl SandboxRunner for LocalIsolatedRunner {
         let mut extra_env = BTreeMap::new();
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
         let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
+        let extra_redactions = materialize_ephemeral_release_env(step, ctx, &mut extra_env);
         ctx.notify_claimed(crate::StepClaimInfo {
             runner_backend: self.backend_name().to_string(),
             worker_id: None,
@@ -342,6 +365,7 @@ impl SandboxRunner for LocalIsolatedRunner {
                 sandbox_config: &KernelSandboxConfig::off(),
                 allowed_branch_hook_origins: &[],
                 sccache_session: None,
+                extra_redaction_secrets: &extra_redactions,
             },
         )
         .await?;
@@ -411,6 +435,7 @@ impl SandboxRunner for EnvLocalRunner {
         .await?;
         let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
         let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
+        let extra_redactions = materialize_ephemeral_release_env(step, ctx, &mut scoped_env);
         let (mut out, report) = execute_in_dir_with_env_and_sandbox(
             self.backend_name(),
             workspace_root,
@@ -421,6 +446,7 @@ impl SandboxRunner for EnvLocalRunner {
                 sandbox_config: &self.sandbox,
                 allowed_branch_hook_origins: &self.allowed_branch_hook_origins,
                 sccache_session,
+                extra_redaction_secrets: &extra_redactions,
             },
         )
         .await?;
@@ -606,6 +632,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
             let mut extra_env = BTreeMap::new();
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut extra_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut extra_env)?;
+            let extra_redactions = materialize_ephemeral_release_env(step, ctx, &mut extra_env);
             let (mut out, _report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
@@ -616,6 +643,7 @@ impl SandboxRunner for OverlayIsolatedRunner {
                     sandbox_config: &KernelSandboxConfig::best_effort(),
                     allowed_branch_hook_origins: &[],
                     sccache_session: None,
+                    extra_redaction_secrets: &extra_redactions,
                 },
             )
             .await?;
@@ -701,6 +729,7 @@ impl SandboxRunner for EnvOverlayRunner {
             .await?;
             let _diff_guard = materialize_step_diff_env(step, ctx, &mut scoped_env)?;
             let mutant_cache_guard = materialize_mutant_cache_env(step, ctx, &mut scoped_env)?;
+            let extra_redactions = materialize_ephemeral_release_env(step, ctx, &mut scoped_env);
             let (mut out, report) = execute_in_dir_with_env_and_sandbox(
                 self.backend_name(),
                 &overlay.merged_dir,
@@ -711,6 +740,7 @@ impl SandboxRunner for EnvOverlayRunner {
                     sandbox_config: &self.sandbox,
                     allowed_branch_hook_origins: &self.allowed_branch_hook_origins,
                     sccache_session,
+                    extra_redaction_secrets: &extra_redactions,
                 },
             )
             .await?;

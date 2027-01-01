@@ -41,8 +41,8 @@ pub use queue::{
 pub(crate) use types::TrustedExecutionOptions;
 pub use types::{
     DEFAULT_MAX_CONCURRENT_RUNS, HttpSecurityConfig, PatchSubmission, RUN_EVENT_CHANNEL_CAPACITY,
-    RunResult, RunStepResult, ServerOverloadedError, is_overloaded_error, parse_stage_filter,
-    wait_for_shutdown,
+    ReleaseTokenProvider, RunResult, RunStepResult, ServerOverloadedError, is_overloaded_error,
+    parse_stage_filter, wait_for_shutdown,
 };
 
 use crate::metrics::MetricsRegistry;
@@ -99,6 +99,7 @@ pub struct SumexEngine {
     pub(in crate::engine) merge_coordinator: Arc<merge_queue_exec::SpeculativeQueueCoordinator>,
     pub worker_registry: Option<Arc<crate::cluster::WorkerRegistry>>,
     pub k8s_pool_b: Option<Arc<crate::cluster::K8sSandboxPoolRunner>>,
+    pub release_token_provider: Option<Arc<dyn ReleaseTokenProvider>>,
     pub step_queue: Arc<StepConcurrencyQueue>,
     pub provenance_signing: crate::provenance::ProvenanceSigningConfig,
     pub metrics: Arc<MetricsRegistry>,
@@ -299,6 +300,7 @@ impl SumexEngine {
             merge_coordinator: Arc::new(merge_queue_exec::SpeculativeQueueCoordinator::new()),
             worker_registry: None,
             k8s_pool_b: None,
+            release_token_provider: None,
             step_queue,
             provenance_signing: crate::provenance::ProvenanceSigningConfig::default(),
             metrics,
@@ -344,6 +346,11 @@ impl SumexEngine {
     pub fn with_k8s_pool_b(mut self, pool_b: Arc<crate::cluster::K8sSandboxPoolRunner>) -> Self {
         pool_b.attach_metrics(self.metrics.clone());
         self.k8s_pool_b = Some(pool_b);
+        self
+    }
+
+    pub fn with_release_token_provider(mut self, provider: Arc<dyn ReleaseTokenProvider>) -> Self {
+        self.release_token_provider = Some(provider);
         self
     }
 

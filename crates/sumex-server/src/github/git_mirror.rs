@@ -593,7 +593,7 @@ pub(super) fn is_safe_repo_slug(repo: &str) -> bool {
     sumex_core::patch::is_safe_repo_slug(repo)
 }
 
-pub(super) fn validate_repo_slug(repo: &str) -> Result<()> {
+pub(crate) fn validate_repo_slug(repo: &str) -> Result<()> {
     if !is_safe_repo_slug(repo) {
         anyhow::bail!("invalid GitHub repository slug '{repo}'");
     }

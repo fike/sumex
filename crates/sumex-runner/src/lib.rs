@@ -26,7 +26,10 @@ pub use cargo_seed::{
 };
 pub use cargo_slots::{file_matches_path_inode, parse_cargo_slot_lock_id};
 pub use env::{
-    ResolvedActionEnv, is_denied_allowlist_env_var, resolve_action_env, resolve_allowlisted_env,
+    ALLOWED_EPHEMERAL_RELEASE_ENV_VARS, MAX_EPHEMERAL_RELEASE_ENV_VALUE_BYTES, ResolvedActionEnv,
+    is_allowed_ephemeral_release_env_var, is_denied_allowlist_env_var, resolve_action_env,
+    resolve_allowlisted_env, step_allows_ephemeral_release_env,
+    validate_ephemeral_release_env_entry,
 };
 pub(crate) use env::{is_denied_static_env_var, is_protected_runner_env_var};
 pub use firecracker::{FirecrackerConfig, FirecrackerRunner};
@@ -267,6 +270,8 @@ pub struct StepDispatchContext {
     pub allow_compiler_cache_write: bool,
     pub hydrate_cargo_target_seed: bool,
     pub allow_warm_trunk_routing: bool,
+    pub authoritative_release: bool,
+    pub ephemeral_release_env: BTreeMap<String, String>,
     pub on_claimed: Option<StepClaimCallback>,
     pub concurrency_gate: Option<StepConcurrencyGateHandle>,
 }
@@ -2773,5 +2778,155 @@ mod tests {
         assert_eq!(*try_p.downcast::<u32>().unwrap(), 42);
         let acq_p = handle.acquire().await.unwrap();
         assert_eq!(*acq_p.downcast::<u32>().unwrap(), 99);
+    }
+
+    #[tokio::test]
+    async fn issue_482_ephemeral_release_env_is_strictly_gated_validated_and_redacted() {
+        let synthetic_token = format!("ghs_{}", "r".repeat(36));
+        let host_token = format!("ghp_{}", "h".repeat(36));
+        let make_release_step = || {
+            StepSpec {
+            id: "publish-release".into(),
+            name: None,
+            depends_on: vec![],
+            stage: sumex_core::Stage::Release,
+            command: vec![
+                "sh".into(),
+                "-c".into(),
+                "printf 'tok=%s repo=%s' \"$GH_TOKEN\" \"$GH_REPO\"; printf 'err=%s' \"$GH_TOKEN\" >&2".into(),
+            ],
+            commands: vec![],
+            workdir: ".".into(),
+            inputs: vec![],
+            interface_inputs: vec![],
+            outputs: vec![],
+            env: BTreeMap::from([("GH_TOKEN".into(), host_token.clone())]),
+            env_allowlist: vec!["GH_TOKEN".into()],
+            cache_policy: sumex_core::CachePolicy::Disabled,
+            ast_early_cutoff: sumex_core::AstEarlyCutoffConfig::default(),
+            resources: sumex_core::ResourceLimits::default(),
+            isolation: sumex_core::IsolationTier::EphemeralVm,
+            flakiness: sumex_core::FlakinessConfig::default(),
+            distiller: sumex_core::DistillerKind::Auto,
+            concurrency_group: None,
+            concurrency: None,
+            priority: sumex_core::StepPriority::Normal,
+            services: vec![],
+            cancel_on_wave_failure: false,
+            blocking: true,
+            on_demand: false,
+            schedule: None,
+        }
+        };
+
+        // 1. Host GH_TOKEN / GH_* remain strictly denied in env_allowlist / static step.env.
+        assert!(is_denied_allowlist_env_var("GH_TOKEN"));
+        assert!(is_denied_allowlist_env_var("GH_REPO"));
+        let step = make_release_step();
+        let (allow, static_env) = resolve_action_env(&step);
+        assert!(allow.iter().all(|(k, v)| k != "GH_TOKEN" || v.is_none()));
+        assert!(static_env.is_empty());
+
+        // 2. Entry validation rejects unknown keys, empty/whitespace, NUL, CR/LF, and oversized values.
+        assert!(validate_ephemeral_release_env_entry(
+            "GH_TOKEN",
+            &synthetic_token
+        ));
+        assert!(validate_ephemeral_release_env_entry(
+            "GH_REPO",
+            "fike/uirapia"
+        ));
+        assert!(!validate_ephemeral_release_env_entry("GITHUB_TOKEN", "abc"));
+        assert!(!validate_ephemeral_release_env_entry("gh_token", "abc"));
+        assert!(!validate_ephemeral_release_env_entry("GH_TOKEN", ""));
+        assert!(!validate_ephemeral_release_env_entry("GH_TOKEN", "   "));
+        assert!(!validate_ephemeral_release_env_entry("GH_TOKEN", "a\nb"));
+        assert!(!validate_ephemeral_release_env_entry("GH_TOKEN", "a\rb"));
+        assert!(!validate_ephemeral_release_env_entry("GH_TOKEN", "a\0b"));
+        assert!(!validate_ephemeral_release_env_entry(
+            "GH_TOKEN",
+            &"x".repeat(MAX_EPHEMERAL_RELEASE_ENV_VALUE_BYTES + 1)
+        ));
+
+        // 3. step_allows_ephemeral_release_env requires ALL 5 preconditions.
+        assert!(step_allows_ephemeral_release_env(&step, false));
+        assert!(!step_allows_ephemeral_release_env(&step, true));
+
+        let mut bad_stage = step.clone();
+        bad_stage.stage = sumex_core::Stage::PrePr;
+        assert!(!step_allows_ephemeral_release_env(&bad_stage, false));
+
+        let mut bad_iso = step.clone();
+        bad_iso.isolation = sumex_core::IsolationTier::Auto;
+        assert!(!step_allows_ephemeral_release_env(&bad_iso, false));
+
+        let mut bad_cache = step.clone();
+        bad_cache.cache_policy = sumex_core::CachePolicy::ReadWrite;
+        assert!(!step_allows_ephemeral_release_env(&bad_cache, false));
+
+        let mut no_allow = step.clone();
+        no_allow.env_allowlist.clear();
+        assert!(!step_allows_ephemeral_release_env(&no_allow, false));
+
+        // 4. Execution injects GH_TOKEN & GH_REPO (never host_token) and scrubs GH_TOKEN from stdout/stderr.
+        let ws = tempfile::tempdir().unwrap();
+        let ctx = StepDispatchContext {
+            authoritative_release: true,
+            ephemeral_release_env: BTreeMap::from([
+                ("GH_TOKEN".into(), synthetic_token.clone()),
+                ("GH_REPO".into(), "fike/uirapia".into()),
+                ("EVIL_KEY".into(), "should_not_inject".into()),
+            ]),
+            ..Default::default()
+        };
+        let out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stdout.contains("repo=fike/uirapia"),
+            "expected GH_REPO in stdout, got: {stdout}"
+        );
+        assert!(
+            !stdout.contains(&synthetic_token),
+            "GH_TOKEN leaked to stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains(&host_token),
+            "static host GH_TOKEN leaked to stdout: {stdout}"
+        );
+        assert!(
+            !stderr.contains(&synthetic_token),
+            "GH_TOKEN leaked to stderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("[REDACTED_BY_SUMEX]"),
+            "expected redaction marker in stdout, got: {stdout}"
+        );
+        assert!(
+            stderr.contains("[REDACTED_BY_SUMEX]"),
+            "expected redaction marker in stderr, got: {stderr}"
+        );
+
+        // 5. Blocked preconditions (including authoritative_release=false) prevent injection
+        //    even when ctx.ephemeral_release_env is populated.
+        let blocked_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &bad_cache, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(blocked_out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&blocked_out.stdout), "tok= repo=");
+
+        let mut non_auth_ctx = ctx.clone();
+        non_auth_ctx.authoritative_release = false;
+        let non_auth_out = LocalIsolatedRunner
+            .execute_step_with_context(ws.path(), &step, &non_auth_ctx)
+            .await
+            .unwrap();
+        assert_eq!(non_auth_out.exit_code, 0);
+        assert_eq!(String::from_utf8_lossy(&non_auth_out.stdout), "tok= repo=");
     }
 }

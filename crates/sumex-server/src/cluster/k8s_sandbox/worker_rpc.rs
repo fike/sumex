@@ -279,6 +279,17 @@ impl K8sSandboxPoolRunner {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| ws_token.clone());
+        let ephemeral_release_env: HashMap<String, String> = if ctx.authoritative_release
+            && sumex_runner::step_allows_ephemeral_release_env(step, ctx.require_ephemeral_vm)
+        {
+            ctx.ephemeral_release_env
+                .iter()
+                .filter(|(k, v)| sumex_runner::validate_ephemeral_release_env_entry(k, v))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         let mut rpc_req = with_bearer_auth(
             pb::ExecuteRemoteStepRequest {
                 run_id: req_run_id,
@@ -295,6 +306,7 @@ impl K8sSandboxPoolRunner {
                 hydrate_cargo_target_seed: false,
                 mutant_cache_seed,
                 has_mutant_cache,
+                ephemeral_release_env,
             },
             self.cfg.worker_auth_token.as_deref(),
         )

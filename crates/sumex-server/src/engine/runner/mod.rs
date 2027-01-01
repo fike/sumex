@@ -60,12 +60,13 @@ pub(crate) use helpers::{
 pub(in crate::engine) use helpers::{
     LanePromotionGuard, MAX_SPECULATION_RETRIES, apply_best_effort, await_merge_queue_signal,
     compute_allow_compiler_cache_write, compute_allow_warm_trunk_routing,
-    compute_hydrate_cargo_target_seed, emit_wave_cancelled_step, exceeded_respec_retries,
-    lane_has_pending_entries, merge_cancel_receivers, merge_gate_receipt, path_touches_sumex_dir,
-    preserve_individual_policy_floor, promoted_waiter_outcome, queue_contains_patch,
-    reacquire_run_permit, record_step_cache_telemetry, release_resources_before_queue_wait,
-    resolve_stack_trust_options, should_bypass_speculative_queue, should_retry_after_wave_error,
-    should_wait_after_stack_conflict,
+    compute_authoritative_release, compute_hydrate_cargo_target_seed, emit_wave_cancelled_step,
+    exceeded_respec_retries, lane_has_pending_entries, merge_cancel_receivers, merge_gate_receipt,
+    path_touches_sumex_dir, preserve_individual_policy_floor, promoted_waiter_outcome,
+    queue_contains_patch, reacquire_run_permit, record_step_cache_telemetry,
+    release_resources_before_queue_wait, resolve_stack_trust_options,
+    should_bypass_speculative_queue, should_retry_after_wave_error,
+    should_wait_after_stack_conflict, step_needs_release_github_token,
 };
 pub(in crate::engine) use helpers::{
     WaveIndexAction, classify_wave_index_action, resolve_target_execution_plan,

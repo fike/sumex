@@ -406,6 +406,35 @@ pub(in crate::engine) fn compute_allow_warm_trunk_routing(
         })
 }
 
+pub(in crate::engine) fn compute_authoritative_release(
+    authoritative_release_tag: Option<&str>,
+    policy_eval: &sumex_policy::PolicyEvaluation,
+    preapplied_diff: bool,
+    extra_files_empty: bool,
+    force_high_risk_isolation: bool,
+    run_stages: &[sumex_core::Stage],
+) -> bool {
+    authoritative_release_tag.is_some_and(|tag| !tag.trim().is_empty())
+        && preapplied_diff
+        && extra_files_empty
+        && !force_high_risk_isolation
+        && run_stages.contains(&sumex_core::Stage::Release)
+        && policy_eval.decision != sumex_policy::PolicyDecision::Block
+        && !policy_eval.violations.iter().any(|v| {
+            v.starts_with("PIPELINE_MODIFIED")
+                || v.starts_with("TEST_ASSERTIONS_REMOVED")
+                || v.starts_with("BRANCH_DIFF_TRUNCATED")
+                || v.starts_with("BRANCH_DIFF_UNAVAILABLE")
+        })
+}
+
+pub(in crate::engine) fn step_needs_release_github_token(
+    authoritative_release: bool,
+    step: &sumex_core::StepSpec,
+) -> bool {
+    authoritative_release && sumex_runner::step_allows_ephemeral_release_env(step, false)
+}
+
 pub(in crate::engine) fn compute_allow_compiler_cache_write(
     force_high_risk_isolation: bool,
     policy_eval: &sumex_policy::PolicyEvaluation,

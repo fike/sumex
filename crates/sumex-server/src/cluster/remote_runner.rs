@@ -374,6 +374,8 @@ impl SandboxRunner for RemoteWorkerPoolRunner {
             hydrate_cargo_target_seed: ctx.hydrate_cargo_target_seed,
             mutant_cache_seed,
             has_mutant_cache,
+            // Pool A warm workers never receive ephemeral release credentials.
+            ephemeral_release_env: HashMap::new(),
         };
 
         let allow_post_dispatch_retry = step_allows_automatic_retry(step);

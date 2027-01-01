@@ -690,6 +690,24 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
 
         let (ws_dir, l1_cache_hits, blobs_fetched) = self.materialize_workspace(&req).await?;
 
+        let mut ephemeral_release_env = std::collections::BTreeMap::new();
+        if !req.ephemeral_release_env.is_empty() {
+            if !sumex_runner::step_allows_ephemeral_release_env(&step, false) {
+                return Err(Status::permission_denied(
+                    "ephemeral_release_env requires stage=release, isolation=ephemeral_vm, cache_policy=disabled, and GH_TOKEN in env_allowlist",
+                ));
+            }
+            for (k, v) in &req.ephemeral_release_env {
+                if !sumex_runner::validate_ephemeral_release_env_entry(k, v) {
+                    return Err(Status::invalid_argument(format!(
+                        "invalid ephemeral_release_env entry for key '{k}'"
+                    )));
+                }
+                ephemeral_release_env.insert(k.clone(), v.clone());
+            }
+        }
+        let authoritative_release = !ephemeral_release_env.is_empty();
+
         let dispatch_ctx = sumex_runner::StepDispatchContext {
             run_id: (!req.run_id.trim().is_empty()).then(|| req.run_id.clone()),
             repo_id: req.repo_id.clone(),
@@ -698,6 +716,8 @@ impl pb::worker_node_service_server::WorkerNodeService for WorkerNodeServiceImpl
             mutant_cache_seed,
             allow_compiler_cache_write: req.allow_compiler_cache_write,
             hydrate_cargo_target_seed: req.hydrate_cargo_target_seed,
+            authoritative_release,
+            ephemeral_release_env,
             ..Default::default()
         };
         let out = self
@@ -1160,7 +1180,7 @@ mod tests {
         );
 
         let big_seed = pb::ExecuteRemoteStepRequest {
-            step_spec_json: valid_step_json,
+            step_spec_json: valid_step_json.clone(),
             has_mutant_cache: true,
             mutant_cache_seed: vec![0u8; sumex_runner::MAX_MUTANT_CACHE_SEED_BYTES + 1],
             ..Default::default()
@@ -1171,6 +1191,61 @@ mod tests {
                 .unwrap_err()
                 .code(),
             tonic::Code::InvalidArgument
+        );
+
+        let synth_tok = format!("ghs_{}", "w".repeat(36));
+        let non_release_env = pb::ExecuteRemoteStepRequest {
+            step_spec_json: valid_step_json,
+            ephemeral_release_env: HashMap::from([("GH_TOKEN".into(), synth_tok.clone())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.execute_remote_step(Request::new(non_release_env))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::PermissionDenied
+        );
+
+        let release_step_json = serde_json::json!({
+            "id": "rel",
+            "stage": "release",
+            "isolation": "ephemeral_vm",
+            "cache_policy": "disabled",
+            "env_allowlist": ["GH_TOKEN"],
+            "command": ["/usr/bin/env"]
+        })
+        .to_string();
+        let bad_key_env = pb::ExecuteRemoteStepRequest {
+            step_spec_json: release_step_json.clone(),
+            ephemeral_release_env: HashMap::from([("OTHER_KEY".into(), "val".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            svc.execute_remote_step(Request::new(bad_key_env))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+        let ok_rel_env = pb::ExecuteRemoteStepRequest {
+            step_spec_json: release_step_json,
+            ephemeral_release_env: HashMap::from([
+                ("GH_TOKEN".into(), synth_tok),
+                ("GH_REPO".into(), "fike/uirapia".into()),
+            ]),
+            ..Default::default()
+        };
+        let ok_resp = svc
+            .execute_remote_step(Request::new(ok_rel_env))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ok_resp.exit_code, 0);
+        let ok_stdout = String::from_utf8_lossy(&ok_resp.stdout);
+        assert!(
+            ok_stdout.contains("GH_REPO=fike/uirapia"),
+            "expected authoritative_release env injection, got: {ok_stdout}"
         );
     }
 
