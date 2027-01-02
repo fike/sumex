@@ -354,6 +354,12 @@ tests:
           pattern: "sqlite3"
       - matchRegex:
           path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: "github_poller_state\\.json"
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
+          pattern: "scheduler_state\\.json"
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].command[2]
           pattern: "sumex-\\*\\.tmp"
 
   - it: rejects backup CronJob when persistence uses ReadWriteOncePod

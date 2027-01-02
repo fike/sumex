@@ -76,6 +76,11 @@ spec:
                   if [ -f "${SUMEX_DATA_DIR}/audit.jsonl" ]; then
                     cp "${SUMEX_DATA_DIR}/audit.jsonl" "${STAGE_DIR}/audit.jsonl"
                   fi
+                  for state_file in github_poller_state.json scheduler_state.json; do
+                    if [ -f "${SUMEX_DATA_DIR}/${state_file}" ]; then
+                      cp "${SUMEX_DATA_DIR}/${state_file}" "${STAGE_DIR}/${state_file}"
+                    fi
+                  done
                   mv "${STAGE_DIR}" "${FINAL_DIR}"
                   find "${BACKUP_DEST}" -maxdepth 1 -mindepth 1 -type d -name 'sumex-*.tmp' -mmin +60 ! -path "${STAGE_DIR}" -exec rm -rf {} + || true
                   COUNT=0
