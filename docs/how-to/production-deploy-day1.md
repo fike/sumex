@@ -2,38 +2,116 @@
 
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-Deploy a hardened, production-grade Sumex control plane and worker fleet after completing [Day-0 Planning](./production-planning-day0.md). Use this page as the Day-1 spine alongside [Docker Compose, K8s & Helm](./distributed-kubernetes.md), [GitHub App CI/CD](./github-dogfood-agents.md), and [Pool B Offline Caches](./kata-offline-cache.md).
+Start at the simplest tier that matches your team after completing [Day-0 Planning](./production-planning-day0.md). Stop at **Tier 1** for a single-host team server, move to **Tier 2** for Kubernetes + Pool A, or continue to **Tier 3** for multi-tenant mTLS and Kata microVMs.
+
+| Day-1 Tier | Best For | What You Set Up | Time |
+| :--- | :--- | :--- | :---: |
+| **Tier 1 — Essential Single-Host** | Small trusted team, zero Kubernetes | 1 Linux VM (`systemd` or Docker Compose), `server.example.toml`, 1 auth token, GitHub App, `/ui` | ~15 min |
+| **Tier 2 — Team Kubernetes** | Growing org on K8s (trusted repos) | Helm + Pool A workers, 3 core Secrets, TOML ConfigMap, Ingress `Host`/`Origin` (no Kata yet) | ~30 min |
+| **Tier 3 — Hardened Multi-Tenant** | Public/fork PRs & isolated releases | Optional advanced layer: 6–8 separated Secrets, `cert-manager` mTLS, Dual Pool B Kata warm pools | ~60 min |
 
 > [!NOTE]
-> All placeholder values below (such as `<GENERATE_32B_HEX>`) are synthetic templates. Generate real random tokens out-of-band (`openssl rand -hex 32`) and never commit secrets or paste them into TOML configs.
+> Placeholders like `<GENERATE_32B_HEX>` are synthetic templates. Generate real tokens out-of-band (`openssl rand -hex 32`) and never commit secrets or paste them into TOML files. Full flag tables live in [CLI & API Reference](../reference/cli-server-api.md); companion guides cover [GitHub App Setup](./github-dogfood-agents.md), [Docker Compose & Helm](./distributed-kubernetes.md), and [Pool B Offline Caches](./kata-offline-cache.md).
 
 ---
 
-## 1. Declarative TOML `--config` & Helm Precedence Trap
+## Tier 1 — Day-1 Essential (Single-Host `systemd` or Docker Compose)
 
-Checked-in, test-validated `version = 1` templates live in [`deploy/config/server.example.toml`](https://github.com/fike/sumex/blob/main/deploy/config/server.example.toml) and [`deploy/config/worker.example.toml`](https://github.com/fike/sumex/blob/main/deploy/config/worker.example.toml). Both reject unknown keys, unsupported schema versions, and plaintext secret keys at startup.
+If you do not need multi-node Kubernetes yet, run `sumex-server` on one Linux VM using [`deploy/config/server.example.toml`](https://github.com/fike/sumex/blob/main/deploy/config/server.example.toml) (validated `version = 1` template; rejects unknown keys and plaintext secret keys at startup).
+
+### Option A: Bare-Metal `systemd` (`Delegate=yes`)
+
+```bash
+sudo useradd --system --create-home --home-dir /var/lib/sumex --shell /usr/sbin/nologin sumex
+sudo install -d -o sumex -g sumex -m 0750 /etc/sumex /var/lib/sumex
+sudo install -o sumex -g sumex -m 0600 deploy/config/server.example.toml /etc/sumex/server.toml
+sudo install -o sumex -g sumex -m 0600 /dev/null /etc/sumex/sumex.env
+```
+
+- Copy [`deploy/systemd/sumex-server.service`](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service) and confirm **`Delegate=yes`** under `[Service]` so per-step cgroup v2 caps work cleanly.
+- Put `SUMEX_AUTH_TOKEN=<GENERATE_32B_HEX>` (and optional `SUMEX_GITHUB_APP_ID` / `SUMEX_GITHUB_APP_PRIVATE_KEY` path, `0600`) in `/etc/sumex/sumex.env`.
+- Grant user `sumex` access to `/dev/fuse` (`--runner overlay`) or `/dev/kvm` (`--runner firecracker`).
+
+### Option B: Docker Compose (Single Node)
+
+`deploy/docker-compose.yml` binds `0.0.0.0:50051` and `0.0.0.0:8080` with `SUMEX_ALLOW_UNAUTHENTICATED=false`, so `SUMEX_AUTH_TOKEN` is mandatory:
+
+```bash
+export SUMEX_AUTH_TOKEN="$(openssl rand -hex 32)"
+docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+Verify liveness and skip straight to the **Core** items in [Day-1 Go-Live Readiness Checklist](#day-1-go-live-readiness-checklist) — or continue to **Tier 2** when one host saturates.
+
+---
+
+## Tier 2 — Day-1 Team Kubernetes (Helm + Pool A, No Kata Required)
+
+Move trusted team repositories onto Kubernetes with warm persistent Pool A workers (`sumex-worker`) and 3 core Secrets — leaving Kata Pool B off until you need untrusted VM isolation.
+
+### 2.1 Create the 3 Core Secrets
+
+```bash
+NS=sumex-system
+kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n "$NS" create secret generic sumex-auth --from-literal=auth-token="$(openssl rand -hex 32)"
+kubectl -n "$NS" create secret generic sumex-worker-auth --from-literal=worker-auth-token="$(openssl rand -hex 32)"
+kubectl -n "$NS" create secret generic sumex-github-app --from-file=github-app.pem="$HOME/.config/sumex/github-app.pem"
+```
+
+### 2.2 Declarative TOML ConfigMap & Silent Helm Precedence Trap
+
+Checked-in `version = 1` templates live in [`deploy/config/server.example.toml`](https://github.com/fike/sumex/blob/main/deploy/config/server.example.toml) and [`deploy/config/worker.example.toml`](https://github.com/fike/sumex/blob/main/deploy/config/worker.example.toml).
 
 > [!WARNING]
 > **Silent Helm Precedence Trap (`CLI > env > config > default`):**
-> Helm renders explicit `--flag=...` CLI arguments for most settings (`gc_max_bytes`, `max_concurrent_runs`, `runner`, etc.). Putting those keys in `controlPlane.config.content` under Helm is **silently ignored**. Use `controlPlane.config` only for **unmapped** flags (`audit_recover_truncated_tail`, `github_speculative_queue`, `secrets_file`, `github_api_url`) — or pass TOML directly on bare-metal/Docker deployments.
-
-Apply a ConfigMap in Helm for unmapped settings:
+> Helm passes explicit `--flag=...` CLI arguments for most settings (`gc_max_bytes`, `max_concurrent_runs`, `runner`, etc.). Putting those keys inside `controlPlane.config.content` under Helm is **silently ignored**. Reserve `controlPlane.config` for **unmapped** keys (`audit_recover_truncated_tail`, `github_speculative_queue`, `secrets_file`, `github_api_url`).
 
 ```yaml
 controlPlane:
+  runner: cluster
+  auth:
+    existingSecret: sumex-auth
+    workerExistingSecret: sumex-worker-auth
+    httpAllowedHosts:
+      - "sumex-control-plane.sumex-system.svc.cluster.local"
+      - "sumex.example.com"
+    httpAllowedOrigins:
+      - "https://sumex.example.com"
+  github:
+    repos: ["your-org/your-repo"]
+    appId: "123456"
+    existingSecret: sumex-github-app
+    detailsBaseUrl: "https://sumex.example.com/ui"
   config:
     enabled: true
     content: |
       version = 1
       github_speculative_queue = false
       audit_recover_truncated_tail = false
+  persistence:
+    enabled: true
+    size: 50Gi
+
+workerPool:
+  enabled: true
+  replicas: 2
+  image:
+    tag: "v0.3.0-rust"
+
+networkPolicy:
+  enabled: true
 ```
 
-Inline `content` changes add a `checksum/config` annotation so Pods roll automatically on `helm upgrade` (TOML is loaded once at startup).
+Inline `content` edits add a `checksum/config` annotation so Pods roll automatically on `helm upgrade` (TOML loads once at startup). If you only run trusted private repos, stop here and verify the Go-Live Checklist below.
 
 ---
 
-## 2. Secret Separation Blueprint (6–8 Distinct Secrets)
+## Tier 3 — Day-1 Hardened / Multi-Tenant *(Optional Advanced)*
+
+Add this layer when executing untrusted fork PRs, enabling gRPC mTLS across worker nodes, sharing remote `/cache/sccache`, or isolating authoritative GitHub Release uploads.
+
+### 3.1 Full Secret Separation Blueprint (6–8 Distinct Secrets)
 
 Never reuse one token across admin, Pool A, Pool B, and compiler-cache roles. Helm fails closed when secrets collide or are omitted:
 
@@ -48,22 +126,16 @@ Never reuse one token across admin, Pool A, Pool B, and compiler-cache roles. He
 | `sumex-eval-auth` *(opt)* | `eval-api-key` | Control Plane | Bearer key for `--eval-endpoint` (`https://`) |
 | `sumex-cosign` *(opt)* | `cosign.key` | Control Plane | Required when `provenance.signing: cosign-key` |
 
-Create the core Secrets in `sumex-system`:
+Create the additional Pool B and remote compiler-cache Secrets alongside Tier 2's 3 core Secrets:
 
 ```bash
 NS=sumex-system
-kubectl create namespace "$NS" --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n "$NS" create secret generic sumex-auth --from-literal=auth-token="$(openssl rand -hex 32)"
-kubectl -n "$NS" create secret generic sumex-worker-auth --from-literal=worker-auth-token="$(openssl rand -hex 32)"
 kubectl -n "$NS" create secret generic sumex-kata-auth --from-literal=kata-worker-auth-token="$(openssl rand -hex 32)"
 kubectl -n "$NS" create secret generic sumex-compiler-cache-rw --from-literal=compiler-cache-rw-token="$(openssl rand -hex 32)"
 kubectl -n "$NS" create secret generic sumex-compiler-cache-ro --from-literal=compiler-cache-ro-token="$(openssl rand -hex 32)"
-kubectl -n "$NS" create secret generic sumex-github-app --from-file=github-app.pem="$HOME/.config/sumex/github-app.pem"
 ```
 
----
-
-## 3. gRPC TLS/mTLS (`cert-manager`) & Ingress Setup
+### 3.2 gRPC TLS/mTLS (`cert-manager`) & `allowedWorkerHosts`
 
 Bootstrap an internal CA `ClusterIssuer` so `controlPlane.grpcTls`, `workerPool.grpcTls`, and `kataPool.grpcTls` issue matching mutual TLS certificates:
 
@@ -97,17 +169,13 @@ spec:
     secretName: sumex-internal-ca-secret
 ```
 
-Checklist for TLS/mTLS and external HTTPS `/ui` + `/mcp`:
 - **SAN expectations:** Certificates cover `<cp>.<ns>.svc.cluster.local` and `*.<ns>.pod.cluster.local` (override client checks with `--grpc-tls-domain`).
 - **Mandatory worker allowlist:** Set `controlPlane.auth.allowedWorkerHosts` whenever `grpcTls.enabled: true` — empty lists reject every `RegisterWorker` RPC with `PERMISSION_DENIED`.
 - **CLI mTLS usage:** Pass `--server https://sumex.example.com:50051 --grpc-ca-cert ca.crt --grpc-tls-cert client.crt --grpc-tls-key client.key`.
-- **Ingress `Host`/`Origin` guards:** Match your Ingress DNS name in `controlPlane.auth.httpAllowedHosts`, `controlPlane.auth.httpAllowedOrigins`, and `controlPlane.github.detailsBaseUrl` (`https://sumex.example.com/ui`).
 
----
+### 3.3 Dual Pool B: Dedicated Release Warm Pool (`--k8s-release-warm-pool`)
 
-## 4. Dual Pool B: Dedicated Release Warm Pool (`--k8s-release-warm-pool`)
-
-Helm renders only `<release>-kata-pool` (air-gapped PR sandboxes). Setting `kataPool.releaseWarmPool: "sumex-kata-release-pool"` passes `--k8s-release-warm-pool` to `sumex-server`, so you deploy the second pool separately with TCP `443` egress only (keeping dual-stack IMDS denied):
+Helm renders only `<release>-kata-pool` (air-gapped PR sandboxes). Setting `kataPool.releaseWarmPool: "sumex-kata-release-pool"` passes `--k8s-release-warm-pool` to `sumex-server`, so deploy the second pool separately with TCP `443` egress only (keeping dual-stack IMDS denied):
 
 ```yaml
 apiVersion: extensions.agents.x-k8s.io/v1beta1
@@ -203,40 +271,24 @@ spec:
 Pair this manifest with:
 1. `kataPool.releaseWarmPool: "sumex-kata-release-pool"` and `controlPlane.github.releaseTokenInjection: true` in Helm.
 2. GitHub App permission **Contents: `Read & write`** (see [GitHub App Setup](./github-dogfood-agents.md#1-create-a-github-app-zero-inbound-ports)).
-3. Release steps in `.sumex/pipeline.ts` declaring `stage: "release"`, `isolation: "ephemeral_vm"`, `cache_policy: "disabled"`, and `GH_TOKEN` in `env_allowlist` (note: ambient host `GH_TOKEN` stays blocked; only authoritative tag runs mint and revoke a single-repo token).
+3. Release steps in `.sumex/pipeline.ts` declaring `stage: "release"`, `isolation: "ephemeral_vm"`, `cache_policy: "disabled"`, and `GH_TOKEN` in `env_allowlist` (ambient host `GH_TOKEN` stays blocked; only authoritative tag runs mint and revoke a single-repo token).
 
 *(On clusters with IPv6 egress enabled, also add an `ipBlock` rule excluding `fd00:ec2::254/128`.)*
 
 ---
 
-## 5. Bare-Metal `systemd` Hardening Walkthrough
+## Day-1 Go-Live Readiness Checklist
 
-For non-Kubernetes Linux hosts running [`deploy/systemd/sumex-server.service`](https://github.com/fike/sumex/blob/main/deploy/systemd/sumex-server.service):
-
-```bash
-sudo useradd --system --create-home --home-dir /var/lib/sumex --shell /usr/sbin/nologin sumex
-sudo install -d -o sumex -g sumex -m 0750 /etc/sumex /var/lib/sumex
-sudo install -o sumex -g sumex -m 0600 deploy/config/server.example.toml /etc/sumex/server.toml
-sudo install -o sumex -g sumex -m 0600 /dev/null /etc/sumex/sumex.env
-```
-
-- Populate `/etc/sumex/sumex.env` with `SUMEX_AUTH_TOKEN` (and optional `SUMEX_GITHUB_APP_PRIVATE_KEY` path, `0600`).
-- Enable **`Delegate=yes`** in the `[Service]` unit so per-step cgroup v2 `cpu.max`/`memory.max`/`pids.max` caps work cleanly.
-- Grant the `sumex` account read/write access to `/dev/fuse` (`overlay`) or `/dev/kvm` (`firecracker`) as needed.
-
----
-
-## 6. Day-1 Go-Live Readiness Checklist
-
-Run all 8 checks before marking a cluster ready for team PRs:
-
+### Core Checks (Tiers 1, 2 & 3)
 1. **`sumex doctor --json`:** Zero hard errors on Git, sandbox, auth/TLS, and server reachability.
 2. **`GET /healthz`:** Returns `{"status":"ok","version":"0.3.0"}`.
-3. **`GET /cluster/status`:** Expected Pool A workers online (`total_workers`, `total_slots`, `effective_slots > 0`).
-4. **`GET /github/status`:** Shows `"auth_mode":"app"` and incrementing `etag_304_hits` with zero auth errors.
-5. **`GET /audit/verify`:** Returns `"valid":true`.
-6. **`GET /ui`:** Loads in browser, accepts Bearer login, and displays all 8 tabs cleanly over HTTPS.
+3. **`GET /github/status`:** Shows `"auth_mode":"app"` and incrementing `etag_304_hits` with zero auth errors.
+4. **`GET /audit/verify`:** Returns `"valid":true`.
+5. **`GET /ui`:** Loads in browser, accepts Bearer login, and displays all 8 tabs cleanly.
+
+### Cluster & Pool B Checks (Tiers 2 & 3)
+6. **`GET /cluster/status`:** Expected Pool A workers online (`total_workers`, `total_slots`, `effective_slots > 0`).
 7. **`GET /metrics`:** Prometheus scrapes metrics (verify `ServiceMonitor` target is `UP`).
-8. **Pool B smoke & Branch Rulesets:** One `isolation: "ephemeral_vm"` step succeeds and deletes its `SandboxClaim`; require both **`Sumex CI`** and **`Sumex Policy`** in GitHub Branch Rulesets.
+8. **Pool B smoke & Branch Rulesets *(Tier 3)*:** One `isolation: "ephemeral_vm"` step succeeds and deletes its `SandboxClaim`; require both **`Sumex CI`** and **`Sumex Policy`** in GitHub Branch Rulesets.
 
 Next step: configure alerts, backups, rotation, and incident runbooks in [Day-2 Operations & Runbooks](./operations-and-runbooks-day2.md).

@@ -24,7 +24,7 @@
 - [Docker Compose, Multi-Tier Kubernetes & Helm](how-to/distributed-kubernetes.md)
 - [Pool B Offline Dependency Caches & Cargo Workspace Hydration](how-to/kata-offline-cache.md)
 
-# Production Operations (Day-0 to Day-2)
+# Production Operations (Day-0, Day-1 & Day-2)
 
 - [Day-0: Architecture Selection, Sizing & Prerequisites](how-to/production-planning-day0.md)
 - [Day-1: Production Deployment, Config, Secrets, TLS & Go-Live](how-to/production-deploy-day1.md)
