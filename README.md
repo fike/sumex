@@ -31,6 +31,7 @@ Open **`http://127.0.0.1:8080/ui`** for the zero-config local 8-tab Web Run Insp
 | **Local developer** | Follow the [Quickstart Tutorial](./docs/tutorials/quickstart.md) (`sumex-server` -> `sumex init` -> `sumex run --tui`) |
 | **AI coding agent user** | Run `sumex init --agents` and follow the [MCP Setup & Agent Pack guide](./docs/how-to/github-dogfood-agents.md#3-connect-ai-coding-agents-via-mcp--sumex-agent-pack) |
 | **Self-hosted GitHub / K8s operator** | Start with [Day-0 Planning](./docs/how-to/production-planning-day0.md) -> [Day-1 Deploy](./docs/how-to/production-deploy-day1.md) -> [Day-2 Runbooks](./docs/how-to/operations-and-runbooks-day2.md) |
+| **Contributor** | Start with the [Contributor Guide](./docs/how-to/contributing.md) and [`CONTRIBUTING.md`](./CONTRIBUTING.md) |
 
 Alternative install via `cargo-binstall` (crates are not on crates.io yet; `sumex-server` includes `sumex-worker`):
 
@@ -119,7 +120,7 @@ Install optional TypeScript editor autocomplete from the attested `sumex-sdk-<ve
 | **Reference** | [TypeScript Pipeline DSL & `@sumex/sdk`](./docs/reference/pipeline-sdk.md) · [CLI, Server, Worker & Policy Reference](./docs/reference/cli-server-api.md) · [Glossary](./docs/reference/glossary.md) · [Changelog](./CHANGELOG.md) |
 | **Core Concepts** | [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md) · [Why These Technologies](./docs/explanation/why-these-technologies.md) · [Speculative Engine](./docs/explanation/speculative-engine.md) · [Caching & AST Cutoff](./docs/explanation/caching-and-ast-cutoff.md) · [Execution Tiers](./docs/explanation/isolation-and-execution-tiers.md) · [Agents, Distillation & FinOps](./docs/explanation/agent-workflows-distillation-finops.md) · [Policy & Provenance](./docs/explanation/policy-and-security.md) |
 | **Benchmarks & RFCs** | [Roadmap](./docs/explanation/roadmap.md) · [CharlesCD Benchmark](./docs/BENCHMARK-CHARLESCD.md) · [RFC-001](./docs/RFC-001.md) · [RFC-002](./docs/RFC-002-DISTRIBUTED-K8S.md) · [RFC-003](./docs/RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md) |
-| **Security & Governance** | [Threat Model](./docs/security/threat-model.md) · [Assurance Case](./docs/security/assurance-case.md) · [Release Checklist](./docs/how-to/release-checklist.md) · [Security Policy](./SECURITY.md) · [Contributing](./CONTRIBUTING.md) · [Governance](./GOVERNANCE.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · [AGENTS.md](./AGENTS.md) |
+| **Security & Governance** | [Threat Model](./docs/security/threat-model.md) · [Assurance Case](./docs/security/assurance-case.md) · [Release Checklist](./docs/how-to/release-checklist.md) · [Security Policy](./SECURITY.md) · [Contributor Guide](./docs/how-to/contributing.md) · [`CONTRIBUTING.md`](./CONTRIBUTING.md) · [Governance](./GOVERNANCE.md) · [Code of Conduct](./CODE_OF_CONDUCT.md) · [AGENTS.md](./AGENTS.md) |
 
 Full index: [`docs/README.md`](./docs/README.md).
 

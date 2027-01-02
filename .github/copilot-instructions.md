@@ -10,16 +10,18 @@ Sumex is an agent-native, speculative CI/CD control plane and execution engine w
   `sumex run` (or invoke MCP `submit_patch` on `http://127.0.0.1:8080/mcp`)
 - **Format & lint gates:**
   `cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings`
-- **Unit & binary E2E test suites:**
-  `cargo test --workspace --lib && cargo test --workspace --tests`
+- **Unit, doc & binary E2E test suites:**
+  `cargo test --workspace --lib --bins && cargo test --workspace --doc && cargo test --workspace --tests`
+  *(Curated task shortcuts live in `justfile`; full contributor setup & recipes live in `docs/how-to/contributing.md`.)*
 - **Mutation testing gates (`0` surviving mutants required):**
   `cargo mutants -p sumex-policy --no-shuffle -j 4 --timeout 30`
   `cargo mutants -p sumex-core --no-shuffle --shard 0/6 -j 4 --timeout 30 --cargo-test-arg=--lib` *(shards `0/6`..`5/6` run on nightly `scheduled` via `./deploy/scripts/run-mutants.sh`)*
   `./deploy/scripts/run-mutants-diff.sh` *(auto-uses `cargo-nextest` + `lld` via `run-mutants.sh` and `SUMEX_DIFF_FILE` in `pre_pr`)*
 - **Line coverage gate (`>= 80%` required):**
   `cargo llvm-cov --workspace --summary-only --fail-under-lines 80`
-- **Static site, Diátaxis `mdBook` & idempotent `gh-pages` verification:**
-  `./deploy/scripts/test-site-build.sh`
+- **Docs parity, versions, Helm/SDK & static site verification:**
+  `./deploy/scripts/verify-docs-parity.sh --mode all && ./deploy/scripts/verify-versions.sh`
+  `./deploy/scripts/test-helm-sdk.sh && ./deploy/scripts/test-site-build.sh`
 - **Multi-agent adapter sync & drift verification:**
   `./deploy/scripts/sync-agents.sh` (verify clean state with `./deploy/scripts/test-sync-agents.sh`)
 - **AppSec, secret, infra, lint, cross-build & supply-chain gates:**

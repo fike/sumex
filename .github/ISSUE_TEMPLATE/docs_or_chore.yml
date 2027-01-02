@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Documentation, Website or Chore
+description: Propose a documentation update, static site improvement, governance change, or maintenance chore.
+title: "[Docs/Chore]: "
+labels: ["documentation"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve **Sumex**! Please write issues in **English**.
+        If this involves a security vulnerability in Sumex, stop and use **Private Vulnerability Reporting** per `SECURITY.md`.
+  - type: dropdown
+    id: category
+    attributes:
+      label: Area
+      options:
+        - Documentation (`docs/`, `README.md`, `CONTRIBUTING.md`)
+        - Static Website (`site/`, `mdBook` theme)
+        - Governance / Process / CI Templates
+        - Maintenance / Chore / Tooling
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem or Goal
+      description: Describe what is outdated, missing, confusing, or needs maintenance.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: Proposed Change & Affected Files
+      description: Link the relevant pages, manifests, or scripts if known.
+    validations:
+      required: false
