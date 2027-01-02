@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+# Declarative non-secret configuration template for `sumex-server` (`--config` / `SUMEX_CONFIG`).
+# Precedence: CLI flags > environment variables > this file > built-in defaults.
+# Under Helm, CLI args rendered by the chart override overlapping keys in this file.
+# NEVER put plaintext secrets here (`auth_token`, `worker_auth_token`, `github_token`,
+# `eval_api_key`, etc.) — `sumex-server` rejects forbidden secret keys at startup.
+# Supply secrets via environment variables, Kubernetes Secrets, or `--secrets-file`.
+# Loaded once at startup (restart required after edits; `chmod 0600` recommended on bare metal).
+
+version = 1
+
+# Network & listener defaults (non-loopback binds require auth/mTLS or explicit dev opt-in).
+grpc_addr = "127.0.0.1:50051"
+http_addr = "127.0.0.1:8080"
+data_dir = "/var/lib/sumex"
+allow_unauthenticated = false
+max_concurrent_runs = 16
+
+# Host / Origin guards for `/ui`, `/mcp`, `/metrics`, and REST API (DNS-rebinding protection).
+http_allowed_hosts = ["sumex-control-plane.sumex-system.svc.cluster.local"]
+http_allowed_origins = ["https://sumex.example.com"]
+
+# Required when gRPC TLS is enabled so `RegisterWorker` accepts worker endpoints.
+allowed_worker_hosts = [
+  ".sumex-system.pod.cluster.local",
+  ".sumex-system.svc.cluster.local",
+]
+
+# Execution backend: "local" | "overlay" | "firecracker" | "cluster" | "hybrid" | "k8s-sandbox"
+runner = "hybrid"
+kernel_isolation = "best-effort"
+sandbox_isolate_network = false
+local_slots = 4
+hybrid_local_backend = "overlay"
+hybrid_queue_for_autoscaler = true
+
+# Optional path to JSON secret-redaction map (`{"NAME": "VALUE"}`) for `SecretVault`.
+# secrets_file = "/run/secrets/sumex-redaction.json"
+
+# Cluster & Pool B (Kata) coordination
+cluster_pool = "warm"
+cluster_no_worker_timeout_secs = 600
+cluster_queue_timeout_secs = 1800
+k8s_namespace = "sumex-system"
+k8s_worker_port = 50052
+k8s_claim_timeout_secs = 120
+k8s_max_concurrent_claims = 2
+k8s_max_claims_per_run = 1
+k8s_unreconciled_grace_secs = 30
+k8s_circuit_breaker_threshold = 3
+k8s_circuit_breaker_backoff_secs = 30
+k8s_run_scoped_leases = true
+# k8s_warm_pool = "sumex-kata-pool"
+# k8s_release_warm_pool = "sumex-kata-release-pool"
+
+# L2 CAS retention, bounded LRU byte quotas (0 disables), and 95% debounced watermark GC.
+gc_interval_secs = 3600
+gc_max_age_secs = 604800
+gc_min_blob_age_secs = 300
+gc_runs_max_age_secs = 2592000
+compiler_cache_max_bytes = 21474836480 # 20 GiB deduplicated compiler cache cap
+gc_max_bytes = 42949672960             # 40 GiB total L2 CAS cap (leaves headroom on 50Gi PVC)
+
+# One-shot crash recovery (keep false in steady state; enable once only after a hard crash).
+audit_recover_truncated_tail = false
+
+# Scheduler, step queue & merge queue defaults.
+scheduler_tick_secs = 30
+max_queued_steps = 256
+step_queue_wait_timeout_secs = 1800
+concurrency_group_limits = ["coverage=1"]
+merge_queue_depth = 4
+auto_merge_mode = "disabled"
+auto_merge_branch = "main"
+github_merge_method = "squash"
+
+# GitHub outbound ETag poller (zero inbound webhooks).
+github_poll_secs = 15
+github_per_step_checks = true
+github_recheck_comments = true
+github_speculative_queue = false
+github_release_token_injection = false
+# github_repos = ["your-org/your-repo"]
+# github_app_id = "123456"
+# github_app_private_key = "/etc/sumex/github-app.pem"
+# github_details_base_url = "https://sumex.example.com/ui"
+
+# Policy guardrails (21 default sensitive prefixes apply when `policy_sensitive_path_prefixes` is unset).
+require_tests_on_src_change = false
+policy_block_pipeline_edits_by_agent = true
+policy_detect_reward_hacking = true
+policy_block_secrets = true
+
+# Optional gRPC TLS/mTLS (loaded once at startup; restart required after cert rotation).
+# grpc_tls_cert = "/etc/sumex/tls/tls.crt"
+# grpc_tls_key = "/etc/sumex/tls/tls.key"
+# grpc_ca_cert = "/etc/sumex/tls/ca.crt"
+
+# Optional OTLP HTTP/protobuf metrics export & provenance signing.
+# otlp_endpoint = "http://otel-collector.observability.svc.cluster.local:4318"
+provenance_signing = "disabled"
+provenance_sign_fail_closed = false
