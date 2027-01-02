@@ -186,7 +186,21 @@ Under `--toolchains-dir` (default `<worker_data_dir>/toolchains`, disabled via `
 Single-use **Pool B** Kata microVMs destroy their ephemeral disk after one step and block outbound `:443` internet egress via Kubernetes `NetworkPolicy`. To keep builds fast and air-gapped without exposing writable shared caches across untrusted PRs:
 
 - **`kataPool.offlineCache`** mounts a **read-only** PVC or OCI `ImageVolume` (`KEP-4639`) at `/var/cache/sumex-offline` and uses a non-root `initContainer` to symlink `registry/index`, `registry/cache`, `git/db`, and `advisory-db` into a writable Pod `emptyDir`. See [Pool B Offline Dependency Caches & Cargo Workspace Hydration](../how-to/kata-offline-cache.md).
-- **`kataPool.compileCacheSeed`** ([RFC-003](../RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md), opt-in) mounts a trusted, pre-hydrated base `CARGO_TARGET_DIR` strictly `readOnly: true` at `/var/cache/sumex-target-seed`, scoped by `repo-<fnv1a_128>/rustc-<sha256_16>`. On the first step of a run, `sumex-worker` stages the seed into the disposable per-run `emptyDir` via Copy-on-Write OverlayFS (`auto`/`overlay`) or a bounded copy (`copy`, capped by `--cargo-target-seed-max-copy-mb`). Populate the seed volume from a trusted build using `./deploy/scripts/hydrate-cargo-target-seed.sh --repo <owner/repo> --src <CARGO_TARGET_DIR> --seed-root <dir>` (strips `incremental/`, `.cargo-lock`, and `.sumex-seeded`, rejects escaping symlinks, and swaps atomically).
+- **`kataPool.compileCacheSeed`** ([RFC-003](../RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md), opt-in) mounts a trusted, pre-hydrated base `CARGO_TARGET_DIR` strictly `readOnly: true` at `/var/cache/sumex-target-seed`, scoped by `repo-<fnv1a_128>/rustc-<sha256_16>`. On step 1, `sumex-worker` stages the seed into the disposable `emptyDir` via OverlayFS or bounded copy. Populate seeds with `./deploy/scripts/hydrate-cargo-target-seed.sh`.
+
+### Remote WebDAV `sccache` (`/cache/sccache`) & Host-Side Proxy
+
+When multi-node workers avoid shared PVCs, remote WebDAV `sccache` stores compilation objects inside Control Plane L2 `CasStore` (`/cache/sccache/`).
+
+- **Host-side `SccacheWebDavProxy`:** Each worker runs a nonce-authenticated loopback proxy isolating keys per `repo_id`, keeping `SCCACHE_WEBDAV_TOKEN` out of `sccache` and step environments, and propagating per-step Landlock `TMPDIR` into sandboxed `PerStep` daemons.
+- **Scoped RO/RW tokens:** Pool A uses `--compiler-cache-rw-token`; Pool B stays strictly read-only (`--compiler-cache-ro-token`, returning `403` on writes). Admin `--auth-token` is always rejected on `/cache/sccache`.
+
+### Per-Mutant CAS Cache (`mutant_cache`), Two-Phase `nextest` & Ratchet
+
+Step-level `EXACT_CAS` invalidates a whole mutation sweep when one unrelated file changes. Sumex's `sumex-mutants` / `sumex-mutants-diff` helpers layer four targeted accelerators:
+
+- **`mutant_cache` (`SUMEX_MUTANT_CACHE_SEED`/`OUT`):** Caches individual `caught`/`unviable` mutant outcomes separately, committing new rows only when the full wave passes.
+- **Two-phase `nextest` & coverage skip:** Runs targeted `-E` module tests before full suites, skips diff mutants on uncovered lines (`--coverage`), and supports a versioned JSON `--baseline-file` mutation ratchet (`0` survivors stays default).
 
 ---
 

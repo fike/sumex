@@ -16,9 +16,13 @@ See [From GitHub Actions to Sumex: Core Concepts](../explanation/from-ci-to-sume
 Before tagging any release candidate (`vX.Y.Z-rc.N`) or final release (`vX.Y.Z`), verify all workspace, security, packaging, version-consistency, and documentation gates from a clean `main` checkout (or run `just pre-pr` via the root `justfile`):
 
 > [!IMPORTANT]
-> **v0.2.0 Breaking Changes & Upgrade Callout:**
-> - **`#200` Secure-by-Default Listeners:** `sumex-server` and `sumex-worker` now bind `127.0.0.1` by default (`127.0.0.1:50051`, `127.0.0.1:8080`, `127.0.0.1:50052`) and **fail closed** on non-loopback binds without auth/mTLS (workers also require `--allowed-control-plane-url` or `--control-plane-url`) unless `--allow-unauthenticated` is explicitly set.
-> - **`#300` Pool B Fail-Closed, Unconditional `.sumex/` Escalation & Helm Secrets:** `isolation: "ephemeral_vm"` and untrusted fork PRs fail closed without Pool B; all `.sumex/` edits escalate unconditionally regardless of `actor.kind`; Helm production configs should use `controlPlane.hybrid.localBackend: overlay` and separate `controlPlane.auth.workerExistingSecret` / `kataPool.auth.existingSecret` Secrets.
+> **v0.3.0 Upgrade Notes:**
+> - **Remote `/cache/sccache` Auth:** `/cache/sccache` rejects admin `--auth-token`; workers with auth enabled fail closed unless dedicated `--sccache-remote-token` is paired with `--compiler-cache-{rw,ro}-token`.
+> - **Expanded Policy Checks:** `PolicyEngine` enforces **21** default `sensitive_path_prefixes` (with nested segment matching), `--require-tests-on-src-change` across all recognized production source files, and **per-function** AST *Test Integrity Delta*.
+>
+> **v0.2.0 Upgrade Notes (Historical):**
+> - **`#200` Listeners:** `sumex-server` and `sumex-worker` bind `127.0.0.1` by default and fail closed on non-loopback binds without auth/mTLS unless `--allow-unauthenticated` is set.
+> - **`#300` Pool B & `.sumex/`:** `isolation: "ephemeral_vm"` and untrusted fork PRs fail closed without Pool B; all `.sumex/` edits escalate unconditionally; use separate `workerExistingSecret` and `kataPool.auth.existingSecret` Secrets in Helm.
 
 ### Version-Bump Manifest Matrix
 

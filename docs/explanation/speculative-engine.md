@@ -39,11 +39,19 @@ Instead of rebuilding clean environments from scratch on every patch iteration, 
 Sumex lets teams write typed, refactoring-friendly DAGs in `.sumex/pipeline.ts` **without installing Node.js, Bun, or Deno** on the Control Plane or workers.
 
 - **In-memory transpilation + QuickJS sandbox:** `sumex-dsl` parses and strips TypeScript types in memory using **`oxc`**, rewrites only `@sumex/sdk` imports to an aligned embedded SDK prelude (rejecting external imports, dynamic `import()`, `import.meta`, and re-exports), and evaluates the module inside **`rquickjs`**.
-- **Hard determinism & resource caps:** Evaluation is capped at a **`16 MiB` heap**, **`512 KiB` max stack**, and **`200 ms` wall-clock timeout**. Non-deterministic APIs are stubbed (`Math.random() -> 0`, `Date.now() -> 0`), and zero host filesystem, network, process, or environment APIs are exposed—delivering Starlark-class determinism in familiar TypeScript.
+- **Hard determinism & resource caps:** Evaluation is capped at a **`16 MiB` heap**, **`512 KiB` max stack**, and **`200 ms` wall-clock timeout**. Non-deterministic APIs are stubbed (`Math.random() -> 0`, `Date.now() -> 0`, UTC-pinned `Date` getters/`Date.parse`, named default exports), with zero host filesystem, network, process, or environment APIs—delivering Starlark-class determinism in TypeScript.
 - **DAG planning & ready-queue scheduling (`depends_on` & `parallel(...)`):** `DagSpec` validates the DAG and computes topological levels. At runtime, `DagReadyQueue` (`#342`) replaces global wave barriers—dispatching each step **as soon as all its `depends_on` predecessors pass**, ordered Longest-Processing-Time-First (LPT) from historical durations.
   - **Failure & cancellation:** When a blocking step fails, new ready steps stop dispatching. Siblings with `cancel_on_wave_failure: true` cancel immediately to free queue slots, while normal siblings finish reporting diagnostics.
   - **`parallel(...)` helper:** Returns its array unchanged for readability—spread it as `...parallel([...])` inside `steps: [...]`.
-- **Shell-free `command` / `commands` vs. `sumex import-gha`:** Native Sumex steps execute `command: string[]` or `commands: string[][]` directly via `execve` argument arrays without `sh -c`. `sumex import-gha` emits zero-shell `command`/`commands` arrays with declarative `env` for simple `run:` steps, falling back to `sh -ec` (or `bash -eo pipefail -c`) only for shell syntax or dynamic `env` bindings.
+- **Zero-shell `sumex import-gha` rationale:** Translates simple `run:` steps into direct `command`/`commands` arrays with declarative `env`, clamps/hashes step IDs (`<= 128 B`), strips runner-denied secrets from `env_allowlist`, and auto-bounds Jest `--maxWorkers`, falling back to `sh -ec` / `bash -eo pipefail -c` only for shell syntax or dynamic `env`.
+
+### Cross-Run Scheduling, Lifecycle Modes & Declarative Services
+
+Beyond single-DAG `depends_on` ordering, `SumexEngine` coordinates shared capacity and step lifecycles:
+
+- **DRR `concurrency_group`, fast-lane `SJF` & backfill:** `StepConcurrencyQueue` applies Deficit Round Robin fairness across concurrent runs and repos (separate from `timeout_ms`), while `priority` lanes let fast checks backfill around oversized waiters on `>= 2` healthy workers (bounded bypass cap: `2`).
+- **Advisory, on-demand & multi-cadence steps:** `blocking: false` records `ADVISORY_FAILED` (`neutral` check) without failing runs (blocking steps cannot depend on advisory/on-demand steps). `on_demand: true` runs via trusted `/test <step>` comments, and per-step `schedule` overrides support up to `16` independent cron groups in one file.
+- **Declarative `services`:** Spawns ephemeral loopback `molock` HTTP/SSE fault mocks, `< 50 ms` `FICLONE` CoW `postgres`/`redis` DBs, or external `branch_hook`s (Neon/K8s `VolumeSnapshot`) per step—failing closed if combined with `--sandbox-isolate-network`.
 
 Full DSL schema details live in [TypeScript Pipeline DSL & `@sumex/sdk`](../reference/pipeline-sdk.md).
 
@@ -69,10 +77,10 @@ Sumex uses "speculative" in two complementary loops:
    - *Design & runtime:* Traditional merge queues validate queued PRs serially (`O(N * T)`). `SpeculativeMergeQueue` (`crates/sumex-core/src/merge_queue.rs`, shipped in `v0.2.0` via [`#67`](https://github.com/fike/sumex/issues/67) and [`#303`](https://github.com/fike/sumex/issues/303)/[`#323`](https://github.com/fike/sumex/pull/323)) composes stacked virtual trees (`[P1]`, `[P1+P2]`, `[P1..Pk]`) via `VirtualWorkspace::materialize_stack` on `(repo_id, base_commit)` lanes, integrates outbound `GitHubPoller` PR lane stacking (`--github-speculative-queue`), cascades out-of-order `PassedWaitingHead` promotions, re-speculates downstream items on mid-queue ejection, and supports opt-in `--auto-merge-mode` (`disabled` | `git-ff` | `github`) after combined `PolicyEngine` re-evaluation.
    - *Trust boundaries (`#365`):* Untrusted fork PRs (`force_high_risk_isolation`) and diffs touching `.sumex/` **bypass shared speculative lanes** automatically (`should_bypass_speculative_queue`) so untrusted code never shares a speculative tree with trusted PRs. Untrusted PRs are also unconditionally downgraded from `AUTO_MERGE` to `HUMAN_REVIEW_REQUIRED` (`UNTRUSTED_PR_REQUIRES_REVIEW`; pipeline edits also trigger `UNTRUSTED_FORK_PR_PIPELINE_PINNED`). Lane promotion barriers (`promoting_lanes`) prevent speculative runs against an unmerged lane head during merge execution.
 
-| Loop / Component | Implemented in `v0.2.0` | Remaining Work |
-| :--- | :--- | :--- |
-| **Loop 1: Pre-Commit & MCP** | `sumex run` / `watch` + MCP `submit_patch` -> `VirtualWorkspace` -> DAG + `PolicyEngine` + `AST_EARLY_CUTOFF` + SLSA JSON | — |
-| **Loop 2: `SpeculativeMergeQueue`, Engine & Poller (`#67`, `#303`)** | FIFO lanes, deduplication, `VirtualWorkspace::materialize_stack`, `PassedWaitingHead` cascade, re-speculation, outbound `GitHubPoller` PR stacking (`--github-speculative-queue`), opt-in `--auto-merge-mode`, `GET /queue` | — |
+| Loop / Component | Current Status (`v0.3.0`) |
+| :--- | :--- |
+| **Loop 1: Pre-Commit & MCP** | `sumex run` / `watch` (incl. `--json` NDJSON) + MCP `submit_patch` -> `VirtualWorkspace` -> DAG + `PolicyEngine` + `AST_EARLY_CUTOFF` + SLSA JSON |
+| **Loop 2: `SpeculativeMergeQueue`, Engine & Poller** | FIFO lanes, deduplication, `VirtualWorkspace::materialize_stack`, `PassedWaitingHead` cascade, re-speculation, outbound `GitHubPoller` PR stacking (`--github-speculative-queue`), opt-in `--auto-merge-mode`, `GET /queue` |
 
 ---
 

@@ -153,12 +153,13 @@ So operators interpret dashboards accurately without surprises:
 3. **Who populates `session_id`:** MCP clients pass `actor.session_id` explicitly; `sumex-server`'s GitHub poller and cron scheduler also synthesize `session_id` values (`gh-pr-<repo>#<n>`, `gh-branch-<repo>@<branch>`, `gh-tag-<repo>@<tag>`, `cron-<key>-<ts>`), while `sumex-cli` sends an empty `session_id`. Filter `/finops` or `get_finops` by `repo_id`, `since_ms`, or inspect `by_agent` when isolating autonomous agent sessions from GitHub PR/branch traffic.
 4. **OpenTelemetry & Prometheus exposition:** `GET /metrics` serves Prometheus `0.0.4` counters, histograms (`sumex.patch_to_feedback_ms`, `sumex.distillation_compression_ratio`, `sumex.agent_convergence_loops`), and persistent SQLite FinOps gauges (`max(in_memory, sqlite)`). Passing `--otlp-endpoint` additionally exports OpenTelemetry metrics periodically via OTLP (OpenTelemetry Protocol) HTTP/protobuf to `<endpoint>/v1/metrics`.
 
-## 5. Operator Visibility: Embedded `/ui` Run Inspector & Declarative `--config`
+## 5. Operator Visibility: Embedded `/ui`, Declarative `--config` & CLI DX
 
-Human operators need clear visibility into autonomous agent loops without bolting on an external Node.js frontend or scattering flags across manifests:
+Human operators need clear visibility into autonomous agent loops without bolting on an external frontend or scattering flags across manifests:
 
-- **Embedded `/ui` Run Inspector (`v0.3.0`):** Served directly from `sumex-server` with zero external dependencies and WCAG 2.1 AA compliance. Provides 8 tabs (`Runs`, `Run Detail`, `FinOps`, `Cluster`, `Queue`, `Poller`, `Scheduler`, `Audit`), live SSE log streaming with search/wrap/copy/download, theme toggle, pagination, and partitioned rate limits so browser polling never starves CI dispatch.
-- **Declarative `--config` TOML (`v0.3.0`):** Both `sumex-server` and `sumex-worker` load versioned TOML configuration files (supported via Helm `ConfigMap`). Precedence stays strictly `CLI > env > TOML`, and plaintext secrets inside TOML are rejected at startup.
+- **Embedded `/ui` Data-Free Shell & Rate Limits (`v0.3.0`):** Unauthenticated `Accept: text/html` serves a static data-free shell (zero SQLite lookup pre-auth) hardened with CSP, Trusted Types, CORP, and COOP. JSON/SSE calls use in-memory Bearer auth across 8 WCAG 2.1 AA tabs (`Runs`, `Run Detail`, `FinOps`, `Cluster`, `Queue`, `Poller`, `Scheduler`, `Audit`) with 3 partitioned rate-limit buckets (`120/s` API, `600/s` `/cache/sccache`, `30/s` `/ui`).
+- **Declarative `--config` TOML (`v0.3.0`):** `sumex-server` and `sumex-worker` accept versioned `version = 1` TOML files (mountable via Helm `ConfigMap`). Strict `CLI > env > config > default` precedence lets Helm CLI flags override defaults cleanly, while unknown keys and plaintext secret keys are rejected at startup.
+- **Local Developer DX Loops:** `sumex watch --json` streams one NDJSON verdict per save for editor integrations, `sumex validate` type-checks `.sumex/pipeline.ts` inside `oxc` + `rquickjs` offline, and `sumex doctor` checks Git, auth/TLS, sandboxes, and server health.
 
 **Continue the architecture spine:**
 - Previous: [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md)

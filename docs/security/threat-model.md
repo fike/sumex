@@ -27,10 +27,10 @@ Sumex accepts **untrusted patch deltas, `.sumex/pipeline.ts` definitions, remote
 - **Information Disclosure:**
   - `SecretVault` scrubs `--secrets-file`, `SUMEX_SECRET_*`, and live GitHub tokens from logs, Check Runs, and distilled diagnostics (never injecting secrets into steps).
   - Step env sanitizes to minimal defaults plus `step.env_allowlist` and declarative `step.env` (blocking secret, `SUMEX_SECRET_*`, `LD_*`, and `DYLD_*` vars).
-  - Pool B Kata `Managed` `NetworkPolicy` allows only Control Plane gRPC and `kube-dns`, omitting host paths and SSH secrets.
+  - Pool B Kata `Managed` `NetworkPolicy` allows Control Plane gRPC, optional read-only `/cache/sccache`, and `kube-dns` only—blocking `kata-pool` on port `8080`, dual-stack IMDS (`169.254.0.0/16`, `fd00:ec2::254/128`), host paths, and SSH secrets. Authoritative release token steps isolate in a separate opt-in `--k8s-release-warm-pool` (TCP `443` egress only, IMDS still denied).
 - **Denial of Service:**
   - `rquickjs` blocks host filesystem and network APIs; worker slots bound `max_slots`, `vCPU`/RAM, and `evalStep` response sizes.
-  - Periodic GC uses `--gc-interval-secs` and `--gc-max-age-secs`; fuzz targets test diff, DSL, distiller, and CAS parsers.
+  - Periodic GC uses `--gc-interval-secs`, `--gc-max-age-secs`, separate `--compiler-cache-max-bytes` / `--gc-max-bytes` LRU quotas, and debounced 95% watermark async wakeups; fuzz targets test diff, DSL, distiller, and CAS parsers.
 - **Elevation of Privilege / Sandbox Escape:**
   - Linux `overlay` defaults to `--kernel-isolation best-effort` (cgroups v2, Landlock with RO `$CARGO_HOME`, `seccomp-bpf` with x32 ABI blocking, and namespaces).
   - Untrusted fork PRs, `isolation: "ephemeral_vm"`, `"HIGH"` risk, and `release` steps run in KVM Firecracker (`AF_VSOCK`) or Pool B Kata Cloud Hypervisor VMs (`ephemeral_vm` and untrusted PRs fail closed without Pool B).

@@ -80,8 +80,8 @@ Both `LocalIsolatedRunner` (`--runner local`) and `OverlayIsolatedRunner` (`--ru
 - **Prerequisites on Linux:** `/dev/kvm`, `firecracker` binary (`--fc-bin`), uncompressed Linux kernel (`--fc-kernel`, `/var/lib/sumex/fc/vmlinux`), ext4 guest root filesystem (`--fc-rootfs`, `/var/lib/sumex/fc/rootfs.ext4`, buildable via `./deploy/scripts/build-rootfs.sh`), and snapshot directory (`--fc-snapshot-dir`). Tune concurrent snapshot slots with `--fc-slots` (default `4`).
 - **How Firecracker executes steps:**
   - Firecracker mounts `--fc-rootfs` **read-only** (`"is_read_only": true`); the guest `/init` built by `build-rootfs.sh` mounts `/tmp` as `tmpfs` and listens on `VSOCK` port `5000` using `socat ... EXEC:'/bin/sh'`.
-  - The host runner packs the workspace as a base64 `tar` stream (`base64`, `tar`, `find`, `tr` required inside the rootfs), extracts it inside `/tmp/ws`, exports static `step.env`, and invokes single-quote-escaped commands in guest `/bin/sh` (`outputs` exceeding the `32 MiB` vsock cap fail safely).
-  - **Current limits:** Guest VMs use fixed **`1 vCPU` / `128 MiB` RAM** snapshot defaults (ignoring `step.resources.vcpus` / `memory_mb`), `step.env_allowlist` and `ToolchainCacheLayout` are not forwarded into Firecracker guests, and the `enable_uffd_lazy_paging` config field always uses `"backend_type": "File"` snapshot loading.
+  - **Hardened guest execution (`v0.3.0`):** The host runner packs the workspace as a base64 `tar` stream (`base64`, `tar`, `find`, `tr` required), writes a `0600` staged `/tmp/_step.sh` script, drops privileges via `setpriv` to `--fc-guest-uid` (`10001` default; `0` disables), and shuts down cleanly over `AF_VSOCK` (`outputs` exceeding `32 MiB` fail safely).
+  - **Current limits:** Guest VMs use fixed **`1 vCPU` / `128 MiB` RAM** snapshot defaults (ignoring `step.resources.vcpus` / `memory_mb` — size for guest cgroup OOM), do not forward `step.env_allowlist` or `ToolchainCacheLayout`, and always use `"backend_type": "File"` snapshot loading.
 
 ---
 
@@ -123,7 +123,15 @@ Pool B provides **per-step hardware-virtualized Kubernetes Pods** without changi
      - **Scoped tokens (fail-closed):** Set `--compiler-cache-rw-token` / `--compiler-cache-ro-token` on `sumex-server` and `--sccache-remote-token` on `sumex-worker`. Workers with auth enabled **fail closed** if `--sccache-remote-token` is omitted instead of reusing `--worker-auth-token` or `--auth-token`. Only clean `LOW`-risk non-release runs may write shared compiler caches, and non-`.sccache_check` object `PUT`s use immutable `DO NOTHING` semantics.
 
    - **Dual-pool separation (Air-Gapped PR Pool vs. Kata Release Warm Pool, `v0.3.0`):** `sumex-kata-pool` stays strictly air-gapped and credential-free for untrusted PRs. Authoritative `stage: "release"` + `isolation: "ephemeral_vm"` steps can opt into `--k8s-release-warm-pool` (with `--github-release-token-injection`), receiving single-repo `contents: write` `GH_TOKEN`s that are scrubbed by `SecretVault` and revoked immediately on exit.
-   - **Explicit `OOMKilled` visibility & memory guards (`v0.3.0`):** Pool B inspects Pod termination status to report `OOMKilled` directly instead of generic HTTP/2 disconnects, paired with Helm memory-budget guards (`kataPool.memoryEmptyDirOverheadMi`) and configurable scratch volume media (`kataPool.cacheMedium`, `kataPool.cacheVolumeOverride`, `kataPool.tmpMedium`) to reduce NVMe write amplification during heavy Rust bursts.
+   - **Explicit `OOMKilled` visibility & `sandbox_cgroup_only` memory guards (`v0.3.0`):** Under Kata `sandbox_cgroup_only = true`, guest RAM, `cloud-hypervisor`, `virtiofsd`, and any `medium: Memory` `emptyDir` pages all count inside one Pod cgroup (`limits.memory + RuntimeClass.overhead.podFixed.memory`).
+  - Disk-backed scratch reduces RAM pressure but increases NVMe write amplification on heavy Rust builds; switching `cacheMedium`/`tmpMedium` to `"Memory"` (or `cacheVolumeOverride`) triggers a fail-closed Helm guard checking `kataPool.memoryEmptyDirOverheadMi`. Pod termination state is inspected before claim deletion so `OOMKilled` surfaces explicitly instead of generic HTTP/2 disconnects.
+
+### Graceful Shutdown Drain & Crash-Orphan Recovery
+
+Long-lived CI daemons must survive both orderly `SIGTERM` rollouts and abrupt `SIGKILL` crashes without leaking microVM claims, background processes, or scratch disks:
+
+- **`ActiveRunTracker`:** Coordinates shutdown drain across sync gRPC/MCP calls, async runs, the cron scheduler, the GitHub poller, and pending Pool B `SandboxClaim` cleanups before exiting.
+- **Process/disk guards & `systemd-run` scoping:** `TrackedChildGuard` and `TrackedTempDirGuard` record child PIDs/start-times and temp directories so startup sweeps remove crash orphans without PID-reuse hazards; `run-mutants.sh` wraps mutant sweeps in `systemd-run` scopes when available.
 
 #### Automatic Multi-Tier Routing (`TieredClusterRunner`)
 
