@@ -13,7 +13,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.98"
 license = "Apache-2.0"
@@ -27,12 +27,12 @@ categories = ["development-tools", "command-line-utilities"]
 
 [workspace.dependencies]
 # Internal crates
-sumex-diff = { path = "crates/sumex-diff", version = "0.2.0" }
-sumex-core = { path = "crates/sumex-core", version = "0.2.0" }
-sumex-dsl = { path = "crates/sumex-dsl", version = "0.2.0" }
-sumex-runner = { path = "crates/sumex-runner", version = "0.2.0" }
-sumex-distill = { path = "crates/sumex-distill", version = "0.2.0" }
-sumex-policy = { path = "crates/sumex-policy", version = "0.2.0" }
+sumex-diff = { path = "crates/sumex-diff", version = "0.3.0" }
+sumex-core = { path = "crates/sumex-core", version = "0.3.0" }
+sumex-dsl = { path = "crates/sumex-dsl", version = "0.3.0" }
+sumex-runner = { path = "crates/sumex-runner", version = "0.3.0" }
+sumex-distill = { path = "crates/sumex-distill", version = "0.3.0" }
+sumex-policy = { path = "crates/sumex-policy", version = "0.3.0" }
 
 # Async & Networking
 tokio = { version = "1.45", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }

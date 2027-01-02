@@ -4,7 +4,7 @@
 
 This page mirrors Sumex's canonical root [`ROADMAP.md`](https://github.com/fike/sumex/blob/main/ROADMAP.md) inside the Diátaxis documentation portal, outlining Sumex's milestone roadmap through `v1.0.0`, explicit architectural non-goals, and upgrade policies. All upcoming features and soundness fixes are tracked in English [GitHub Issues](https://github.com/fike/sumex/issues) and [Milestones](https://github.com/fike/sumex/milestones).
 
-For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md), [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md), [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md), [AI Coding Agents, MCP, Distillation & FinOps](./agent-workflows-distillation-finops.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md), [RFC-001](../RFC-001.md), [RFC-002](../RFC-002-DISTRIBUTED-K8S.md), and the [Glossary](../reference/glossary.md). For full historical release notes (`v0.1.0` and `v0.2.0`), see [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).
+For current `v0.3.0` capabilities and boundaries, see [Speculative Engine, Virtual Workspaces & Hermetic DSL](./speculative-engine.md), [Caching, AST Early Cutoff & Shared-Nothing Sync](./caching-and-ast-cutoff.md), [Execution Tiers, Worker Pools & MicroVM Isolation](./isolation-and-execution-tiers.md), [AI Coding Agents, MCP, Distillation & FinOps](./agent-workflows-distillation-finops.md), [Guardrails, Trust Separation, SecretVault & SLSA Provenance](./policy-and-security.md), [RFC-001](../RFC-001.md), [RFC-002](../RFC-002-DISTRIBUTED-K8S.md), and the [Glossary](../reference/glossary.md). For full historical release notes (`v0.1.0`, `v0.2.0`, and `v0.3.0`), see [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).
 
 ---
 
@@ -13,8 +13,8 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 | Stage | Focus | Status / Tracking |
 | :--- | :--- | :--- |
 | **Shipped (`v0.2.0`)** | Sound upstream `AST_EARLY_CUTOFF`, polyglot `.scm` packs & distillers; stacked `SpeculativeMergeQueue` & auto-merge (`#67`, `#303`); Linux kernel confinement & `services`; signed SLSA/DSSE & review synthesis; async MCP (`#301`), `/ui` (`#324`), remote `sccache` (`#309`), ready-queue (`#342`), schedules/`/test`/advisory (`#333`–`#337`), mutant cache/ratchet (`#320`, `#344`), OTel, mTLS, offline caches & hardening (`#200`–`#378`). | [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md) |
-| **Next (`v0.3.0` — Hardening)** | Declarative TOML `--config` (`#412`), `/ui` WCAG 2.1 AA & operator views (`#407`–`#408`, `#428`), CLI/TUI & `import-gha`/distill polish (`#410`, `#422`–`#424`), L2 CAS/Pool B resilience & quotas (`#405`–`#406`, `#418`–`#421`), security/AST *Test Integrity* (`#402`–`#404`, `#425`, `#427`), performance & modularization (`#413`, `#426`). | [Milestone `v0.3.0`](https://github.com/fike/sumex/milestone/2) |
-| **Planned (`v0.4.0`)** | Cedar PEP (`cedar-policy` 4.x), RBAC/ABAC & SPIFFE/mTLS, `sumex policy check\|eval`, air-gapped Pool B pre-fetching, **S3/OCI L2 CAS**, **HA Control Plane (PostgreSQL)**, and **multi-node K8s / `/cache/sccache` listener**. | [Milestone `v0.4.0`](https://github.com/fike/sumex/milestone/3), [`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349), [`#460`](https://github.com/fike/sumex/issues/460)–[`#462`](https://github.com/fike/sumex/issues/462) |
+| **Shipped (`v0.3.0`)** | Declarative TOML `--config` (`#412`), `/ui` WCAG 2.1 AA & operator views (`#407`–`#408`, `#428`), CLI/TUI & `import-gha`/distill polish (`#410`, `#422`–`#424`), L2 CAS/Pool B resilience & quotas (`#405`–`#406`, `#418`–`#421`), security/AST *Test Integrity* (`#402`–`#404`, `#425`, `#427`), Kata release warm pool (`#482`), and pre-release hardening (`#451`–`#459`, `#481`, `#485`). | [Milestone `v0.3.0`](https://github.com/fike/sumex/milestone/2), [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md) |
+| **Next (`v0.4.0`)** | Cedar PEP (`cedar-policy` 4.x), RBAC/ABAC & SPIFFE/mTLS, `sumex policy check\|eval`, air-gapped Pool B pre-fetching, **S3/OCI L2 CAS**, **HA Control Plane (PostgreSQL)**, and **multi-node K8s / `/cache/sccache` listener**. | [Milestone `v0.4.0`](https://github.com/fike/sumex/milestone/3), [`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349), [`#460`](https://github.com/fike/sumex/issues/460)–[`#462`](https://github.com/fike/sumex/issues/462) |
 | **Planned (`v0.5.0`)** | Granular Test Impact Analysis (TIA), warm headless browser pool + DOM/A11y E2E distiller, lazy VFS sparse materialization (`>100k`-file monorepos), and experimental `--runner ibitus` (`IbitusOS` integration). | [Milestone `v0.5.0`](https://github.com/fike/sumex/milestone/4) |
 | **Target (`v1.0.0` — GA)** | SemVer & schema freeze, pluggable `ForgeProvider` (GitLab / Forgejo / Gitea), reproducible SLSA L3 + SBOM/OpenVEX, 24h soak & OpenSSF Gold. | [Milestone `v1.0.0`](https://github.com/fike/sumex/milestone/5) |
 
@@ -36,16 +36,18 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 
 ---
 
-## 3. Next: `v0.3.0` — Hardening, Declarative Config, `/ui` & Modularization
+## 3. Delivered in `v0.3.0` (`#384`–`#486`)
 
 - **Configuration, `/ui` & CLI/TUI Polish (`#407`, `#408`, `#410`, `#412`, `#422`–`#424`, `#428`, `#429`):**
   Adds declarative TOML `--config`, WCAG 2.1 AA `/ui` accessibility and operator telemetry views (Poller, Scheduler, on-demand Audit), CLI/TUI parity, zero-shell `import-gha`, hardened polyglot distillers, and `sumex-dsl` Date/export fixes.
 - **Security, Resilience, Quotas & Modularization (`#402`–`#406`, `#411`, `#413`, `#418`–`#421`, `#425`–`#427`):**
   Hardens host `sccache` proxy, AST *Test Integrity Delta*, diff parsing, Firecracker `0600` script staging & `--fc-guest-uid`, L2 CAS LRU byte quotas, Pool B OOM diagnostics & memory guards, SQLite/L1 concurrency, hotspot modularization, and `>= 80%` line coverage.
+- **Pre-Release Hardening & Kata Release Warm Pool (`#451`–`#459`, `#481`–`#486`):**
+  Closes merge-queue/Pool A/B livelocks, CAS watermark GC and SQLite WAL races, process/PGID cleanup and timeout diagnostics, `/cache/sccache` auth/Host guards and `/ui` rate limits, AST/comment security hardening, release attestation/version gates, and opt-in Kata release warm pool with ephemeral `GH_TOKEN` injection.
 
 ---
 
-## 4. Planned: `v0.4.0` — Cedar PEP, Identity, Air-Gapped Pool B, S3/OCI CAS & HA ([`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349), [`#460`](https://github.com/fike/sumex/issues/460)–[`#462`](https://github.com/fike/sumex/issues/462))
+## 4. Next: `v0.4.0` — Cedar PEP, Identity, Air-Gapped Pool B, S3/OCI CAS & HA ([`#188`](https://github.com/fike/sumex/issues/188), [`#349`](https://github.com/fike/sumex/issues/349), [`#460`](https://github.com/fike/sumex/issues/460)–[`#462`](https://github.com/fike/sumex/issues/462))
 
 - **Embedded Cedar Runtime PEP (`sumex-policy`):**
   Adopt `cedar-policy` 4.x (pure Rust, Apache-2.0) with typed Rust diff signals, `sumex.cedarschema`, embedded `default-deny.cedar`, and `--policy-dir` (`ValidationMode::Strict`), logging determining `policy_id`s to `audit.jsonl` and `Sumex Policy` Check Runs.
@@ -96,6 +98,6 @@ For current `v0.2.0` capabilities and boundaries, see [Speculative Engine, Virtu
 
 ## 8. Version Maintenance & Upgrade Policy
 
-- **Supported Releases:** The latest minor release series (`0.2.x` / `main`) receives active bugfixes, security patches, and documentation updates (`SECURITY.md`).
+- **Supported Releases:** The latest minor release series (`0.3.x` / `main`) receives active bugfixes, security patches, and documentation updates (`SECURITY.md`).
 - **In-Place Upgrade:** Re-run `install.sh --version <vX.Y.Z>` or `cargo binstall --git https://github.com/fike/sumex sumex-cli sumex-server` to upgrade cleanly.
 - **Additive Schema Evolution:** `.sumex/pipeline.ts` (`schema_version: "1.0"`), distilled diagnostics (`schema_version: "1.0"`), and MCP/HTTP response structures favor backward-compatible additive evolution; breaking changes are documented in [`CHANGELOG.md`](https://github.com/fike/sumex/blob/main/CHANGELOG.md).

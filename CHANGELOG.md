@@ -9,8 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
 ### Added
 
+- **Kata Release Warm Pool & Ephemeral Release Tokens (`sumex-runner`, `sumex-server`, `deploy/helm/sumex`):** Added opt-in `--k8s-release-warm-pool` routing for authoritative `release` + `ephemeral_vm` steps and opt-in `--github-release-token-injection` minting single-repo `contents: write` tokens revoked on drop and `SecretVault`-scrubbed (`#482`/`#484`).
 - **Embedded `/ui` Telemetry & Operator Utilities (`sumex-server`):** Added `#408` FinOps/actor fields on `GET /runs/{run_id}`, 8 tabs (`Poller`, `Scheduler`, `Audit`), theme toggle, auto-refresh, run pagination/filtering, log search/line-numbers/wrap/copy/download, and expanded Headless Chrome CDP checks (`#408`/`#449`).
 - **Declarative TOML Config (`sumex-server`, `sumex-worker`, `deploy/helm/sumex`):** Versioned `--config` TOML loading with strict CLI > env > TOML precedence, secret-in-TOML rejection, and Helm `ConfigMap` support (`#412`/`#442`).
 - **L2 CAS LRU Quotas & Watermark GC (`sumex-core`, `sumex-server`, `deploy/helm/sumex`):** Size-bounded `--compiler-cache-max-bytes` and `--gc-max-bytes` quotas (SQLite migration v9), debounced 95% watermark GC wakeup, Prometheus/OTel metrics, and Helm values (`#418`/`#434`).
@@ -21,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **`/cache/sccache` Auth/Host Guards, `/ui` Rate Limits & Kata `NetworkPolicy` (`sumex-server`, `deploy/helm/sumex`):** Rejected admin `--auth-token` on `/cache/sccache`, added `Host` guard and dedicated rate limiter on `/cache/sccache`, partitioned `/ui` rate limits, and excluded `kata-pool` on port 8080 with dual-stack IMDS deny rules (`#455`/`#477`).
 - **AST Test-Integrity, Sticky Comments & Release Provenance (`sumex-core`, `sumex-policy`, `sumex-server`, `.github/`):** Scoped AST test-integrity checks per function, blocked pure-rename disabling, failed closed on sticky comment authorship, hardened markdown (`#454`/`#473`), gated `release-containers.yml` on `verify-versions`, switched `scorecard.yml` to `workflow_run` after `CodeQL`, and emitted `.intoto.jsonl` attestations (`#458`).
 - **Sandbox, Proxy & Trust-Boundary Hardening (`sumex-runner`, `sumex-server`, `sumex-core`, `deploy/helm/sumex`):** Sandboxed `sccache` via host WebDAV proxy, restricted Landlock socket masks, tightened `compiler_cache` trust boundaries, worker host/identity checks, MCP origin scheme validation, `O_NOFOLLOW` outputs, removed wildcard `safe.directory`, and dedicated Helm secrets (`#403`/`#437`).
 - **AST *Test Integrity Delta* & Suppression Hardening (`sumex-core`, `sumex-policy`):** Per-function AST checking closing cross-hunk, tautology, dead-branch, post-return, and polyglot suppression evasions (`#[cfg(false|any())]`, `.only`, `@pytest.mark.xfail`, JUnit `Assume`/`Assumptions`) plus regex fallback hardening (`#404`/`#432`).
@@ -28,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **L2 CAS Accounting, Eviction Safety & SQLite WAL Limit (`sumex-core`, `sumex-server`):** Split `compiler_cache` vs. total CAS byte tracking, added eviction read snapshots and conditional `rowid` deletes, fixed `compiler_cache` insert races, and applied per-connection SQLite `journal_size_limit` (`#452`/`#475`).
+- **Process/Tempdir Cleanup, Audit Recovery & Shutdown Drain (`sumex-runner`, `sumex-policy`, `sumex-server`, `deploy/scripts/`):** Added `TrackedChildGuard`, `TrackedTempDirGuard`, CoW snapshot sweeps, `--audit-recover-truncated-tail`, unified `ActiveRunTracker` shutdown drain (`#453`/`#476`), nested-PGID grandchild termination and `run-mutants` `systemd-run` scoping (`#481`/`#483`), plus timeout partial-output/`/proc` diagnostics, bounded Pool A peer failover retry, and honest `retries_suppressed` breaker counts (`#485`/`#486`).
+- **Ephemeral Test Binds, Config Mutants & Container Base Pin (`sumex-server`, `sumex-runner`, `.sumex/`, `deploy/docker/`):** Switched server tests to `:0` ephemeral binds, stabilized timing tests, killed `config.rs` surviving mutants, expanded `SECURITY_DIFF_FILES` (`#459`/`#478`), and bumped Docker `rust:1-bookworm` base image digest (`#479`).
 - **Merge Queue & Pool A/B Concurrency (`sumex-core`, `sumex-server`):** Bounded `SpeculativeMergeQueue` depth, failed closed on promotion guards, and resolved Pool A/hybrid/Pool B concurrency-gate livelocks (`#451`/`#472`).
 - **Embedded `/ui` WCAG & Races (`sumex-server`):** Resolved WCAG 1.4.1/1.4.10 violations, wiped DOM/SSE state on logout, stopped reconnect backoff on terminal state, and fixed run-detail races (`#456`/`#471`).
 - **CLI `watch --json`, Global `--http-url` & `import-gha` (`sumex-cli`, `docs/`):** Emitted single-line NDJSON in `watch --json`, made `--http-url` global, clamped/hashed step IDs (`<= 128` bytes), defaulted blank `shell:` to `bash -eo pipefail`, stripped secrets from `env_allowlist`, and mapped tag-only workflows to `stage: "release"` (`#457`/`#470`).
@@ -118,6 +125,7 @@ Initial public open-source release of Sumex — a speculative, AST-aware CI/CD e
   - Production Helm chart (`deploy/helm/sumex`) supporting single-node, hybrid spillover, Pool A HPA + KEDA autoscaling, Pool B Kata `SandboxWarmPool` + RBAC, PVC persistence, Ingress, NetworkPolicy, and values JSON Schema validation.
 - **Project Governance & Licensing**: Canonical Apache-2.0 `LICENSE`, `NOTICE`, `SECURITY.md`, `GOVERNANCE.md`, `CODE_OF_CONDUCT.md`, and `CONTRIBUTING.md` (atomic DCO-signed commit guidelines).
 
-[Unreleased]: https://github.com/fike/sumex/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/fike/sumex/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/fike/sumex/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/fike/sumex/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/fike/sumex/releases/tag/v0.1.0
