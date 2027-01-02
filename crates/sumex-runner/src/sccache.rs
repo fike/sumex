@@ -2738,4 +2738,75 @@ exit 0
 
         srv_task.abort();
     }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn per_step_sandboxed_sccache_daemon_uses_private_step_tmpdir_under_landlock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let probe_file = ws.path().join("daemon-tmpdir.txt");
+        let fake_bin = tmp.path().join("sccache-tmpdir-probe");
+        let py_snippet = mock_sccache_python_uds_snippet(30);
+        let script = format!(
+            r#"#!/bin/sh
+if [ "${{SCCACHE_START_SERVER:-0}}" = "1" ]; then
+  probe_dir="${{TMPDIR:-/tmp}}/sccache-probe-$$"
+  mkdir "$probe_dir" && rmdir "$probe_dir" || exit 1
+  printf '%s' "${{TMPDIR:-}}" > '{probe}'
+  PY=/usr/bin/python3
+  [ -x "$PY" ] || PY=python3
+  exec "$PY" -c '{py_snippet}'
+fi
+if [ "${{1:-}}" = "--stop-server" ]; then
+  rm -f "${{SCCACHE_SERVER_UDS}}"
+  exit 0
+fi
+exit 0
+"#,
+            probe = probe_file.display()
+        );
+        std::fs::write(&fake_bin, script).unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = SccacheConfig {
+            binary: fake_bin,
+            cache_dir: Some(cache_dir),
+            max_size: "1G".into(),
+            force_read_only: false,
+            remote: None,
+            persistent_daemon: false,
+        };
+        let step = mk_step(
+            "sccache-tmpdir",
+            vec!["sh", "-ec", "test -n \"${RUSTC_WRAPPER:-}\""],
+        );
+        let ctx = StepDispatchContext {
+            repo_id: "fike/sumex".into(),
+            risk_level: "LOW".into(),
+            allow_compiler_cache_write: true,
+            ..Default::default()
+        };
+        let runner =
+            LocalIsolatedRunner::with_sandbox(KernelSandboxConfig::best_effort()).with_sccache(cfg);
+        let out = runner
+            .execute_step_with_context(ws.path(), &step, &ctx)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let recorded = std::fs::read_to_string(&probe_file)
+            .expect("daemon must write TMPDIR probe inside writable workspace");
+        assert!(
+            recorded.contains("sumex-sandbox-tmp-"),
+            "expected private step TMPDIR for sandboxed sccache daemon, got {recorded:?}"
+        );
+    }
 }

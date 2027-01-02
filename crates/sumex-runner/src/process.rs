@@ -853,11 +853,14 @@ pub(super) async fn execute_in_dir_with_env_and_sandbox(
             redaction_secrets.extend(session.redaction_secrets);
             match session.mode {
                 super::sccache::SccacheRuntimeMode::PerStep {
-                    daemon_env,
+                    mut daemon_env,
                     apply_step_sandbox,
                     _sock_dir,
                     proxy,
                 } => {
+                    if let Some(tmp) = step_tmp_path {
+                        daemon_env.insert("TMPDIR".to_string(), tmp.to_string_lossy().into_owned());
+                    }
                     // Prepare the daemon sandbox BEFORE `s.sock` exists so the daemon receives RW
                     // on `sock_dir` to bind `s.sock`, and start `sccache` inside that sandbox.
                     // The step sandbox is built right afterward, once `s.sock` exists, so Landlock
