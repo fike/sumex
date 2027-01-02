@@ -54,6 +54,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **npm Trusted Publishing (OIDC) & Release Tarball for `@sumex/sdk` (`.github/`, `docs/`):** Added `package-npm-sdk` to attach attested `*.tgz` tarballs to GitHub Releases and gated keyless Node.js 24 OIDC `npmjs.com` publishing behind `NPM_TRUSTED_PUBLISHING_ENABLED=true` (zero `NPM_TOKEN`) (`#491`).
+
 - **Modularization, Coverage & CI Hygiene (`crates/`, `.sumex/`, `deploy/`):** Modularized runner/k8s hotspots with storage/forge trait seams, lifted line coverage `>= 80%`, expanded nightly mutant sweeps (`#413`/`#443`, `#319`/`#387`), refactored `.sumex/pipeline.ts` with locked builds and trimmed `Cargo.lock`/`tokio` features (`#411`/`#430`), and updated v0.2.0+ docs & glossary (`#393`–`#395`, `#399`).
 
 ## [0.2.0] - 2026-12-27

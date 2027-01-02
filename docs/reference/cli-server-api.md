@@ -61,7 +61,7 @@ When any TLS flag is supplied, plaintext `http://` `--server` URLs are rejected.
 
 ### 1.1 Release Installer & Packaging (`deploy/scripts/install.sh` & `package-release.sh`)
 
-Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`) with optional Cosign `.sigstore.json` verification (`--verify-signature`). On `v*` tags, `.github/workflows/release-binaries.yml` publishes archives, CycloneDX 1.5 SBOMs, `.slsa.json` statements, Cosign bundles, GitHub build attestations (`sumex-<TAG>.intoto.jsonl`), and `SHA256SUMS`. Publishing `@sumex/sdk` requires `NPM_TOKEN` plus `id-token: write` for `npm publish --provenance --access public`. `cargo binstall --git https://github.com/fike/sumex sumex-server` installs server and worker binaries from GitHub Releases (not crates.io yet). Run `./deploy/scripts/package-release.sh vX.Y.Z [--sign]` locally.
+Installs SHA-256 verified release archives (`sumex`, `sumex-server`, `sumex-worker`) with optional Cosign `.sigstore.json` verification (`--verify-signature`). On `v*` tags, `.github/workflows/release-binaries.yml` publishes archives, the `@sumex/sdk` tarball (`*.tgz`), CycloneDX 1.5 SBOMs, `.slsa.json` statements, Cosign bundles, attestations (`sumex-<TAG>.intoto.jsonl`), and `SHA256SUMS`. Registry publishing uses opt-in npm Trusted Publishing (OIDC, `NPM_TRUSTED_PUBLISHING_ENABLED=true`, zero `NPM_TOKEN`). `cargo binstall --git https://github.com/fike/sumex sumex-server` installs binaries from GitHub Releases. Run `./deploy/scripts/package-release.sh vX.Y.Z [--sign]` locally.
 
 | Flag | Env Variable | Default | Description |
 | :--- | :--- | :--- | :--- |
