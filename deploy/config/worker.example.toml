@@ -1,0 +1,58 @@
+# SPDX-License-Identifier: Apache-2.0
+# Declarative non-secret configuration template for `sumex-worker` (`--config` / `SUMEX_CONFIG`).
+# Precedence: CLI flags > environment variables > this file > built-in defaults.
+# Under Helm, CLI args rendered by the chart override overlapping keys in this file.
+# NEVER put plaintext secrets here (`auth_token`, `worker_auth_token`, `sccache_remote_token`) —
+# `sumex-worker` rejects forbidden secret keys at startup.
+# Loaded once at startup (restart required after edits; `chmod 0600` recommended on bare metal).
+
+version = 1
+
+# Worker listener & registration (omit `control_plane_url` for passive Pool B Kata pods).
+listen_addr = "127.0.0.1:50052"
+# control_plane_url = "https://sumex-control-plane.sumex-system.svc.cluster.local:50051"
+# advertise_endpoint = "https://10.0.1.25:50052"
+allowed_control_plane_urls = [
+  "https://sumex-control-plane.sumex-system.svc.cluster.local:50051",
+]
+allow_unauthenticated = false
+
+# Pool identity & explicit scheduling budgets (omit optional caps to auto-detect from cgroup/host).
+pool = "warm"
+max_slots = 4
+# capacity_vcpus = 8
+# capacity_memory_mb = 16384
+# cargo_build_jobs = 4
+
+# Storage & pruning (ephemeral Pod `emptyDir` or local NVMe).
+data_dir = "/var/lib/sumex-worker"
+no_toolchain_cache = false
+share_cargo_target = true
+l1_cas_max_gb = 6
+max_cargo_target_gb = 8
+cargo_target_gc_interval_secs = 300
+cargo_target_idle_max_age_secs = 21600
+
+# Optional read-only base Cargo target seed (Pool B RFC-003) and remote WebDAV sccache.
+cargo_target_seed_mode = "auto"
+cargo_target_seed_max_copy_mb = 2048
+sccache_bin = "sccache"
+sccache_max_size = "10G"
+sccache_read_only = false
+sccache_persistent_daemon = false
+# sccache_remote_url = "http://sumex-control-plane.sumex-system.svc.cluster.local:8080/cache/sccache"
+# sccache_remote_key_prefix = "rust/v1"
+
+# Health heartbeats & graceful drain on SIGTERM.
+heartbeat_secs = 5
+drain_timeout_secs = 30
+
+# Local isolation backend inside this worker: "local" | "overlay" | "firecracker"
+runner = "local"
+kernel_isolation = "best-effort"
+sandbox_isolate_network = false
+
+# Optional gRPC TLS/mTLS (loaded once at startup; restart required after cert rotation).
+# grpc_tls_cert = "/etc/sumex/tls/tls.crt"
+# grpc_tls_key = "/etc/sumex/tls/tls.key"
+# grpc_ca_cert = "/etc/sumex/tls/ca.crt"

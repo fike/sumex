@@ -30,7 +30,7 @@ Open **`http://127.0.0.1:8080/ui`** for the zero-config local 8-tab Web Run Insp
 | :--- | :--- |
 | **Local developer** | Follow the [Quickstart Tutorial](./docs/tutorials/quickstart.md) (`sumex-server` -> `sumex init` -> `sumex run --tui`) |
 | **AI coding agent user** | Run `sumex init --agents` and follow the [MCP Setup & Agent Pack guide](./docs/how-to/github-dogfood-agents.md#3-connect-ai-coding-agents-via-mcp--sumex-agent-pack) |
-| **Self-hosted GitHub / K8s operator** | Start with [GitHub App CI/CD](./docs/how-to/github-dogfood-agents.md), then scale with [Docker Compose, Kubernetes & Helm](./docs/how-to/distributed-kubernetes.md) |
+| **Self-hosted GitHub / K8s operator** | Start with [Day-0 Planning](./docs/how-to/production-planning-day0.md) -> [Day-1 Deploy](./docs/how-to/production-deploy-day1.md) -> [Day-2 Runbooks](./docs/how-to/operations-and-runbooks-day2.md) |
 
 Alternative install via `cargo-binstall` (crates are not on crates.io yet; `sumex-server` includes `sumex-worker`):
 
@@ -115,7 +115,7 @@ Install optional TypeScript editor autocomplete from the attested `sumex-sdk-<ve
 | Quadrant | Guides |
 | :--- | :--- |
 | **Tutorial** | [Quickstart: Install, Control Plane & Speculative TUI](./docs/tutorials/quickstart.md) |
-| **How-To Guides** | [GitHub App CI/CD & MCP Setup](./docs/how-to/github-dogfood-agents.md) · [Docker Compose, K8s & Helm](./docs/how-to/distributed-kubernetes.md) · [Pool B Offline Caches](./docs/how-to/kata-offline-cache.md) · [Agent Pack](./integrations/agent-pack/README.md) |
+| **How-To & Ops** | [GitHub App CI/CD & MCP](./docs/how-to/github-dogfood-agents.md) · [Docker Compose, K8s & Helm](./docs/how-to/distributed-kubernetes.md) · [Pool B Offline Caches](./docs/how-to/kata-offline-cache.md) · [Day-0 Planning](./docs/how-to/production-planning-day0.md) · [Day-1 Deploy](./docs/how-to/production-deploy-day1.md) · [Day-2 Runbooks](./docs/how-to/operations-and-runbooks-day2.md) · [Agent Pack](./integrations/agent-pack/README.md) |
 | **Reference** | [TypeScript Pipeline DSL & `@sumex/sdk`](./docs/reference/pipeline-sdk.md) · [CLI, Server, Worker & Policy Reference](./docs/reference/cli-server-api.md) · [Glossary](./docs/reference/glossary.md) · [Changelog](./CHANGELOG.md) |
 | **Core Concepts** | [From GitHub Actions to Sumex](./docs/explanation/from-ci-to-sumex.md) · [Why These Technologies](./docs/explanation/why-these-technologies.md) · [Speculative Engine](./docs/explanation/speculative-engine.md) · [Caching & AST Cutoff](./docs/explanation/caching-and-ast-cutoff.md) · [Execution Tiers](./docs/explanation/isolation-and-execution-tiers.md) · [Agents, Distillation & FinOps](./docs/explanation/agent-workflows-distillation-finops.md) · [Policy & Provenance](./docs/explanation/policy-and-security.md) |
 | **Benchmarks & RFCs** | [Roadmap](./docs/explanation/roadmap.md) · [CharlesCD Benchmark](./docs/BENCHMARK-CHARLESCD.md) · [RFC-001](./docs/RFC-001.md) · [RFC-002](./docs/RFC-002-DISTRIBUTED-K8S.md) · [RFC-003](./docs/RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md) |

@@ -892,4 +892,26 @@ cargo_target_seed_mode = "copy"
         apply_opt_if_unset(&mut cli_opt, Some("from-cfg".into()), &m_cli, "opt");
         assert!(cli_opt.is_none());
     }
+
+    #[test]
+    fn parses_checked_in_example_toml_configs() {
+        let server_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/config/server.example.toml");
+        let worker_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../deploy/config/worker.example.toml");
+
+        let (server_cfg, _): (ServerConfigFile, Option<String>) =
+            load_config_file(&server_path, SERVER_FORBIDDEN_SECRET_KEYS).unwrap();
+        assert_eq!(server_cfg.version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(server_cfg.runner, Some(RunnerBackend::Hybrid));
+        assert_eq!(server_cfg.audit_recover_truncated_tail, Some(false));
+        assert_eq!(server_cfg.gc_max_bytes, Some(42_949_672_960));
+
+        let (worker_cfg, _): (WorkerConfigFile, Option<String>) =
+            load_config_file(&worker_path, WORKER_FORBIDDEN_SECRET_KEYS).unwrap();
+        assert_eq!(worker_cfg.version, CONFIG_SCHEMA_VERSION);
+        assert_eq!(worker_cfg.pool.as_deref(), Some("warm"));
+        assert_eq!(worker_cfg.max_slots, Some(4));
+        assert_eq!(worker_cfg.runner, Some(WorkerRunnerBackend::Local));
+    }
 }

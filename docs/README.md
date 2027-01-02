@@ -20,7 +20,7 @@
 | Connect AI agents, shrink logs, and view `/ui` FinOps | [AI Agents, MCP, Distillation & FinOps](./explanation/agent-workflows-distillation-finops.md) |
 | Configure Claude Code, Cursor, VS Code, or Copilot MCP | [AI Agent MCP & GitHub App Setup](./how-to/github-dogfood-agents.md) · [Agent Pack](https://github.com/fike/sumex/blob/main/integrations/agent-pack/README.md) |
 | Replace GitHub Actions on PRs with zero inbound webhooks | [Self-Hosted GitHub App CI/CD](./how-to/github-dogfood-agents.md) · [Pipeline DSL](./reference/pipeline-sdk.md) |
-| Deploy warm workers or air-gapped Kata MicroVMs on K8s | [Docker Compose, K8s & Helm](./how-to/distributed-kubernetes.md) -> [Pool B Offline Caches](./how-to/kata-offline-cache.md) |
+| Deploy warm workers or air-gapped Kata MicroVMs on K8s | [Day-0 Planning](./how-to/production-planning-day0.md) -> [Day-1 Deployment](./how-to/production-deploy-day1.md) -> [Day-2 Runbooks](./how-to/operations-and-runbooks-day2.md) |
 
 ## Start Here
 
@@ -45,6 +45,9 @@
 - **[Self-Hosted GitHub App CI/CD & AI Agent MCP Setup](./how-to/github-dogfood-agents.md)**: Zero-webhook outbound ETag polling, MCP clients, and `sumex import-gha`.
 - **[Docker Compose, Multi-Tier Kubernetes & Helm](./how-to/distributed-kubernetes.md)**: Hybrid spillover, Pool A warm workers, Pool B Kata microVMs, and KEDA autoscaling.
 - **[Pool B Offline Dependency Caches & Hydration](./how-to/kata-offline-cache.md)**: `RWX`/`ROX` PVCs, OCI `ImageVolume`s, mirror proxies, and secondary Cargo workspace hydration.
+- **[Day-0: Architecture Selection, Sizing & Prerequisites](./how-to/production-planning-day0.md)**: Topology selection, CP/Pool A/Pool B sizing, RPO/RTO, port/firewall/IMDS matrix, and cluster prerequisites.
+- **[Day-1: Production Deployment, Config, Secrets, TLS & Go-Live](./how-to/production-deploy-day1.md)**: Validated TOML `--config`, Helm precedence caveat, 6–8 Secret blueprint, `cert-manager`/mTLS, Dual Pool B release pool, `systemd`, and Go-Live checklist.
+- **[Day-2: Observability, Maintenance, Backup/Restore & Runbooks](./how-to/operations-and-runbooks-day2.md)**: `/ui` guide, `PrometheusRule` alerts, GC/`ENOSPC`, Backup & Restore, crash recovery, upgrades/Kata recycling, rotation matrix, and incident triage.
 - **[Sumex Agent Pack (`integrations/agent-pack`)](https://github.com/fike/sumex/blob/main/integrations/agent-pack/README.md)**: Bundled skills, subagent, and MCP configs installed by `sumex init --agents`.
 
 ### Reference
