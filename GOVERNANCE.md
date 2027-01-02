@@ -40,7 +40,7 @@ To guarantee that issue triage, PR merges, and new releases can resume within **
 
 1. **English Public Issues First:** All enhancements, bug fixes, and documentation changes start with an English GitHub Issue using [`.github/ISSUE_TEMPLATE/`](./.github/ISSUE_TEMPLATE/) before starting non-trivial work (except suspected security vulnerabilities, which **must** stay private per [`SECURITY.md`](./SECURITY.md)).
 2. **RFCs for Design Decisions:** New workspace crates, runner backends, protocol/DSL breaking changes, or security policy shifts require updating or authoring an RFC under [`docs/`](./docs/) before or alongside implementation.
-3. **Explicit Issue Linking:** Commits and Pull Requests must link their tracking issue (`Closes #<id>` or `Refs #<id>`) via [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md) and apply the matching `area:*` / `kind:*` labels.
+3. **Explicit Issue Linking:** Commits and Pull Requests must link their tracking issue (`Closes #<id>` or `Refs #<id>`) via [`.github/PULL_REQUEST_TEMPLATE.md`](./.github/PULL_REQUEST_TEMPLATE.md). External contributors simply choose the matching issue template; maintainers apply `area:*` / `kind:*` triage labels.
 
 ## 4. Contribution Integrity & AI Code Agent Accountability
 
