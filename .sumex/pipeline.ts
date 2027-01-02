@@ -28,6 +28,7 @@ const RUST_WORKSPACE_INPUTS = [
   "crates/sumex-server/src/mcp/ui/**/*",
   "proto/**/*.proto",
   "integrations/**/*",
+  "deploy/config/**/*.toml",
 ];
 
 const DIFF_MUTANT_INPUTS = [
