@@ -101,7 +101,7 @@ Update all manifests atomically only during the release cut commit (`#259`). Bot
 
    - Produces reproducible `.tar.gz` archives (`gzip -n -9`), CycloneDX 1.5 SBOMs (`.cdx.json`), SLSA v1.0 statements (`.slsa.json`), optional Cosign `.sigstore.json` bundles (Rekor v2 -> TSA failover), and `SHA256SUMS`.
    - On `v*` tags, `release-binaries.yml` runs `actions/attest-build-provenance` to publish `sumex-vX.Y.Z.intoto.jsonl` (verifiable via `gh attestation verify <archive> --repo fike/sumex`).
-   - Publishing `@sumex/sdk` uses **npm Trusted Publishing (OIDC)** via `id-token: write` and Node.js 24 (`npm >= 11.5.1`) with zero `NPM_TOKEN` secret (`npm publish --provenance --access public`). For a brand-new package not yet on `npmjs.com`, bootstrap it once manually before registering `fike/sumex` / `release-binaries.yml` as the Trusted Publisher.
+   - `@sumex/sdk` is always tested and packed into the GitHub Release (`*.tgz`, `SHA256SUMS`, `.intoto.jsonl`). Setting repository variable `NPM_TRUSTED_PUBLISHING_ENABLED=true` enables keyless `npmjs.com` OIDC publishing on Node.js 24 (`id-token: write`, zero `NPM_TOKEN`) once the package is bootstrapped and configured as a Trusted Publisher (`fike/sumex` / `release-binaries.yml`).
    - Update `CHANGELOG.md`; ensure commits carry DCO sign-off (`git commit -s`) and link English GitHub Issues (`Closes #<id>`).
    - Push a signed tag (`git tag -s vX.Y.Z -m "Release vX.Y.Z"`) to trigger `package-release-verify`, `release-binaries.yml`, `release-containers.yml`, and `macos-smoke.yml`.
    - Verify installs with `./deploy/scripts/install.sh --version vX.Y.Z --components all --verify-signature` and confirm all tarballs, `.cdx.json`, `.slsa.json`, `.sigstore.json`, `.intoto.jsonl`, and `SHA256SUMS` are attached.
