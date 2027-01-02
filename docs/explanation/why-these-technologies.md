@@ -73,7 +73,7 @@ At the same time, running an unrestricted `node pipeline.js` or `bash` script on
 | :--- | :--- | :--- | :--- |
 | **Authoring & Refactoring** | No IDE type-checking; copy-paste heavy | Full IDE types, functions, loops | Full TypeScript autocomplete & helpers via optional `@sumex/sdk` |
 | **Runtime Dependencies** | GitHub YAML parser + Marketplace actions | Requires Node.js/Bun/Deno on every host | **Zero Node.js/Bun/Deno runtime** (`oxc` + embedded `rquickjs` in Rust) |
-| **Determinism** | Dynamic workflow expressions | Unbounded ambient clock, RNG, env, disk | **Starlark-class determinism** (`Math.random() -> 0`, `Date.now() -> 0`) |
+| **Determinism** | Dynamic workflow expressions | Unbounded ambient clock, RNG, env, disk | **Starlark-class determinism** (`Math.random() -> 0`, `Date.now() -> 0`, UTC-pinned `Date` getters/`Date.parse`) |
 | **Untrusted PR Safety** | `${{ ... }}` shell injection risks | Full host FS/network/env access | **`16 MiB` heap, `512 KiB` stack, `200 ms` cap**, zero host FS/net/env, `@sumex/sdk` imports only |
 | **Step Execution** | Often wrapped in `sh -c` | Often spawns `child_process` shells | Explicit argument arrays (`command: string[]` / `commands: string[][]`, no `sh -c`) |
 
