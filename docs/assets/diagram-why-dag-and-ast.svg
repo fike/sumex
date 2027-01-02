@@ -1,0 +1,97 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="516" viewBox="0 0 960 516" role="img" aria-labelledby="title desc">
+  <title id="title">Why a DAG &amp; What Is AST Caching? (Parallel Waves + Syntax Tree Cutoff)</title>
+  <desc id="desc">Two-band explanation diagram contrasting linear CI scripts against Sumex topological DAG waves, and comparing raw SHA-256 byte hashing against tree-sitter Abstract Syntax Tree public signature hashing for AST_EARLY_CUTOFF.</desc>
+  <defs>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0369a1"/>
+    </marker>
+    <marker id="arrow-poola" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#2563eb"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#0d9488"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#15803d"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#d97706"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#dc2626"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#6d28d9"/>
+    </marker>
+  </defs>
+  <rect width="960" height="516" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="38" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">Why a DAG &amp; What Is AST Caching? (Parallel Waves + Syntax Tree Cutoff)</text>
+  <text x="32" y="59" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" fill="#475569">Topological DAG waves maximize parallelism while tree-sitter AST signatures prune unchanged API consumers</text>
+  <line x1="32" y1="74" x2="928" y2="74" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="32" y="88" width="896" height="184" rx="6" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.2"/>
+  <text x="46" y="108" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f172a">BAND 1 · LINEAR CI SCRIPT VS. TOPOLOGICAL DAG WAVES (depends_on)</text>
+  <rect x="48" y="118" width="304" height="138" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="60" y="138" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Linear CI Script (No DAG)</text>
+  <text x="60" y="156" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">fmt -&gt; check -&gt; clippy -&gt; unit -&gt; e2e</text>
+  <text x="60" y="174" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">1. Runs serially (wait = sum of all steps)</text>
+  <text x="60" y="192" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">2. Docs edit re-runs compiler &amp; test suite</text>
+  <text x="60" y="210" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">3. Late failure wastes upstream compute</text>
+  <text x="60" y="228" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">4. Cannot slice cleanly by --stage / --step</text>
+  <path d="M 352 187 L 396 187" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="360.0" y="165" width="28" height="15" rx="3" fill="#ffffff" fill-opacity="0.94"/>
+  <text x="374" y="176" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="700" fill="#0369a1">DAG</text>
+  <rect x="396" y="118" width="516" height="138" rx="6" fill="#f0f9ff" stroke="#0369a1" stroke-width="1.2"/>
+  <text x="410" y="138" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0369a1">SUMEX DagSpec TOPOLOGICAL WAVES (CRITICAL-PATH WAIT)</text>
+  <rect x="410" y="148" width="144" height="94" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="422" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Wave 1: Parallel</text>
+  <text x="422" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">fmt + check + sast</text>
+  <text x="422" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Run concurrently</text>
+  <text x="422" y="214" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#15803d">0 ms on docs diff</text>
+  <path d="M 554 195 L 574 195" fill="none" stroke="#0369a1" stroke-width="1.6" marker-end="url(#arrow-blue)"/>
+  <rect x="574" y="148" width="152" height="94" rx="5" fill="#ffffff" stroke="#0369a1" stroke-width="1.4"/>
+  <text x="586" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0369a1">Wave 2 (Fan-Out)</text>
+  <text x="586" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0369a1">clippy + test-unit</text>
+  <text x="586" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Short-circuits fast</text>
+  <text x="586" y="214" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">if Wave 1 fails</text>
+  <path d="M 726 195 L 746 195" fill="none" stroke="#15803d" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <rect x="746" y="148" width="152" height="94" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="758" y="168" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">Wave 3 + Evals</text>
+  <text x="758" y="184" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">test-e2e -&gt; evalStep</text>
+  <text x="758" y="199" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">Critical path only</text>
+  <text x="758" y="214" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#15803d">Prunes via AST/CAS</text>
+  <rect x="32" y="288" width="896" height="174" rx="6" fill="#f0fdfa" stroke="#5eead4" stroke-width="1.2"/>
+  <text x="46" y="308" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#0f766e">BAND 2 · WHAT IS AN AST? (BYTE HASHING VS. PUBLIC INTERFACE SIGNATURE HASHING)</text>
+  <rect x="48" y="318" width="256" height="130" rx="5" fill="#ffffff" stroke="#475569" stroke-width="1.4"/>
+  <text x="60" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f172a">Source Edit in my-core</text>
+  <text x="60" y="356" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f172a">pub fn add(a: i32, b: i32) -&gt; i32 {</text>
+  <text x="60" y="372" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  // Updated comment</text>
+  <text x="60" y="388" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">  let sum = a + b; sum</text>
+  <text x="60" y="404" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#334155">}</text>
+  <text x="60" y="420" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#334155">Public signature did NOT change.</text>
+  <path d="M 304 348 L 332 348" fill="none" stroke="#d97706" stroke-width="1.6" marker-end="url(#arrow-amber)"/>
+  <path d="M 304 416 L 332 416" fill="none" stroke="#0d9488" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+  <rect x="332" y="318" width="324" height="58" rx="5" fill="#fffbeb" stroke="#d97706" stroke-width="1.4"/>
+  <text x="344" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#b45309">Raw Byte Hash (EXACT_CAS)</text>
+  <text x="344" y="351" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#b45309">File bytes changed -&gt; sha256: 8f2a.. -&gt; 3c41..</text>
+  <text x="344" y="365" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">core-test MUST re-run to verify new body</text>
+  <rect x="332" y="384" width="324" height="64" rx="5" fill="#ffffff" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="344" y="404" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0f766e">tree-sitter Abstract Syntax Tree</text>
+  <text x="344" y="418" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#0f766e">Keeps: pub, fn add, (a: i32, b: i32) -&gt; i32</text>
+  <text x="344" y="433" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748b">Strips: comments &amp; private block body { ... }</text>
+  <path d="M 656 347 L 682 347 L 682 372 L 702 372" fill="none" stroke="#15803d" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <path d="M 656 416 L 702 416" fill="none" stroke="#15803d" stroke-width="1.6" marker-end="url(#arrow-green)"/>
+  <rect x="702" y="318" width="210" height="130" rx="5" fill="#f0fdf4" stroke="#15803d" stroke-width="1.4"/>
+  <text x="714" y="338" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#15803d">AST_EARLY_CUTOFF</text>
+  <text x="714" y="356" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#15803d">1. core-test passed live</text>
+  <text x="714" y="373" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">2. Public AST nodes match</text>
+  <text x="714" y="390" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#15803d">   ast_sha256: unchanged</text>
+  <text x="714" y="407" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#334155">3. Consumer app-test:</text>
+  <text x="714" y="424" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#15803d">-&gt; Skips in 0 ms!</text>
+  <line x1="32" y1="478" x2="928" y2="478" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="32" y="501" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#475569">DAG waves cut wall time to the critical path while AST hashing avoids false misses on comments/private edits</text>
+  <text x="928" y="501" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600" fill="#0369a1">Used together: EXACT_CAS + AST_EARLY_CUTOFF</text>
+</svg>

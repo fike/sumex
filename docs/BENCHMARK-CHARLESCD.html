@@ -1,0 +1,542 @@
+<!DOCTYPE HTML>
+<html lang="en" class="light sidebar-visible" dir="ltr">
+    <head>
+        <!-- Book generated using mdBook -->
+        <meta charset="UTF-8">
+        <title>Polyglot Benchmark: Sumex vs GitHub Actions (CharlesCD) - Sumex Documentation</title>
+
+
+        <!-- Custom HTML head -->
+
+        <meta name="description" content="">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <meta name="theme-color" content="#ffffff">
+
+        <link rel="icon" href="favicon-de23e50b.svg">
+        <link rel="shortcut icon" href="favicon-8114d1fc.png">
+        <link rel="stylesheet" href="css/variables-8adf115d.css">
+        <link rel="stylesheet" href="css/general-e96d0476.css">
+        <link rel="stylesheet" href="css/chrome-d279d366.css">
+        <link rel="stylesheet" href="css/print-9e4910d8.css" media="print">
+
+        <!-- Fonts -->
+        <link rel="stylesheet" href="fonts/fonts-9644e21d.css">
+
+        <!-- Highlight.js Stylesheets -->
+        <link rel="stylesheet" id="mdbook-highlight-css" href="highlight-493f70e1.css">
+        <link rel="stylesheet" id="mdbook-tomorrow-night-css" href="tomorrow-night-4c0ae647.css">
+        <link rel="stylesheet" id="mdbook-ayu-highlight-css" href="ayu-highlight-3fdfc3ac.css">
+
+        <!-- Custom theme stylesheets -->
+        <link rel="stylesheet" href="theme/sumex-book-7de99815.css">
+
+
+        <!-- Provide site root and default themes to javascript -->
+        <script>
+            const path_to_root = "";
+            const default_light_theme = "light";
+            const default_dark_theme = "navy";
+            window.path_to_searchindex_js = "searchindex-58cba9a6.js";
+        </script>
+        <!-- Start loading toc.js asap -->
+        <script src="toc-9a0276a7.js"></script>
+    </head>
+    <body>
+    <div id="mdbook-help-container">
+        <div id="mdbook-help-popup">
+            <h2 class="mdbook-help-title">Keyboard shortcuts</h2>
+            <div>
+                <p>Press <kbd>←</kbd> or <kbd>→</kbd> to navigate between chapters</p>
+                <p>Press <kbd>S</kbd> or <kbd>/</kbd> to search in the book</p>
+                <p>Press <kbd>?</kbd> to show this help</p>
+                <p>Press <kbd>Esc</kbd> to hide this help</p>
+            </div>
+        </div>
+    </div>
+    <div id="mdbook-body-container">
+        <a class="sumex-skip-link" href="#main-content">Skip to main content</a>
+        <!-- Work around some values being stored in localStorage wrapped in quotes -->
+        <script>
+            try {
+                let theme = localStorage.getItem('mdbook-theme');
+                let sidebar = localStorage.getItem('mdbook-sidebar');
+
+                if (theme.startsWith('"') && theme.endsWith('"')) {
+                    localStorage.setItem('mdbook-theme', theme.slice(1, theme.length - 1));
+                }
+
+                if (sidebar.startsWith('"') && sidebar.endsWith('"')) {
+                    localStorage.setItem('mdbook-sidebar', sidebar.slice(1, sidebar.length - 1));
+                }
+            } catch (e) { }
+        </script>
+
+        <!-- Set the theme before any content is loaded, prevents flash -->
+        <script>
+            const default_theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? default_dark_theme : default_light_theme;
+            let theme;
+            try { theme = localStorage.getItem('mdbook-theme'); } catch(e) { }
+            if (theme === null || theme === undefined) { theme = default_theme; }
+            const html = document.documentElement;
+            html.classList.remove('light')
+            html.classList.add(theme);
+            html.classList.add("js");
+        </script>
+
+        <input type="checkbox" id="mdbook-sidebar-toggle-anchor" class="hidden">
+
+        <!-- Hide / unhide sidebar before it is displayed -->
+        <script>
+            let sidebar = null;
+            const sidebar_toggle = document.getElementById("mdbook-sidebar-toggle-anchor");
+            if (document.body.clientWidth >= 1080) {
+                try { sidebar = localStorage.getItem('mdbook-sidebar'); } catch(e) { }
+                sidebar = sidebar || 'visible';
+            } else {
+                sidebar = 'hidden';
+                sidebar_toggle.checked = false;
+            }
+            if (sidebar === 'visible') {
+                sidebar_toggle.checked = true;
+            } else {
+                html.classList.remove('sidebar-visible');
+            }
+        </script>
+
+        <nav id="mdbook-sidebar" class="sidebar" aria-label="Table of contents">
+            <!-- populated by js -->
+            <mdbook-sidebar-scrollbox class="sidebar-scrollbox"></mdbook-sidebar-scrollbox>
+            <noscript>
+                <iframe class="sidebar-iframe-outer" src="toc.html"></iframe>
+            </noscript>
+            <div id="mdbook-sidebar-resize-handle" class="sidebar-resize-handle">
+                <div class="sidebar-resize-indicator"></div>
+            </div>
+        </nav>
+
+        <div id="mdbook-page-wrapper" class="page-wrapper">
+
+            <div class="page">
+                <div id="mdbook-menu-bar-hover-placeholder"></div>
+                <div id="mdbook-menu-bar" class="menu-bar sticky">
+                    <div class="left-buttons">
+                        <label id="mdbook-sidebar-toggle" class="icon-button" for="mdbook-sidebar-toggle-anchor" title="Toggle Table of Contents" aria-label="Toggle Table of Contents" aria-controls="mdbook-sidebar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 448 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M0 96C0 78.3 14.3 64 32 64H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32C14.3 128 0 113.7 0 96zM0 256c0-17.7 14.3-32 32-32H416c17.7 0 32 14.3 32 32s-14.3 32-32 32H32c-17.7 0-32-14.3-32-32zM448 416c0 17.7-14.3 32-32 32H32c-17.7 0-32-14.3-32-32s14.3-32 32-32H416c17.7 0 32 14.3 32 32z"/></svg></span>
+                        </label>
+                        <button id="mdbook-theme-toggle" class="icon-button" type="button" title="Change theme" aria-label="Change theme" aria-haspopup="true" aria-expanded="false" aria-controls="mdbook-theme-list">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M371.3 367.1c27.3-3.9 51.9-19.4 67.2-42.9L600.2 74.1c12.6-19.5 9.4-45.3-7.6-61.2S549.7-4.4 531.1 9.6L294.4 187.2c-24 18-38.2 46.1-38.4 76.1L371.3 367.1zm-19.6 25.4l-116-104.4C175.9 290.3 128 339.6 128 400c0 3.9 .2 7.8 .6 11.6c1.8 17.5-10.2 36.4-27.8 36.4H96c-17.7 0-32 14.3-32 32s14.3 32 32 32H240c61.9 0 112-50.1 112-112c0-2.5-.1-5-.2-7.5z"/></svg></span>
+                        </button>
+                        <ul id="mdbook-theme-list" class="theme-popup" aria-label="Themes" role="menu">
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-default_theme">Auto</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-light">Light</button></li>
+                            <li role="none"><button role="menuitem" class="theme" id="mdbook-theme-navy">Dark</button></li>
+                        </ul>
+                        <button id="mdbook-search-toggle" class="icon-button" type="button" title="Search (`/`)" aria-label="Toggle Searchbar" aria-expanded="false" aria-keyshortcuts="/ s" aria-controls="mdbook-searchbar">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M416 208c0 45.9-14.9 88.3-40 122.7L502.6 457.4c12.5 12.5 12.5 32.8 0 45.3s-32.8 12.5-45.3 0L330.7 376c-34.4 25.2-76.8 40-122.7 40C93.1 416 0 322.9 0 208S93.1 0 208 0S416 93.1 416 208zM208 352c79.5 0 144-64.5 144-144s-64.5-144-144-144S64 128.5 64 208s64.5 144 144 144z"/></svg></span>
+                        </button>
+                    </div>
+
+                    <p class="menu-title"><span class="sumex-title-long">Sumex Documentation</span><span class="sumex-title-short">Sumex Docs</span></p>
+
+                    <div class="right-buttons">
+                        <a href="print.html" title="Print this book" aria-label="Print this book">
+                            <span class=fa-svg id="print-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M128 0C92.7 0 64 28.7 64 64v96h64V64H354.7L384 93.3V160h64V93.3c0-17-6.7-33.3-18.7-45.3L400 18.7C388 6.7 371.7 0 354.7 0H128zM384 352v32 64H128V384 368 352H384zm64 32h32c17.7 0 32-14.3 32-32V256c0-35.3-28.7-64-64-64H64c-35.3 0-64 28.7-64 64v96c0 17.7 14.3 32 32 32H64v64c0 35.3 28.7 64 64 64H384c35.3 0 64-28.7 64-64V384zm-16-88c-13.3 0-24-10.7-24-24s10.7-24 24-24s24 10.7 24 24s-10.7 24-24 24z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex" title="Git repository" aria-label="Git repository">
+                            <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 496 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M165.9 397.4c0 2-2.3 3.6-5.2 3.6-3.3.3-5.6-1.3-5.6-3.6 0-2 2.3-3.6 5.2-3.6 3-.3 5.6 1.3 5.6 3.6zm-31.1-4.5c-.7 2 1.3 4.3 4.3 4.9 2.6 1 5.6 0 6.2-2s-1.3-4.3-4.3-5.2c-2.6-.7-5.5.3-6.2 2.3zm44.2-1.7c-2.9.7-4.9 2.6-4.6 4.9.3 2 2.9 3.3 5.9 2.6 2.9-.7 4.9-2.6 4.6-4.6-.3-1.9-3-3.2-5.9-2.9zM244.8 8C106.1 8 0 113.3 0 252c0 110.9 69.8 205.8 169.5 239.2 12.8 2.3 17.3-5.6 17.3-12.1 0-6.2-.3-40.4-.3-61.4 0 0-70 15-84.7-29.8 0 0-11.4-29.1-27.8-36.6 0 0-22.9-15.7 1.6-15.4 0 0 24.9 2 38.6 25.8 21.9 38.6 58.6 27.5 72.9 20.9 2.3-16 8.8-27.1 16-33.7-55.9-6.2-112.3-14.3-112.3-110.5 0-27.5 7.6-41.3 23.6-58.9-2.6-6.5-11.1-33.3 2.6-67.9 20.9-6.5 69 27 69 27 20-5.6 41.5-8.5 62.8-8.5s42.8 2.9 62.8 8.5c0 0 48.1-33.6 69-27 13.7 34.7 5.2 61.4 2.6 67.9 16 17.7 25.8 31.5 25.8 58.9 0 96.5-58.9 104.2-114.8 110.5 9.2 7.9 17 22.9 17 46.4 0 33.7-.3 75.4-.3 83.6 0 6.5 4.6 14.4 17.3 12.1C428.2 457.8 496 362.9 496 252 496 113.3 383.5 8 244.8 8zM97.2 352.9c-1.3 1-1 3.3.7 5.2 1.6 1.6 3.9 2.3 5.2 1 1.3-1 1-3.3-.7-5.2-1.6-1.6-3.9-2.3-5.2-1zm-10.8-8.1c-.7 1.3.3 2.9 2.3 3.9 1.6 1 3.6.7 4.3-.7.7-1.3-.3-2.9-2.3-3.9-2-.6-3.6-.3-4.3.7zm32.4 35.6c-1.6 1.3-1 4.3 1.3 6.2 2.3 2.3 5.2 2.6 6.5 1 1.3-1.3.7-4.3-1.3-6.2-2.2-2.3-5.2-2.6-6.5-1zm-11.4-14.7c-1.6 1-1.6 3.6 0 5.9 1.6 2.3 4.3 3.3 5.6 2.3 1.6-1.3 1.6-3.9 0-6.2-1.4-2.3-4-3.3-5.6-2z"/></svg></span>
+                        </a>
+                        <a href="https://github.com/fike/sumex/edit/main/docs/BENCHMARK-CHARLESCD.md" title="Suggest an edit" aria-label="Suggest an edit" rel="edit">
+                            <span class=fa-svg id="git-edit-button"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M421.7 220.3l-11.3 11.3-22.6 22.6-205 205c-6.6 6.6-14.8 11.5-23.8 14.1L30.8 511c-8.4 2.5-17.5 .2-23.7-6.1S-1.5 489.7 1 481.2L38.7 353.1c2.6-9 7.5-17.2 14.1-23.8l205-205 22.6-22.6 11.3-11.3 33.9 33.9 62.1 62.1 33.9 33.9zM96 353.9l-9.3 9.3c-.9 .9-1.6 2.1-2 3.4l-25.3 86 86-25.3c1.3-.4 2.5-1.1 3.4-2l9.3-9.3H112c-8.8 0-16-7.2-16-16V353.9zM453.3 19.3l39.4 39.4c25 25 25 65.5 0 90.5l-14.5 14.5-22.6 22.6-11.3 11.3-33.9-33.9-62.1-62.1L314.3 67.7l11.3-11.3 22.6-22.6 14.5-14.5c25-25 65.5-25 90.5 0z"/></svg></span>
+                        </a>
+
+                    </div>
+                </div>
+
+                <div id="mdbook-search-wrapper" class="hidden">
+                    <form id="mdbook-searchbar-outer" class="searchbar-outer">
+                        <div class="search-wrapper">
+                            <input type="search" id="mdbook-searchbar" name="searchbar" placeholder="Search this book ..." aria-controls="mdbook-searchresults-outer" aria-describedby="searchresults-header">
+                            <div class="spinner-wrapper">
+                                <span class=fa-svg id="fa-spin"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M304 48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zm0 416c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM48 304c26.5 0 48-21.5 48-48s-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48zm464-48c0-26.5-21.5-48-48-48s-48 21.5-48 48s21.5 48 48 48s48-21.5 48-48zM142.9 437c18.7-18.7 18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zm0-294.2c18.7-18.7 18.7-49.1 0-67.9S93.7 56.2 75 75s-18.7 49.1 0 67.9s49.1 18.7 67.9 0zM369.1 437c18.7 18.7 49.1 18.7 67.9 0s18.7-49.1 0-67.9s-49.1-18.7-67.9 0s-18.7 49.1 0 67.9z"/></svg></span>
+                            </div>
+                        </div>
+                    </form>
+                    <div id="mdbook-searchresults-outer" class="searchresults-outer hidden">
+                        <div id="mdbook-searchresults-header" class="searchresults-header"></div>
+                        <ul id="mdbook-searchresults">
+                        </ul>
+                    </div>
+                </div>
+
+                <!-- Apply ARIA attributes after the sidebar and the sidebar toggle button are added to the DOM -->
+                <script>
+                    document.getElementById('mdbook-sidebar-toggle').setAttribute('aria-expanded', sidebar === 'visible');
+                    document.getElementById('mdbook-sidebar').setAttribute('aria-hidden', sidebar !== 'visible');
+                    Array.from(document.querySelectorAll('#mdbook-sidebar a')).forEach(function(link) {
+                        link.setAttribute('tabIndex', sidebar === 'visible' ? 0 : -1);
+                    });
+                </script>
+
+                <div id="mdbook-content" class="content">
+                    <main id="main-content" tabindex="-1">
+                        <h1 id="sumex-vs-github-actions--polyglot-benchmark-charlescd"><a class="header" href="#sumex-vs-github-actions--polyglot-benchmark-charlescd">Sumex vs GitHub Actions — Polyglot Benchmark (CharlesCD)</a></h1>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p>This study compares <strong>Sumex (<code>v0.2.0+</code>, post-<code>#400</code> fixes)</strong> against <strong>GitHub Actions</strong> on the open-source <strong><a href="https://github.com/ZupIT/charlescd">CharlesCD</a></strong> monorepo. The workload runs <strong>8 parallel CI jobs</strong> across Go, Node/TypeScript, Java, Kotlin, and static security scanning (<code>uirapia v0.4.0</code>).</p>
+<blockquote class="blockquote-tag blockquote-tag-tip">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path d="M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z"></path></svg>Tip</p>
+<p><strong>TL;DR for First-Time Readers (8-Job Polyglot Monorepo):</strong></p>
+<ul>
+<li>
+<p><strong>Pure Warm edit (e.g., <code>README.md</code>):</strong> <strong><code>0.27 s</code></strong> local (<code>0.09 s</code> repeat) / <strong><code>0.34 s</code></strong> K8s vs. <strong><code>135.0 s</code></strong> on GitHub Actions (<strong><code>500×</code></strong> faster wait).</p>
+</li>
+<li>
+<p><strong>Single-service Go fix (<code>gate</code>):</strong> <strong><code>1.17 s</code></strong> local vs. <strong><code>104.0 s</code></strong> on GitHub Actions (<strong><code>88.9×</code></strong> faster wait, <strong><code>248×</code></strong> less compute).</p>
+</li>
+<li>
+<p><strong>Warm + Sound AST edit (TypeScript comment):</strong> <strong><code>8.46 s</code></strong> local (<code>8.56 s</code> NestJS with Landlock) / <strong><code>9.06–9.68 s</code></strong> K8s vs. <strong><code>106–142 s</code></strong> on GHA (<code>butler-core</code> rebuilds honestly while <strong><code>65</code> Jest tests skip in <code>0 ms</code></strong>).</p>
+</li>
+<li>
+<p><strong>5-commit workflow &amp; Clean-CAS Cold:</strong> <strong><code>47.33 s</code></strong> total wait vs. <strong><code>608.0 s</code> (<code>10m 08s</code>)</strong> on GHA (<strong><code>12.8×</code></strong> faster, <strong><code>20.8×</code></strong> less compute). Cold builds finish in <strong><code>29.02 s</code></strong> local / <strong><code>36.63 s</code></strong> K8s (<strong><code>3.2×</code></strong> fewer blobs than <code>v0.1.0</code>) vs. <strong><code>121.0 s</code></strong> GHA.</p>
+</li>
+</ul>
+</blockquote>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<p><strong>Why <code>v0.2.0+</code> Numbers Differ From <code>v0.1.0</code>:</strong></p>
+<ul>
+<li>
+<p><strong><code>v0.1.0</code> (<code>7</code> jobs):</strong> Allowed a step’s own <code>inputs</code> (<code>butler</code>) to trigger <code>AST_EARLY_CUTOFF</code> directly (<code>0.85 s</code>).</p>
+</li>
+<li>
+<p><strong><code>v0.2.0+</code> (<code>8</code> jobs, sound boundary):</strong> Splits <code>butler</code> into <code>butler-core</code> → <code>butler-tests</code>. Self-step <code>inputs</code> always hash exact bytes; downstream consumers skip in <code>0 ms</code> via upstream <code>interface_inputs</code> (<a href="./explanation/caching-and-ast-cutoff.html#2-tree-sitter-ast-early-cutoff">Caching &amp; AST Early Cutoff</a>). See <strong>Section 7</strong> for the full <code>v0.1.0 → v0.2.0+</code> comparison.</p>
+</li>
+</ul>
+</blockquote>
+<hr>
+<h2 id="1-methodology-hardware--plain-english-metric-guide"><a class="header" href="#1-methodology-hardware--plain-english-metric-guide">1. Methodology, Hardware &amp; Plain-English Metric Guide</a></h2>
+<p><em>(Terminology reference: <a href="./reference/glossary.html">Glossary of Sumex Terms</a> and <a href="./explanation/isolation-and-execution-tiers.html">Execution Tiers, Worker Pools &amp; MicroVM Isolation</a>. Suites span <strong>A</strong> micro-isolations, <strong>B</strong> clean-CAS topologies, <strong>C/D</strong> <code>4-vCPU</code> scaling and 4-PR swarms, and <strong>E</strong> new <code>v0.2.0+</code> capabilities.)</em></p>
+<h3 id="11-evaluated-environments"><a class="header" href="#11-evaluated-environments">1.1 Evaluated Environments</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Environment</th><th style="text-align: left">Hardware / Runtime Configuration</th><th style="text-align: left">Execution &amp; Caching Model</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>GitHub Actions (<code>ubuntu-latest</code>, 8 VMs)</strong></td><td style="text-align: left">8 parallel ephemeral cloud VMs (<code>~32</code> aggregate vCPUs; <a href="https://github.com/fike/charlescd-bench-gha/pull/3"><code>charlescd-bench-gha#3</code></a>)</td><td style="text-align: left">Fresh VM per job + <code>actions/cache</code> restore/save over HTTPS</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Host (Unthrottled Baseline)</strong></td><td style="text-align: left">Linux <code>x86_64</code> (<code>Ubuntu 26.04.1 LTS</code>, kernel <code>7.0.0-48-generic</code>, 32 threads, AMD-V/KVM, NVMe), Firecracker <code>v1.18.0</code> (guest <code>6.1.102</code>)</td><td style="text-align: left">Local Control Plane + SQLite WAL &amp; SHA-256 CAS + <code>OverlayIsolatedRunner</code> (<code>fuse-overlayfs</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex <code>4-vCPU</code> Cgroup Parity</strong></td><td style="text-align: left">Control Plane and/or Pods throttled via <code>CPUQuota=400%</code> (<code>4 vCPUs</code>, <code>8 GiB</code> RAM per node)</td><td style="text-align: left">Removes 32-thread host bias for single-PR and 4-PR scaling (<code>Suites C &amp; D</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Kubernetes Cluster</strong></td><td style="text-align: left">Kubernetes <code>v1.35.6</code> (<code>containerd 2.1.6</code>), Kata <code>kata-deploy:4.4.0</code> (<code>kata-clh-runtime-rs</code>, guest <code>6.18.62</code>), <code>agent-sandbox v1.0.13</code></td><td style="text-align: left">Pool A persistent Pods (<code>emptyDir</code> L1 CAS, zero shared NFS) + Pool B Kata microVMs</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="12-evaluated-polyglot-workload-8-parallel-jobs"><a class="header" href="#12-evaluated-polyglot-workload-8-parallel-jobs">1.2 Evaluated Polyglot Workload (<code>8</code> Parallel Jobs)</a></h3>
+<p>All <code>v0.2.0+</code> suites run the exact same <strong>8-job CharlesCD DAG</strong> (<code>Go 1.26</code>, <code>Node 22</code>, <code>Java 17</code>, <code>Kotlin</code>, and AppSec scanning):</p>
+<ul>
+<li><strong><code>compass</code>, <code>gate</code>, <code>hermes</code></strong> (Go 1.26): build + <code>go test</code></li>
+<li><strong><code>butler-core</code></strong> (Node 22 / TypeScript): <code>npm ci &amp;&amp; npm run build</code> (own <code>inputs</code>: always exact-hashed)</li>
+<li><strong><code>butler-tests</code></strong> (Node 22 / <code>65</code> Jest tests): <code>depends_on: ["butler-core"]</code> with <code>ast_early_cutoff: { enabled: true, languages: ["typescript"] }</code></li>
+<li><strong><code>villager</code></strong> (Java 17 / Maven): <code>mvn -B -q test</code></li>
+<li><strong><code>moove</code></strong> (Kotlin + Java 17 / Maven): <code>mvn -B -q test-compile</code> (<code>6</code> submodules)</li>
+<li><strong><code>sast-uirapia</code></strong> (<code>uirapia v0.4.0</code>): static security, secrets, reachable SCA, and IaC scan across <code>3,373</code> upstream source files</li>
+</ul>
+<h3 id="13-plain-english-guide-to-the-metrics"><a class="header" href="#13-plain-english-guide-to-the-metrics">1.3 Plain-English Guide to the Metrics</a></h3>
+<blockquote class="blockquote-tag blockquote-tag-important">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>Important</p>
+<p><strong>Reading Speed vs. Compute Cost:</strong></p>
+<ul>
+<li>
+<p><strong>Wall-Clock E2E:</strong> How long a developer waits from submitting a patch until all DAG steps, policy checks, and provenance finish.</p>
+</li>
+<li>
+<p><strong>Total Job Time (Runner-Seconds):</strong> Sum of active step durations across all parallel jobs — the compute budget billed by cloud CI.</p>
+</li>
+<li>
+<p><strong>Pure Warm (<code>EXACT_CAS</code>, <code>0 ms</code> step compute):</strong> Unchanged inputs, command, and env replay immediately from the L2 Action Cache without launching a process.</p>
+</li>
+<li>
+<p><strong>Warm + Sound AST (<code>AST_EARLY_CUTOFF</code>, <code>0 ms</code> downstream test):</strong> When only comments or private code change inside an upstream library, the library rebuilds while <code>tree-sitter</code> proves public signatures match and skips downstream tests.</p>
+</li>
+<li>
+<p><strong>L1 CAS Delta Sync (<code>5.6 ms</code> E2E):</strong> Remote Pool A Pods reuse local <code>emptyDir</code> blobs and fetch only changed SHA-256 deltas via gRPC (<code>FetchBlobs</code> + <code>StepManifestFilter</code>), avoiding <code>git clone</code> and shared <code>RWX</code> NFS.</p>
+</li>
+</ul>
+</blockquote>
+<hr>
+<h2 id="2-5-commit-developer-workflow-ab-v020-8-jobs"><a class="header" href="#2-5-commit-developer-workflow-ab-v020-8-jobs">2. 5-Commit Developer Workflow A/B (<code>v0.2.0+</code>, 8 Jobs)</a></h2>
+<p>This benchmark replays a realistic 5-commit loop against persistent local Control Plane CAS (<code>OverlayIsolatedRunner --kernel-isolation off</code>) versus fresh GitHub Actions runners (<code>ubuntu-latest</code>, 8 VMs).</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="./assets/benchmark-sumex-vs-gha-direct.svg" alt="Direct 1x1 Comparison: GitHub Actions vs Sumex (8 Jobs)"><span class="img-wrapper"><img src="./assets/benchmark-sumex-vs-gha-direct.svg" alt="Direct 1x1 Comparison: GitHub Actions vs Sumex (8 Jobs)"></span></label></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Commit / Scenario</th><th style="text-align: right"><code>v0.1.0</code> GHA (<code>7j</code>)</th><th style="text-align: right"><code>v0.1.0</code> Sumex (<code>7j</code>)</th><th style="text-align: right"><code>v0.2.0+</code> GHA (<code>8j</code>)</th><th style="text-align: right"><code>v0.2.0+</code> Sumex (<code>8j</code>)</th><th style="text-align: center">Speedup vs. GHA <code>v0.2.0+</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>c1</code> · Cold Full Build</strong> (first run, empty CAS)</td><td style="text-align: right">80.0 s</td><td style="text-align: right">20.20 s</td><td style="text-align: right"><strong>121.0 s</strong> (<code>444.0 s</code> job)</td><td style="text-align: right"><strong>29.02 s</strong> (<code>63.84 s</code> job)</td><td style="text-align: center"><strong>4.2× wall / 7.0× job</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>c2</code> · Targeted Go Fix</strong> (edited <code>gate/cmd/main.go</code>)</td><td style="text-align: right">104.0 s</td><td style="text-align: right">2.38 s</td><td style="text-align: right"><strong>104.0 s</strong> (<code>273.0 s</code> job)</td><td style="text-align: right"><strong>1.17 s</strong> (<code>1.10 s</code> job)</td><td style="text-align: center"><strong>88.9× wall / 248× job</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>c3</code> · Pure Warm</strong> (edited <code>README.md</code>, <code>8/8 EXACT_CAS</code>)</td><td style="text-align: right">116.0 s</td><td style="text-align: right">1.16 s</td><td style="text-align: right"><strong>135.0 s</strong>* (<code>391.0 s</code> job)</td><td style="text-align: right"><strong>0.27 s</strong> (<code>0.09 s</code> repeat)</td><td style="text-align: center"><strong>500× wall / ∞ job</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>c4</code> · Warm + Sound AST #1</strong> (<code>butler/src/main.ts</code> comment)</td><td style="text-align: right">85.0 s</td><td style="text-align: right">18.69 s</td><td style="text-align: right"><strong>106.0 s</strong> (<code>281.0 s</code> job)</td><td style="text-align: right"><strong>8.46 s</strong> (<code>8.17 s</code> job)</td><td style="text-align: center"><strong>12.5× wall / 34.4× job</strong></td></tr>
+<tr><td style="text-align: left"><strong><code>c5</code> · Warm + Sound AST #2</strong> (<code>butler/src/main.ts</code> comment)</td><td style="text-align: right">98.0 s</td><td style="text-align: right">1.79 s</td><td style="text-align: right"><strong>142.0 s</strong> (<code>303.0 s</code> job)</td><td style="text-align: right"><strong>8.41 s</strong> (<code>8.14 s</code> job)</td><td style="text-align: center"><strong>16.9× wall / 37.2× job</strong></td></tr>
+<tr><td style="text-align: left"><strong>Cumulative (<code>5</code> commits) · Wall-Clock Wait</strong></td><td style="text-align: right">483.0 s</td><td style="text-align: right">44.22 s</td><td style="text-align: right"><strong>608.0 s</strong> (<code>10m 08s</code>)</td><td style="text-align: right"><strong>47.33 s</strong></td><td style="text-align: center"><strong>12.8× faster wall</strong></td></tr>
+<tr><td style="text-align: left"><strong>Cumulative (<code>5</code> commits) · Total Job Time</strong></td><td style="text-align: right">~1,523 s</td><td style="text-align: right">68.46 s</td><td style="text-align: right"><strong>1,692.0 s</strong> (<code>28.2 min</code>)</td><td style="text-align: right"><strong>81.25 s</strong></td><td style="text-align: center"><strong>20.8× less compute</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p><em>*In <code>c3</code>, GHA’s <code>gate</code> job hit a transient <code>135.0 s</code> runner spike (<code>work=131 s</code>, <code>ovh=4 s</code>). During the original 5-commit capture, GHA <code>sast-uirapia</code> exited early in <code>4–11 s</code> due to missing <code>--strip-components=1</code>; after fixing extraction, the follow-up <code>8/8</code> green run passed <code>sast-uirapia</code> in <strong><code>7 s</code></strong> (no impact on the <code>104–142 s</code> critical path).</em></p>
+<p><strong>Soundness proof (no false-green skips):</strong></p>
+<ul>
+<li><strong>Internal comment (<code>butler/src/main.ts</code>):</strong> <code>5</code> unchanged services hit <code>EXACT_CAS</code> (<code>0 ms</code>); <code>butler-core</code> rebuilds (<code>7.93 s</code>); <strong><code>butler-tests</code> skips in <code>0 ms</code> (<code>AST_EARLY_CUTOFF</code>)</strong>.</li>
+<li><strong>NestJS framework class (<code>http-exception.filter.ts</code>, post-<code>#400</code> Fix <code>#5</code>):</strong> Comment edit skips <code>butler-tests</code> in <code>0 ms</code> (<strong><code>8.56 s</code></strong> local default <code>best-effort</code> / <strong><code>9.06 s</code></strong> K8s).</li>
+<li><strong>Breaking public export:</strong> Adding <code>export function benchSignatureProbe(): void {}</code> immediately invalidates <code>butler-tests</code> (<code>NONE</code>, runs live).</li>
+</ul>
+<hr>
+<h2 id="3-per-service-breakdown-where-every-second-goes"><a class="header" href="#3-per-service-breakdown-where-every-second-goes">3. Per-Service Breakdown (Where Every Second Goes)</a></h2>
+<p>On GitHub Actions, every warm job still allocates a fresh cloud VM, clones Git, and restores caches. On Sumex, unchanged services finish in <strong><code>0.00 s</code></strong>, and only the edited library (<code>butler-core</code>) plus fast live SAST execute during <code>c4</code>.</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="./assets/benchmark-services-warm-ast.svg" alt="Per-Service Breakdown: Warm + Sound AST Cycle (8 Jobs)"><span class="img-wrapper"><img src="./assets/benchmark-services-warm-ast.svg" alt="Per-Service Breakdown: Warm + Sound AST Cycle (8 Jobs)"></span></label></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Service (Stack)</th><th style="text-align: right">GHA Cold (<code>c1</code>, Work + Ovh)</th><th style="text-align: right">Sumex Cold (<code>c1</code>)</th><th style="text-align: right">GHA <code>c4</code> Total</th><th style="text-align: right">Sumex <code>c3</code> (Pure Warm)</th><th style="text-align: right">Sumex <code>c4</code> (Warm + AST)</th><th style="text-align: left">Sumex <code>c4</code> Cache Outcome</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong><code>moove</code></strong> (Kotlin/Java 17)</td><td style="text-align: right">93.0 s <em>(87 + 6)</em></td><td style="text-align: right"><strong>21.96 s</strong></td><td style="text-align: right">94.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>butler-core</code></strong> (Node 22 / TS)</td><td style="text-align: right">68.0 s <em>(61 + 7)</em></td><td style="text-align: right"><strong>12.55 s</strong></td><td style="text-align: right">38.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>7.93 s</strong></td><td style="text-align: left"><code>NONE</code> (own <code>inputs</code> changed)</td></tr>
+<tr><td style="text-align: left"><strong><code>butler-tests</code></strong> (Node 22 · 65 Jest)</td><td style="text-align: right">42.0 s <em>(36 + 6)</em></td><td style="text-align: right"><strong>15.53 s</strong></td><td style="text-align: right">59.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><strong><code>AST_EARLY_CUTOFF</code></strong></td></tr>
+<tr><td style="text-align: left"><strong><code>villager</code></strong> (Java 17 / Maven)</td><td style="text-align: right">75.0 s <em>(65 + 10)</em></td><td style="text-align: right"><strong>8.87 s</strong></td><td style="text-align: right">38.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>gate</code></strong> (Go 1.26)</td><td style="text-align: right">66.0 s <em>(59 + 7)</em></td><td style="text-align: right"><strong>1.18 s</strong></td><td style="text-align: right">18.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>compass</code></strong> (Go 1.26)</td><td style="text-align: right">51.0 s <em>(44 + 7)</em></td><td style="text-align: right"><strong>2.02 s</strong></td><td style="text-align: right">12.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>hermes</code></strong> (Go 1.26)</td><td style="text-align: right">42.0 s <em>(36 + 6)</em></td><td style="text-align: right"><strong>1.36 s</strong></td><td style="text-align: right">11.0 s</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: left"><code>EXACT_CAS</code></td></tr>
+<tr><td style="text-align: left"><strong><code>sast-uirapia</code></strong> (<code>v0.4.0</code>, 3,373 files)</td><td style="text-align: right">7.0 s* <em>(1 + 6)</em></td><td style="text-align: right"><strong>0.36 s</strong></td><td style="text-align: right">11.0 s*</td><td style="text-align: right"><strong>0.00 s</strong></td><td style="text-align: right"><strong>0.24 s</strong></td><td style="text-align: left">Live re-scan</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>*Original <code>c1</code>/<code>c4</code> GHA <code>sast-uirapia</code> exited <code>rc=127</code> before scanning; the fixed <code>8/8</code> green follow-up run completed <code>sast-uirapia</code> in <strong><code>7 s</code></strong> without altering the critical path.</em></p>
+<hr>
+<h2 id="4-clean-cas-deployment-topologies-local-hybrid--kubernetes"><a class="header" href="#4-clean-cas-deployment-topologies-local-hybrid--kubernetes">4. Clean-CAS Deployment Topologies (Local, Hybrid &amp; Kubernetes)</a></h2>
+<p>To compare topologies fairly with zero cross-PR cache carry-over (<strong>Suite B</strong>), CAS was wiped before every Cold run across all <strong>8 jobs</strong>. Post-fix Kubernetes runs used <strong>zero workarounds</strong> (no <code>MAVEN_OPTS</code> override, non-detached repo, UID <code>10001 → 1000</code> <code>safe.directory</code> fix).</p>
+<p><label class="checkbox-label"><input class="checkbox-img" type="checkbox"><img src="./assets/benchmark-topologies-overview.svg" alt="Sumex Deployment Topologies vs GitHub Actions (8-Job Cold Build)"><span class="img-wrapper"><img src="./assets/benchmark-topologies-overview.svg" alt="Sumex Deployment Topologies vs GitHub Actions (8-Job Cold Build)"></span></label></p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology / Mode</th><th style="text-align: right">Cold Wall-Clock (Job Time)</th><th style="text-align: right"><code>go_fix</code> Wall</th><th style="text-align: right">Pure Warm (<code>8/8 EXACT_CAS</code>)</th><th style="text-align: right">Warm + Sound AST</th><th style="text-align: left">Network / L1 Cache Telemetry</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>GitHub Actions (<code>ubuntu-latest</code>, 8 VMs)</strong></td><td style="text-align: right">121.00 s (<code>444.0 s</code>)</td><td style="text-align: right">104.0 s</td><td style="text-align: right">135.0 s*</td><td style="text-align: right">106.0 s (<code>281.0 s</code> job)</td><td style="text-align: left">8 fresh ephemeral VMs (<code>~32</code> vCPUs)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Local (<code>overlay</code>, <code>ki=off</code>)</strong></td><td style="text-align: right"><strong>29.02 s</strong> (<code>63.84 s</code>, <code>4.2×</code>)</td><td style="text-align: right"><strong>1.17 s</strong> (<code>88.9×</code>)</td><td style="text-align: right"><strong>0.27 s</strong> (<code>0.09 s</code> repeat)</td><td style="text-align: right"><strong>8.46 s</strong> (<code>12.5×</code>)</td><td style="text-align: left">Zero-network CoW (NestJS <code>8.56 s</code> default Landlock)</td></tr>
+<tr><td style="text-align: left"><strong>Sumex Distributed K8s (<code>3 Pool A Pods</code>)</strong></td><td style="text-align: right"><strong>36.63 s</strong> (<code>117.12 s</code>, <code>3.3×</code>)</td><td style="text-align: right"><strong>6.04 s</strong> (<code>17.2×</code>)</td><td style="text-align: right"><strong>0.34 s</strong> (<code>397×</code>, <code>0</code> blobs)</td><td style="text-align: right"><strong>9.68 s</strong> (<code>11.0×</code>)</td><td style="text-align: left">Cold: <strong><code>3,143</code> blobs</strong> (<code>3.2×</code> less vs <code>v0.1.0</code>); NestJS AST: <strong><code>9.06 s</code></strong>, <strong><code>3</code> fetched / <code>1,826</code> hits (<code>99.84%</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Sumex Hybrid (<code>Tier 0 + 3 Pool A Pods</code>)</strong></td><td style="text-align: right"><strong>42.44 s</strong> (<code>109.25 s</code>, <code>2.9×</code>)</td><td style="text-align: right"><strong>2.31 s</strong> (<code>45.0×</code>)</td><td style="text-align: right"><strong>0.18 s</strong> (<code>750×</code>)</td><td style="text-align: right"><strong>8.94 s</strong> (<code>11.9×</code>)</td><td style="text-align: left">Cold: <code>1,971</code> blobs (<code>5</code> local / <code>3</code> K8s); Warm/AST: <strong><code>0</code> blobs</strong></td></tr>
+<tr><td style="text-align: left"><strong>Sumex Compact K8s (<code>2 Pods · 8 vCPU</code>)</strong></td><td style="text-align: right"><strong>68.66 s</strong> (<code>105.19 s</code>, <code>1.8×</code>)</td><td style="text-align: right">—</td><td style="text-align: right">—</td><td style="text-align: right">—</td><td style="text-align: left">Just <strong><code>8</code> vCPUs</strong> beating <strong><code>~32</code> cloud vCPUs</strong> on GHA</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>*Transient <code>gate</code> runner spike on GHA (<code>135.0 s</code>). On standalone <code>overlay</code> with default <code>--kernel-isolation best-effort</code>, Cold <code>8/8</code> ran in <code>81.41 s</code> when Jest workers were unbounded (<code>#401</code>, resolved in Section 8).</em></p>
+<h3 id="why-3143-cold-blobs-beat-v010s-9966-by-32"><a class="header" href="#why-3143-cold-blobs-beat-v010s-9966-by-32">Why <code>3,143</code> Cold Blobs Beat <code>v0.1.0</code>’s <code>9,966</code> by <code>3.2×</code></a></h3>
+<p>In <code>v0.1.0</code>, every worker downloaded nearly the entire monorepo (<code>9,966</code> blobs across 3 Pods). In <code>v0.2.0+</code>, <strong><code>StepManifestFilter</code></strong> trims each worker manifest to files matching declared <code>inputs</code>, <code>interface_inputs</code>, lockfiles, <code>workdir</code>, and symlinks — cutting cold network volume <strong><code>3.2×</code> to <code>3,143</code> blobs</strong> (and cutting remote <code>sast-uirapia</code> to <code>43–44 ms</code>).</p>
+<blockquote class="blockquote-tag blockquote-tag-tip">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18" aria-hidden="true" focusable="false"><path d="M8 1.5c-2.363 0-4 1.69-4 3.75 0 .984.424 1.625.984 2.304l.214.253c.223.264.47.556.673.848.284.411.537.896.621 1.49a.75.75 0 0 1-1.484.211c-.04-.282-.163-.547-.37-.847a8.456 8.456 0 0 0-.542-.68c-.084-.1-.173-.205-.268-.32C3.201 7.75 2.5 6.766 2.5 5.25 2.5 2.31 4.863 0 8 0s5.5 2.31 5.5 5.25c0 1.516-.701 2.5-1.328 3.259-.095.115-.184.22-.268.319-.207.245-.383.453-.541.681-.208.3-.33.565-.37.847a.751.751 0 0 1-1.485-.212c.084-.593.337-1.078.621-1.489.203-.292.45-.584.673-.848.075-.088.147-.173.213-.253.561-.679.985-1.32.985-2.304 0-2.06-1.637-3.75-4-3.75ZM5.75 12h4.5a.75.75 0 0 1 0 1.5h-4.5a.75.75 0 0 1 0-1.5ZM6 15.25a.75.75 0 0 1 .75-.75h2.5a.75.75 0 0 1 0 1.5h-2.5a.75.75 0 0 1-.75-.75Z"></path></svg>Tip</p>
+<p><strong>Container Cold-Start Lesson (<code>v0.1.0</code> Tuning Retained in <code>v0.2.0+</code>):</strong> Read-only <code>/etc/ld.so.cache</code> (<code>java -version</code> <code>11.0 s → 0.26 s</code>) plus persistent <code>ToolchainCacheLayout</code> caches (including Maven 3.9+ <code>file-lock</code> + <code>file-gav</code> NameMapper) prevent cold dependency stalls while keeping step workspaces isolated in <code>emptyDir</code>.</p>
+</blockquote>
+<hr>
+<h2 id="5-controlled-4-vcpu-parity-multi-pr-swarms--isolation-overhead-suites-a-c--d"><a class="header" href="#5-controlled-4-vcpu-parity-multi-pr-swarms--isolation-overhead-suites-a-c--d">5. Controlled <code>4-vCPU</code> Parity, Multi-PR Swarms &amp; Isolation Overhead (<code>Suites A, C &amp; D</code>)</a></h2>
+<p>To remove 32-thread host advantages, every node and Pod in <code>Suites C &amp; D</code> was cgroup-throttled to <strong><code>4 vCPUs</code></strong> (<code>CPUQuota=400%</code>, <code>max_slots=1</code>, <code>8 GiB</code> RAM).</p>
+<h3 id="51-single-pr-cold-scaling-on-4-vcpu-nodes-c1--d3-8-jobs"><a class="header" href="#51-single-pr-cold-scaling-on-4-vcpu-nodes-c1--d3-8-jobs">5.1 Single-PR Cold Scaling on <code>4-vCPU</code> Nodes (<code>C1</code> &amp; <code>D3</code>, 8 Jobs)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology (<code>4 vCPUs/node</code>, <code>max_slots=1</code>)</th><th style="text-align: center">Total vCPUs</th><th style="text-align: right">Wall-Clock (Cold)</th><th style="text-align: right">Total Job Time</th><th style="text-align: center">Peak In-Flight / Queued</th><th style="text-align: center">vs. K8s <code>1W</code></th><th style="text-align: center">vs. Mono <code>4 vCPU</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Monolithic <code>4 vCPU</code> (<code>overlay</code>, <code>ki=off</code>)</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>78.44 s</strong></td><td style="text-align: right">190.31 s</td><td style="text-align: center">—</td><td style="text-align: center">1.22×</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker</strong></td><td style="text-align: center">4</td><td style="text-align: right"><strong>96.00 s</strong></td><td style="text-align: right">93.92 s</td><td style="text-align: center"><code>1 / 6</code></td><td style="text-align: center">1.00×</td><td style="text-align: center">0.82×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>2</code> Workers</strong></td><td style="text-align: center">8</td><td style="text-align: right"><strong>68.66 s</strong></td><td style="text-align: right">105.19 s</td><td style="text-align: center"><code>2 / 5</code></td><td style="text-align: center"><strong>1.40×</strong></td><td style="text-align: center"><strong>1.14×</strong></td></tr>
+<tr><td style="text-align: left"><strong>Hybrid <code>4 vCPU</code> + <code>1</code> Pool A Pod</strong></td><td style="text-align: center">8</td><td style="text-align: right"><strong>85.22 s</strong></td><td style="text-align: right">103.86 s</td><td style="text-align: center"><code>1 / 5</code></td><td style="text-align: center">1.13×</td><td style="text-align: center">0.92×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers</strong></td><td style="text-align: center">16</td><td style="text-align: right"><strong>60.91 s</strong></td><td style="text-align: right">127.16 s</td><td style="text-align: center"><code>4 / 3</code></td><td style="text-align: center"><strong>1.58×</strong></td><td style="text-align: center"><strong>1.29×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers</strong></td><td style="text-align: center">28</td><td style="text-align: right"><strong>60.14 s</strong></td><td style="text-align: right">135.27 s</td><td style="text-align: center"><code>7 / 0</code></td><td style="text-align: center"><strong>1.60×</strong></td><td style="text-align: center"><strong>1.30×</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Amdahl’s Law in plain English:</strong> A single PR can never finish faster than its longest chain of dependent steps. With <code>butler-core</code> → <code>butler-tests</code> running serially on <code>4 vCPUs</code>, single-PR cold latency hits a <strong><code>~60 s</code> floor</strong> at <code>4–7</code> workers — yet <strong><code>8</code> vCPUs (<code>68.66 s</code>) still beat GHA’s <code>~32</code> vCPUs (<code>121.0 s</code>) by <code>1.76×</code></strong>.</p>
+<h3 id="52-simultaneous-4-pr-concurrency-swarm-8-concurrent-jobs--c2--d4"><a class="header" href="#52-simultaneous-4-pr-concurrency-swarm-8-concurrent-jobs--c2--d4">5.2 Simultaneous 4-PR Concurrency Swarm (<code>8</code> Concurrent Jobs — <code>C2</code> &amp; <code>D4</code>)</a></h3>
+<p>Running four concurrent microservice PRs (<code>compass</code>, <code>gate</code>, <code>hermes</code>, <code>villager</code> + <code>4 × sast-uirapia</code>) turns extra worker capacity directly into multi-PR throughput:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Topology (<code>4 vCPUs/node</code>)</th><th style="text-align: right">Swarm Wall-Clock (4 PRs)</th><th style="text-align: right">Avg PR Latency</th><th style="text-align: right">Worst PR Latency</th><th style="text-align: center">Peak Queued</th><th style="text-align: center">Avg PR Speedup vs. <code>1W</code></th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>K8s <code>1</code> Worker (<code>4 vCPUs</code>)</strong></td><td style="text-align: right">12.40 s</td><td style="text-align: right">9.44 s</td><td style="text-align: right">12.32 s</td><td style="text-align: center">7</td><td style="text-align: center">1.00×</td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>4</code> Workers (<code>16 vCPUs</code>)</strong></td><td style="text-align: right">11.99 s</td><td style="text-align: right"><strong>7.27 s</strong></td><td style="text-align: right">11.75 s</td><td style="text-align: center">4</td><td style="text-align: center"><strong>1.30×</strong></td></tr>
+<tr><td style="text-align: left"><strong>K8s <code>7</code> Workers (<code>28 vCPUs</code>)</strong></td><td style="text-align: right">12.83 s</td><td style="text-align: right">9.71 s</td><td style="text-align: right">12.68 s</td><td style="text-align: center">1</td><td style="text-align: center"><code>0.97×</code> <em>(cold <code>GOCACHE</code> on new Pods)</em></td></tr>
+<tr><td style="text-align: left"><strong>Monolithic <code>4 vCPU</code> (<code>overlay</code>)</strong></td><td style="text-align: right"><strong>10.24 s</strong></td><td style="text-align: right"><strong>5.28 s</strong></td><td style="text-align: right">10.22 s</td><td style="text-align: center">0</td><td style="text-align: center">— <em>(local <code>4-vCPU</code> baseline)</em></td></tr>
+<tr><td style="text-align: left"><strong>Hybrid <code>4 vCPU</code> + <code>3</code> Pool A Pods</strong></td><td style="text-align: right"><strong>10.72 s</strong></td><td style="text-align: right"><strong>5.53 s</strong></td><td style="text-align: right">10.64 s</td><td style="text-align: center">4</td><td style="text-align: center"><strong>1.71×</strong> <em>(Go PRs <strong><code>1.58–1.81 s</code></strong>)</em></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="53-per-step-sandbox-isolation--elastic-burst-suite-a-post-fix-5-runsmetric"><a class="header" href="#53-per-step-sandbox-isolation--elastic-burst-suite-a-post-fix-5-runsmetric">5.3 Per-Step Sandbox Isolation &amp; Elastic Burst (<code>Suite A</code>, Post-Fix, 5 Runs/Metric)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Execution Mode / Sandbox Layer</th><th style="text-align: left">Kernel / Isolation</th><th style="text-align: right">Avg E2E (Min–Max)</th><th style="text-align: right">Boot / Claim</th><th style="text-align: left">Measured Telemetry</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Local (<code>--kernel-isolation off</code>)</strong></td><td style="text-align: left">Host process</td><td style="text-align: right"><strong>3.8 ms</strong> (3–6 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>EXACT_CAS = 2 ms</code></td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool A — Warm L1 Delta Sync</strong></td><td style="text-align: left">Pod + <code>emptyDir</code></td><td style="text-align: right"><strong>5.6 ms</strong> (4–8 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>1</code> blob / <code>10</code> L1 hits, 100% hash affinity <em>(cold 11 blobs: <code>55.0 ms</code>; fan-out <code>3×250 ms</code>: <code>300.0 ms</code>)</em></td></tr>
+<tr><td style="text-align: left"><strong>Overlay (<code>--kernel-isolation off</code>)</strong></td><td style="text-align: left">Host <code>fuse-overlayfs</code></td><td style="text-align: right"><strong>24.8 ms</strong> (24–26 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>EXACT_CAS = 3 ms</code> <em>(audit/provenance/diff checks included)</em></td></tr>
+<tr><td style="text-align: left"><strong><code>FirecrackerRunner</code> (<code>v1.18.0</code>, post-fix)</strong></td><td style="text-align: left">Hardware KVM (<code>6.1.102</code>)</td><td style="text-align: right"><strong>61.2 ms</strong> (51–68 ms)</td><td style="text-align: right"><strong>4.8 ms</strong></td><td style="text-align: left"><code>EXACT_CAS = 3 ms</code>; <code>sleep 1</code> = <code>1,053 ms</code> (no premature EOF)</td></tr>
+<tr><td style="text-align: left"><strong>Local (<code>--kernel-isolation best-effort</code>)</strong></td><td style="text-align: left">Landlock + <code>seccomp</code> + cgroup</td><td style="text-align: right"><strong>72.4 ms</strong> (66–75 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left"><code>+68.6 ms</code> Linux kernel sandbox overhead (<code>EXACT_CAS = 3 ms</code>)</td></tr>
+<tr><td style="text-align: left"><strong>Overlay (<code>--kernel-isolation best-effort</code>)</strong></td><td style="text-align: left">CoW + Landlock + <code>seccomp</code></td><td style="text-align: right"><strong>97.4 ms</strong> (93–102 ms)</td><td style="text-align: right"><code>0 ms</code></td><td style="text-align: left">Default Linux mode (<code>EXACT_CAS = 4 ms</code>)</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool B — Kata Single-Use</strong></td><td style="text-align: left">Ephemeral VM (<code>6.18.62</code>)</td><td style="text-align: right"><strong>114.4 ms</strong> (111–121 ms)</td><td style="text-align: right"><strong>28.0 ms</strong> (26–32 ms)</td><td style="text-align: left"><strong><code>2.9×</code></strong> faster than <code>337.1 ms</code> <code>kubectl</code> claim; 5 unique VMs</td></tr>
+<tr><td style="text-align: left"><strong>K8s Pool B — Run-Scoped Lease (<code>#245</code>)</strong></td><td style="text-align: left">Reused VM per <code>run_id</code></td><td style="text-align: right"><strong>186.0 ms</strong> (3 steps)</td><td style="text-align: right"><code>h1=70 ms</code>, <strong><code>h2=0 ms</code></strong>, <strong><code>h3=0 ms</code></strong></td><td style="text-align: left"><code>risk=HIGH</code>; zero claim overhead on steps 2..N</td></tr>
+<tr><td style="text-align: left"><strong>Model C — Burst (<code>8 × 350 ms</code>)</strong></td><td style="text-align: left"><code>1</code> fixed / <code>1→4</code> live / <code>4</code> warm</td><td style="text-align: right"><strong>3,058 / 1,535 / 724.7 ms</strong></td><td style="text-align: right">Live Pod join</td><td style="text-align: left"><strong><code>1.99×</code></strong> live scale-out; <strong><code>4.22×</code></strong> pre-warmed</td></tr>
+</tbody>
+</table>
+</div>
+<p><em>(See <a href="./RFC-002-DISTRIBUTED-K8S.html">RFC-002: Distributed Workers &amp; Multi-Tier Kubernetes</a> for consistent-hash routing and gRPC wire details.)</em></p>
+<hr>
+<h2 id="6-new-v020-capabilities-benchmark-suite-e"><a class="header" href="#6-new-v020-capabilities-benchmark-suite-e">6. New <code>v0.2.0+</code> Capabilities Benchmark (<code>Suite E</code>)</a></h2>
+<p>Beyond raw CI job speed, <code>v0.2.0+</code> adds multi-language semantic caching, zero-PVC Rust acceleration inside air-gapped Kata VMs, stacked merge-queue validation, fast-lane scheduling, and polyglot log distillation.</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Capability</th><th style="text-align: left">Test Scenario</th><th style="text-align: left">Result</th><th style="text-align: left">Practical Developer Impact</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>5-Language Sound <code>AST_EARLY_CUTOFF</code></strong></td><td style="text-align: left"><code>10</code>-step repo (<code>Rust</code>, <code>TS/TSX</code>, <code>Python</code>, <code>Go</code>, <code>Java</code>)</td><td style="text-align: left"><strong><code>5/5</code> hit <code>0 ms</code></strong> (<code>106 ms</code>) / <strong><code>5/5</code> invalidate</strong> (<code>218 ms</code>)</td><td style="text-align: left">Private edits skip downstream tests safely in all 5 languages</td></tr>
+<tr><td style="text-align: left"><strong>Pool B Kata RO <code>sccache</code> WebDAV (<code>RFC-003</code>)</strong></td><td style="text-align: left">25 Rust crates offline in ephemeral Kata VM</td><td style="text-align: left"><strong><code>4.71 s</code></strong> vs. <code>12.07 s</code> cold (<strong><code>2.56×</code> E2E / <code>2.76×</code> step</strong>)</td><td style="text-align: left"><code>25/25</code> cache hits, <code>0</code> new misses, strictly read-only</td></tr>
+<tr><td style="text-align: left"><strong>Stacked <code>SpeculativeMergeQueue</code> (<code>#67</code>, <code>#303</code>)</strong></td><td style="text-align: left"><code>3 × 500 ms</code> compatible concurrent patches</td><td style="text-align: left"><strong><code>633.1 ms</code></strong> vs. <code>1,826.4 ms</code> seq (<strong><code>2.88×</code> faster</strong>)</td><td style="text-align: left">Tests stacked PR batches concurrently instead of one by one</td></tr>
+<tr><td style="text-align: left"><strong>Cross-Run <code>concurrency_limits</code> + Fast-Lane (<code>#396</code>)</strong></td><td style="text-align: left"><code>2 × 1 s</code> heavy runs + concurrent <code>priority: "fast"</code></td><td style="text-align: left">Heavy waits <strong><code>1,075 ms</code></strong>; fast waits <strong><code>10 ms</code></strong> (<code>208 ms</code> E2E)</td><td style="text-align: left">Quick lint/docs checks never get stuck behind heavy builds</td></tr>
+<tr><td style="text-align: left"><strong><code>sumex-distill</code> Log Compression (<code>#68</code>)</strong></td><td style="text-align: left">Real compiler &amp; test failures</td><td style="text-align: left"><strong><code>maven 95.6%</code></strong>, <strong><code>cargo 94.6%</code></strong>, <strong><code>tsc 88.7%</code></strong>, <strong><code>jest 75.3%</code></strong>, <strong><code>sarif 49.9%</code></strong></td><td style="text-align: left">Sends compact JSON + AST snippets to humans and AI agents</td></tr>
+</tbody>
+</table>
+</div>
+<hr>
+<h2 id="7-what-changed-from-v010-to-v020-speed-soundness--security"><a class="header" href="#7-what-changed-from-v010-to-v020-speed-soundness--security">7. What Changed from <code>v0.1.0</code> to <code>v0.2.0+</code> (Speed, Soundness &amp; Security)</a></h2>
+<p>Comparing <code>v0.1.0</code> and <code>v0.2.0+</code> side by side highlights deliberate engineering trade-offs rather than regressions:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Dimension</th><th style="text-align: right"><code>v0.1.0</code> Baseline</th><th style="text-align: right"><code>v0.2.0+</code> Post-Fix</th><th style="text-align: left">Why It Changed (Plain English)</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Targeted Go Fix (<code>c2</code>)</strong></td><td style="text-align: right"><code>2.38 s</code></td><td style="text-align: right"><strong><code>1.17 s</code> (<code>2.0×</code> faster)</strong></td><td style="text-align: left">Faster planning, indexing, and cache dispatch</td></tr>
+<tr><td style="text-align: left"><strong>Pure Warm (<code>c3</code>, <code>README.md</code>)</strong></td><td style="text-align: right"><code>1.16 s</code></td><td style="text-align: right"><strong><code>0.27 s</code></strong> (<code>0.09 s</code> repeat, <strong><code>4.3×</code> faster</strong>)</td><td style="text-align: left">Instant <code>8/8 EXACT_CAS</code> replay with zero worker launches</td></tr>
+<tr><td style="text-align: left"><strong>Warm + AST TypeScript Edit (<code>c4</code>)</strong></td><td style="text-align: right"><code>0.85 s</code> <em>(unsound self-skip)</em></td><td style="text-align: right"><strong><code>8.46 s</code></strong> <em>(sound <code>butler-core</code> rebuild)</em></td><td style="text-align: left">Fixes <code>#63</code>: edited library always rebuilds; <code>65</code> Jest tests skip in <code>0 ms</code></td></tr>
+<tr><td style="text-align: left"><strong>K8s 3-Pod Cold Network Volume</strong></td><td style="text-align: right"><code>9,966</code> blobs</td><td style="text-align: right"><strong><code>3,143</code> blobs (<code>3.2×</code> less)</strong></td><td style="text-align: left"><code>StepManifestFilter</code> sends only files each step declares</td></tr>
+<tr><td style="text-align: left"><strong>5-Commit Speedup vs. GHA</strong></td><td style="text-align: right"><code>10.9×</code> wall (<code>44.22 vs 483 s</code>)</td><td style="text-align: right"><strong><code>12.8×</code> wall (<code>47.33 vs 608 s</code>)</strong></td><td style="text-align: left">Faster warm/incremental steps widen the real-world gap vs. GHA</td></tr>
+<tr><td style="text-align: left"><strong>Synthetic <code>/bin/true</code> Isolation</strong></td><td style="text-align: right"><code>4.4–53.6 ms</code></td><td style="text-align: right"><strong><code>5.6–114.4 ms</code></strong> (<code>+1–60 ms</code>)</td><td style="text-align: left">Real SLSA/audit checks + Linux Landlock/<code>seccomp</code> (<code>&lt; 0.5%</code> on real builds); Pool B Lease cuts steps 2..N to <strong><code>0 ms</code></strong></td></tr>
+</tbody>
+</table>
+</div>
+<ul>
+<li><strong>Speed improved where developers wait most:</strong> Untouched docs edits (<code>0.09–0.34 s</code>), targeted Go fixes (<code>1.17 s</code>), and K8s cold syncs (<code>3.2×</code> fewer blobs) all got dramatically faster.</li>
+<li><strong>Soundness replaced unsafe shortcuts:</strong> Never trusting an edited package to skip its own build costs <code>~7.9 s</code> on <code>butler-core</code> while still skipping <code>65</code> Jest tests (<code>59 s</code> on GHA) in <code>0 ms</code>.</li>
+<li><strong>Security hardening stayed cheap:</strong> Real sandboxing, hash-chained audit logging, and SLSA v1.0 provenance add milliseconds on <code>/bin/true</code> — negligible on real builds, and offset on multi-step Kata runs by <strong><code>0 ms</code> lease reuse</strong> and <strong><code>2.56×</code> RO <code>sccache</code></strong>.</li>
+</ul>
+<hr>
+<h2 id="8-ecosystem-comparison-threats-to-validity--key-takeaways"><a class="header" href="#8-ecosystem-comparison-threats-to-validity--key-takeaways">8. Ecosystem Comparison, Threats to Validity &amp; Key Takeaways</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Dimension</th><th style="text-align: left">GitHub Actions (Hosted)</th><th style="text-align: left">GitHub ARC (Self-Hosted K8s)</th><th style="text-align: left">Tekton / Woodpecker</th><th style="text-align: left">Sumex (<code>v0.2.0+</code>)</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><strong>Operational Model</strong></td><td style="text-align: left">Zero-ops cloud SaaS</td><td style="text-align: left">Self-hosted K8s runner controller</td><td style="text-align: left">Self-hosted K8s CRDs / containers</td><td style="text-align: left">Self-hosted Control Plane + optional Pool A/B K8s</td></tr>
+<tr><td style="text-align: left"><strong>Uncommitted Diff / MCP Loop</strong></td><td style="text-align: left">Requires commit + push</td><td style="text-align: left">Requires commit + push</td><td style="text-align: left">Webhook / commit driven</td><td style="text-align: left"><strong>Sub-second local TUI (<code>sumex watch</code>) &amp; <code>/mcp</code></strong></td></tr>
+<tr><td style="text-align: left"><strong>Unchanged Warm Service Cost</strong></td><td style="text-align: left"><code>10–22 s</code> VM boot + checkout + cache</td><td style="text-align: left">Seconds (Pod schedule + <code>git fetch</code>)</td><td style="text-align: left">Container boot + PVC mount</td><td style="text-align: left"><strong><code>0 ms</code> (<code>EXACT_CAS</code>)</strong></td></tr>
+<tr><td style="text-align: left"><strong>AST Semantic Early Cutoff</strong></td><td style="text-align: left">None</td><td style="text-align: left">None</td><td style="text-align: left">None</td><td style="text-align: left"><strong><code>tree-sitter</code> across 5 languages (Rust, TS/TSX, Python, Go, Java)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Shared Filesystem Requirement</strong></td><td style="text-align: left">None</td><td style="text-align: left">Ephemeral disk / optional PVC</td><td style="text-align: left">Often relies on <code>RWX</code> PVCs</td><td style="text-align: left"><strong>None (<code>FetchBlobs</code> delta sync, <code>5.6 ms</code> warm, <code>3,143</code> cold blobs)</strong></td></tr>
+<tr><td style="text-align: left"><strong>Risk-Tiered Sandbox Routing</strong></td><td style="text-align: left">Dedicated cloud VM per job</td><td style="text-align: left">Uniform Pod / Kata scale set</td><td style="text-align: left">Container per task/step</td><td style="text-align: left"><strong>Per-step: Overlay / Pool A / Firecracker / Kata Pool B</strong></td></tr>
+<tr><td style="text-align: left"><strong>AI Agent Diagnostics</strong></td><td style="text-align: left">Raw console text</td><td style="text-align: left">Raw console text</td><td style="text-align: left">Raw console text</td><td style="text-align: left"><strong>Structured JSON (<code>75%–95.6%</code> cut on build/test logs)</strong></td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="threats-to-validity--known-limitations"><a class="header" href="#threats-to-validity--known-limitations">Threats to Validity &amp; Known Limitations</a></h3>
+<ol>
+<li><strong>Single-Host Loopback vs. Multi-Node Clusters:</strong> All K8s suites ran on one 32-thread NVMe host. Cross-rack clusters add physical network latency to first-time Cold transfers (<code>3,143</code> blobs), while Warm/AST edits move only <code>0–111</code> blobs (<code>3</code> on NestJS AST).</li>
+<li><strong>Workstation IPC vs. Multi-Tenant Cloud VMs:</strong> <code>Suites C &amp; D</code> cgroup-throttled Sumex nodes (<code>CPUQuota=400%</code>), showing <strong><code>8</code> total vCPUs (<code>68.66 s</code>) beating <code>~32</code> cloud vCPUs (<code>121.0 s</code>) by <code>1.76×</code></strong>.</li>
+<li><strong>Resolved <code>#401</code> — Jest Slowdown Under Default <code>--kernel-isolation best-effort</code>:</strong> Controlled toggles on a 32-thread Ubuntu 26.04 host (<code>butler-tests</code>, <code>65</code> Jest tests, <code>resources: { vcpus: 4, memory_mb: 2048 }</code>) proved Landlock + <code>seccomp-bpf</code> add <code>&lt; 3%</code> overhead; the slowdown came from <code>cgroups v2</code> <code>cpu.max=4</code> + <code>memory.max=2048 MiB</code> colliding with Jest’s <code>31</code> unbounded workers (<code>6,386 MiB</code> peak). Passing <code>--maxWorkers=4</code> (or <code>2</code>) restores near-parity speed under full <code>best-effort</code> isolation:</li>
+</ol>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Controlled Mode (<code>butler-tests</code>, <code>65</code> Jest tests)</th><th style="text-align: right">E2E / Jest-Only</th><th style="text-align: left">Peak RAM / Notes</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>overlay</code> + <code>ki=off</code> (default <code>31</code> workers)</td><td style="text-align: right"><code>13.89 s</code> / <code>9.55 s</code></td><td style="text-align: left"><code>6,386 MiB</code> peak, <code>0</code> throttles</td></tr>
+<tr><td style="text-align: left"><code>overlay</code> + Landlock <code>abi-v8</code> + <code>seccomp</code> only (cgroups degraded)</td><td style="text-align: right"><code>13.35 s</code> / —</td><td style="text-align: left"><code>&lt; 3%</code> delta vs <code>ki=off</code></td></tr>
+<tr><td style="text-align: left"><code>cgroups v2</code> <code>cpu.max=4</code> only (<code>31</code> workers)</td><td style="text-align: right">— / <code>38.09 s</code></td><td style="text-align: left"><code>4.0×</code> slower, <code>345</code> throttles (<code>720.6 s</code>)</td></tr>
+<tr><td style="text-align: left"><code>cgroups v2</code> <code>memory.max=2048 MiB</code> (<code>31</code> workers)</td><td style="text-align: right"><code>exit=-1</code> (<code>11.02 s</code>)</td><td style="text-align: left">OOM-killed (<code>memory.oom.group=1</code>; <code>234</code> OOM events standalone)</td></tr>
+<tr><td style="text-align: left"><code>overlay</code> + <code>best-effort</code> FULL + <strong><code>--maxWorkers=4</code></strong></td><td style="text-align: right"><strong><code>15.24 s</code> / <code>10.87 s</code></strong></td><td style="text-align: left"><code>1,829 MiB</code> peak, <code>0</code> OOMs (<code>1.10×</code> vs <code>ki=off</code>)</td></tr>
+<tr><td style="text-align: left"><code>overlay</code> + <code>best-effort</code> FULL + <strong><code>--maxWorkers=2</code></strong></td><td style="text-align: right"><strong><code>14.86 s</code> / <code>10.06 s</code></strong></td><td style="text-align: left"><code>1,018 MiB</code> peak, <code>0</code> OOMs (<code>1.07×</code> vs <code>ki=off</code>)</td></tr>
+<tr><td style="text-align: left"><code>overlay</code> + <code>ki=off</code> + <strong><code>--maxWorkers=4</code></strong></td><td style="text-align: right"><strong><code>11.94 s</code> / <code>6.98 s</code></strong></td><td style="text-align: left">Faster than <code>31</code> unbounded workers</td></tr>
+</tbody>
+</table>
+</div>
+<p><strong>Repeatable check:</strong> Compare <code>sumex-server --runner overlay --kernel-isolation off</code> against <code>--kernel-isolation best-effort</code> (and <code>--sandbox-cgroup-parent /nonexistent</code> to isolate Landlock + <code>seccomp-bpf</code>) with and without <code>--maxWorkers=4</code>. <code>sumex validate</code> now warns on unbounded Jest steps (<code>UNBOUNDED_JEST_WORKERS</code>).
+4. <strong>GHA Reference Variance:</strong> The original 5-commit capture omitted <code>--strip-components=1</code> on the <code>uirapia v0.4.0</code> tarball (<code>sast-uirapia</code> exited in <code>4–11 s</code>; fixed follow-up run passed <code>8/8</code> with <code>sast-uirapia</code> in <strong><code>7 s</code></strong>), and <code>c3</code> captured a hosted-runner spike (<code>gate</code> <code>135 s</code> vs. <code>10–18 s</code> typical).
+5. <strong>KVM &amp; Pipeline Portability:</strong> Sumex runs <code>.sumex/pipeline.ts</code> inside <code>oxc + rquickjs</code> (not Marketplace JS Actions). Firecracker/Kata require Linux <code>/dev/kvm</code>; hosts without KVM fall back cleanly to <code>overlay</code> or containers.</p>
+<h3 id="key-takeaways"><a class="header" href="#key-takeaways">Key Takeaways</a></h3>
+<ol>
+<li><strong>Pure Warm loops collapse to sub-second:</strong> Untouched docs edits finish in <strong><code>0.09–0.34 s</code></strong> (<code>500×</code> faster than GHA), and single-service Go fixes take <strong><code>1.17 s</code></strong> (<code>88.9×</code> faster wall, <code>248×</code> less compute).</li>
+<li><strong>Sound AST cutoff protects correctness and speed:</strong> Editing a comment in TypeScript or NestJS rebuilds only the edited library (<code>~8 s</code>) while skipping <strong><code>65</code> Jest tests in <code>0 ms</code></strong> across all 5 supported languages.</li>
+<li><strong><code>StepManifestFilter</code> &amp; <code>RFC-003</code> slash cluster overhead:</strong> K8s cold network transfers dropped <strong><code>3.2×</code></strong> (<code>9,966 → 3,143</code> blobs) with <strong><code>99.84%</code></strong> warm L1 reuse, and remote RO <code>sccache</code> accelerates air-gapped Kata Rust builds <strong><code>2.56×</code></strong>.</li>
+<li><strong>Tiered isolation stays fast and zero-trust:</strong> Trusted loops run in <strong><code>5.6–24.8 ms</code></strong> (Pool A / Overlay), while untrusted or <code>release</code> jobs isolate in Firecracker (<code>61.2 ms</code> / <code>4.8 ms</code> restore) or Kata microVMs (<code>114.4 ms</code> / <strong><code>0 ms</code></strong> steps 2..N).</li>
+</ol>
+
+                    </main>
+
+                    <nav class="nav-wrapper" aria-label="Page navigation">
+                        <!-- Mobile navigation buttons -->
+                            <a rel="prev" href="reference/glossary.html" class="mobile-nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                            </a>
+
+                            <a rel="next prefetch" href="explanation/roadmap.html" class="mobile-nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                                <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                            </a>
+
+                        <div style="clear: both"></div>
+                    </nav>
+                </div>
+            </div>
+
+            <nav class="nav-wide-wrapper" aria-label="Page navigation">
+                    <a rel="prev" href="reference/glossary.html" class="nav-chapters previous" title="Previous chapter" aria-label="Previous chapter" aria-keyshortcuts="Left">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M41.4 233.4c-12.5 12.5-12.5 32.8 0 45.3l160 160c12.5 12.5 32.8 12.5 45.3 0s12.5-32.8 0-45.3L109.3 256 246.6 118.6c12.5-12.5 12.5-32.8 0-45.3s-32.8-12.5-45.3 0l-160 160z"/></svg></span>
+                    </a>
+
+                    <a rel="next prefetch" href="explanation/roadmap.html" class="nav-chapters next" title="Next chapter" aria-label="Next chapter" aria-keyshortcuts="Right">
+                        <span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M278.6 233.4c12.5 12.5 12.5 32.8 0 45.3l-160 160c-12.5 12.5-32.8 12.5-45.3 0s-12.5-32.8 0-45.3L210.7 256 73.4 118.6c-12.5-12.5-12.5-32.8 0-45.3s32.8-12.5 45.3 0l160 160z"/></svg></span>
+                    </a>
+            </nav>
+
+        </div>
+
+        <template id=fa-eye><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 576 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M288 32c-80.8 0-145.5 36.8-192.6 80.6C48.6 156 17.3 208 2.5 243.7c-3.3 7.9-3.3 16.7 0 24.6C17.3 304 48.6 356 95.4 399.4C142.5 443.2 207.2 480 288 480s145.5-36.8 192.6-80.6c46.8-43.5 78.1-95.4 93-131.1c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C433.5 68.8 368.8 32 288 32zM432 256c0 79.5-64.5 144-144 144s-144-64.5-144-144s64.5-144 144-144s144 64.5 144 144zM288 192c0 35.3-28.7 64-64 64c-11.5 0-22.3-3-31.6-8.4c-.2 2.8-.4 5.5-.4 8.4c0 53 43 96 96 96s96-43 96-96s-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6z"/></svg></span></template>
+        <template id=fa-eye-slash><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M38.8 5.1C28.4-3.1 13.3-1.2 5.1 9.2S-1.2 34.7 9.2 42.9l592 464c10.4 8.2 25.5 6.3 33.7-4.1s6.3-25.5-4.1-33.7L525.6 386.7c39.6-40.6 66.4-86.1 79.9-118.4c3.3-7.9 3.3-16.7 0-24.6c-14.9-35.7-46.2-87.7-93-131.1C465.5 68.8 400.8 32 320 32c-68.2 0-125 26.3-169.3 60.8L38.8 5.1zM223.1 149.5C248.6 126.2 282.7 112 320 112c79.5 0 144 64.5 144 144c0 24.9-6.3 48.3-17.4 68.7L408 294.5c5.2-11.8 8-24.8 8-38.5c0-53-43-96-96-96c-2.8 0-5.6 .1-8.4 .4c5.3 9.3 8.4 20.1 8.4 31.6c0 10.2-2.4 19.8-6.6 28.3l-90.3-70.8zm223.1 298L373 389.9c-16.4 6.5-34.3 10.1-53 10.1c-79.5 0-144-64.5-144-144c0-6.9 .5-13.6 1.4-20.2L83.1 161.5C60.3 191.2 44 220.8 34.5 243.7c-3.3 7.9-3.3 16.7 0 24.6c14.9 35.7 46.2 87.7 93 131.1C174.5 443.2 239.2 480 320 480c47.8 0 89.9-12.9 126.2-32.5z"/></svg></span></template>
+        <template id=fa-copy><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M502.6 70.63l-61.25-61.25C435.4 3.371 427.2 0 418.7 0H255.1c-35.35 0-64 28.66-64 64l.0195 256C192 355.4 220.7 384 256 384h192c35.2 0 64-28.8 64-64V93.25C512 84.77 508.6 76.63 502.6 70.63zM464 320c0 8.836-7.164 16-16 16H255.1c-8.838 0-16-7.164-16-16L239.1 64.13c0-8.836 7.164-16 16-16h128L384 96c0 17.67 14.33 32 32 32h47.1V320zM272 448c0 8.836-7.164 16-16 16H63.1c-8.838 0-16-7.164-16-16L47.98 192.1c0-8.836 7.164-16 16-16H160V128H63.99c-35.35 0-64 28.65-64 64l.0098 256C.002 483.3 28.66 512 64 512h192c35.2 0 64-28.8 64-64v-32h-47.1L272 448z"/></svg></span></template>
+        <template id=fa-play><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M73 39c-14.8-9.1-33.4-9.4-48.5-.9S0 62.6 0 80V432c0 17.4 9.4 33.4 24.5 41.9s33.7 8.1 48.5-.9L361 297c14.3-8.7 23-24.2 23-41s-8.7-32.2-23-41L73 39z"/></svg></span></template>
+        <template id=fa-clock-rotate-left><span class=fa-svg><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true" focusable="false"><!--! Font Awesome Free 6.2.0 by @fontawesome - https://fontawesome.com License - https://fontawesome.com/license/free (Icons: CC BY 4.0, Fonts: SIL OFL 1.1, Code: MIT License) Copyright 2022 Fonticons, Inc. --><path d="M75 75L41 41C25.9 25.9 0 36.6 0 57.9V168c0 13.3 10.7 24 24 24H134.1c21.4 0 32.1-25.9 17-41l-30.8-30.8C155 85.5 203 64 256 64c106 0 192 86 192 192s-86 192-192 192c-40.8 0-78.6-12.7-109.7-34.4c-14.5-10.1-34.4-6.6-44.6 7.9s-6.6 34.4 7.9 44.6C151.2 495 201.7 512 256 512c141.4 0 256-114.6 256-256S397.4 0 256 0C185.3 0 121.3 28.7 75 75zm181 53c-13.3 0-24 10.7-24 24V256c0 6.4 2.5 12.5 7 17l72 72c9.4 9.4 24.6 9.4 33.9 0s9.4-24.6 0-33.9l-65-65V152c0-13.3-10.7-24-24-24z"/></svg></span></template>
+
+
+
+        <script>
+            window.playground_copyable = true;
+        </script>
+
+
+        <script src="elasticlunr-ef4e11c1.min.js"></script>
+        <script src="mark-09e88c2c.min.js"></script>
+        <script src="searcher-09f2665d.js"></script>
+
+        <script src="clipboard-1626706a.min.js"></script>
+        <script src="highlight-abc7f01d.js"></script>
+        <script src="book-609e4cb8.js"></script>
+
+        <!-- Custom JS scripts -->
+        <script src="theme/sumex-book-c1d048ce.js"></script>
+
+
+
+    </div>
+    </body>
+</html>

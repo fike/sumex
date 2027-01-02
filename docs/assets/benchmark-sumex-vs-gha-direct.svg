@@ -1,0 +1,109 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="652" viewBox="0 0 960 652" role="img" aria-labelledby="title desc">
+<title id="title">GitHub Actions vs Sumex Direct Comparison on CharlesCD (v0.2.0+, 8 Jobs)</title>
+<desc id="desc">Horizontal bar chart comparing GitHub Actions (ubuntu-latest, 8 VMs) against Sumex v0.2.0+ across 5 commits (c1 Cold, c2 Go Fix, c3 Pure Warm, c4 and c5 Warm + Sound AST) and cumulative Wall-Clock and Total Job Time on the 8-job CharlesCD monorepo.</desc>
+<rect width="960" height="652" rx="0" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+<text x="32" y="42" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="18" font-weight="700" fill="#0f172a">GitHub Actions vs Sumex — Direct 1×1 Comparison (CharlesCD, v0.2.0+)</text>
+<text x="32" y="64" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" fill="#475569">5-commit A/B sequence across 8 parallel jobs (Go, TS core-&gt;tests, Java, Kotlin, SAST)</text>
+<rect x="32" y="76" width="11" height="11" rx="2.5" fill="#475569"/>
+<text x="49" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">GitHub Actions (ubuntu-latest, 8 VMs)</text>
+<rect x="348" y="76" width="11" height="11" rx="2.5" fill="#0369a1"/>
+<text x="365" y="86" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Sumex Local Overlay (CAS + Sound AST + Uirapia v0.4.0)</text>
+<line x1="32" y1="98" x2="928" y2="98" stroke="#cbd5e1" stroke-width="1"/>
+<text x="32" y="120" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0f172a">1. Per-Commit End-to-End Latency (Wall-Clock, 0–145s scale)</text>
+<text x="32" y="147" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">c1 · Cold Build (8 jobs)</text>
+<text x="32" y="165" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">First full run, empty CAS</text>
+<rect x="304" y="137" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="137" width="308.76" height="12" rx="3" fill="#475569"/>
+<text x="802" y="147" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">121.0s</text>
+<rect x="304" y="154" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="154" width="74.05" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="164" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">29.02s</text>
+<rect x="816" y="139" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="156" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">4.2×</text>
+<text x="32" y="193" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">c2 · Targeted Go Fix (gate)</text>
+<text x="32" y="211" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Edited gate/cmd/main.go</text>
+<rect x="304" y="183" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="183" width="265.38" height="12" rx="3" fill="#475569"/>
+<text x="802" y="193" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">104.0s</text>
+<rect x="304" y="200" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="200" width="5.00" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="210" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">1.17s</text>
+<rect x="816" y="185" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="202" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">88.9×</text>
+<text x="32" y="239" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">c3 · Pure Warm (README)*</text>
+<text x="32" y="257" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">8/8 EXACT_CAS (0.09s repeat)</text>
+<rect x="304" y="229" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="229" width="344.48" height="12" rx="3" fill="#475569"/>
+<text x="802" y="239" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">135.0s</text>
+<rect x="304" y="246" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="246" width="5.00" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="256" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">0.27s</text>
+<rect x="816" y="231" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="248" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">500×</text>
+<text x="32" y="285" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">c4 · Warm + Sound AST #1</text>
+<text x="32" y="303" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">butler/src/main.ts comment</text>
+<rect x="304" y="275" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="275" width="270.48" height="12" rx="3" fill="#475569"/>
+<text x="802" y="285" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">106.0s</text>
+<rect x="304" y="292" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="292" width="21.59" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="302" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">8.46s</text>
+<rect x="816" y="277" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="294" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">12.5×</text>
+<text x="32" y="331" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">c5 · Warm + Sound AST #2</text>
+<text x="32" y="349" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">65 Jest skipped in 0 ms</text>
+<rect x="304" y="321" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="321" width="362.34" height="12" rx="3" fill="#475569"/>
+<text x="802" y="331" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">142.0s</text>
+<rect x="304" y="338" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="338" width="21.46" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="348" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">8.41s</text>
+<rect x="816" y="323" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="340" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">16.9×</text>
+<line x1="32" y1="370" x2="928" y2="370" stroke="#cbd5e1" stroke-width="1"/>
+<text x="32" y="390" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#0f172a">2. Cumulative 5-Commit Cycle &amp; Total Job Time (normalized: GHA = 100%)</text>
+<text x="32" y="425" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Total Wall-Clock Wait (5 commits)</text>
+<text x="32" y="443" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Cumulative CI wait time</text>
+<rect x="304" y="415" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="415" width="370.00" height="12" rx="3" fill="#475569"/>
+<text x="802" y="425" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">608.0s (10m 08s)</text>
+<rect x="304" y="432" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="432" width="28.80" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="442" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">47.33s</text>
+<rect x="816" y="417" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="434" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">12.8×</text>
+<text x="32" y="471" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Total Job Time (5 commits)</text>
+<text x="32" y="489" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">Sum of all runners/steps</text>
+<rect x="304" y="461" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="461" width="370.00" height="12" rx="3" fill="#475569"/>
+<text x="802" y="471" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">1692.0s (28.2m)</text>
+<rect x="304" y="478" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="478" width="17.77" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="488" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">81.25s</text>
+<rect x="816" y="463" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="480" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">20.8× less</text>
+<text x="32" y="517" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Total Job Time (c1 Cold · 8 jobs)</text>
+<text x="32" y="535" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">First build from empty CAS</text>
+<rect x="304" y="507" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="507" width="370.00" height="12" rx="3" fill="#475569"/>
+<text x="802" y="517" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">444.0s (7.4m)</text>
+<rect x="304" y="524" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="524" width="53.20" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="534" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">63.84s</text>
+<rect x="816" y="509" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="526" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">7.0× less</text>
+<text x="32" y="563" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#0f172a">Total Job Time (c4 Sound AST · 8 jobs)</text>
+<text x="32" y="581" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">butler-core + live SAST only</text>
+<rect x="304" y="553" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="553" width="370.00" height="12" rx="3" fill="#475569"/>
+<text x="802" y="563" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" fill="#475569">281.0s (4.7m)</text>
+<rect x="304" y="570" width="370" height="12" rx="3" fill="#f1f5f9"/>
+<rect x="304" y="570" width="10.76" height="12" rx="3" fill="#0369a1"/>
+<text x="802" y="580" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0369a1">8.17s</text>
+<rect x="816" y="555" width="112" height="26" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+<text x="872.0" y="572" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#0f172a">34.4× less</text>
+<line x1="32" y1="606" x2="928" y2="606" stroke="#cbd5e1" stroke-width="1"/>
+<text x="32" y="631" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#475569">8-job CharlesCD A/B (sound AST: butler-core -&gt; butler-tests) · *Transient GHA gate spike (135s)</text>
+<text x="928" y="631" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Inter, Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#0369a1">5/5 rounds won · 12.8× wall · Peak 500×</text>
+</svg>
