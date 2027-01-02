@@ -201,20 +201,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node.js 22
+      - name: Set up Node.js 24 (npm >= 11.5.1 for OIDC Trusted Publishing)
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "22"
+          node-version: "24"
           registry-url: https://registry.npmjs.org
 
-      - name: Test and publish @sumex/sdk with provenance
+      - name: Test and publish @sumex/sdk via OIDC Trusted Publishing
         working-directory: sdks/typescript
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           npm test
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
-            echo "::error::NPM_TOKEN secret is not configured; refusing to skip @sumex/sdk publish on release tag." >&2
-            exit 1
-          fi
           npm publish --provenance --access public
