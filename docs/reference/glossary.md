@@ -71,7 +71,7 @@ Interactive terminal UI powered by `ratatui` and launched via `sumex run --tui` 
 
 ### `VirtualWorkspace` & `WorkspaceFileIndex`
 Ephemeral isolated working tree created per patch by extracting `git archive <base_commit>` via `CachedWorkspaceProvider` (falling back to filtered directory copy outside Git), applying `unified_diff` + `extra_files` under `cap-std` confinement (blocking `GIT binary patch` and symlink escapes), and indexing regular files by SHA-256 (`WorkspaceFileIndex`).
-- **Scan behavior:** Performs an initial scan (pruning depth-1 `.git`, `target`, `node_modules`), updates deltas incrementally via `refresh_paths`, and re-scans after any DAG wave that executes a step live or restores cached `step.outputs`. See [Speculative Engine](../explanation/speculative-engine.md#2-virtual-workspaces-virtualworkspace--workspacefileindex).
+- **Scan behavior:** Performs an initial `64 KiB` streaming SHA-256 scan (pruning `.git`, `.sumex-data`, build `target`, and nested `package.json`-scoped `node_modules` with `Arc`-shared maps), updates deltas via `refresh_paths`, and re-scans after waves that run live or restore `step.outputs`. See [Speculative Engine](../explanation/speculative-engine.md#2-virtual-workspaces-virtualworkspace--workspacefileindex).
 
 ### Web Run Inspector (`/ui`)
 Embedded, zero-dependency, read-only browser UI served by `sumex-server` at `/ui` and `/ui/runs/{run_id}` (and content-negotiated at `/runs/{run_id}` via `Accept: text/html`) with strict CSP and Trusted Types. The HTML shell is data-free while JSON/SSE queries require in-memory Bearer auth.
@@ -226,7 +226,7 @@ Distributable Apache-2.0 bundle of 5 CI/CD skills (`sumex-precommit-verify`, `su
 Append-only SHA-256 hash-chained ledger under `--data-dir/audit.jsonl` recording per-run policy verdicts, actor metadata, and run outcomes (`prev_hash` -> `entry_hash`, chained from `GENESIS_HASH` `sha256:0000...`). Verify end-to-end chain integrity at any time with `GET /audit/verify`.
 
 ### Blast Radius
-Pre-execution risk heuristic scored before step dispatch from normalized touched file count and 12 default sensitive prefixes (`.sumex/`, `auth/`, `security/`, `deploy/`, `Cargo.toml`, `package.json`, `go.mod`, `pom.xml`, `build.gradle`, `build.gradle.kts`, `pyproject.toml`, `Dockerfile`): `min(files / 20, 0.6) + (0.50 + (sensitive_hits - 1) * 0.15).min(0.80)` when `sensitive_hits > 0`, clamped to `1.0`. Even 1 sensitive hit scores `>= 0.55` and elevates `"AUTO_MERGE"` patches to `"MEDIUM"` risk and `"HUMAN_REVIEW_REQUIRED"`, while Stage 1 violations (`"HIGH"` risk) trigger Pool B microVMs when configured.
+Pre-execution risk heuristic scored from deduplicated touched file count and **21** default sensitive prefixes (including `.sumex/`, `auth/`, `security/`, `deploy/`, `.github/workflows/`, `Dockerfile`/`Dockerfile.*`, manifests, and lockfiles), matching root prefixes, nested path segments, and trailing `*` stems. Formula: `min(files / 20, 0.6) + (0.50 + (sensitive_hits - 1) * 0.15).min(0.80)` when `sensitive_hits > 0`, clamped to `1.0`. Even 1 hit scores `>= 0.55` (`MEDIUM / HUMAN_REVIEW_REQUIRED`); Stage 1 rules escalate to `HIGH`.
 
 ### Browser Security Headers (`CSP`, `Trusted Types`, `CORP`, `COOP`)
 Hardening headers applied to the embedded `/ui` Web Run Inspector: **`CSP`** (*Content Security Policy*) and **Trusted Types** block DOM script injection; **`CORP`** (*Cross-Origin-Resource-Policy*) and **`COOP`** (*Cross-Origin-Opener-Policy*) restrict `/ui` to `same-origin`.
@@ -244,7 +244,7 @@ Roadmap governance standards (`v0.4.0`–`v1.0.0`): **`PEP`** (*Policy Enforceme
 *Open Policy Agent* and its declarative policy language (`Rego`), used strictly offline via `conftest` (`deploy/policies/`) in CI to enforce Helm, Kubernetes, and Docker security invariants—never embedded in runtime binaries.
 
 ### Opt-in TDD Gate (`--require-tests-on-src-change`)
-Optional policy check (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE=true`, disabled by default) flagging patches that modify production code under `src/` without adding or updating test files or inline tests (`MISSING_TESTS_FOR_CODE_CHANGE`).
+Optional policy check (`SUMEX_REQUIRE_TESTS_ON_SRC_CHANGE=true`, disabled by default) flagging patches that modify any recognized production source file (`.rs`, `.ts`, `.tsx`, `.js`, `.jsx`, `.mjs`, `.cjs`, `.py`, `.pyi`, `.go`, `.java`) or non-test path under `src/`/`/src/` without adding or updating tests (`MISSING_TESTS_FOR_CODE_CHANGE`).
 
 ### `PolicyEngine`, `PolicyDecision` & `RiskLevel`
 Two-stage pre-execution guardrail evaluator grading patches across Stage 1 rules (leaked secrets, `GIT binary patch`, `.sumex/` agent trust separation, *Test Integrity Delta*, opt-in TDD gate) and Stage 2 *Blast Radius*:
@@ -265,7 +265,7 @@ Two-stage pre-execution guardrail evaluator grading patches across Stage 1 rules
 | `PIPELINE_MODIFIED` | PolicyEngine Stage 1 | `HIGH` | `HUMAN_REVIEW_REQUIRED` | Human patch modifies `.sumex/` (unconditional trust separation) |
 | `TEST_ASSERTIONS_REMOVED` | PolicyEngine Stage 1 | `HIGH` | `HUMAN_REVIEW_REQUIRED` | Net removal of test functions/assertions, tautological replacement, or deleted test file |
 | `LINT_OR_TEST_SUPPRESSION_ADDED` | PolicyEngine Stage 1 | `>= MEDIUM` | `HUMAN_REVIEW_REQUIRED` | Added compiler/linter suppression or ignored/skipped-test directive |
-| `MISSING_TESTS_FOR_CODE_CHANGE` | PolicyEngine Stage 1 (opt-in) | `>= MEDIUM` | `HUMAN_REVIEW_REQUIRED` | Production `src/` edit without accompanying test update (`--require-tests-on-src-change`) |
+| `MISSING_TESTS_FOR_CODE_CHANGE` | PolicyEngine Stage 1 (opt-in) | `>= MEDIUM` | `HUMAN_REVIEW_REQUIRED` | Production source edit without accompanying test update (`--require-tests-on-src-change`) |
 | `UNTRUSTED_PR_REQUIRES_REVIEW` | Control Plane (`SumexEngine`) | `HIGH` | `HUMAN_REVIEW_REQUIRED` | Cross-repo/fork PR or author outside `OWNER`/`MEMBER`/`COLLABORATOR` |
 | `UNTRUSTED_FORK_PR_PIPELINE_PINNED` | Control Plane (`SumexEngine`) | `HIGH` | `HUMAN_REVIEW_REQUIRED` | Untrusted fork PR modified `.sumex/pipeline.ts`; Control Plane pinned base-branch pipeline (`#365`) |
 | `BRANCH_DIFF_TRUNCATED_SPAN` | GitHub Poller (`git_mirror`) | `HIGH` | `HUMAN_REVIEW_REQUIRED` | Branch-push commit span exceeded diff inspection cap; escalated conservatively |
@@ -299,7 +299,7 @@ Vulnerability triage taxonomy surfaced in SARIF/Uirapia PR review summaries:
 Decoupled GitHub Check Runs published per PR/push: `Sumex CI` reports execution outcomes and hard security blocks (`success` or `failure`), while `Sumex Policy` reports governance review requirements independently (`success`, `action_required`, or `failure`) so requiring `Sumex CI` in branch rulesets never deadlocks human review.
 
 ### `Test Integrity Delta`
-Pre-execution anti-reward-hacking check using per-file `tree-sitter` AST net-deltas across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java (with masked regex fallback for unparseable/non-AST hunks and Rust `.expect()` exemption) that escalates diffs removing test assertions/attributes or deleting test files (`TEST_ASSERTIONS_REMOVED` -> `"HIGH"`) or adding compiler/linter suppression or test-skip annotations (`LINT_OR_TEST_SUPPRESSION_ADDED` -> at least `"MEDIUM"`) to `"HUMAN_REVIEW_REQUIRED"`.
+Pre-execution anti-reward-hacking check using **per-function** `tree-sitter` AST checks across Rust, TypeScript/JS, TSX/JSX, Python, Go, and Java (stopping cross-hunk assertion pooling, pure-rename disabling, dead branches, and post-return assertions; regex fallback for unparseable hunks, Rust `.expect()` exempt). Escalates removed assertions/tests (`TEST_ASSERTIONS_REMOVED` -> `"HIGH"`) or added suppressions/skips (`LINT_OR_TEST_SUPPRESSION_ADDED` -> `>= "MEDIUM"`) to `"HUMAN_REVIEW_REQUIRED"`.
 
 ### Trust Separation
 `PolicyEngine` rule analogous to `CODEOWNERS` protection on `.github/workflows/`: **any** edit touching `.sumex/` (regardless of `actor.kind`) unconditionally elevates risk to `"HIGH"` and sets `"HUMAN_REVIEW_REQUIRED"` (`PIPELINE_MODIFIED_BY_AGENT` for agents/bots, `PIPELINE_MODIFIED` for humans).

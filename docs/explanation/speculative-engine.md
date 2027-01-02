@@ -28,9 +28,9 @@ Instead of rebuilding clean environments from scratch on every patch iteration, 
 
 ### How `WorkspaceFileIndex` Hashing Works
 
-- **Initial scan + incremental delta refresh:** `WorkspaceFileIndex` computes regular-file SHA-256 digests and executable mode bits in memory, pruning depth-1 `.git`, `target`, and `node_modules` directories as well as nested `**/target` build directories (when a parent `Cargo.toml`/`pom.xml` or `target/CACHEDIR.TAG` is present, while preserving source modules such as `src/target/mod.rs`; nested `packages/*/node_modules` are not pruned at deeper levels). After applying `unified_diff` and `extra_files`, `refresh_paths` updates only changed paths unless diff header parsing was incomplete (in which case it performs a full rescan).
+- **Initial scan + incremental delta refresh:** `WorkspaceFileIndex` computes regular-file SHA-256 digests and executable mode bits, pruning depth-1 `.git`, `.sumex-data`, `target`, and `node_modules` plus nested build `target` (when paired with `Cargo.toml`/`pom.xml` or `target/CACHEDIR.TAG`, preserving `src/target/mod.rs`) and nested `package.json`-scoped `node_modules`. After applying diffs and `extra_files`, `refresh_paths` updates only changed paths unless diff headers are incomplete (triggering a full rescan).
 - **Post-wave re-scan when outputs/steps run:** Whenever a DAG wave executes at least one step live or restores declared `step.outputs` artifacts from CAS, `SumexEngine` runs a fresh `WorkspaceFileIndex::scan` before evaluating downstream waves so downstream cache keys see newly materialized artifacts cleanly. *(When all waves hit cache without restoring outputs, no re-scan occurs.)*
-- **Memory note:** Regular files matched during indexing and declared `step.outputs` collection are read into memory via `std::fs::read` (lazy VFS/sparse materialization for `>100k`-file monorepos is tracked on the [Roadmap](./roadmap.md)).
+- **Memory & streaming note:** Indexing hashes regular files via a `64 KiB` streaming `BufReader` (`Arc`-shared maps), avoiding full-file allocations during scans. Declared `step.outputs` collection still uses `std::fs::read` (lazy VFS/sparse materialization for `>100k`-file monorepos is tracked on the [Roadmap](./roadmap.md)).
 
 ---
 

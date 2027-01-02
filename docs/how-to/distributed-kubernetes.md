@@ -9,18 +9,26 @@ Scale Sumex beyond a single host using hardened container images, Docker Compose
 
 ## 1. Docker Compose (Single-Node & Distributed Profile)
 
-Both [Dockerfile.server](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server) and [Dockerfile.worker](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker) build multi-stage images running as non-root UID `10001`. The worker `runtime-rust` target additionally installs `lld` alongside `clang`, SHA-256 pinned `cargo-nextest` (`0.9.154`), `sccache` (`0.23.0`), and `cargo-mutants` (`27.1.0` on `linux/amd64`), built-in `/usr/local/bin/sumex-mutants` and `/usr/local/bin/sumex-mutants-diff` helpers (`0.2.0`), and a default `.cargo/config.toml` enabling `lld` linking (see [Rust Mutation Testing, Coverage & Pool A/B Sizing](../reference/pipeline-sdk.md#rust-mutation-testing-sumex-mutants-diff--sumex-mutants-coverage--pool-ab-sizing)). Copy `deploy/.env.example` to customize optional overrides such as `SUMEX_AUTH_TOKEN`, `SUMEX_GITHUB_REPOS`, or `SUMEX_RUNNER`.
+Both [Dockerfile.server](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.server) and [Dockerfile.worker](https://github.com/fike/sumex/blob/main/deploy/docker/Dockerfile.worker) build multi-stage images running as non-root UID `10001`. The worker `runtime-rust` target installs `lld` with `clang`, SHA-256 pinned `cargo-nextest` (`0.9.154`), `sccache` (`0.23.0`), `cargo-mutants` (`27.1.0` on `linux/amd64`), `/usr/local/bin/sumex-mutants` and `sumex-mutants-diff` (`0.3.0`), and `.cargo/config.toml` enabling `lld` (see [Rust Mutation Testing & Sizing](../reference/pipeline-sdk.md#rust-mutation-testing-sumex-mutants-diff--sumex-mutants-coverage--pool-ab-sizing)).
 
-Start the standalone control plane (`:8080` HTTP/MCP, `:50051` gRPC):
+Because `deploy/docker-compose.yml` binds `0.0.0.0:50051` and `0.0.0.0:8080` with `SUMEX_ALLOW_UNAUTHENTICATED=false`, **`SUMEX_AUTH_TOKEN` is required** at startup (it fails closed if empty). Copy `deploy/.env.example` and generate a token before starting:
 
 ```bash
+export SUMEX_AUTH_TOKEN="$(openssl rand -hex 32)"
 docker compose -f deploy/docker-compose.yml up -d --build
+```
+
+For local-only loopback experimentation without Bearer auth, opt in explicitly (never on shared or exposed hosts):
+
+```bash
+SUMEX_ALLOW_UNAUTHENTICATED=true docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
 Enable remote worker spillover with the `distributed` profile:
 
 ```bash
-SUMEX_RUNNER=hybrid docker compose -f deploy/docker-compose.yml \
+SUMEX_AUTH_TOKEN="$SUMEX_AUTH_TOKEN" SUMEX_RUNNER=hybrid \
+  docker compose -f deploy/docker-compose.yml \
   --profile distributed up -d --build --scale sumex-worker=2
 ```
 
@@ -78,6 +86,22 @@ controlPlane:
   auth:
     existingSecret: sumex-auth          # key: auth-token
     workerExistingSecret: sumex-worker-auth # key: worker-auth-token (recommended)
+    # Dedicated scoped secrets for remote WebDAV /cache/sccache (required when auth + remote cache are enabled)
+    compilerCacheRwExistingSecret: sumex-compiler-cache-rw # key: compiler-cache-rw-token
+    compilerCacheRoExistingSecret: sumex-compiler-cache-ro # key: compiler-cache-ro-token
+    # Required when grpcTls.enabled=true; empty allowedWorkerHosts rejects RegisterWorker with PERMISSION_DENIED
+    allowedWorkerHosts:
+      - ".sumex-system.pod.cluster.local"
+      - ".sumex-system.svc.cluster.local"
+    # Replace with your Ingress / Service hostname when exposing /ui, /mcp, or /metrics externally
+    httpAllowedHosts:
+      - "sumex-control-plane.sumex-system.svc.cluster.local"
+      - "sumex.example.com"
+    httpAllowedOrigins:
+      - "https://sumex.example.com"
+  gc:
+    compilerCacheMaxBytes: 21474836480  # 20 GiB deduplicated compiler cache cap
+    maxBytes: 42949672960               # 40 GiB total L2 CAS cap (leaves headroom on 50Gi PVC)
   github:
     repos: ["your-org/your-repo"]
     appId: "123456"
@@ -92,6 +116,9 @@ controlPlane:
   persistence:
     enabled: true
     size: 50Gi
+  backup:
+    enabled: true
+    destinationClaim: sumex-backups     # Pre-created RWO/RWX PVC for SQLite/audit/state snapshots
   metrics:
     serviceMonitor:
       enabled: true
@@ -100,10 +127,16 @@ workerPool:
   enabled: true
   replicas: 2
   image:
-    tag: "v0.2.0-rust"
+    tag: "v0.3.0-rust"
   maxSlots: 4
   drainTimeoutSecs: 30
   terminationGracePeriodSeconds: 45
+  compilerCache:
+    enabled: true
+    remote:
+      enabled: true
+      keyPrefix: rust/v1
+      existingSecret: sumex-compiler-cache-rw # key: compiler-cache-rw-token
   grpcTls:
     enabled: true
     certManager:
@@ -132,6 +165,12 @@ kataPool:
   runtimeClassName: kata-clh-runtime-rs
   auth:
     existingSecret: sumex-kata-auth     # key: kata-worker-auth-token (fetch-only)
+  compilerCache:
+    enabled: true
+    remote:
+      enabled: true
+      keyPrefix: rust/v1
+      existingSecret: sumex-compiler-cache-ro # key: compiler-cache-ro-token (read-only)
   grpcTls:
     enabled: true
     certManager:
@@ -139,6 +178,9 @@ kataPool:
       issuerRef:
         name: sumex-internal-ca
         kind: ClusterIssuer
+
+networkPolicy:
+  enabled: true
 ```
 
 When `workerPool.autoscaling.keda.enabled=true`, the chart renders a `keda.sh/v1alpha1` `ScaledObject` targeting `http://<fullname>-control-plane.<ns>.svc.cluster.local:8080/cluster/status` at `valueLocation: "cluster.queued_steps"` (plus an automatic `TriggerAuthentication` Bearer token when `controlPlane.auth` is set).

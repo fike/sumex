@@ -47,7 +47,7 @@ Every step selects a preset via `distiller` (or `"auto"`, which probes `Diagnost
 | Preset | What `sumex-distill` Parses | Scope / Fallback Behavior |
 | :--- | :--- | :--- |
 | **`cargo`** | `cargo --message-format=json` compiler errors on **stdout** (extracting code, primary span, and first `help` hint), regex fallback for `rustc` text errors, and native **`cargo test` panic/failure blocks** (Rust 1.73+ & legacy panics, `Result::Err`, `should_panic`, filtered `clean_stack_trace`, deduplicated `test ... FAILED` summaries) | Emits compiler errors only (`warnings`/`notes` skipped in JSON mode); falls back to the 8-line tail if no error or failure matches |
-| **`tsc`** | Single-line classic `file(line,col): error TS####:` and `--pretty` `file:line:col - error TS####:` diagnostics | Indented multi-line TypeScript type mismatch details are omitted |
+| **`tsc`** | Single-line classic `file(line,col): error TS####:` and `--pretty` `file:line:col - error TS####:` diagnostics | Preserves up to 4 indented continuation lines joined with ` \| ` for multi-line type mismatch context |
 | **`jest`** *(alias **`vitest`**)* | Jest and Vitest test failures and suite errors with `node_modules`-filtered `clean_stack_trace` | Strips noisy dependency stack frames to preserve agent context |
 | **`pytest`** | Pytest short tracebacks (`file.py:line: *Error` + up to 12 preceding `E   ` lines), `ruff`/`flake8`/`mypy` lints, and standard Python tracebacks | Standard tracebacks emit one entry per stack frame without populating `clean_stack_trace` |
 | **`go`** | Stateful `go test` output (`=== RUN`, `--- PASS/SKIP/FAIL` + buffered `file.go:line:` lines) and Go compiler errors | Non-failing test logs are discarded cleanly |

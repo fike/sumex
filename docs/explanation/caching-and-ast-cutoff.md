@@ -40,7 +40,7 @@ Following the same architecture as Bazel's Remote Execution API (**CAS + Action 
 
 Suppose a pipeline has a step `unit-test` running `["cargo", "test", "--lib"]` over `inputs: ["crates/my-core/**"]`:
 
-1. **Index workspace files by content (`WorkspaceFileIndex`):** Sumex scans the materialized `VirtualWorkspace` once (pruning depth-1 `.git`, `target`, and `node_modules`) and records each regular file's SHA-256 digest + Unix executable mode bits (`exec_mode`), plus relative symlink targets.
+1. **Index workspace files by content (`WorkspaceFileIndex`):** Sumex scans the `VirtualWorkspace` once via `64 KiB` streaming SHA-256 reads—pruning `.git`, `.sumex-data`, build `target`, and `package.json`-scoped `node_modules`—and records each file's digest, Unix executable mode (`exec_mode`), and relative symlink targets.
 2. **Compute the step's Action Key (`sha256:...`):** Sumex hashes the step's identity, command, environment, platform, and every matched input file's digest into one canonical key (for example `sha256:4b2a...`).
 3. **Query SQLite `action_cache`:**
    - **Cache hit (`EXACT_CAS`, `0 ms`):** SQLite returns the stored `ActionCacheEntry` (`exit_code`, `raw_log_cas_hash`, `distilled_json`, and `outputs: [{ path, cas_hash, mode }]`). Sumex verifies and restores any declared `step.outputs` blobs from `cas/objects/` into the active `VirtualWorkspace` without spawning a process.

@@ -182,7 +182,7 @@ Security invariants enforced in code, Helm, and OPA/Rego (`deploy/policies/k8s/k
 
 ### Zero-PVC Remote L2 CAS `sccache` (Recommended for Multi-Node Clusters)
 
-To eliminate RWO/RWX PVC coupling and `virtiofs` seed copies on Pool B Kata pods, point both pools at the Control Plane's WebDAV-compatible L2 CAS endpoint (`/cache/sccache/`). Pool A authenticates with `--worker-auth-token` (read-write) and Pool B authenticates with `--kata-worker-auth-token` (strictly read-only; writes return `403`):
+To eliminate RWO/RWX PVC coupling and `virtiofs` seed copies on Pool B Kata pods, point both pools at the Control Plane's WebDAV-compatible L2 CAS endpoint (`/cache/sccache/`). Workers with auth enabled **fail closed** unless `--sccache-remote-token` is provided using dedicated scoped tokens—`--compiler-cache-rw-token` for Pool A (read-write) and `--compiler-cache-ro-token` for Pool B (read-only; writes return `403`). Worker and admin tokens are never reused:
 
 ```yaml
 workerPool:
