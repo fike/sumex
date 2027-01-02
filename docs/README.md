@@ -18,6 +18,18 @@ Traditional CI is **reactive**: checks run only *after* `git commit` and `push`,
 
 Read the full first-principles breakdown in [Why Speculative CI/CD and How Sumex Implements It](./explanation/why-these-technologies.md#1-why-speculative-cicd-and-how-sumex-implements-it).
 
+## What Sumex Ships in `v0.3.0` (Conceptual Overview)
+
+`v0.3.0` evolves Sumex from a fast speculative engine into a hardened, operable CI/CD control plane ready for continuous self-hosted use. Five pillars unify its security, resilience, and day-2 ergonomics:
+
+| Pillar | Why It Matters in Practice | Where to Read More |
+| :--- | :--- | :--- |
+| **Anti-Reward-Hacking & Trust Boundaries** | Per-function AST *Test Integrity Delta* stops cross-hunk pooling and pure-rename test disabling; `/cache/sccache`, `/ui`, Helm `NetworkPolicy`, and sticky comments fail closed. | [Guardrails & Provenance](./explanation/policy-and-security.md) |
+| **Dual MicroVM Pools (PR vs. Release)** | Untrusted PR microVMs (`sumex-kata-pool`) stay air-gapped and credential-free; authoritative releases opt into `--k8s-release-warm-pool` with ephemeral single-repo `GH_TOKEN`s. | [Execution Tiers](./explanation/isolation-and-execution-tiers.md) |
+| **Resilience & Honest Diagnostics** | Nested-PGID teardown, partial timeout output plus redacted `/proc` snapshots, explicit `OOMKilled` reporting, bounded Pool A failover, and honest breaker counts prevent silent hangs. | [Execution Tiers](./explanation/isolation-and-execution-tiers.md) |
+| **Bounded Storage & Fast Scans** | Separate `compiler_cache` and L2 CAS LRU byte quotas, debounced 95% watermark GC, conditional eviction, and SQLite `journal_size_limit` keep disks bounded under bursts. | [Caching & AST Cutoff](./explanation/caching-and-ast-cutoff.md) |
+| **Day-2 Operability & Zero-Shell DX** | Versioned `--config` TOML (no plaintext secrets), the WCAG 2.1 AA 8-tab `/ui` Run Inspector, and zero-shell `sumex import-gha` streamline daily operations. | [Agents, MCP & `/ui`](./explanation/agent-workflows-distillation-finops.md) · [CLI & API Reference](./reference/cli-server-api.md) |
+
 ## Choose Your Path
 
 | I want to... | Start With |
