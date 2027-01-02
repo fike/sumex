@@ -18,8 +18,8 @@ Most self-hosted CI runners (Jenkins, Tekton, self-hosted webhook listeners) for
    - **Contents:** `Read-only`
    - **Metadata:** `Read-only`
 
-   *Additional permissions for optional `v0.2.0` features:*
-   - **`--auto-merge-mode github`:** Raise **Contents** to `Read & write` so the App can merge passing PRs.
+   *Additional permissions for optional features:*
+   - **`--auto-merge-mode github` & `--github-release-token-injection`:** Raise **Contents** to `Read & write` so the App can merge passing PRs or mint ephemeral single-repo release tokens for `--k8s-release-warm-pool`.
    - **Trusted PR commands (`/merge`, `/recheck`, `/test`) & `sumex:queue` label hygiene:** Grant **Issues: `Read & write`** so the poller can remove stale/unauthorized `sumex:queue` labels, and ensure the token can read collaborator permission levels (`GET /repos/{owner}/{repo}/collaborators/{username}/permission`).
 2. Download the RSA private key PEM and restrict permissions to owner-read-only:
 
