@@ -44,8 +44,9 @@
 - [RFC-002: Distributed Workers & Multi-Tier Kubernetes](RFC-002-DISTRIBUTED-K8S.md)
 - [RFC-003: Read-Only Base Compilation Cache Seeding for Pool B](RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md)
 
-# Security & Maintainer Operations
+# Security, Contributing & Maintainer Operations
 
+- [Contributing: Setup, CI Traps & Extension Recipes](how-to/contributing.md)
 - [Security Threat Model (STRIDE)](security/threat-model.md)
 - [Security Assurance Case & Requirements](security/assurance-case.md)
 - [Pre-Release Verification Gate, Scorecard & OpenSSF Checklist](how-to/release-checklist.md)

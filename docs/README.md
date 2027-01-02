@@ -21,6 +21,7 @@
 | Configure Claude Code, Cursor, VS Code, or Copilot MCP | [AI Agent MCP & GitHub App Setup](./how-to/github-dogfood-agents.md) · [Agent Pack](https://github.com/fike/sumex/blob/main/integrations/agent-pack/README.md) |
 | Replace GitHub Actions on PRs with zero inbound webhooks | [Self-Hosted GitHub App CI/CD](./how-to/github-dogfood-agents.md) · [Pipeline DSL](./reference/pipeline-sdk.md) |
 | Deploy warm workers or air-gapped Kata MicroVMs on K8s | [Day-0 Planning](./how-to/production-planning-day0.md) -> [Day-1 Deployment](./how-to/production-deploy-day1.md) -> [Day-2 Runbooks](./how-to/operations-and-runbooks-day2.md) |
+| Contribute code, docs, distillers, AST packs, or flags | [Contributing Guide](./how-to/contributing.md) |
 
 ## Start Here
 
@@ -61,7 +62,7 @@
 - **[Polyglot Benchmark: CharlesCD](./BENCHMARK-CHARLESCD.md)**: Controlled 8-job A/B measurements comparing GitHub Actions against local, hybrid, and K8s topologies.
 - **[Project Roadmap & Maintenance Policy](./explanation/roadmap.md)**: Current capabilities through planned HA, Cedar PEP, SPIFFE/mTLS, and `v1.0.0` (mirrors [`ROADMAP.md`](https://github.com/fike/sumex/blob/main/ROADMAP.md)).
 - **[RFC-001](./RFC-001.md)** (single-host engine) · **[RFC-002](./RFC-002-DISTRIBUTED-K8S.md)** (multi-tier K8s) · **[RFC-003](./RFC-003-POOL-B-READ-ONLY-COMPILE-CACHE.md)** (Pool B base compile cache seeding).
-- **[Threat Model (STRIDE)](./security/threat-model.md)** · **[Security Assurance Case](./security/assurance-case.md)** · **[Pre-Release Verification Checklist](./how-to/release-checklist.md)**.
+- **[Threat Model (STRIDE)](./security/threat-model.md)** · **[Security Assurance Case](./security/assurance-case.md)** · **[Pre-Release Verification Checklist](./how-to/release-checklist.md)** · **[Contributing Guide](./how-to/contributing.md)**.
 
 ### Key Platform Capabilities
 
