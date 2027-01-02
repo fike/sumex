@@ -101,7 +101,7 @@ Require **both** decoupled Check Runs in your GitHub branch ruleset / branch pro
 | **`Sumex Policy`** | Deterministic `PolicyEngine` governance verdict on the PR diff | `success` (`"AUTO_MERGE"`), `action_required` (`"HUMAN_REVIEW_REQUIRED"`), or `failure` (`"BLOCK"`) |
 
 **Unblocking `Sumex Policy` when `action_required` appears:**
-`Sumex Policy` reports `action_required` whenever any actor edits `.sumex/` (unconditional trust separation: `PIPELINE_MODIFIED_BY_AGENT` for bots/agents or `PIPELINE_MODIFIED` for humans -> `HIGH`), a diff removes net test assertions or adds suppression/ignore attributes (*Test Integrity Delta*), production code changes under `src/` omit test updates (`--require-tests-on-src-change`), or `blast_radius_score >= 0.5` (any single sensitive prefix match scores `>= 0.50`). To unblock safely:
+`Sumex Policy` reports `action_required` when any actor edits `.sumex/` (`PIPELINE_MODIFIED_BY_AGENT` or `PIPELINE_MODIFIED` -> `HIGH`), a diff drops assertions or adds suppressions (*Test Integrity Delta*), production source files change without tests (`--require-tests-on-src-change`), or `blast_radius_score >= 0.5` (any sensitive prefix match scores `>= 0.50`). To unblock safely:
 
 1. Inspect the PR diff (`Files changed`) and the **Asynchronous Human Review Synthesis** published inside `Sumex CI (Checks API)`, `Sumex Policy`, and the sticky PR evidence comment:
    - **Semantic AST Diff:** public API surface added (`+`), modified (`~`), or removed/breaking (`-`) vs. internal-only files (computed across Rust, TypeScript/TSX, Python, Go, and Java from base vs. head commits in the bare mirror).

@@ -6,7 +6,7 @@ Sumex pipelines live in `.sumex/pipeline.ts` and are evaluated deterministically
 
 ## SDK Helpers
 
-Install `@sumex/sdk` (`npm install -D @sumex/sdk`) for dual ESM/CJS runtime helpers and TypeScript IntelliSense:
+Install `@sumex/sdk` for dual ESM/CJS helpers and TypeScript IntelliSense. Every GitHub Release attaches an attested `sumex-sdk-<version>.tgz` tarball (`npm install -D <release-tgz-url>`); `npmjs.com` registry publishing (`npm install -D @sumex/sdk`) is opt-in via npm Trusted Publishing (OIDC).
 
 - **`definePipeline(config)`**: Produces a `schema_version: "1.0"` `PipelineSpec` from `PipelineInput` (`name`, `steps`, optional `evals`, optional `schedule`, and optional `concurrency_limits`).
 - **`step(id, config)`**: Declares an individual DAG node with shell-free command vectors (`command` or `commands`), static `env`, inputs, dependencies, caching, AST early cutoff, and resource bounds.
@@ -301,7 +301,7 @@ Each step executes inside an environment cleared to minimal system defaults (`PA
 > [!NOTE]
 > **Audience: Rust CI Authors & Cluster Operators.** Skip this section if your repository does not run Rust mutation testing (`cargo-mutants`).
 
-Worker images `sumex-worker:*-rust` and `sumex-worker:*-polyglot` ship two versioned built-in helpers—`/usr/local/bin/sumex-mutants` and `/usr/local/bin/sumex-mutants-diff` (`0.2.0`)—alongside `cargo-nextest` (`0.9.154`), `sccache` (`0.23.0`), `lld`, and `cargo-mutants` (`27.1.0` on `linux/amd64`; on `arm64`, install `cargo-mutants` in a derived image or custom layer). Rust repositories can call them directly in `.sumex/pipeline.ts` with zero repo-local wrapper scripts.
+Worker images `sumex-worker:*-rust` and `sumex-worker:*-polyglot` ship two versioned built-in helpers—`/usr/local/bin/sumex-mutants` and `/usr/local/bin/sumex-mutants-diff` (`0.3.0`)—alongside `cargo-nextest` (`0.9.154`), `sccache` (`0.23.0`), `lld`, and `cargo-mutants` (`27.1.0` on `linux/amd64`; on `arm64`, install `cargo-mutants` in a derived image or custom layer). Rust repositories can call them directly in `.sumex/pipeline.ts` with zero repo-local wrapper scripts.
 
 ### Built-In Helper Defaults & Key Flags
 
@@ -320,7 +320,7 @@ Worker images `sumex-worker:*-rust` and `sumex-worker:*-polyglot` ship two versi
 | `-j, --jobs <N>` (`SUMEX_MUTANTS_JOBS`) | `4` (`sumex-mutants-diff`) | Automatically clamped to `1` whenever `CARGO_TARGET_DIR` is set to avoid Cargo target lock contention; budgets `CARGO_BUILD_JOBS = cpus / jobs` when `jobs > 1` |
 | `--diff-file <PATH>` (`SUMEX_DIFF_FILE`) / `--allow-no-git` | `SUMEX_DIFF_FILE` / off | Executes `--in-diff` against materialized `VirtualWorkspace` diffs without requiring `.git` |
 | `--file, -f <GLOB>` | *(unset)* | Repeatable file-glob filter passed to `cargo mutants` while keeping `--workspace` active (for security-first `pre_pr` scoping) |
-| `--version` | — | Prints `sumex-mutants 0.2.0` or `sumex-mutants-diff 0.2.0` and exits `0` |
+| `--version` | — | Prints `sumex-mutants 0.3.0` or `sumex-mutants-diff 0.3.0` and exits `0` |
 
 Both helpers also export `CARGO_PROFILE_DEV_DEBUG=0` and `CARGO_PROFILE_TEST_DEBUG=0` and enable `clang` + `ld.lld` linking on Linux when `RUSTFLAGS` is unset.
 
